@@ -57,6 +57,6 @@ export function view() {
 ## The work, in few steps
 1. One script: `pm.extensions.write({ "my-panel/manifest.json": …, "my-panel/index.tsx": … }); return await pm.extensions.publish()`. Write every file in it, a whole interface too (it may hold 256 KB). Use String.raw or arrays of lines when the code holds backticks.
 2. In the same script place it: `pm.chrome.window.set({ panel })` for an interface (one extension, `"contributes": ["window"]`, a file per area), `pm.panels.replace("inspector","my-panel")` or `pm.layout.*` for a panel, `pm.chrome.name.set("After Effects")`.
-3. One `capture_panel("window")`. Then mend with `pm.extensions.edit(path, [{ find, replace }])`, never by writing the file again. What already runs updates when the script ends (`live` in its result), so the person sees each change: no second publish.
+3. One `capture_panel("window")` (like another editor: as many as it takes until nothing differs from the real one). Then mend with `pm.extensions.edit(path, [{ find, replace }])`, never by writing the file again. What already runs updates when the script ends (`live` in its result), so the person sees each change: no second publish.
 - Changing a built-in: `pm.extensions.fork({ id })`, `pm.extensions.outline(path)` (its parts by name), `pm.extensions.read(path, ["Header"])`, `pm.extensions.edit(path, [{ part: "Header", replace }])`. Never read a whole built-in file: they are 1,000 to 6,000 lines.
 - `pm.ui.act(panel, "click", { control })` answers when the panel has settled: no sleeps, no loops, no second read.

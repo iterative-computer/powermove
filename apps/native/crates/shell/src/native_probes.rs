@@ -73,6 +73,23 @@ pub fn tools_geometry(mtm: MainThreadMarker) -> ToolsGeometry {
 pub fn glass_bar_centring(mtm: MainThreadMarker, capture: Option<&std::path::Path>) -> [f64; 3] {
     use crate::glass_bar::{Capsule, Item};
     let target = NSObject::new();
+    let jump = Capsule::new(
+        &[Item::Symbol("chevron.down", "Scroll to latest")],
+        "jump",
+        crate::scale(),
+        &target,
+        sel!(description),
+        mtm,
+    );
+    let (width, height) = jump.set_lines("", "", None, f64::MAX);
+    assert_eq!(width, height, "the scroll button must be circular");
+    assert!(height < 36., "the scroll button should be smaller than a toolbar pill");
+    let button = jump.button(0).expect("scroll button");
+    let frame = button.alignmentRectForFrame(button.frame());
+    let origin = jump.controls.frame().origin;
+    assert!((origin.x + frame.origin.x + frame.size.width / 2. - width / 2.).abs() <= 0.3);
+    assert!((origin.y + frame.origin.y + frame.size.height / 2. - height / 2.).abs() <= 0.3);
+
     let items = [
         Item::Symbol("chevron.left", "Previous Change"),
         Item::Symbol("chevron.right", "Next Change"),

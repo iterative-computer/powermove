@@ -18,6 +18,7 @@ for (const project of [undefined, { id: "p", name: "Fixture" }])
       "storage",
       "agents",
       "transcription",
+      "interface",
       "extensions",
       "privacy",
       "about",

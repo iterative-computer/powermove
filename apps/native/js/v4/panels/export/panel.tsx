@@ -21,14 +21,12 @@ import {
   profiles,
   dynamicRanges,
   qualities,
+  studioRenders,
   listedRate,
   rateOptions,
   rows,
   shows,
   sidecars,
-  studioQualities,
-  studioPromises,
-  currentStudioQuality,
   guidedDenoiseNote,
   estimateNotes,
   extensions,
@@ -243,25 +241,15 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
     model.set(key, value);
     watch(model.refreshPlan());
   };
-  // The 3D preset this export renders with: the sheet's choice, or the
-  // composition's own.
-  const studioPreset =
-    o.studioQuality && o.studioQuality !== "composition"
-      ? currentStudioQuality(o.studioQuality)
-      : (p.studio?.preset ?? p.studio?.saved.toLowerCase() ?? "final");
   const help = (key: keyof typeof rows) =>
     key === "audio" && !p.hasAudio
       ? "No audio layers in this project."
       : key === "captionsSidecar" && p.captionLayers > 1
         ? "Also write one subtitle file per captions layer beside the video."
-        : key === "studioQuality"
-          ? (studioPromises[studioPreset] ?? rows[key][1]) +
-            (p.studio?.denoiser === "guided" && studioPreset !== "draft"
-              ? ` ${guidedDenoiseNote}`
-              : "")
-          : key === "studioTime"
-            ? estimateNotes[p.studio?.state ?? "guess"]
-            : rows[key][1];
+        : key === "studioTime"
+          ? estimateNotes[p.studio?.state ?? "guess"] +
+            (p.studio?.denoiser === "guided" ? ` ${guidedDenoiseNote}` : "")
+          : rows[key][1];
   const select = (
     key: keyof Options,
     options: UI.Option[],
@@ -289,13 +277,13 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
         value={
           key === "dynamicRange"
             ? (o[key] ?? "sdr")
-            : key === "studioQuality"
-              ? currentStudioQuality(o[key] ?? "composition")
-              : key === "colorTag" || key === "audioCoding"
-                ? (o[key] ?? fieldDefaults[key])
-                : key === "fps"
-                  ? listedRate(o.fps)
-                  : (o[key] ?? null)
+            : key === "studioRender"
+              ? (o[key] ?? "fast")
+            : key === "colorTag" || key === "audioCoding"
+              ? (o[key] ?? fieldDefaults[key])
+              : key === "fps"
+                ? listedRate(o.fps)
+                : (o[key] ?? null)
         }
         options={options}
         disabled={busy}
@@ -864,13 +852,9 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                   </FormRow>
                 ) : null}
 
-                {/* Someone else renders with the composition’s own 3D quality. */}
-                {p.studio && o.format !== "json" && !model.asking
-                  ? select("studioQuality", studioQualities(p.studio.saved))
-                  : null}
                 {p.studio?.estimate && o.format !== "json" && !model.asking ? (
                   // The estimate is the decision this group exists for: its
-                  // own row, in the text colour, beside the preset it prices.
+                  // own row, in the text colour.
                   <FormRow name="studioTime" help={help("studioTime")}>
                     <text
                       id="export.studioTime"
@@ -891,6 +875,10 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                     </text>
                   </FormRow>
                 ) : null}
+                {/* Someone else renders with the composition’s own 3D quality. */}
+                {p.studio && o.format !== "json" && !model.asking
+                  ? select("studioRender", studioRenders)
+                  : null}
                 {p.studio && o.format !== "json" && !model.asking
                   ? toggle("studioReducedSize")
                   : null}

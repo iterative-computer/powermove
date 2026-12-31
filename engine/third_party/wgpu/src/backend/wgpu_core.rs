@@ -2127,6 +2127,8 @@ impl dispatch::QueueInterface for CoreQueue {
     }
 
     fn on_submitted_work_done(&self, callback: dispatch::BoxSubmittedWorkDoneCallback) {
+        // Powermove: queue gate. Core submits what is pending first.
+        let _gate = crate::pm_queue_gate::submitting();
         self.context
             .0
             .queue_on_submitted_work_done(self.id, callback);

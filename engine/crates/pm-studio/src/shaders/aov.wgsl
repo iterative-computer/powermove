@@ -23,7 +23,7 @@ fn denoising_guide(origin:vec3f, direction:vec3f) -> Guide {
     if(h.tri<0){
       // A camera-visible environment contributes to the beauty buffer like
       // an emissive surface. Leave its depth at infinity for reprojection.
-      if(primary && map_count()>0u && world_row(1u).z>0.5){
+      if(primary && sky_on_film()){
         result.coverage=1.;result.normal=-rd;
       }
       result.albedo=select(tint,vec3f(0.),primary && result.coverage==0.);

@@ -14,17 +14,31 @@ impl Default for PixelFilter {
     }
 }
 impl PixelFilter {
-    /// Match the variance of the offline film with four axial neighbours.
-    /// A unit box contributes 1/12 per axis, each neighbour pair adds 2w.
-    /// The Blackman-Harris kernel on [-1, 1] has second moment 0.07673711.
+    /// What a pixel takes from each of four axial neighbours to show an edge as
+    /// the offline film does, wherever in a pixel the edge falls: the straight
+    /// line through the least squares for widths from 1.25 to 2.
     #[cfg(any(test, all(feature = "oidn", target_os = "macos")))]
     pub(crate) fn neighbour_weight(self) -> f32 {
         match self {
             Self::Box => 0.,
             Self::BlackmanHarris { width } => {
-                ((0.07673711 * width * width - 1. / 12.) * 0.5).clamp(0., 0.2)
+                (0.15 * width - 0.158).clamp(0., 0.2)
             }
         }
+    }
+
+    /// How many times the rays a pixel takes to be as clean with rays spread over
+    /// the whole filter as with ones inside it and a share of its neighbours'.
+    /// Averaging five pixels takes some of the noise with it. That share matches
+    /// the film's variance: a unit box contributes 1/12 per axis, each neighbour
+    /// pair adds 2w, and the kernel on [-1, 1] has second moment 0.07673711.
+    #[cfg(any(test, all(feature = "oidn", target_os = "macos")))]
+    pub(crate) fn spread_rays(self) -> f32 {
+        let w = match self {
+            Self::Box => 0.,
+            Self::BlackmanHarris { width } => ((0.07673711 * width * width - 1. / 12.) * 0.5).clamp(0., 0.2),
+        };
+        1. / ((1. - 4. * w).powi(2) + 4. * w * w)
     }
 
     /// Inverse CDF in pixel offsets; uniform samples have equal radiance weight.
@@ -77,15 +91,32 @@ impl PixelFilter {
 mod tests {
     use super::*;
     #[test]
-    fn native_filter_matches_default_film_variance_without_negative_weights() {
+    fn shares_of_the_neighbours_draw_an_edge_as_the_film_does() {
+        // How far off an edge is, over all the places in a pixel it can fall.
+        let error = |filter: PixelFilter, weight: f32| {
+            let table = filter.quantiles().unwrap();
+            let mut sum = 0.;
+            for step in 0..40 {
+                let edge = (step as f32 + 0.5) / 40.;
+                let covered = |x: i32| (x as f32 - edge + 0.5).clamp(0., 1.);
+                for x in -4..=4 {
+                    let film = table.partition_point(|at| *at < x as f32 - edge) as f32 / table.len() as f32;
+                    let ours = (1. - 2. * weight) * covered(x) + weight * (covered(x - 1) + covered(x + 1));
+                    sum += (film - ours) * (film - ours);
+                }
+            }
+            sum
+        };
+        for width in [1.25, 1.5, 1.75, 2.] {
+            let filter = PixelFilter::BlackmanHarris { width };
+            let weight = filter.neighbour_weight();
+            let own = error(filter, weight);
+            assert!(own < error(filter, weight - 0.006) && own < error(filter, weight + 0.006), "width {width}");
+        }
         let filter = PixelFilter::default();
-        let table = filter.quantiles().unwrap();
-        // Exclude the two endpoints, which have negligible probability.
-        let interior = &table[1..table.len() - 1];
-        let variance = interior.iter().map(|x| x * x).sum::<f32>() / interior.len() as f32;
-        let native = 1. / 12. + 2. * filter.neighbour_weight();
-        assert!((native - variance).abs() < 0.005);
         assert_eq!(PixelFilter::Box.neighbour_weight(), 0.);
+        assert_eq!(PixelFilter::Box.spread_rays(), 1.);
+        assert!((1.4..1.5).contains(&filter.spread_rays()));
         for width in [0.25, 1., 1.5, 2., 4.] {
             let weight = PixelFilter::BlackmanHarris { width }.neighbour_weight();
             assert!(weight >= 0. && 1. - 4. * weight > 0.);

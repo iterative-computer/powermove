@@ -257,9 +257,11 @@ fn flush_within(
 }
 
 /// Ends the process with `status`, running no drops and no exit handlers:
-/// stops the engine jobs this app started (its process group, when it leads
-/// one, as a launched app does), then exits.
+/// stops a sign-in still waiting on the browser and the engine jobs this app
+/// started (its process group, when it leads one, as a launched app does),
+/// then exits.
 pub fn stop_jobs_and_exit(status: i32) -> ! {
+    pm_agents::account::end_sign_ins();
     // SAFETY: plain process calls; this process ignores the SIGTERM it sends
     // itself (blocked in every thread, waited for by one).
     unsafe {

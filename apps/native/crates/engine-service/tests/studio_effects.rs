@@ -93,7 +93,7 @@ fn scene() -> Value {
     let published = actor.handle().published("p").unwrap();
     let mut root = from_model(&published.snapshot.root().unwrap().to_value()).unwrap();
     let quality = pm_scene3d::quality::resolve(
-        &pm_scene3d::quality::preset("production").unwrap(),
+        &pm_scene3d::quality::standard(),
         &json!({"minSamples":4,"maxSamples":4,"noiseThreshold":0,"caustics":false,"denoise":false}),
     )
     .unwrap();

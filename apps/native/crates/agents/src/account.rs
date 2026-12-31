@@ -1329,24 +1329,25 @@ impl Accounts {
         let mut vars = vars.clone();
         vars.insert("BROWSER".into(), handoff.script.display().to_string());
         vars.insert("PM_SIGN_IN_PAGE".into(), handoff.page.display().to_string());
-        let mut child = crate::child::own_signals(
-            Command::new(binary)
-                .args(["auth", "login", "--claudeai"])
-                .env_clear()
-                .envs(&vars)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
+        let mut child = SignIn::start(
+            crate::child::own_signals(
+                Command::new(binary)
+                    .args(["auth", "login", "--claudeai"])
+                    .env_clear()
+                    .envs(&vars)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            ),
+            &handoff.dir,
         )
-        .spawn()
         .map_err(|e| format!("Claude Code could not be started: {e}"))?;
         // Open for as long as it waits: the code goes in here.
-        let mut stdin = child.stdin.take();
-        let stdout = lines(child.stdout.take());
-        let stderr = lines(child.stderr.take());
-        let stop = |child: &mut std::process::Child, why: &str| {
-            let _ = child.kill();
-            let _ = child.wait();
+        let mut stdin = child.0.stdin.take();
+        let stdout = lines(child.0.stdout.take());
+        let stderr = lines(child.0.stderr.take());
+        let stop = |child: &mut SignIn, why: &str| {
+            child.stop();
             Ok(Some(why.to_owned()))
         };
         let fake = cfg!(debug_assertions)
@@ -1364,7 +1365,7 @@ impl Accounts {
         let mut refused: Option<Instant> = None;
         let mut errors: Vec<String> = vec![];
         let code = loop {
-            let exited = match child.try_wait() {
+            let exited = match child.exited() {
                 Ok(exited) => exited,
                 Err(error) => return stop(&mut child, &format!("Claude’s sign-in stopped: {error}")),
             };
@@ -1517,6 +1518,66 @@ impl Handoff {
 impl Drop for Handoff {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+/// The sign-ins now running: each one's process, and its hand-off folder.
+/// Quitting ends the process without dropping anything, and Claude Code goes
+/// on waiting for the browser by itself: what is here is ended at exit.
+static SIGNING_IN: Mutex<BTreeMap<u32, PathBuf>> = Mutex::new(BTreeMap::new());
+/// A running sign-in. It is reaped only under the lock, so an id listed is
+/// never another process's.
+struct SignIn(std::process::Child);
+impl SignIn {
+    fn start(command: &mut Command, handoff: &Path) -> std::io::Result<Self> {
+        static AT_EXIT: std::sync::Once = std::sync::Once::new();
+        extern "C" fn end() {
+            end_sign_ins();
+        }
+        // SAFETY: the handler takes nothing and never unwinds.
+        AT_EXIT.call_once(|| unsafe {
+            libc::atexit(end);
+        });
+        let mut running = Self::running();
+        let child = command.spawn()?;
+        running.insert(child.id(), handoff.to_owned());
+        Ok(Self(child))
+    }
+    fn running() -> std::sync::MutexGuard<'static, BTreeMap<u32, PathBuf>> {
+        SIGNING_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn exited(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut running = Self::running();
+        let exited = self.0.try_wait()?;
+        if exited.is_some() {
+            running.remove(&self.0.id());
+        }
+        Ok(exited)
+    }
+    fn stop(&mut self) {
+        let mut running = Self::running();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        running.remove(&self.0.id());
+    }
+}
+/// Ends every sign-in still waiting on the browser, as the app exits. Never
+/// holds the exit up: a lock not free within a moment is left.
+pub fn end_sign_ins() {
+    for _ in 0..20 {
+        let mut running = match SIGNING_IN.try_lock() {
+            Ok(running) => running,
+            Err(std::sync::TryLockError::Poisoned(running)) => running.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        for (process, handoff) in std::mem::take(&mut *running) {
+            // SAFETY: our own child, not yet reaped.
+            unsafe { libc::kill(process as libc::pid_t, libc::SIGKILL) };
+            let _ = std::fs::remove_dir_all(handoff);
+        }
+        return;
     }
 }
 /// A child's output, line by line as it comes.
@@ -3429,6 +3490,43 @@ exit 2
                 assert_eq!(status.detail.as_deref(), Some("Sign-in was cancelled."));
             }
         }
+    }
+    /// Quitting while the browser is still open left Claude Code waiting by
+    /// itself for ten minutes. Run again as its own process, which exits as
+    /// the app does: no drops, only what runs at exit.
+    #[test]
+    fn quitting_ends_a_sign_in_still_waiting_on_the_browser() {
+        const PLACE: &str = "PM_TEST_QUIT_MID_SIGN_IN";
+        const NAME: &str = "account::tests::quitting_ends_a_sign_in_still_waiting_on_the_browser";
+        if let Some(place) = std::env::var_os(PLACE) {
+            let profile = Profile::new("account-claude-quit");
+            let (accounts, _, _) = login_claude(&profile, &[]);
+            accounts.connect(Provider::Claude);
+            until(&accounts, Provider::Claude, "waiting on the browser", |s| s.sign_in_url.is_some());
+            let running = SignIn::running().clone();
+            let (process, handoff) = running.first_key_value().unwrap();
+            assert!(handoff.is_dir());
+            std::fs::write(place, format!("{process}\n{}", handoff.display())).unwrap();
+            unsafe { libc::exit(0) }
+        }
+        let place = std::env::temp_dir().join(format!("pm-quit-mid-sign-in-{}", crate::runtime::unique()));
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(PLACE, &place)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let wrote = std::fs::read_to_string(&place)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&ran.stderr)));
+        let _ = std::fs::remove_file(&place);
+        let (process, handoff) = wrote.split_once('\n').unwrap();
+        let process: libc::pid_t = process.parse().unwrap();
+        let asked = Instant::now();
+        while unsafe { libc::kill(process, 0) } == 0 {
+            assert!(asked.elapsed() < Duration::from_secs(5), "Claude Code still waits after the quit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!Path::new(handoff).exists(), "the hand-off folder is left behind");
     }
     /// Subagent 3: a sign-out or a sign-in kept the threads' sessions, so
     /// the next person signed in continued the last one's transcripts. A

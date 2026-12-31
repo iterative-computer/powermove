@@ -145,6 +145,8 @@ pub(super) struct State {
     pub plan: Option<plan::MaterialPlan>,
     pub scale: Option<(f64, f64)>,
     binding: Option<u64>,
+    /// See [`Renderer::set_next_shot_captured`].
+    next_shot: bool,
     frames: VecDeque<(String, Arc<MaterialPixels>)>,
     bounds: VecDeque<(String, Extent)>,
     readback: ReadbackRing,
@@ -267,6 +269,14 @@ impl Renderer {
     }
     pub fn set_material_capture_binding(&mut self, binding: u64) {
         self.material.binding = Some(binding);
+    }
+    /// Another renderer takes the pictures of the shot after this one: what is
+    /// not on screen yet need not be started here.
+    pub fn set_next_shot_captured(&mut self, captured: bool) {
+        self.material.next_shot = captured;
+    }
+    pub fn next_shot_captured(&self) -> bool {
+        self.material.next_shot
     }
     pub fn material_capture_stats(&self) -> MaterialCaptureStats {
         self.material.stats
@@ -450,6 +460,49 @@ impl Renderer {
         self.capture_material_inner(document, request, assets, true)
     }
 
+    /// The project's colour, what the pixels are made of whatever the time, and
+    /// that at the size asked for.
+    fn material_source(
+        &self,
+        document: &Document,
+        request: &MaterialCaptureRequest,
+    ) -> Result<(ColorSettings, String, String), RenderError> {
+        let color = project_settings(
+            document
+                .root()
+                .ok_or_else(|| RenderError::Request("No material project".into()))?,
+        )?;
+        let font = self.text.fonts.as_ref().map_or(0, |f| f.generation());
+        let def_digest = self.effects.definitions_digest();
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(request.source_key.as_bytes());
+        digest.update(format!("{color:?}:{font}").as_bytes());
+        digest.update(def_digest);
+        let stamp = format!("{:x}", digest.finalize());
+        let source = format!(
+            "{stamp}:{}x{}:{}",
+            request.width, request.height, request.final_output
+        );
+        Ok((color, stamp, source))
+    }
+
+    /// The last picture taken of this source at this size, if it is still
+    /// here: of the time asked for if there is one, or else of another.
+    pub fn retained_material(
+        &self,
+        document: &Document,
+        request: &MaterialCaptureRequest,
+    ) -> Option<Arc<MaterialPixels>> {
+        let (_, _, source) = self.material_source(document, request).ok()?;
+        let exact = format!("{source}:{}", request.frame_key);
+        let kept = || self.material.frames.iter().rev();
+        kept()
+            .find(|(key, _)| *key == exact)
+            .or_else(|| kept().find(|(key, _)| key.strip_prefix(&source).is_some_and(|rest| rest.starts_with(':'))))
+            .map(|(_, frame)| frame.clone())
+    }
+
     fn capture_material_inner(
         &mut self,
         document: &Document,
@@ -471,23 +524,7 @@ impl Renderer {
                 "Material capture exceeds the pixel and memory budget".into(),
             ));
         }
-        let color = project_settings(
-            document
-                .root()
-                .ok_or_else(|| RenderError::Request("No material project".into()))?,
-        )?;
-        let font = self.text.fonts.as_ref().map_or(0, |f| f.generation());
-        let def_digest = self.effects.definitions_digest();
-        use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
-        digest.update(request.source_key.as_bytes());
-        digest.update(format!("{color:?}:{font}").as_bytes());
-        digest.update(def_digest);
-        let stamp = format!("{:x}", digest.finalize());
-        let source = format!(
-            "{stamp}:{}x{}:{}",
-            request.width, request.height, request.final_output
-        );
+        let (color, stamp, source) = self.material_source(document, request)?;
         let key = format!("{source}:{}", request.frame_key);
         let budget = request.cache_bytes.min(MAX_CACHE);
         self.material.trim(budget);

@@ -85,6 +85,22 @@ pub(super) struct Focus {
 }
 
 impl Focus {
+    pub fn complete(&self) -> bool {
+        self.parts.len() <= MAX_PARTS
+    }
+    pub fn keep(&mut self, old: &Self, was: u32, count: u32, materials: &[u32]) {
+        let start = old.parts.partition_point(|p| p.first < was);
+        for p in old.parts[start..].iter().take_while(|p| p.first < was + count) {
+            self.parts.push(Part {
+                first: self.triangles + p.first - was,
+                material: materials[p.material as usize],
+                slanted: p.slanted.clone(),
+                ..*p
+            });
+        }
+        self.triangles += count;
+    }
+
     pub fn begin_triangles(&mut self, materials: &[GpuMaterial], geometries: &[RtGeometry]) {
         self.focusing = materials.iter().map(GpuMaterial::can_cast_caustics).collect();
         self.parts.clear();
@@ -189,6 +205,13 @@ impl Focus {
             gather(&mut self.targets, LIMIT, &mut groups);
             self.targets = groups;
         }
+    }
+
+    /// The box around some triangles of one mesh, in its own space.
+    pub fn bounds(&self, first: u32, count: u32) -> Option<(Vec3, Vec3)> {
+        let start = self.parts.partition_point(|p| p.first < first);
+        let parts = self.parts[start..].iter().take_while(|p| p.first < first + count).filter(|_| self.complete());
+        parts.map(|p| (p.low, p.high)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
 
     pub fn found(&self) -> bool {

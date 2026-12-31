@@ -566,6 +566,41 @@ fn stop_cancels_a_held_run_through_the_provider() {
     drop(state);
     panel.panels.close();
 }
+/// Onboarding's Edit Request: a request taken back before it goes never
+/// starts, and one at work stops.
+#[test]
+fn an_interface_request_taken_back_never_starts_or_stops() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "hold"));
+    panel.connected(Provider::Chatgpt);
+    let request = |number| crate::InterfaceRequest {
+        prompt: format!("Interface {number}"),
+        provider: "chatgpt".into(),
+        access: "editor".into(),
+        number,
+        ..Default::default()
+    };
+    let archive = |panel: &Agent| {
+        let agent = panel.agent();
+        let state = agent.lock().unwrap();
+        state.panel.raw_archive().to_string()
+    };
+    panel.panels.stop_interface_request(1).unwrap();
+    assert_eq!(panel.panels.send_interface_request(&request(1)), Ok(true));
+    assert!(!archive(&panel).contains("Interface 1"), "it was taken back");
+    assert_eq!(panel.panels.send_interface_request(&request(2)), Ok(true));
+    assert!(archive(&panel).contains("Interface 2"));
+    let working = |state| crate::interface_feed().is_some_and(|f| f.number == 2 && f.state == state);
+    assert!(working(crate::InterfaceState::Working));
+    panel.panels.stop_interface_request(2).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::interface_feed().is_none_or(|f| f.state == crate::InterfaceState::Working) {
+        assert!(Instant::now() < deadline, "the run did not stop");
+        thread::sleep(Duration::from_millis(5));
+    }
+    panel.panels.close();
+}
 #[test]
 fn stop_lands_while_a_stream_republishes_the_panel() {
     let root = tempfile::tempdir().unwrap();

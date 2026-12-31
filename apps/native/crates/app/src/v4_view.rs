@@ -3913,6 +3913,17 @@ impl SurfaceView {
         self.scrub_pump(cx);
     }
     fn open_colour(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_colour_of(id, None, window, cx);
+    }
+    /// The picker on `id`, for its own colour or for `part`: another binding
+    /// it edits (one stop of a ramp), and the colour that holds.
+    fn open_colour_of(
+        &mut self,
+        id: Id,
+        part: Option<(SharedString, crate::colour_model::Color)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.colour.is_some() || self.scrub.is_some() || self.scrub_busy {
             return;
         }
@@ -3936,11 +3947,17 @@ impl SurfaceView {
             .and_then(Value::as_str)
             .and_then(|text|Color::parse_draft(text,"Hex",1.))
             .unwrap_or(Color([0.5, 0.5, 0.5, 1.]));
+        let (binding, color) = match part {
+            Some((binding, color)) => (Some(binding), color),
+            None => (binding, color),
+        };
+        // A stop holds four channels: it takes them unrounded.
+        let channels = binding.as_ref().is_some_and(|b| b.contains("#stop:"));
         let tokens = self.table.tokens.clone();
         let source = self.natives.sample_color.borrow().clone();
         let picker = cx.new(|cx| Picker::new(color, tokens, window, source, cx));
         let bound_edit = Cell::new(false);
-        let subscription = cx.subscribe(&picker, move |v, _, edit, cx| match edit {
+        let subscription = cx.subscribe(&picker, move |v, picker, edit, cx| match edit {
             Edit::Begin if binding.is_some() => {
                 bound_edit.set(true);
                 let name = v.undo_name(id);
@@ -3949,8 +3966,13 @@ impl SurfaceView {
             }
             Edit::Value(color) => {
                 if let Some(binding) = &binding {
+                    let value = if channels {
+                        json!(picker.read(cx).color.0)
+                    } else {
+                        json!(color)
+                    };
                     v.scrub_ops
-                        .push_back(ScrubOp::Value(binding.clone(), json!(color)));
+                        .push_back(ScrubOp::Value(binding.clone(), value));
                     v.scrub_pump(cx);
                 } else {
                     v.change_sample(id, json!(color), cx);
@@ -8070,7 +8092,8 @@ impl SurfaceView {
             | Kit::Curve { .. }
             | Kit::Ease { .. }
             | Kit::Pad { .. }
-            | Kit::Ramp { .. } => {}
+            | Kit::Ramp { .. }
+            | Kit::Stops(_) => {}
             Kit::Disclosure { open, always_show } => {
                 let open = self
                     .disclosures

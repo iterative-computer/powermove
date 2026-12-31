@@ -43,7 +43,9 @@ fn full_quad(w: u32, h: u32) -> [f32; 9] {
 /// in final output (`raster_space`) instead receive Electron's physical
 /// output pixels: their glyph grid and texel-sized kernels match Electron at
 /// the same output resolution. In viewer frames they follow the built-in
-/// contract, so a reduced-resolution frame is the full picture sampled down.
+/// contract, so a reduced-resolution frame is the full picture sampled down,
+/// and their scale is 1 (`composition_space`): `v_px / u_effectScale` and
+/// `u_effectScale * u_texel` are composition pixels in both.
 fn effect_space(
     step: &EffectStep,
     out: (u32, u32),
@@ -54,6 +56,9 @@ fn effect_space(
 ) -> [(String, Call); 9] {
     let d = effect_density(step);
     let (ow, oh) = (f64::from(out.0) / d[0], f64::from(out.1) / d[1]);
+    let sampled = step.composition_space && d == step.density;
+    let scale = if sampled { [1., 1.] } else { step.density };
+    let raster_texel = step.raster_texel && !sampled;
     [
         (
             "u_m".into(),
@@ -61,8 +66,8 @@ fn effect_space(
         ),
         ("u_res".into(), f(&[ow, oh])),
         ("u_uv".into(), f(&uv)),
-        ("u_pixelScale".into(), f(&step.density)),
-        ("u_effectScale".into(), f(&step.density)),
+        ("u_pixelScale".into(), f(&scale)),
+        ("u_effectScale".into(), f(&scale)),
         (
             "u_effectOrigin".into(),
             f(&step
@@ -80,8 +85,8 @@ fn effect_space(
         (
             "u_texel".into(),
             f(&[
-                (if step.raster_texel { 1. } else { d[0] }) / f64::from(buffer.0),
-                (if step.raster_texel { 1. } else { d[1] }) / f64::from(buffer.1),
+                (if raster_texel { 1. } else { d[0] }) / f64::from(buffer.0),
+                (if raster_texel { 1. } else { d[1] }) / f64::from(buffer.1),
             ]),
         ),
     ]

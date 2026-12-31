@@ -14,6 +14,9 @@ use pm_design::{
 };
 use std::{rc::Rc, time::Instant};
 
+mod scene;
+pub use scene::SENT_SECONDS;
+
 pub type OnAction = Rc<dyn Fn(&str, &mut App)>;
 pub type ExtensionSlot = Rc<dyn Fn(&str, &Tokens, &mut Window, &mut App) -> Vec<AnyElement>>;
 
@@ -74,6 +77,8 @@ pub struct WelcomeView {
     tile_focus: Vec<FocusHandle>,
     /// Each row's working pill as it eases between widths and words.
     pills: std::collections::HashMap<String, PillMotion>,
+    /// Onboarding's own pages (`Frame::scene`).
+    scene: scene::State,
 }
 /// A row's working pill on its way to a new width (and, for a new kind of
 /// work, new words fading in).
@@ -130,6 +135,7 @@ impl WelcomeView {
             list_scroll: ScrollHandle::new(),
             tile_focus: vec![],
             pills: Default::default(),
+            scene: Default::default(),
         }
     }
     /// A wave is carrying the card (`true`): its AppKit buttons paint their
@@ -144,7 +150,7 @@ impl WelcomeView {
             self.snapshots
         });
         let build = self.snapshot.map(crate::stage::snapshot_build);
-        for control in self.natives.values() {
+        for control in self.natives.values().chain(self.scene.controls.values()) {
             control.update(cx, |c, cx| {
                 if c.set_build_snapshot(build) {
                     cx.notify();
@@ -2045,8 +2051,14 @@ impl WelcomeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // The sheet's fields run its column's width at its buttons' height.
-        let (well_w, well_h) = if self.sheet {
+        // Onboarding's field is a capsule beside its glass buttons; the
+        // sheet's fields run its column's width at its buttons' height.
+        let scene = self.frame.scene.is_some();
+        let radius = if scene { scene::FIELD.1 / 2. } else { wt().field_radius };
+        let inset = if scene { 20. } else { 12. };
+        let (well_w, well_h) = if scene {
+            scene::FIELD
+        } else if self.sheet {
             (wt().sheet_inner(), wt().sheet_control)
         } else {
             (wt().primary_width, wt().field_height)
@@ -2119,6 +2131,8 @@ impl WelcomeView {
                 .child(label.to_owned())
                 .on_click(cx.listener(move |v, _, _, cx| v.act(id, cx)))
         };
+        // AppKit draws the fields: they fade with their page by hand.
+        let seen = 1. - self.scene.veil;
         let mut block = div()
             .id("welcome-sign-in")
             .debug_selector(|| "welcome-sign-in".into())
@@ -2133,7 +2147,7 @@ impl WelcomeView {
                 let field = self.text_field("email", window, cx);
                 let focused = field.update(cx, |f, cx| {
                     f.host_text(&s.email, s.revision);
-                    f.alpha = email_p.clamp(0., 1.);
+                    f.alpha = email_p.clamp(0., 1.) * seen;
                     if arrived || (claim && !f.focused()) {
                         f.focus_on_paint();
                     }
@@ -2148,10 +2162,10 @@ impl WelcomeView {
                         .debug_selector(|| "welcome-email-well".into())
                         .w(px(well_w))
                         .h(px(well_h))
-                        .px(px(12.))
+                        .px(px(inset))
                         .flex()
                         .items_center()
-                        .rounded(px(wt().field_radius))
+                        .rounded(px(radius))
                         .bg(rgba(alpha(c.text, ink().well)))
                         .border_1()
                         .border_color(if focused {
@@ -2241,7 +2255,7 @@ impl WelcomeView {
                 let field = self.text_field("handle", window, cx);
                 let focused = field.update(cx, |f, cx| {
                     f.host_text(&s.handle, s.revision);
-                    f.alpha = handle_p.clamp(0., 1.);
+                    f.alpha = handle_p.clamp(0., 1.) * seen;
                     if arrived || (claim && !f.focused()) {
                         f.focus_on_paint();
                     }
@@ -2255,11 +2269,11 @@ impl WelcomeView {
                         .debug_selector(|| "welcome-handle-well".into())
                         .w(px(well_w))
                         .h(px(well_h))
-                        .px(px(12.))
+                        .px(px(inset))
                         .flex()
                         .items_center()
                         .gap(px(2.))
-                        .rounded(px(wt().field_radius))
+                        .rounded(px(radius))
                         .bg(rgba(alpha(c.text, ink().well)))
                         .border_1()
                         .border_color(if focused {
@@ -2657,6 +2671,9 @@ impl WelcomeView {
 }
 impl Render for WelcomeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(scene) = self.frame.scene.clone() {
+            return self.scene_window(&scene, window, cx);
+        }
         if self.stage {
             return self.stage_window(window, cx);
         }
@@ -3225,14 +3242,12 @@ fn picture(name: &str) -> Option<(std::sync::Arc<RenderImage>, (u32, u32))> {
     }
     let bytes: &'static [u8] = match name {
         "grain" => include_bytes!("../assets/onboarding/grain.png"),
-        "welcome" => include_bytes!("../assets/onboarding/welcome.png"),
         "timeline-layers" => include_bytes!("../assets/onboarding/timeline-layers.png"),
         "timeline-tracks" => include_bytes!("../assets/onboarding/timeline-tracks.png"),
-        "agent" => include_bytes!("../assets/onboarding/agent.png"),
-        "speech" => include_bytes!("../assets/onboarding/speech.png"),
         "workspace" => include_bytes!("../assets/onboarding/workspace.png"),
         "home" => include_bytes!("../assets/onboarding/home.png"),
         "effects" => include_bytes!("../assets/onboarding/effects.png"),
+        "editor" => include_bytes!("../assets/onboarding/editor.png"),
         _ => return None,
     };
     let decode = || {
@@ -3255,6 +3270,11 @@ fn picture(name: &str) -> Option<(std::sync::Arc<RenderImage>, (u32, u32))> {
             .or_insert_with(decode)
             .clone()
     })
+}
+/// Powermove's editor as onboarding opens on it (a capture tool's stand-in
+/// for the live window).
+pub fn editor_picture() -> Option<std::sync::Arc<RenderImage>> {
+    picture("editor").map(|(image, _)| image)
 }
 /// The product beside a step: a real Powermove window (a lane capture of the
 /// app on a synthetic project, framed on the step's subject) floating on the

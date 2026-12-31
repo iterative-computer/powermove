@@ -60,6 +60,7 @@ mod extensions;
 mod figma_paste;
 mod file_coordination;
 mod first_run;
+mod first_run_request;
 mod star_nudge;
 mod fork_auto_rebase;
 mod library_sync;
@@ -220,6 +221,7 @@ mod v4_control;
 mod v4_draw;
 mod v4_native;
 mod v4_quote;
+mod v4_ramp;
 mod v4_view;
 #[cfg(test)]
 mod v4_view_tests;
@@ -517,7 +519,7 @@ fn main() -> Result<()> {
     #[cfg(debug_assertions)]
     if args.first().is_some_and(|a| a == "--stage-capture") {
         let out = args.get(1).context(
-            "Usage: powermove-native --stage-capture <folder> [stills|reduced|pacing|window|offer]",
+            "Usage: powermove-native --stage-capture <folder> [stills|reduced|pacing|window]",
         )?;
         return match args.get(2).and_then(|a| a.to_str()) {
             Some("pacing") => stage_capture::pacing(std::path::Path::new(out)),
@@ -526,7 +528,6 @@ fn main() -> Result<()> {
                 metal::Device::system_default().context("no Metal device")?,
             ),
             Some("reduced") => stage_capture::run(PathBuf::from(out), true, true),
-            Some("offer") => stage_capture::offer_stills(PathBuf::from(out)),
             mode => stage_capture::run(PathBuf::from(out), mode == Some("stills"), false),
         };
     }

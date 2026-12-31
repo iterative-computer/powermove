@@ -360,7 +360,7 @@ impl Scene {
                 if build_bvh {
                     corners.push([pa, pb, pc]);
                 }
-                positions_raw.push([pa.to4(0.0), pb.to4(0.0), pc.to4(0.0)]);
+                positions_raw.push(crate::mesh::packed_corners([pa, pb, pc]));
                 let tg = tangent([pa, pb, pc], [m.uvs[a], m.uvs[b], m.uvs[c]]);
                 raw.push(GpuTri {
                     n: [a,b,c].map(|i| m.normals[i].to4(m.colors.get(i).map_or(f32::from_bits(0xffffffff), |c| {

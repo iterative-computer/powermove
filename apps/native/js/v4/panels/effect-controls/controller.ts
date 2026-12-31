@@ -12,6 +12,7 @@ import {
   type EffectHeader,
   type MenuItem,
   type PointRow,
+  type StopsRow,
 } from "./contract";
 
 /** All model mutations run on the worker through the acknowledged host service. */
@@ -47,14 +48,18 @@ export class EffectsController {
     if (next.revision < this.current.revision) return;
     // A parameter's binding, each one a summary, point or gradient row
     // edits (a wheel's master, a point's fields, a gradient's midpoint),
-    // and a point's X and Y together (its pad: one write for both).
+    // a point's X and Y together (its pad: one write for both), and every
+    // stop of a ramp.
     const editable = new Map<string, string[]>();
     if (!next.locked)
       for (const r of next.rows) {
         const list =
           r.kind === "parameter"
             ? [r.parameter]
-            : r.kind === "summary" || r.kind === "point" || r.kind === "ramp"
+            : r.kind === "summary" ||
+                r.kind === "point" ||
+                r.kind === "ramp" ||
+                r.kind === "stops"
               ? r.parameters
               : [];
         for (const parameter of list)
@@ -65,6 +70,12 @@ export class EffectsController {
             pointBinding(r),
             r.parameters.map((p) => p.id),
           );
+        // Each of a ramp's stops: its colour, and its place.
+        if (r.kind === "stops" && !r.parameters[0].readonly)
+          (r.parameters[0].value as unknown[]).forEach((_, i) => {
+            for (const field of ["color", "position"] as const)
+              editable.set(stopBinding(r, i, field), [r.parameters[0].id]);
+          });
       }
     const wanted = new Set(editable.keys());
     for (const [handle, ids] of editable)
@@ -242,7 +253,9 @@ export class EffectsController {
   async parameterMenu(id: string) {
     const p = this.current;
     const row = p.rows.find(
-      (r) => (r.kind === "parameter" || r.kind === "point") && r.id === id,
+      (r) =>
+        (r.kind === "parameter" || r.kind === "point" || r.kind === "stops") &&
+        r.id === id,
     );
     // A point resets both of its numbers.
     const params =
@@ -250,7 +263,9 @@ export class EffectsController {
         ? [row.parameter]
         : row?.kind === "point"
           ? row.parameters
-          : [];
+          : row?.kind === "stops"
+            ? [row.parameters[0]]
+            : [];
     if (p.locked || !params.length || params.some((q) => q.readonly)) return;
     const choice = await this.platform.contextMenu([
       { id: "reset", label: "Reset" },
@@ -262,6 +277,26 @@ export class EffectsController {
     )
       for (const q of params)
         await this.drive({ type: "parameter", id: q.id, action: "reset" });
+  }
+  /** The ramps to start from; the one chosen replaces every stop. */
+  async rampPresets(row: StopsRow) {
+    const p = this.current;
+    if (p.locked || row.parameters[0].readonly) return;
+    const preset = await this.platform.contextMenu(
+      row.presets.map((name) => ({ id: name, label: name })),
+    );
+    if (
+      preset &&
+      row.presets.includes(preset) &&
+      this.current.layer === p.layer &&
+      this.current.documentId === p.documentId
+    )
+      await this.drive({
+        type: "stops",
+        id: row.parameters[0].id,
+        action: "preset",
+        preset,
+      });
   }
   async dispose() {
     this.disposed = true;
@@ -277,4 +312,13 @@ export class EffectsController {
  * two parameters' bindings joined. */
 export function pointBinding(row: PointRow): string {
   return row.parameters.map((p) => p.binding).join("+");
+}
+/** One field of a ramp's stop as a binding of its own: a hex colour, or a
+ * percentage along the ramp. */
+export function stopBinding(
+  row: StopsRow,
+  index: number,
+  field: "color" | "position",
+): string {
+  return `${row.parameters[0].binding}#stop:${index}:${field}`;
 }

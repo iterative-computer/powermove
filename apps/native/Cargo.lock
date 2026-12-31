@@ -4265,8 +4265,6 @@ dependencies = [
 [[package]]
 name = "naga"
 version = "30.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a616d2fb8c89516ac2723a581f69d6c18576046bed761bd6b305e5618e6ae130"
 dependencies = [
  "arrayvec",
  "bit-set 0.10.0",
@@ -6033,6 +6031,7 @@ name = "pm-eval"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "pm-fx-defs",
  "pm-geom3d",
  "pm-model",
  "pm-perf",

@@ -1106,9 +1106,12 @@ impl MacWindowState {
         }
         // A capture's window off every display has no screen: it keeps the
         // main display's frames (P-OFFSCREEN-CAPTURE).
-        let display_id = display_id_for_screen(unsafe { self.native_window.screen() }).or_else(|| {
-            OFFSCREEN_CAPTURE
-                .load(std::sync::atomic::Ordering::Relaxed)
+        // So does a held one: the first run's editor builds itself behind the
+        // setup pages (`hold_windows`).
+        let on_screen = display_id_for_screen(unsafe { self.native_window.screen() });
+        let held = on_screen.is_none() && is_held(self.native_window);
+        let display_id = on_screen.or_else(|| {
+            (held || OFFSCREEN_CAPTURE.load(std::sync::atomic::Ordering::Relaxed))
                 .then(|| unsafe { CGMainDisplayID() })
         });
         let Some(display_id) = display_id else {
@@ -1120,7 +1123,12 @@ impl MacWindowState {
             let view = self.native_view.as_ref();
             let available: Bool =
                 msg_send![view, respondsToSelector: sel!(displayLinkWithTarget:selector:)];
-            if available.as_bool() && std::env::var_os("PM_GPUI_CV_DISPLAY_LINK").is_none() {
+            // The view's own link stands still without a screen.
+            if available.as_bool() && !held && std::env::var_os("PM_GPUI_CV_DISPLAY_LINK").is_none() {
+                // Shown after a hold: the view's link takes over.
+                if let Some(frame_source) = self.frame_source.as_mut() {
+                    frame_source.stop();
+                }
                 if self.ca_display_link.is_none() {
                     let link: Retained<Objc2Object>;
                     // PM-310: the view's own display link paces frames. A
@@ -3260,6 +3268,24 @@ fn is_held(window: ObjcId) -> bool {
             .map(|quiet| quiet.contains(&(window as usize)))
             .unwrap_or(false)
 }
+/// The top-left a held window will take once the hold ends; `None` for any
+/// other window, which stands where its frame says.
+pub fn held_place(window: &objc2_app_kit::NSWindow) -> Option<(f64, f64)> {
+    let window = window as *const objc2_app_kit::NSWindow as usize;
+    let held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    held.iter().find(|(w, ..)| *w == window).map(|(_, x, y)| (*x, *y))
+}
+/// Moves the top-left a held window will take; `false` (and nothing done)
+/// for any other window. The window itself stays off every display.
+pub fn set_held_place(window: &objc2_app_kit::NSWindow, x: f64, y: f64) -> bool {
+    let window = window as *const objc2_app_kit::NSWindow as usize;
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(place) = held.iter_mut().find(|(w, ..)| *w == window) else {
+        return false;
+    };
+    (place.1, place.2) = (x, y);
+    true
+}
 /// Ends the hold: each held window that is still open comes to where it
 /// asked to be and is shown, the last opened as key, then the pop-ups
 /// opened during the hold over them.
@@ -3292,6 +3318,7 @@ pub fn release_held_windows() {
     for window in quiet.into_iter().filter(|w| open.contains(w)) {
         unsafe { present(window as ObjcId, false) };
     }
+    crate::child_window::begin_waiting_sheets();
 }
 /// Windows that draw while they are covered: one entry per [`DrawUnseen`].
 static UNSEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());

@@ -11,6 +11,33 @@ fn json(value: JsValue) -> Result<Value, String> {
     }
 }
 impl DocumentSource {
+    /// The text and shapes that share the scene's depth and that this frame
+    /// shows. The compositor asks for no others, and a picture of all it asks
+    /// for must not lack any.
+    pub(super) fn shown_surfaces(&self, request: &SceneRequest) -> Result<Vec<String>, String> {
+        let comp = Comp::resolve(&self.snapshot.document, &request.composition)
+            .map_err(|e| e.to_string())?;
+        let mut ev = Evaluator::new().with_expressions(Arc::new(pm_render::expr::PmExprEngine));
+        let mut scope = Scope::open(&mut ev, &comp);
+        let layers: Vec<_> = scope.layers().iter().collect();
+        let mut shown = vec![];
+        for layer in layers {
+            let ty = pm_eval::node::member(Some(layer), "type");
+            if !(pm_eval::node::is_str(ty, "text") || pm_eval::node::is_str(ty, "shape"))
+                || !scope.studio_surface(layer)
+            {
+                continue;
+            }
+            let id = pm_eval::node::string(pm_eval::node::member(Some(layer), "id"))
+                .and_then(pm_model::JsString::as_str)
+                .ok_or("Artwork has no ID")?;
+            if scope.active(&layer, super::pose_time(request, id)).map_err(|e| e.message)? {
+                shown.push(id.to_owned());
+            }
+        }
+        Ok(shown)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn add_extrusions(
         &self,
@@ -161,7 +188,7 @@ impl DocumentSource {
                     }
                     built
                 };
-                let mesh = self.cached_mesh(key, || {
+                let mesh = self.cached_mesh(key.clone(), || {
                     let mut mesh = convert_mesh(&built.geometry);
                     for group in &built.geometry.groups {
                         mesh.triangle_materials.extend(std::iter::repeat_n(
@@ -171,16 +198,8 @@ impl DocumentSource {
                     }
                     Ok(mesh)
                 })?;
-                let mut colors = built.colors.clone();
-                for color in &mut colors {
-                    for c in &mut color[..3] {
-                        *c = if *c <= 0.04045 {
-                            *c / 12.92
-                        } else {
-                            ((*c + 0.055) / 1.055).powf(2.4)
-                        };
-                    }
-                }
+                // The surfaces whose own colour stands in for the vertices'.
+                let mut white = 0u8;
                 let mut palette = vec![];
                 let surfaces = if flat {
                     // Double-sided, unlit vertex colours. Intersect camera rays
@@ -217,19 +236,25 @@ impl DocumentSource {
                     scene.materials.push(m);
                     if properties.get("color").is_some() || material["maps"].get("color").is_some()
                     {
-                        let group = built.geometry.groups[index];
-                        for color in
-                            &mut colors[group.start as usize..(group.start + group.count) as usize]
-                        {
-                            color[..3].fill(1.);
-                        }
+                        white |= 1 << index;
                     }
                 }
-                let attributes = pm_studio3d_engine::extract::VertexAttributes {
-                    colors: Arc::new(colors),
-                    ..Default::default()
-                }
-                .shared()?;
+                let attributes = {
+                    let mut cache = self.extruded_colors.lock().map_err(|_| "Extrusion cache poisoned")?;
+                    let key = (key, white);
+                    let known = cache.iter().position(|(k, _)| k == &key).map(|index| cache.remove(index).1);
+                    let attributes = match known {
+                        Some(attributes) => attributes,
+                        None => linear_colors(&built, white)?,
+                    };
+                    cache.push((key, attributes.clone()));
+                    while cache.len() > 1
+                        && (cache.len() > 8 || cache.iter().map(|(_, a)| a.colors.len()).sum::<usize>() > 1_000_000)
+                    {
+                        cache.remove(0);
+                    }
+                    attributes
+                };
                 let world = scope.world3d(&layer, time, false).map_err(|e| e.message)?;
                 let world = pm_scene3d::render::gltf::math::multiply(
                     &bridge,
@@ -263,4 +288,21 @@ impl DocumentSource {
         }
         Ok(())
     }
+}
+
+/// The colours of its vertices as light, and 1 on the surfaces in `white`.
+fn linear_colors(built: &extrusion::Extrusion, white: u8) -> Result<Arc<pm_studio3d_engine::extract::VertexAttributes>, String> {
+    let mut colors = built.colors.clone();
+    for color in &mut colors {
+        for c in &mut color[..3] {
+            *c = if *c <= 0.04045 { *c / 12.92 } else { ((*c + 0.055) / 1.055).powf(2.4) };
+        }
+    }
+    for (index, group) in built.geometry.groups.iter().enumerate().filter(|(index, _)| white >> index & 1 != 0) {
+        debug_assert!(index < extrusion::SURFACES.len());
+        for color in &mut colors[group.start as usize..(group.start + group.count) as usize] {
+            color[..3].fill(1.);
+        }
+    }
+    pm_studio3d_engine::extract::VertexAttributes { colors: Arc::new(colors), ..Default::default() }.shared()
 }
