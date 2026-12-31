@@ -1288,7 +1288,9 @@ impl Editor {
                 .is_none_or(|until| std::time::Instant::now() >= until)
     }
     /// A project is coming in: what it brings shows at once, never re-inked.
-    fn quiet_ink_for_open(&mut self) {
+    /// Said again at each step that brings something, since a heavy project
+    /// takes longer to open than one quiet spell.
+    pub fn quiet_ink_for_open(&mut self) {
         const OPENING: std::time::Duration = std::time::Duration::from_secs(4);
         self.ink_quiet_until = Some(std::time::Instant::now() + OPENING);
     }
@@ -1908,6 +1910,7 @@ impl Editor {
         }
         if self.binding && self.workspaces.project_id == integration.project_id(cx) {
             self.binding = false;
+            self.quiet_ink_for_open();
         }
         let target = self.workspaces.active(self.preferred_here());
         // Freeze the inherited workspace even if no layout edit follows.
@@ -10055,7 +10058,10 @@ mod tests {
                     project_id: Some("new".into()),
                     ..home.clone()
                 });
+                // However long that took, what it brings shows at once.
+                v.ink_quiet_until = None;
                 v.sync_workspaces(cx);
+                assert!(v.ink_quiet_until.is_some());
                 let design = workspace::preset("design").unwrap();
                 assert_eq!(v.workspace_record(), &design);
                 v.sync_workspaces(cx);
