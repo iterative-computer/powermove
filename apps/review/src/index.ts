@@ -14,8 +14,9 @@ export interface Bindings {
   REVIEWS: R2Bucket;
   /** This page's own address, as links begin. */
   ORIGIN: string;
-  /** Requests of one address, and those of them for a link that isn't there. */
+  /** Requests of one address, those of them that read all of a link from the database, and those for one that isn't there. */
   RL_PAGE: RateLimit;
+  RL_LOOK: RateLimit;
   RL_GONE: RateLimit;
 }
 
@@ -36,6 +37,7 @@ export default {
     if (first === 'api') {
       if (!(await env.RL_PAGE.limit({ key: by })).success) return refuse(429, 'rate_limited', { 'Retry-After': '60' });
       if (!SECRET.test(secret)) return refuse(404, 'gone');
+      if ((!what || what === 'card') && !(await env.RL_LOOK.limit({ key: by })).success) return refuse(429, 'rate_limited', { 'Retry-After': '60' });
       // The cloud logs what it is asked, addresses and headers, but for the values of headers with `secret` or `token` in their
       // name. Our own requests aren't logged (wrangler.jsonc): a browser can only send the pass of a video or a live line in an address.
       const asking = new Headers({ 'X-From': from, 'X-Secret': secret });
@@ -66,7 +68,7 @@ export default {
       return new Response(null, { status: 404, headers: { ...pageHeaders(env.ORIGIN), 'Cache-Control': 'no-store' } });
     }
     if (!(await env.RL_PAGE.limit({ key: by })).success) return new Response(null, { status: 429, headers: { ...pageHeaders(env.ORIGIN), 'Retry-After': '60' } });
-    const [page, shown] = await Promise.all([env.ASSETS.fetch(new Request('https://page/index.html')), card(env.CLOUD, first, from)]);
+    const [page, shown] = await Promise.all([env.ASSETS.fetch(new Request('https://page/index.html')), (await env.RL_LOOK.limit({ key: by })).success ? card(env.CLOUD, first, from) : null]);
     return withCard(withHeaders(page, env, { 'Cache-Control': 'no-store' }, shown === 'gone' ? 404 : 200), env.ORIGIN, shown === 'gone' ? null : shown);
   },
 };
