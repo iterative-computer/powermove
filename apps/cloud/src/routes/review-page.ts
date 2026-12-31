@@ -6,7 +6,7 @@
 import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { ZodError, type ZodType } from 'zod';
-import { PASS_HEADER, ReviewPage, ReviewSecret, VISITOR_HEADER } from '@powermove/registry/wire';
+import { PASS_HEADER, ReviewPage, ReviewSecret, shownText, VISITOR_HEADER } from '@powermove/registry/wire';
 import { gone, openLink, visitorAt } from '../access';
 import { addressOf, consume, type Scope } from '../abuse';
 import { readJsonLimited } from '../body';
@@ -91,7 +91,9 @@ export function createReviewPage(deps: { data: (env: CloudflareBindings) => Data
       return c.json({ pass: link.pass });
     })
     .post('/api/:secret/enter', async (c) => {
-      const here = await at(c), { name } = await bodyOf(c, ReviewPage.Enter.Req);
+      const here = await at(c), typed = await readJsonLimited(c, BODY_BYTES) as { name?: unknown } | null;
+      // A name pasted with characters nobody sees is the name without them.
+      const { name } = ReviewPage.Enter.Req.shape.body.parse(typeof typed?.name === 'string' ? { ...typed, name: shownText(typed.name) } : typed);
       await limit(c, 'review_enter_ip', from(c));
       if (!here.visitor) await limit(c, 'review_enter_link', here.link.id);
       return c.json(await enter(c.var.data, here, c.req.header(VISITOR_HEADER), name));
