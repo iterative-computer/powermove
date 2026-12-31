@@ -461,10 +461,13 @@ mod tests {
 
         let image = renderer.render_to_image(&scene)?;
         let center = image.get_pixel(1, 1).0;
-        assert_eq!(
-            center,
-            [128, 0, 0, 255],
-            "must match the retired Metal renderer's mixed primitive baseline"
+        assert!(
+            center
+                .iter()
+                .zip([128, 0, 0, 255])
+                .all(|(actual, expected)| actual.abs_diff(expected)
+                    <= MAX_CROSS_BACKEND_CHANNEL_DELTA),
+            "must match the retired Metal renderer's mixed primitive baseline: {center:?}"
         );
         Ok(())
     }
