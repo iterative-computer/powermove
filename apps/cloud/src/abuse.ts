@@ -10,7 +10,7 @@ export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' 
   | 'human_verify_ip' | 'human_result_ip' | 'upload_req_user' | 'missing_req_user' | 'report_ip' | 'report_repo_ip' | 'install_user' | 'admin_write_user'
   | 'billing_user' | 'aero_user' | 'transcribe_user' | 'support_ticket_user' | 'support_site_ip' | 'median_connect_ip' | 'objects_ip' | 'listing_patch_user'
   | 'workspace_create_user' | 'project_create_user' | 'invite_user' | 'invite_addr_day' | 'report_user' | 'person_key_user' | 'person_code_user' | 'person_try_user' | 'person_challenge_user' | 'render_user' | 'avatar_user' | 'picture_user' | 'name_user'
-  | 'review_make_user' | 'review_send_user' | 'review_open_ip' | 'review_open_link' | 'review_enter_ip' | 'review_enter_link' | 'review_write_visitor' | 'review_write_ip' | 'review_report_ip';
+  | 'review_make_user' | 'review_send_user' | 'review_open_ip' | 'review_open_link' | 'review_enter_ip' | 'review_enter_link' | 'review_write_visitor' | 'review_write_ip' | 'review_answer_ip' | 'review_report_ip';
 export interface Rule { scope: Scope; limit: number; windowSeconds: number }
 export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   human_verify_ip: { limit: 30, windowSeconds: 3600 },
@@ -79,6 +79,8 @@ export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   review_enter_link: { limit: 500, windowSeconds: 86400 },
   review_write_visitor: { limit: 120, windowSeconds: 600 },
   review_write_ip: { limit: 600, windowSeconds: 3600 },
+  // At one link. Each answer tells everyone who reads it.
+  review_answer_ip: { limit: 30, windowSeconds: 3600 },
   review_report_ip: { limit: 5, windowSeconds: 86400 },
 };
 

@@ -10,6 +10,8 @@ import { HOLD_DAYS } from '../storage';
 const MAKING_DAYS = 14;
 /** Days a file that is up waits for `Ready`: as long as an upload may be taken up again. */
 export const reviewLease = sql`now() + interval '3 days'`;
+/** Files deleted at once, as many as R2 takes, and how long one run goes on with that. */
+const BATCH = 1000, SWEEP_MS = 3 * 60_000;
 /** What a lapse took goes for good after as many days (`BACK_DAYS` in lapse.ts). */
 const TAKEN = sql`interval '2 days'`;
 
@@ -30,8 +32,17 @@ export async function endReviews(tx: Db, where: SQL): Promise<void> {
   await tx.execute(sql`delete from review_videos where ${its}`);
   await tx.execute(sql`delete from review_visitors where ${its}`);
 }
-/** What ends with someone's place in a workspace: the links of projects only they have. */
-export const endReviewsOf = (tx: Db, userId: string, workspaceId?: string) => endReviews(tx, sql`r.project_id is null and r.by = ${userId} ${workspaceId ? sql`and r.workspace_id = ${workspaceId}::uuid` : sql``}`);
+/** What ends with someone's place in a workspace: the links of projects only they have. A suspended one stays whole for whoever
+    looks into it, and goes in the scheduled run once that is lifted. */
+export const endReviewsOf = (tx: Db, userId: string, workspaceId?: string) => endReviews(tx, sql`r.project_id is null and r.suspended_at is null and r.by = ${userId} ${workspaceId ? sql`and r.workspace_id = ${workspaceId}::uuid` : sql``}`);
+
+/** The links someone made of a project before it was in the cloud go along with it: from then on everyone in it reads them, and
+    they no longer end with their maker's place. */
+export async function shareReviews(tx: Db, userId: string, project: { id: string; workspaceId: string; documentId: string }): Promise<void> {
+  const mine = sql`r.project_id is null and r.ended_at is null and r.by = ${userId} and r.workspace_id = ${project.workspaceId}::uuid and r.document_id = ${project.documentId}`;
+  const went = rowsOf<{ id: string }>(await tx.execute(sql`update reviews r set project_id = ${project.id}::uuid where ${mine} returning r.id`)).map(({ id }) => id);
+  if (went.length) await linksChanged(tx, sql`r.id::text in ${list(went)}`);
+}
 
 /** Lets go of the files nothing at their link names any more. */
 export const dropUnused = (tx: Db, reviewId?: string) => tx.execute(sql`update review_files f set review_id = null where ${reviewId ? sql`f.review_id = ${reviewId}::uuid` : sql`f.review_id is not null`} and f.leased_until is null
@@ -54,11 +65,11 @@ export async function sweepReviews(data: Data, bucket: R2Bucket): Promise<void> 
   await db.execute(sql`update review_files f set review_id = null where f.taken_at < now() - ${TAKEN} and not exists (select 1 from storage_removals s join reviews r on r.id = f.review_id
     where s.workspace_id = r.workspace_id and s.sha256 = f.id::text and (s.confirmed_at is null or s.confirmed_at < now() - interval '1 hour'))`);
   // One that isn't an hour old may be a picture on its way to its link (links.ts).
-  const gone = rowsOf<{ id: string; key: string }>(await db.execute(sql`select id, key from review_files where review_id is null and created_at < now() - interval '1 hour' limit 1000`));
-  for (let at = 0; at < gone.length; at += 100) {
-    const some = gone.slice(at, at + 100);
-    await bucket.delete(some.map(({ key }) => key));
-    await db.execute(sql`delete from review_files where id::text in ${list(some.map(({ id }) => id))}`);
+  for (const until = Date.now() + SWEEP_MS; Date.now() < until;) {
+    const gone = rowsOf<{ id: string; key: string }>(await db.execute(sql`select id, key from review_files where review_id is null and created_at < now() - interval '1 hour' limit ${BATCH}`));
+    if (!gone.length) break;
+    await bucket.delete(gone.map(({ key }) => key));
+    await db.execute(sql`delete from review_files where id::text in ${list(gone.map(({ id }) => id))}`);
   }
   await db.execute(sql`delete from reviews r where r.ended_at < now() - make_interval(days => ${HOLD_DAYS}) and not exists (select 1 from uploads u where u.review_id = r.id)`);
 }

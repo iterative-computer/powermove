@@ -155,6 +155,19 @@ test('whoever goes through addresses is stopped', at(async (r) => {
   expect(statuses).toEqual([404, 404, 404, 429, 429]);
 }));
 
+test('one address reads all of a link only so often; its films play on', at(async (r) => {
+  const link = await r.link(r.member, {}), nova = await r.visitor(link);
+  await r.send(link);
+  const { src } = (await nova.page()).videos[0]!;
+  r.looks.left = 1;
+  expect([(await nova.ask('GET', '')).status, (await nova.ask('GET', '')).status, (await nova.ask('GET', '/card')).status, (await nova.play(src!)).status]).toEqual([200, 429, 429, 206]);
+  // The page itself opens, and says nothing of the link.
+  const page = await r.visit(`/${nova.secret}`);
+  expect(page.status).toBe(200); expect(await page.text()).not.toContain('Spring');
+  // A name every object has is no file.
+  for (const name of ['constructor', '__proto__']) expect((await nova.play(`/api/${nova.secret}/file/${name}`, null)).status).toBe(404);
+}));
+
 const rounds = async (r: Reviewing, who = r.member) => (await who.ask('GET', '/v2/notices')).body.items.filter(({ kind }: { kind: string }) => kind === 'review_round').map(({ detail }: { detail: { review: object } }) => detail.review);
 test('a round is over after five quiet minutes, and says so once', at(async (r) => {
   const link = await r.link(), video = await r.send(link), nova = await r.visitor(link, 'Nova');

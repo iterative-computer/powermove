@@ -32,6 +32,11 @@ export function known(at: At): Here {
 
 const address = ({ link, secret }: At, fileId: string) => `/api/${secret}/file/${fileId}${link.pass === null ? '' : `?pass=${link.pass}`}`;
 const shown = inArray(reviewVideos.state, ['ready', 'removed']);
+/** What all that is written at one link may weigh. The page and the app each read all of it at once. */
+export const WRITTEN_BYTES = 8 * 1024 * 1024;
+const weight = (text: string) => new TextEncoder().encode(text).length;
+/** For a note that isn't there: `gone` is the whole link, and shuts the page. */
+const noNote = () => new V2Error(404, 'not_found');
 
 export async function page(db: Db, at: At): Promise<Page> {
   const { link, visitor } = at;
@@ -69,7 +74,7 @@ async function notesAt(db: Db, at: At, only?: string): Promise<PageNote[]> {
 }
 async function noteAt(db: Db, at: At, noteId: string): Promise<PageNote> {
   const [note] = await notesAt(db, at, noteId);
-  if (!note) throw gone();
+  if (!note) throw noNote();
   return note;
 }
 
@@ -102,10 +107,17 @@ async function videoHere(tx: Db, link: OpenLink, videoId: string) {
   if (!video) throw new V2Error(403, 'closed');
   return video;
 }
-async function room(tx: Db, link: OpenLink) {
+async function room(tx: Db, link: OpenLink, bytes: number) {
   const [now] = await tx.select({ comments: reviews.comments }).from(reviews).where(eq(reviews.id, link.id)).limit(1);
   if (!now?.comments) throw new V2Error(403, 'closed');
-  if (await tx.$count(reviewNotes, eq(reviewNotes.reviewId, link.id)) + await tx.$count(reviewReplies, eq(reviewReplies.reviewId, link.id)) >= REVIEW_LIMITS.notes) throw new V2Error(409, 'full');
+  if ((await fits(tx, link, bytes)).count >= REVIEW_LIMITS.notes) throw new V2Error(409, 'full');
+}
+/** Refuses so many bytes more than a link may have, and says how much is written there. */
+async function fits(tx: Db, link: OpenLink, bytes: number): Promise<{ count: number }> {
+  const [there] = rowsOf<{ count: number; bytes: string }>(await tx.execute(sql`select count(*)::int as count, coalesce(sum(bytes), 0) as bytes from (
+    select octet_length(text) + octet_length(ink::text) as bytes from review_notes where review_id = ${link.id}::uuid union all select octet_length(text) from review_replies where review_id = ${link.id}::uuid) written`));
+  if (Number(there!.bytes) + bytes > WRITTEN_BYTES) throw new V2Error(409, 'full');
+  return there!;
 }
 function words(text: string): string {
   const said = shownText(text);
@@ -115,15 +127,16 @@ function words(text: string): string {
 const own = (here: Here, noteId: string) => and(eq(reviewNotes.reviewId, here.link.id), eq(reviewNotes.id, noteId), eq(reviewNotes.visitorId, here.visitor.id));
 
 export async function write(data: Data, env: CloudflareBindings, here: Here, { id, videoId, frame, text, ink }: Asked<'Write'>): Promise<PageNote> {
-  const { link, visitor } = here, said = words(text);
+  // To a ten-thousandth of the picture. The database would write a number like 1e-300 out, digit for digit.
+  const { link, visitor } = here, said = words(text), drawn = ink.map((stroke) => stroke.map(([x, y]): [number, number] => [Math.round(x * 1e4) / 1e4, Math.round(y * 1e4) / 1e4]));
   await writing(data, env, here, async (tx) => {
     const [there] = await tx.select({ by: reviewNotes.visitorId }).from(reviewNotes).where(and(eq(reviewNotes.reviewId, link.id), eq(reviewNotes.id, id))).limit(1);
     if (there?.by === visitor.id) return;
     if (there) throw new V2Error(400, 'bad_request');
     const video = await videoHere(tx, link, videoId);
     if (frame !== null && frame >= video.frames) throw new V2Error(400, 'bad_request');
-    await room(tx, link);
-    await tx.insert(reviewNotes).values({ reviewId: link.id, id, videoId, visitorId: visitor.id, frame, text: said, ink });
+    await room(tx, link, weight(said) + JSON.stringify(drawn).length);
+    await tx.insert(reviewNotes).values({ reviewId: link.id, id, videoId, visitorId: visitor.id, frame, text: said, ink: drawn });
     await stir(tx, link.id);
   });
   return noteAt(data.db, here, id);
@@ -133,9 +146,10 @@ export async function edit(data: Data, env: CloudflareBindings, here: Here, note
   const said = words(text);
   await writing(data, env, here, async (tx) => {
     const [note] = await tx.select().from(reviewNotes).where(own(here, noteId)).limit(1);
-    if (!note) throw gone();
+    if (!note) throw noNote();
     await videoHere(tx, here.link, note.videoId);
     if (note.text === said) return;
+    if (weight(said) > weight(note.text)) await fits(tx, here.link, weight(said) - weight(note.text));
     await tx.update(reviewNotes).set({ text: said, editedAt: new Date(), state: 'open', seenBy: null, seenAt: null, seenCommit: null }).where(own(here, noteId));
     await tx.delete(reviewDone).where(and(eq(reviewDone.reviewId, here.link.id), eq(reviewDone.noteId, noteId)));
     await stir(tx, here.link.id);
@@ -155,9 +169,9 @@ export async function reply(data: Data, env: CloudflareBindings, here: Here, not
     if (there?.visitorId === visitor.id && there.noteId === noteId) return;
     if (there) throw new V2Error(400, 'bad_request');
     const [note] = await tx.select({ videoId: reviewNotes.videoId }).from(reviewNotes).where(and(eq(reviewNotes.reviewId, link.id), eq(reviewNotes.id, noteId))).limit(1);
-    if (!note) throw gone();
+    if (!note) throw noNote();
     await videoHere(tx, link, note.videoId);
-    await room(tx, link);
+    await room(tx, link, weight(said));
     await tx.insert(reviewReplies).values({ reviewId: link.id, id, noteId, visitorId: visitor.id, text: said });
     await stir(tx, link.id);
   });

@@ -227,12 +227,14 @@ export const adminRoutes = new Hono<Env>()
       db.select({ report: workspaceReports, reporter: account, workspace: workspaces, project: projects }).from(workspaceReports)
         .innerJoin(workspaces, eq(workspaces.id, workspaceReports.workspaceId)).leftJoin(projects, eq(projects.id, workspaceReports.projectId))
         .leftJoin(user, eq(user.id, workspaceReports.reporterId)).orderBy(desc(workspaceReports.createdAt), desc(workspaceReports.id)).limit(100),
-      // A link may have moved to another workspace with its project since.
+      // A link may have moved to another workspace with its project since. Its visitors have no account, and a few of them
+      // could report without end: of one link the newest are enough, and none take the place of those above.
       db.select({ report: reviewReports, workspace: workspaces, project: projects, link: reviews }).from(reviewReports).leftJoin(reviews, eq(reviews.id, reviewReports.reviewId))
-        .innerJoin(workspaces, eq(workspaces.id, sql`coalesce(${reviews.workspaceId}, ${reviewReports.workspaceId})`)).leftJoin(projects, eq(projects.id, reviews.projectId)).orderBy(desc(reviewReports.createdAt), desc(reviewReports.id)).limit(100),
+        .innerJoin(workspaces, eq(workspaces.id, sql`coalesce(${reviews.workspaceId}, ${reviewReports.workspaceId})`)).leftJoin(projects, eq(projects.id, reviews.projectId))
+        .where(sql`${reviewReports.id} in (select id from (select id, row_number() over (partition by coalesce(review_id, id) order by created_at desc, id desc) as nth from review_reports) newest where nth <= 5)`).orderBy(desc(reviewReports.createdAt), desc(reviewReports.id)).limit(100),
     ]);
     const rows = [...reports.map((row) => ({ ...row, review: null })), ...ofLinks.map(({ link, ...row }) => ({ ...row, reporter: null, review: { id: link && !link.endedAt ? link.id : null, title: row.report.title, suspended: !!link?.suspendedAt } }))]
-      .sort((a, b) => b.report.createdAt.getTime() - a.report.createdAt.getTime()).slice(0, 100);
+      .sort((a, b) => b.report.createdAt.getTime() - a.report.createdAt.getTime());
     const owners = await ownersOf(db, [...new Set(rows.map((row) => row.workspace.id))], true);
     return c.json({ items: rows.map(({ report, reporter, workspace, project, review }): WorkspaceReport => ({
       id: report.id, reason: report.reason, createdAt: report.createdAt.toISOString(), reporter,

@@ -14,7 +14,8 @@
   "r2_buckets": [{ "binding": "REVIEWS", "bucket_name": "powermove-staging-reviews" }],
   "unsafe": { "bindings": [
     { "name": "RL_PAGE", "type": "ratelimit", "namespace_id": "9007", "simple": { "limit": 3000, "period": 60 } },
-    { "name": "RL_GONE", "type": "ratelimit", "namespace_id": "9008", "simple": { "limit": 30, "period": 60 } }
+    { "name": "RL_GONE", "type": "ratelimit", "namespace_id": "9008", "simple": { "limit": 30, "period": 60 } },
+    { "name": "RL_LOOK", "type": "ratelimit", "namespace_id": "9009", "simple": { "limit": 200, "period": 60 } }
   ] },
   "vars": { "ORIGIN": "" },
   // The address of every request has a link's secret in it. What goes wrong is logged; requests aren't.
