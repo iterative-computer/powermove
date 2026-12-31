@@ -53,6 +53,7 @@ pub fn equivalents() -> &'static [Equivalent] {
         let key = |command| shipped.iter().find(|b| b.command == command && b.args.is_empty());
         OWN_KEYS
             .iter()
+            .filter(|(command, _, _)| cfg!(target_os = "macos") || !matches!(*command, "hide" | "hideOthers"))
             .map(|&(command, label, chord)| Equivalent {
                 command,
                 label,
