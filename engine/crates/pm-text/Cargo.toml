@@ -20,7 +20,7 @@ corpus-tools = ["system", "level2", "dep:flate2"]
 # painter: pm-eval's text ink bounds, also in pm-wasm.
 ink = ["dep:kurbo", "dep:skrifa", "dep:png", "dep:pm-color"]
 # Unhinted outline coverage, float paint and color glyphs. Off for layout-only users.
-render = ["ink", "dep:vello_cpu", "dep:libm", "dep:i_overlay"]
+render = ["ink", "dep:vello_cpu", "dep:libm", "dep:i_overlay", "dep:flate2"]
 # Chromium-compatible glyph masks for the native macOS legacy raster path.
 canvas2d = ["render", "objc2-core-graphics/CGContext", "objc2-core-graphics/CGBitmapContext", "objc2-core-graphics/CGColorSpace", "objc2-core-graphics/CGDataProvider"]
 

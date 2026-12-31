@@ -2,9 +2,48 @@
 //! earlier CoreGraphics rasterizer (the parent of commit 7b3a2962e).
 //!
 //! Skia converts CoreGraphics coverage through one of four tables selected
-//! by paint luminance; `canvas2d::luminance_bucket` implements that selection.
+//! by paint luminance; `luminance_bucket` implements that selection.
 //! These tables were measured against the macOS Electron Canvas2D path.
 //! The `pm-render` text weight gate checks the resulting glyph stems.
+//! Only macOS makes the coverage (`canvas2d`); a machine that was sent a mask
+//! (`lines`) paints it through the same tables.
+
+/// One glyph's CoreGraphics coverage, placed relative to its pen.
+#[derive(Debug, PartialEq)]
+pub struct GlyphMask {
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub top: i32,
+    pub coverage: Vec<u8>,
+}
+
+/// `SkMaskGamma::CanonicalColor` for one channel: its top 3 bits,
+/// replicated (`sk_t_scale255<3>`).
+fn canonical(v: u32) -> u32 {
+    let b = v >> 5;
+    (b << 5) | (b << 2) | (b >> 1)
+}
+
+/// The luminance bucket Skia's Mac scaler picks a glyph mask table by, for
+/// straight E-encoded paint `rgb` (0..1): the paint color canonicalized,
+/// halved (smoothed text without subpixel coverage,
+/// `SkCTFontSmoothBehavior::some`), canonicalized again, reduced to one
+/// luminance for A8 masks (`SkComputeLuminance`), and canonicalized; its
+/// top bits are the bucket. Halving leaves only buckets 0 to 3. Verified
+/// on ten colors of the fit capture (black, primaries, grays, yellow, cyan).
+pub fn luminance_bucket(rgb: [f64; 3]) -> usize {
+    let c = |v: f64| canonical((v.clamp(0.0, 1.0) * 255.0).round() as u32);
+    let halve = |v: u32| canonical(v / 2);
+    let (r, g, b) = (halve(c(rgb[0])), halve(c(rgb[1])), halve(c(rgb[2])));
+    let lum = (r * 54 + g * 183 + b * 19) >> 8;
+    (canonical(lum) >> 5) as usize
+}
+
+/// The mask table for paint `rgb` (`TABLES`).
+pub fn mask_table(rgb: [f64; 3]) -> &'static [u8; 256] {
+    &TABLES[luminance_bucket(rgb).min(3)]
+}
 
 /// `TABLES[bucket][coverage]`.
 pub const TABLES: [[u8; 256]; 4] = [

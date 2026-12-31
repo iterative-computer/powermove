@@ -53,6 +53,9 @@ objc2-av-foundation = { version = "0.3.2", features = ["objc2-core-media", "objc
 serde_json.workspace = true
 pm-export = { path = ".", default-features = false, features = ["test-sinks"] }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+pm-text = { path = "../pm-text", features = ["system"] }
+
 [[test]]
 name = "time_bar"
 required-features = ["engine"]
@@ -67,6 +70,12 @@ required-features = ["engine"]
 
 [[test]]
 name = "delivery"
+required-features = ["engine"]
+
+[[test]]
+# Runs on the main thread (the CoreText font registry).
+name = "text_lines"
+harness = false
 required-features = ["engine"]
 
 [[test]]

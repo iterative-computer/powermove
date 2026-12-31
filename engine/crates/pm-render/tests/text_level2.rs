@@ -58,6 +58,7 @@ fn main() {
                 bitmaps: &mut bitmaps,
                 unsupported: Vec::new(),
                 smoothing: Default::default(),
+                glyphs: Default::default(),
             };
             let paint = pm_text::render::color::classify(color).unwrap_or([0.0, 0.0, 0.0, 1.0]);
             let placement = Affine::translate((320.25, 140.6)) * Affine::scale(scale);

@@ -50,6 +50,7 @@ pm-edit = { path = "../pm-edit" }
 pm-proxy = { path = "../pm-proxy" }
 pm-text = { path = "../pm-text", features = ["system", "render"] }
 read-fonts = "0.45"
+flate2 = "1.1"
 png = "0.18"
 resvg = { version = "=0.48.1", default-features = false, features = ["raster-images"] }
 tiny-skia = "=0.12.0"
@@ -89,6 +90,11 @@ harness = false
 [[test]]
 # Runs on the main thread (the CoreText font registry).
 name = "text_box"
+harness = false
+
+[[test]]
+# Runs on the main thread (the CoreText font registry).
+name = "text_lines"
 harness = false
 
 [[test]]

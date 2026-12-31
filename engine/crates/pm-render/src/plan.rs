@@ -719,6 +719,14 @@ pub(crate) fn build_reusing<'r>(
     if let Some(reuse) = b.reuse.as_deref_mut() {
         reuse.end();
     }
+    let unanswered = b.text.as_deref_mut().map(|text| text.take_unanswered());
+    for what in unanswered.unwrap_or_default() {
+        b.unsupported.push(Unsupported {
+            composition: Some(root_comp.id().to_string_lossy()),
+            layer: None,
+            feature: Feature::Text(what),
+        });
+    }
     (plan, b)
 }
 
