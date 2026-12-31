@@ -9,9 +9,8 @@
 //! mask of the scroll region it is in, so it scrolls and clips with GPUI's
 //! frame and never draws outside its panel.
 use super::{
-    BuildSnapshot, ControlSpec, HEADER_SEARCH_HEIGHT, Kind, Range, RowSource,
-    SEGMENT_MENU_INDICATOR, SliderDrag, SliderStep, opens_variant_menu, readable, reveal_paint,
-    row_value,
+    BuildSnapshot, ControlSpec, HEADER_SEARCH_HEIGHT, Kind, Range, RowSource, SliderDrag,
+    SliderStep, opens_variant_menu, readable, reveal_paint, row_value,
 };
 use crate::appkit::{
     clear_flat_layer, flat_layer, font_weight, gpui_view, native_color, retrack_pointer,

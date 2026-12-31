@@ -1,9 +1,9 @@
 //! The editor window around its panels: tabs, toolbar, menus and what the
 //! viewer stands in. No project or document state is authored here.
-mod chooser_rows;
+pub(crate) mod chooser_rows;
 mod shared;
 pub use shared::*;
-mod version_rows;
+pub(crate) mod version_rows;
 #[cfg(not(target_os = "macos"))]
 mod drawn;
 #[cfg(not(target_os = "macos"))]

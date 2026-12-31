@@ -2,6 +2,7 @@
 //! headers: what a control is told and what it says back are the same
 //! everywhere. On the Mac AppKit draws them (`mac`); elsewhere we do (`drawn`).
 //! `crate::kit` holds the recipes the drawn ones are made of.
+use crate::native::SEGMENT_MENU_INDICATOR;
 use gpui::*;
 use serde_json::Value;
 use std::rc::Rc;
@@ -255,10 +256,7 @@ fn row_value(option: &Value) -> &Value {
 /// Lists a pop-up's rows when its menu opens.
 pub type RowSource = Rc<dyn Fn() -> Vec<Value>>;
 
-/// Leave room for the indicator beside a full-size toolbar glyph. The
-/// segment has this same width reserved for its indicator hit target.
-pub(crate) const SEGMENT_MENU_INDICATOR: f64 = 12.;
-
+/// Whether a press at `x` opens a tool's menu of variants, not the tool.
 pub(crate) fn opens_variant_menu(
     x: f64,
     width: f64,
