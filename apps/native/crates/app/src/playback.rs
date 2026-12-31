@@ -412,6 +412,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut studio_status = None;
     let mut measured = None::<((f32, f32), Slot)>;
     let mut last_playhead_style = None::<(pm_design::Playhead, u32, u64)>;
+    // Where the open edit's timeline has its time, from the panel's corner.
+    let mut time_slot = None::<gpui::Bounds<gpui::Pixels>>;
     let mut last_timecode_style = None::<(u64, u32, u32, u32, Option<u32>)>;
     let mut last_playing_event = None::<bool>;
     // The playhead as extensions last heard it (`time`), and when.
@@ -791,8 +793,17 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             None
                         } else {
                             geometry.and_then(|(r, _)| {
-                                v.builtins.views.get("timeline")?.read(cx)
-                                    .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w))
+                                let head = gpui::point(gpui::px(r.x), gpui::px(r.y));
+                                // A client's timeline has no slot of its own: the time stays where the
+                                // open edit's shows it, as far as the outline is wide enough.
+                                if crate::review::flip::is_on(v) {
+                                    let slot_at = time_slot? + head;
+                                    return (f32::from(slot_at.left()) + slot.w <= r.x + column as f32).then_some(slot_at);
+                                }
+                                let at = v.builtins.views.get("timeline")?.read(cx)
+                                    .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w));
+                                time_slot = at.map(|at| at - head);
+                                at
                             })
                         };
                         let _:()=msg_send![&*layers.timecode,setHidden:timecode.is_none()];

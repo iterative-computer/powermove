@@ -24,6 +24,8 @@ const STACK: f32 = 6.;
 const APART: f32 = 23.;
 /// So many stand in a stack; past them the last says how many there are.
 const MOST: usize = 3;
+/// Between one stack and the next, at least.
+const AIR: f32 = 4.;
 /// The pointer may leave an open stack for this long.
 const STAYS: Duration = Duration::from_millis(140);
 /// How far a stack stands clear of the layers' names and of the ruler's times.
@@ -41,7 +43,7 @@ pub(super) fn gather(at: &[f32]) -> Vec<std::ops::Range<usize>> {
     let mut stacks: Vec<std::ops::Range<usize>> = vec![];
     for (n, x) in at.iter().enumerate() {
         match stacks.last_mut() {
-            Some(last) if x - at[last.start] < wide(last.len()) => last.end = n + 1,
+            Some(last) if x - at[last.start] < wide(last.len()) + AIR => last.end = n + 1,
             _ => stacks.push(n..n + 1),
         }
     }
@@ -321,7 +323,7 @@ impl Render for Pins {
 
 #[cfg(test)]
 mod tests {
-    use super::{APART, gather, spread, wide};
+    use super::{AIR, APART, gather, spread, wide};
     #[test]
     fn those_that_would_touch_stand_together_and_the_rest_apart() {
         assert!(gather(&[]).is_empty());
@@ -331,7 +333,7 @@ mod tests {
         let forty: Vec<f32> = (0..40).map(|n| n as f32 * 7.).collect();
         let stacks = gather(&forty);
         for two in stacks.windows(2) {
-            assert!(forty[two[1].start] - forty[two[0].start] >= wide(two[0].len()), "{two:?}");
+            assert!(forty[two[1].start] - forty[two[0].start] >= wide(two[0].len()) + AIR, "{two:?}");
         }
         assert_eq!(stacks.iter().map(|stack| stack.len()).sum::<usize>(), 40);
     }
