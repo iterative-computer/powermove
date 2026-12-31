@@ -29,7 +29,7 @@ pub fn session_path(
     authority: Access,
     thread: Option<&str>,
 ) -> io::Result<PathBuf> {
-    if authority == Access::Editor {
+    if authority.confined() {
         return Err(error("Editor sessions are ephemeral"));
     }
     let part = if provider == Provider::Chatgpt {

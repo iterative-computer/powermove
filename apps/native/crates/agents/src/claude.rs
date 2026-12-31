@@ -1,6 +1,6 @@
 //! Claude's stream-json and stdio control protocol. One client per CLI run.
 use crate::{
-    Effects, Event, RunResult,
+    Access, Effects, Event, RunResult,
     approvals::{Approvals, Authority, question_card},
     codex::clip,
     continuation_guard::{self, ToolEffect, TurnGuardInput},
@@ -23,6 +23,19 @@ pub fn user_message(prompt: &str, images: &[String]) -> Value {
         )
     };
     json!({"type":"user","session_id":"","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":prompt}]}})
+}
+/// [`user_message`] for a run that can't open a file: the pictures are in it.
+pub fn message_with(prompt: &str, images: &[String]) -> std::io::Result<Value> {
+    use base64::Engine as _;
+    let mut message = user_message(prompt, &[]);
+    let content = message["message"]["content"].as_array_mut().expect("a list");
+    for path in images {
+        let bytes = std::fs::read(path)?;
+        let kind = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        content.push(json!({"type":"image","source":{"type":"base64","media_type":kind,"data":data}}));
+    }
+    Ok(message)
 }
 struct Held {
     control: String,
@@ -70,6 +83,18 @@ pub struct Client {
     unverified_ui_mod: bool,
     tool_uses: BTreeMap<String, (String, Value)>,
     deadline: u64,
+}
+/// Whether Claude Code says at its start that it has Powermove's tools and
+/// nothing else: no tool, server, skill, command or added plugin of its own.
+/// Without ours it could only talk.
+/// The plugins built into it are its own code, and bring none of those here.
+fn held(init: &Value) -> bool {
+    let all = |key: &str, ours: fn(&Value) -> bool| init[key].as_array().is_none_or(|all| all.iter().all(ours));
+    init["tools"].is_array()
+        && all("tools", |tool| tool.as_str().is_some_and(|name| name.starts_with("mcp__powermove__")))
+        && all("mcp_servers", |server| server["name"] == "powermove" && server["status"] != "failed")
+        && all("plugins", |plugin| plugin["path"] == "builtin")
+        && ["skills", "slash_commands"].iter().all(|key| all(key, |_| false))
 }
 impl Client {
     /// A queued user message may get its own CLI turn after the first result.
@@ -155,6 +180,9 @@ impl Client {
         match v["type"].as_str().unwrap_or("") {
             "control_request" | "control_cancel_request" => self.control(&v, &mut e),
             "system" => match v["subtype"].as_str().unwrap_or("") {
+                "init" if self.authority.access == Access::Held && !held(&v) => {
+                    self.finish(RunResult::failure(crate::launch::NOT_HELD, false), &mut e);
+                }
                 "status" if v["status"] == "compacting" => {
                     if self.compact.is_none() {
                         self.compact_start(&mut e);

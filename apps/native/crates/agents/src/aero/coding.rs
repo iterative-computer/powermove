@@ -53,6 +53,9 @@ pub fn is_coding_tool(name: &str) -> bool {
 
 /// Compact tool descriptors registered alongside Powermove's tools in Aero.
 pub fn coding_tools(access: Access) -> Vec<Tool<'static>> {
+    if access == Access::Held {
+        return vec![];
+    }
     let editor = access == Access::Editor;
     let specs: &[(&str, &str, &str, bool, bool)] = &[
         (
@@ -250,6 +253,9 @@ pub(super) fn call(
     if ctx.halt.load(Ordering::Acquire) {
         return Err("The turn was stopped before this tool ran.".into());
     }
+    if ctx.access == Access::Held {
+        return Err(crate::launch::CLOSED.into());
+    }
     match name {
         "shell" => run_shell(state, &args, ctx),
         "read_file" => read_file(&args, ctx).map(|r| Outcome {
@@ -347,7 +353,7 @@ fn within_workspace(workspace: &Path, target: &Path) -> bool {
 }
 
 fn require_write_permission(ctx: &mut Context<'_>, target: &Path, verb: &str) -> Result<(), String> {
-    if ctx.access == Access::Editor {
+    if ctx.access.confined() {
         return Err("File writes are outside Editor access. Ask the user to change Access.".into());
     }
     if ctx.access == Access::Computer || within_workspace(ctx.workspace, target) {
@@ -361,7 +367,7 @@ fn require_write_permission(ctx: &mut Context<'_>, target: &Path, verb: &str) ->
 }
 
 fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<Outcome, String> {
-    if ctx.access == Access::Editor {
+    if ctx.access.confined() {
         return Err("Shell commands are outside Editor access. Ask the user to change Access.".into());
     }
     let action = args["action"].as_str().unwrap_or("run");
@@ -620,7 +626,7 @@ fn image_mime(path: &Path) -> Option<&'static str> {
 }
 
 fn read_file(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
-    if ctx.access == Access::Editor {
+    if ctx.access.confined() {
         return Err("read_file is outside Editor access. Ask the user to change Access.".into());
     }
     let raw = args["path"]
@@ -810,7 +816,7 @@ fn walk_files(root: &Path, base: &Path, skip_hidden: bool, out: &mut Vec<PathBuf
 }
 
 fn glob_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
-    if ctx.access == Access::Editor {
+    if ctx.access.confined() {
         return Err("glob_files is outside Editor access. Ask the user to change Access.".into());
     }
     let pattern = args["pattern"]
@@ -849,7 +855,7 @@ fn glob_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
 }
 
 fn grep_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
-    if ctx.access == Access::Editor {
+    if ctx.access.confined() {
         return Err("grep_files is outside Editor access. Ask the user to change Access.".into());
     }
     let query = args["query"]
@@ -927,7 +933,7 @@ fn grep_files(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
 }
 
 fn web_fetch(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
-    if ctx.access == Access::Editor {
+    if ctx.access.confined() {
         return Err("web_fetch is outside Editor access. Ask the user to change Access.".into());
     }
     let url = args["url"]
@@ -975,7 +981,7 @@ fn web_fetch(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
 }
 
 fn web_search(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
-    if ctx.access == Access::Editor {
+    if ctx.access.confined() {
         return Err("web_search is outside Editor access. Ask the user to change Access.".into());
     }
     let query = args["query"]
@@ -1384,7 +1390,7 @@ fn run_skill(args: &Value, ctx: &Context<'_>) -> Result<ToolResult, String> {
 }
 
 fn run_mcp(args: &Value, access: Access, loaded: &crate::user_mcp::Loaded) -> Result<ToolResult, String> {
-    if access == Access::Editor {
+    if access.confined() {
         return Err("External MCP servers are outside Editor access.".into());
     }
     let action = args["action"].as_str().unwrap_or("list");
