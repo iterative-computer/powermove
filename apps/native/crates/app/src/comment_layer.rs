@@ -176,6 +176,7 @@ impl Controller {
         cx.defer(move |cx| sync(&this, cx));
     }
     /// `interfaceComment.drag` and `.mark`, from the window's own monitor.
+    #[cfg(target_os = "macos")]
     pub(crate) fn interface_comment(&mut self, name: &str, args: &[serde_json::Value], cx: &mut Context<Self>) {
         let area: Option<Vec<f64>> = args.first().and_then(|v| serde_json::from_value(v.clone()).ok());
         let Some(&[x, y, w, h]) = area.as_deref() else { return };
@@ -223,6 +224,8 @@ impl Controller {
             comments.update(cx, |c, cx| c.begin_at(area, native, cx));
         });
     }
+    #[cfg(not(target_os = "macos"))]
+pub(crate) fn interface_comment(&mut self, _: &str, _: &[serde_json::Value], _: &mut Context<Self>) {}
 }
 
 /// The comment feature's own controls: the list's rows and buttons, and the

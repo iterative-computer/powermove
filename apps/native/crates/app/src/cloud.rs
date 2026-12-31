@@ -352,6 +352,18 @@ pub(crate) mod keychain {
         }
     }
 }
+/// No store for secrets off the Mac yet: nothing is found, and nothing is
+/// written in the open instead.
+#[cfg(not(target_os = "macos"))]
+pub(crate) mod keychain {
+    const NONE: &str = "Powermove can’t keep secrets on this system yet";
+    pub fn read(_: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    pub fn write(_: &str, _: &str, _: &[u8]) -> Result<(), String> {
+        Err(NONE.into())
+    }
+}
 /// `{origin, token, expiresAt}`, as the shipped app sealed it.
 fn stored_token(vault: &dyn Vault, origin: &str) -> Option<Secret> {
     let bytes = vault.read().ok()??;
