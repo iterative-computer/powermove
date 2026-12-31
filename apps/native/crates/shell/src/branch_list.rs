@@ -12,6 +12,8 @@ const SMALL: NSSize = NSSize::new(64., 36.);
 const NAME: f64 = INSET + PAD + SMALL.width + 10.;
 /// Where what stands at a row's end ends, before its mark.
 const END: f64 = WIDE - INSET - PAD - 13. - 8.;
+/// What stands there leaves the name the most of the row.
+const ASIDE: f64 = 120.;
 /// How round what stands `PAD` within a row is.
 const WITHIN: f64 = ROUND - PAD;
 /// Under a small picture's name and over it: two lines, close together.
@@ -147,7 +149,7 @@ fn spoken(entry: &crate::versions::Entry) -> String {
 
 /// How far a row's lines may go before its `aside`.
 fn before(aside: Option<&NSTextField>) -> f64 {
-    END - aside.map_or(0., |aside| long(aside) + 10.)
+    END - aside.map_or(0., |aside| long(aside).min(ASIDE) + 10.)
 }
 fn set(view: &NSView, x: f64, y: f64) {
     view.setFrameOrigin(NSPoint::new(x, y));
@@ -414,7 +416,7 @@ impl View {
     /// What stands at the end of the row at `y`, unless that is nothing.
     fn aside(&self, says: &str, y: f64, t: &Tokens) -> Option<Retained<NSTextField>> {
         let aside = words(says, t.text(pm_design::Text::Caption).size.into(), regular(), &self.quiet(), self.mtm());
-        let w = long(&aside);
+        let w = long(&aside).min(ASIDE);
         line_of(&aside, END - w, y, ENTRY, w);
         (!says.is_empty()).then_some(aside)
     }
