@@ -662,6 +662,21 @@ test("an extension of a shared project says whose it is and what can be done the
   root.dispose();
   f.model.dispose();
 });
+test("a name somebody gave wraps, and what stands beside it keeps its words", async () => {
+  const link: Row = { id: "fixture.link.1", section: "general", group: "Review Links", label: "Alder", control: "status", value: "Off", wraps: true };
+  const f = fixture({ rows: [link, { ...link, id: "fixture.link.2", label: "Harbour", wraps: undefined }] });
+  f.model.show("general");
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const nodes = root.inspect().nodes;
+  const props = (n?: SnapshotNode) => (n?.props ?? {}) as { metadata?: { wrapTitle?: number }; style?: { whiteSpace?: string } };
+  const above = (n?: SnapshotNode) => nodes.find((of) => n && of.children.includes(n.id));
+  const wraps = (text: string) => props(above(above(nodes.find((n) => n.text === text)))).metadata?.wrapTitle;
+  expect([wraps("Alder"), wraps("Harbour")]).toEqual([2, undefined]);
+  expect(nodes.filter((n) => n.text === "Off").map((n) => props(above(n)).style?.whiteSpace)).toEqual(["nowrap", undefined]);
+  root.dispose();
+  f.model.dispose();
+});
 test("an extension only the project has is listed without a switch or files of one's own", async () => {
   const mine = { ...extension(), type: "Effects" as const, name: "Mine" };
   const theirs = { ...mine, id: "theirs", name: "Theirs", source: "From Studio" as const, outside: true };

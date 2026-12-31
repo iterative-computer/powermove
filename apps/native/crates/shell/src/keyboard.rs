@@ -257,6 +257,12 @@ impl Resolver {
         out.extend(self.drain());
         out
     }
+    /// What the key of `token` offers next, should what it offers now decline.
+    pub fn later(&self, token: u64) -> impl Iterator<Item = &str> {
+        let lane = self.bypassed.get(&token).map_or(self, |lane| lane);
+        let pending = lane.pending.iter().filter(move |(key, ..)| key.token == token);
+        pending.flat_map(|(_, bindings, index)| bindings.iter().skip(index + 1)).map(|binding| binding.command.as_str())
+    }
     pub fn replayed(&mut self, token: u64) -> Vec<Effect> {
         if let Some(mut lane) = self.bypassed.remove(&token) {
             let effects = lane.replayed(token);

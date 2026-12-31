@@ -27,7 +27,7 @@ impl Options {
         format!("{}\n\nUSER REQUEST\n{}", self.instructions, self.prompt)
     }
     pub fn argv(&self) -> Result<Vec<String>, String> {
-        if self.authority.access == Access::Editor {
+        if self.authority.access.confined() {
             return Err("Use App Server for editor runs".into());
         }
         if self

@@ -326,6 +326,10 @@ pub struct DeliveryOptions {
     /// quality tier's (a size limit or a platform's rate). None: the tier's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_kbps: Option<u32>,
+    /// H.264 for a page that plays it: no frame waits for a later one, so the
+    /// first is at 0, and a keyframe every second.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web: bool,
 }
 
 impl ExportFormat {

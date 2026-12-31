@@ -22,6 +22,18 @@ pub fn show_render(shown: &str) {
         super::fake_renders::show(&mut fake.0.lock().unwrap(), shown);
     }
 }
+/// Has the review launch's cloud know the review links of a story.
+pub fn tell_reviews(story: &str, scene: &super::fake_reviews::Scene) {
+    if let Some(fake) = &*REVIEW {
+        super::fake_reviews::tell(&mut fake.0.lock().unwrap(), story, scene);
+    }
+}
+/// Has the review launch's cloud know the links of a story of Settings.
+pub fn tell_links(story: &str) {
+    if let Some(fake) = &*REVIEW {
+        super::fake_links::tell(&mut fake.0.lock().unwrap(), story);
+    }
+}
 /// This Mac's keys in a review launch: they sign without Touch ID.
 pub fn keys() -> Keys {
     static KEYS: LazyLock<[Arc<Pretend>; 2]> = LazyLock::new(Default::default);
@@ -160,6 +172,14 @@ impl Fake {
     pub fn tell(&self, n: u32, kind: &str) {
         let mut state = self.0.lock().unwrap();
         state["notices"].as_array_mut().unwrap().insert(0, notice(n, kind, json!({}), 24, false));
+    }
+    /// The review links of a story (`fake_reviews`), of the project it names.
+    pub fn reviews(&self, story: &str, scene: &super::fake_reviews::Scene) {
+        super::fake_reviews::tell(&mut self.0.lock().unwrap(), story, scene);
+    }
+    /// The review links of a story (`fake_links`).
+    pub fn links(&self, story: &str) {
+        super::fake_links::tell(&mut self.0.lock().unwrap(), story);
     }
     /// Nothing is paid for.
     pub fn no_plan(&self) {
@@ -548,6 +568,7 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             Ok(DONE)
         }
         ("POST", ["reports"]) => Ok(DONE),
+        (method, parts @ (["reviews", ..] | ["workspaces", _, "reviews"])) => super::fake_reviews::answer(state, method, parts, query, body),
         (method, ["projects", _, "renders", rest @ ..]) => super::fake_renders::answer(state, method, rest, body),
         _ => Err((404, "not_found")),
     }
@@ -569,9 +590,14 @@ impl Transport for Fake {
         if std::env::var_os("PM_NATIVE_REVIEW_OFFLINE").is_some() {
             return Err(Failed::Offline);
         }
-        let body = serde_json::from_slice(&request.body.bytes).unwrap_or(Value::Null);
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let body = match request.body.kind.as_deref() {
+            Some("image/jpeg") => json!(STANDARD.encode(&request.body.bytes)),
+            _ => serde_json::from_slice(&request.body.bytes).unwrap_or(Value::Null),
+        };
         let (status, body) = match self.answer(request.method, &request.path, &body) {
             Ok(Value::Null) => (204, vec![]),
+            Ok(Value::String(picture)) => (200, STANDARD.decode(picture).unwrap_or_default()),
             Ok(body) => (200, body.to_string().into_bytes()),
             Err((status, code)) => {
                 (status, json!({"error": {"code": code}}).to_string().into_bytes())

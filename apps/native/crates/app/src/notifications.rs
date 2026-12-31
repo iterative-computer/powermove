@@ -336,8 +336,17 @@ impl Delegate {
 
 /// Export notices share the native center and only appear in the background.
 pub fn export_finished(success: bool, body: &str, cx: &mut App) {
+    export_said(if success { "Export complete" } else { "Export failed" }, body, cx);
+}
+pub(crate) fn export_said(title: &str, body: &str, cx: &mut App) {
     if !frontmost() {
-        say("export", if success { "Export complete" } else { "Export failed" }, body, cx);
+        say("export", title, body, cx);
+    }
+}
+/// The client can watch it: a notice of its own for each video.
+pub(crate) fn review_ready(video: &str, title: &str, cx: &mut App) {
+    if !frontmost() {
+        say(video, title, "Their link plays it now.", cx);
     }
 }
 /// From here on others may wait for this person: asks to send notifications,

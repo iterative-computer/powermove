@@ -8,6 +8,8 @@ BETTER_AUTH_SECRET=local-development-secret-32-characters-long
 APP_ORIGIN=http://localhost:8787
 # The admin panel (apps/admin, `bun run dev` there). Web sign-in returns only here.
 ADMIN_ORIGIN=http://localhost:5174
+# The page of review links (apps/review).
+REVIEW_ORIGIN=http://localhost:8789
 DEV_LOG_OTP=1
 
 # To enable Google sign-in, start `bun run dev:emulate` in another terminal

@@ -20,6 +20,8 @@
     { "binding": "TARS", "bucket_name": "powermove-staging-tars" },
     { "binding": "ICONS", "bucket_name": "powermove-staging-icons" },
     { "binding": "MEDIA", "bucket_name": "powermove-staging-media" },
+    // The videos of review links and their pictures: apart, since the page that gives them out (apps/review) reads all of it.
+    { "binding": "REVIEWS", "bucket_name": "powermove-staging-reviews" },
     // The app's updates (src/staging.ts). Production's come from GitHub.
     { "binding": "UPDATES", "bucket_name": "powermove-staging-updates" }
   ],
@@ -33,11 +35,11 @@
     { "name": "RL_SYNC", "type": "ratelimit", "namespace_id": "9006", "simple": { "limit": 1200, "period": 60 } }
   ] },
   "version_metadata": { "binding": "VERSION" },
-  "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }, { "name": "LIVE", "class_name": "Live" }] },
-  "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }, { "tag": "live", "new_sqlite_classes": ["Live"] }],
+  "durable_objects": { "bindings": [{ "name": "AERO_CALLS", "class_name": "AeroCall" }, { "name": "LIVE", "class_name": "Live" }, { "name": "REVIEW_LINKS", "class_name": "ReviewLink" }] },
+  "migrations": [{ "tag": "aero-calls", "new_sqlite_classes": ["AeroCall"] }, { "tag": "live", "new_sqlite_classes": ["Live"] }, { "tag": "review-links", "new_sqlite_classes": ["ReviewLink"] }],
   // Its database sleeps when nobody uses it, and each run wakes it: no more often than production's. `staging:billing … sweep`
   // runs it now.
   "triggers": { "crons": ["30 */6 * * *"] },
-  "vars": { "ENVIRONMENT": "staging", "POSTHOG_HOST": "", "STRIPE_PRICE_AEROLITE": "", "STRIPE_PRICE_AERO": "", "STRIPE_PRICE_EXTRA_USAGE": "", "STRIPE_PRICE_STORAGE": "", "STRIPE_PORTAL": "", "STORAGE_REMOVAL": "1", "COMP_COUPONS": "powermove-staging-comp", "AERO_GLOBAL_DAILY_USD": "5", "EMAIL_DAILY_LIMIT": "10", "TURNSTILE_ENABLED": "1", "TURNSTILE_SITE_KEY": "", "TURNSTILE_CLEARANCE_DAYS": "30", "APP_ORIGIN": "", "ADMIN_ORIGIN": "", "HANDLE_MAIL_DOMAIN": "users.powermove-staging.invalid", "LOOPS_CODE_TEMPLATE": "", "LOOPS_MESSAGE_TEMPLATE": "", "MEDIAN_TOOLS_URL": "", "SUPPORT_SITE_URL": "", "COMMIT": "", "BUILD": "", "DEPLOYED_AT": "" },
+  "vars": { "ENVIRONMENT": "staging", "POSTHOG_HOST": "", "STRIPE_PRICE_AEROLITE": "", "STRIPE_PRICE_AERO": "", "STRIPE_PRICE_EXTRA_USAGE": "", "STRIPE_PRICE_STORAGE": "", "STRIPE_PORTAL": "", "STORAGE_REMOVAL": "1", "COMP_COUPONS": "powermove-staging-comp", "AERO_GLOBAL_DAILY_USD": "5", "EMAIL_DAILY_LIMIT": "10", "TURNSTILE_ENABLED": "1", "TURNSTILE_SITE_KEY": "", "TURNSTILE_CLEARANCE_DAYS": "30", "APP_ORIGIN": "", "ADMIN_ORIGIN": "", "REVIEW_ORIGIN": "", "HANDLE_MAIL_DOMAIN": "users.powermove-staging.invalid", "LOOPS_CODE_TEMPLATE": "", "LOOPS_MESSAGE_TEMPLATE": "", "MEDIAN_TOOLS_URL": "", "SUPPORT_SITE_URL": "", "COMMIT": "", "BUILD": "", "DEPLOYED_AT": "" },
   "observability": { "enabled": true, "redact_query_string": true }
 }

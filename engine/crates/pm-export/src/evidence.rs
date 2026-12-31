@@ -1108,6 +1108,7 @@ mod tests {
     const HQ: Codec = Codec::ProRes(ProResProfile::Hq);
     const H264: Codec = Codec::H264 {
         bitrate_bps: 1_000_000,
+        web: false,
     };
 
     fn value(code: f64) -> f32 {

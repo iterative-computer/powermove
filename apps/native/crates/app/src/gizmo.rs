@@ -117,6 +117,18 @@ impl ZoomInput {
             at: event.position,
         })
     }
+    /// What a wheel step asks of the picture.
+    pub(crate) fn navigates(&self, event: &ScrollWheelEvent, line: Pixels) -> Option<Navigate> {
+        let by = event.delta.pixel_delta(line);
+        // A two-finger drag moves the picture with the fingers, and keeps
+        // gliding after they lift.
+        if trackpad_pan(event) && !self.owns_pinch() {
+            return Some(Navigate::Pan(by));
+        }
+        // A mouse wheel with ⇧ pans sideways.
+        let sideways = event.modifiers.shift && !event.is_momentum && !self.owns_pinch();
+        self.wheel(event).or_else(|| sideways.then(|| Navigate::Pan(if by.x == px(0.) { point(by.y, px(0.)) } else { by })))
+    }
 }
 /// A trackpad's two-finger drag with no modifier held: it pans the viewer.
 /// Modified drags zoom (⌘ ⌃ ⌥) or pan sideways (⇧), and a mouse wheel's
@@ -129,7 +141,7 @@ pub(crate) fn trackpad_pan(event: &ScrollWheelEvent) -> bool {
 }
 /// The viewer's zoom and pan. The pointer owns them from its first event until
 /// their write lands: publications in between carry older values.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ViewPlacement {
     /// `None` fits the slot.
     pub zoom: Option<f64>,
@@ -2996,22 +3008,10 @@ impl GizmoSurface {
                 return;
             }
         }
-        let delta = event.delta.pixel_delta(line);
-        let m = event.modifiers;
-        let (dx, dy) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
-        if let Some(change) = self.zoom_input.wheel(event) {
-            self.zoom_view(change, cx);
-        } else if trackpad_pan(event) {
-            // A two-finger drag moves the picture with the fingers.
-            self.pan_view(delta, cx);
-        } else if m.shift {
-            // A mouse wheel with ⇧ pans sideways.
-            let by = if dx == 0. {
-                point(dy, 0.)
-            } else {
-                point(dx, dy)
-            };
-            self.pan_view(point(px(by.x as f32), px(by.y as f32)), cx);
+        match self.zoom_input.navigates(event, line) {
+            Some(Navigate::Pan(by)) => self.pan_view(by, cx),
+            Some(zoom) => self.zoom_view(zoom, cx),
+            None => {}
         }
     }
     fn pan_view(&mut self, by: Point<Pixels>, cx: &mut Context<Self>) {

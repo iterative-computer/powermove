@@ -324,8 +324,9 @@ export const Storage = {
   /** GET /storage. Every byte stored, once: old versions, unfinished uploads and what is held for deletion included. */
   Get: { Req: Req(Workspace), Res: z.object({ used: Size, limit: Size, held: Size, uploading: Size, /** An owner's to see. */ extra: ExtraStorage.nullable(),
     /** Footage isn't all paid for, and starts to leave the cloud then: `plan`, more than the plan holds; `extra`, what was paid
-        for past it runs out. Until then all of it can be downloaded. */
-    ending: z.object({ at: IsoDate, why: z.enum(['plan', 'extra']) }).nullable() }) },
+        for past it runs out. Until then all of it can be downloaded. `onlyReviews`: the plan has no review links, and nothing but
+        their videos goes. */
+    ending: z.object({ at: IsoDate, why: z.enum(['plan', 'extra']), onlyReviews: z.boolean() }).nullable() }) },
   /** GET /storage/old. An owner's list of files only old versions use, and finished videos, biggest first. */
   Old: { Req: Req(Workspace), Res: z.object({ media: z.array(z.object({ sha256: Sha256, size: Size, kind: MediaKind, projects: z.array(z.object({ id: Uuid, name: z.string() })) })) }) },
   /** POST /storage/remove. Takes such files out of the cloud: old versions show them missing at once. They are held for

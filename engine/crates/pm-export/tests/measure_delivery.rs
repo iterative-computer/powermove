@@ -326,6 +326,7 @@ fn measure_vmaf(ff: &Path, dir: &Path, source: &str, clip: &Path) {
             frames: FRAMES,
             codec: Codec::H264 {
                 bitrate_bps: mbps * 1_000_000,
+                web: false,
             },
             container: Container::Mp4,
             tags: ColorTags::Rec709QuickTime,

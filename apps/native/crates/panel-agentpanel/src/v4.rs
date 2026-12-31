@@ -187,7 +187,7 @@ impl Window {
         value["stopping"] = json!(session.run.as_ref().is_some_and(|r| r.stopping));
         value["showJump"] = json!(session.follow.show_jump);
         let access = match session.settings.access {
-            Access::Editor => "editor",
+            Access::Editor | Access::Held => "editor",
             Access::Computer => "full",
             Access::Project if session.settings.approval == ApprovalMode::Supervised => {
                 "supervised"

@@ -21,6 +21,7 @@ mod commands_ported;
 mod commands_project;
 mod commands_shader;
 mod document_store;
+mod draft;
 mod follow_up;
 mod frame_fit;
 mod layer_listing;

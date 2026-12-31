@@ -548,6 +548,7 @@ mod tests {
     fn frames_reach_the_sink_converted_in_order_with_per_frame_dither() {
         let h264 = Codec::H264 {
             bitrate_bps: 4_000_000,
+            web: false,
         };
         let mut dithered = spec(h264, 3);
         dithered.dither = Dither::On;
@@ -623,6 +624,7 @@ mod tests {
     fn an_overlapped_sink_keeps_order_and_reports_its_error() {
         let h264 = Codec::H264 {
             bitrate_bps: 4_000_000,
+            web: false,
         };
         let frames: Vec<Vec<f32>> = (0..3).map(ramp).collect();
         fn push<S: Sink>(p: &mut Pipeline<S>, frames: &[Vec<f32>]) -> Result<(), Error> {
@@ -716,6 +718,7 @@ mod tests {
             (
                 Codec::H264 {
                     bitrate_bps: 1_000_000,
+                    web: false,
                 },
                 2,
             ),

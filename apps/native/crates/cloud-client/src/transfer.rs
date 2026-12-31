@@ -507,10 +507,10 @@ enum Sending {
     Start(usize),
     Part(Arc<Large<Reading>>),
 }
-/// Sends files the cloud said it lacks.
+/// Sends files the cloud said it lacks, or the video of a review link.
 pub fn send_files(
     cloud: &Cloud,
-    project: &Uuid,
+    whose: Objects<'_>,
     files: &[Outgoing],
     transfer: &Transfer,
 ) -> Result<()> {
@@ -526,7 +526,8 @@ pub fn send_files(
             .collect(),
     );
     transfer.phase(Phase::Sending);
-    let (large, small): (Vec<_>, Vec<_>) = (0..files.len()).partition(|&i| files[i].size > MEDIA_BYTES);
+    let video = matches!(whose, Objects::Review(_));
+    let (large, small): (Vec<_>, Vec<_>) = (0..files.len()).partition(|&i| video || files[i].size > MEDIA_BYTES);
     let mut queue: VecDeque<_> = large.into_iter().map(Sending::Start).collect();
     queue.extend(pieces(small, |&i| files[i].size).into_iter().map(|(batch, bytes)| Sending::Small(batch, bytes)));
     let unread = |file: &Outgoing| {
@@ -544,6 +545,7 @@ pub fn send_files(
     work(transfer, queue, takes, |next| match next {
         Sending::Small(mut batch, _) => {
             transfer.go()?;
+            let Objects::Project(project) = whose else { return Err(Error::Unexpected) };
             let mut whole = vec![];
             for &i in &batch {
                 let file = &files[i];
@@ -575,18 +577,16 @@ pub fn send_files(
         }
         Sending::Start(i) => {
             let file = &files[i];
-            let of = UploadOf::Media {
-                sha: file.sha256.clone(),
-                size: file.size,
-            };
-            match transfer.ask(|_| cloud.start_upload(project.into(), &of))? {
+            let (sha, size) = (file.sha256.clone(), file.size);
+            let of = if video { UploadOf::Review { sha, size } } else { UploadOf::Media { sha, size } };
+            match transfer.ask(|_| cloud.start_upload(whose, &of))? {
                 Upload::Stored => {
                     transfer.set_done(i, file.size);
                     Ok(vec![])
                 }
                 Upload::Checking { id, .. } => {
                     transfer.set_done(i, file.size);
-                    finish(cloud, project.into(), &id, transfer).map(|()| vec![])
+                    finish(cloud, whose, &id, transfer).map(|()| vec![])
                 }
                 Upload::Open {
                     id,
@@ -626,7 +626,7 @@ pub fn send_files(
                 transfer.move_bytes(&[(large.file, length)], |m| m.sent, |_| Ok(()))?;
             } else {
                 transfer.move_bytes(&[(large.file, length)], |m| m.sent, |watch| {
-                    cloud.send_part(project.into(), &large.upload, part, bytes.clone(), watch)
+                    cloud.send_part(whose, &large.upload, part, bytes.clone(), watch)
                 })?;
             }
             let left = {
@@ -642,7 +642,7 @@ pub fn send_files(
                 reading.0.is(&file.sha256)
             };
             let sent = if same {
-                finish(cloud, project.into(), &large.upload, transfer)
+                finish(cloud, whose, &large.upload, transfer)
             } else {
                 Err(trouble(&file.name, Problem::Changed))
             };
@@ -650,7 +650,7 @@ pub fn send_files(
             if sent.as_ref().is_err_and(|e| {
                 matches!(e, Error::File(_)) || e.code() == Some("hash_mismatch")
             }) {
-                let _ = cloud.abort_upload(project.into(), &large.upload);
+                let _ = cloud.abort_upload(whose, &large.upload);
                 return Err(trouble(&file.name, Problem::Changed));
             }
             sent.map(|()| vec![])

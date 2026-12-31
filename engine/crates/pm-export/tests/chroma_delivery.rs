@@ -425,6 +425,7 @@ fn untouched_420_footage_keeps_its_chroma_and_a_moved_clip_is_filtered() {
         frames,
         codec: Codec::H264 {
             bitrate_bps: 40_000_000,
+            web: false,
         },
         container: Container::Mp4,
         tags: ColorTags::Rec709QuickTime,
@@ -1059,6 +1060,7 @@ fn sdr_420_clip(dir: &std::path::Path) -> PathBuf {
         &source,
         Codec::H264 {
             bitrate_bps: 40_000_000,
+            web: false,
         },
         busy_still,
     );

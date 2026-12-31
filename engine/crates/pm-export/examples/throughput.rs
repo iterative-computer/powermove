@@ -19,6 +19,7 @@ fn main() {
         Some("4444") => Codec::ProRes(ProResProfile::P4444),
         Some("h264") => Codec::H264 {
             bitrate_bps: 16_000_000,
+            web: false,
         },
         _ => Codec::ProRes(ProResProfile::Hq),
     };

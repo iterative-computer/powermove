@@ -19,6 +19,7 @@ use pm_panel_agentpanel::changes::{Card, Change, Kind, Review, Span, State as Sh
 use pm_protocol::clock::TransportCommand;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 /// Ranges this close play as one.
 const JOIN: f64 = 0.5;
@@ -469,6 +470,16 @@ pub(crate) fn hold(kernel: &KernelHandle, project: &str, body: WriteBody, failed
     }
 }
 
+/// `open` as the person made it: without what is only looked at ([`hold`]),
+/// also while that is just being cancelled.
+pub(crate) fn own_edit(open: Arc<Published>) -> Arc<Published> {
+    let looked_at = open.entry.as_ref().is_some_and(|entry| entry.label == BEFORE);
+    match open.entry_before.clone().filter(|_| looked_at) {
+        Some(snapshot) => Arc::new(Published { snapshot, entry: None, entry_before: None, ..(*open).clone() }),
+        None => open,
+    }
+}
+
 /// Ends Before's gesture: cancelled, nothing of it stays. The cancel is
 /// sent now, so it runs before any call sent after it (a save's seal); the
 /// answer is awaited off the main thread. Should a seal no guard saw have
@@ -870,6 +881,7 @@ impl Controller {
             self.end_changes_pass();
         }
         self.end_cut_before();
+        self.fix_preview.end(&self.kernel);
     }
 
     /// The agent runs running now (`None`: not known this frame): each run

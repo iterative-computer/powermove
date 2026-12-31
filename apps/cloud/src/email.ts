@@ -54,13 +54,22 @@ export const projectGoneEmail = (project: string): Mail => messageEmail('A proje
 ]);
 
 /** A reminder that footage is about to go. `why`: no plan holds it any more, or what was paid for past the plan runs out. */
-export const footageEndingEmail = (workspace: string, { why, on, bytes, owner }: { why: 'plan' | 'extra'; on: Date; /** Null for a guest, who isn't to know. */ bytes: number | null; owner: boolean }): Mail => {
+export const footageEndingEmail = (workspace: string, { why, sent, on, bytes, owner }: { why: 'plan' | 'extra'; /** Whether videos at review links go, and nothing else, on a plan without them. */ sent?: 'only' | 'too'; on: Date; /** Null for a guest, who isn't to know. */ bytes: number | null; owner: boolean }): Mail => {
   const day = dayOf(on), amount = bytes === null ? '' : bytes < 1e9 ? `${Math.max(1, Math.round(bytes / 1e6))} MB` : `${Math.round(bytes / 1e9)} GB`;
+  const it = sent === 'only' ? 'them' : 'it';
+  const keep = owner ? `To keep ${sent === 'only' ? it : 'the footage'} in the cloud, open Settings in Powermove and choose a plan, or fix the payment.` : `An owner can keep ${it} in the cloud by paying for ${it} in Settings.`;
+  if (sent === 'only') return messageEmail(`Review videos in “${plain(workspace)}” leave the cloud on ${day}`, [
+    `The plan of “${plain(workspace)}” has no review links.`,
+    `Clients can watch until ${day}. Then we’ll take the videos ${amount && `(${amount}) `}out of the cloud. Comments stay.`,
+    'Projects, their footage and history stay in the cloud, and nothing on your Mac changes.',
+    keep,
+  ]);
   return messageEmail(`Footage in “${plain(workspace)}” leaves the cloud on ${day}`, [
-    why === 'plan' ? `“${plain(workspace)}” stores more than its plan covers.` : `The extra storage “${plain(workspace)}” paid for runs out, and nothing renews it.`,
+    why === 'plan' ? `“${plain(workspace)}” stores what its plan doesn’t cover.` : `The extra storage “${plain(workspace)}” paid for runs out, and nothing renews it.`,
+    ...sent && why === 'plan' ? ['Videos sent to clients by review links go too: this plan has no links. Comments stay.'] : [],
     `From ${day} we’ll take ${amount && `${amount} of `}footage out of the cloud, files only old versions use first. Until then, open its projects in Powermove to download what you need.`,
     'Edits, their history and extensions stay in the cloud, and nothing on your Mac changes.',
-    owner ? 'To keep the footage in the cloud, open Settings in Powermove and choose a plan, or fix the payment.' : 'An owner can keep it in the cloud by paying for it in Settings.',
+    keep,
   ]);
 };
 const dayOf = (date: Date) => date.toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });

@@ -20,10 +20,10 @@ import { seedSession } from './helpers';
 import { cloud, code } from './people-helpers';
 import { FakeR2 } from './r2';
 
-const APP = 'https://powermove-cloud-staging.example.workers.dev', NAMES = ['OBJECTS', 'TARS', 'ICONS', 'MEDIA', 'UPDATES'] as const;
+const APP = 'https://powermove-cloud-staging.example.workers.dev', NAMES = ['OBJECTS', 'TARS', 'ICONS', 'MEDIA', 'REVIEWS', 'UPDATES'] as const;
 const with_ = (env: CloudflareBindings, change: Record<string, unknown>) => ({ ...env, ...change }) as CloudflareBindings;
 const stagingOf = (data: Data): CloudflareBindings => with_(makeEnv(data), {
-  ENVIRONMENT: 'staging', APP_ORIGIN: APP, ADMIN_ORIGIN: 'https://powermove-admin-staging.example.workers.dev', HANDLE_MAIL_DOMAIN: 'users.powermove-staging.invalid', LOOPS_API_BASE: undefined,
+  ENVIRONMENT: 'staging', APP_ORIGIN: APP, ADMIN_ORIGIN: 'https://powermove-admin-staging.example.workers.dev', REVIEW_ORIGIN: 'https://powermove-review-staging.example.workers.dev', HANDLE_MAIL_DOMAIN: 'users.powermove-staging.invalid', LOOPS_API_BASE: undefined,
   TURNSTILE_ENABLED: '1', TURNSTILE_SITE_KEY: '0x4AAAAAAAstaging', TURNSTILE_SECRET_KEY: '0x4AAAAAAAstagingsecret', STRIPE_SECRET_KEY: 'sk_test_x', AERO_GLOBAL_DAILY_USD: '5',
   STAGING_PEOPLE: 'jude@example.com, Kit@Example.com', UPDATES: new FakeR2(), UPDATE_KEY: 'the-app-has-this',
 });
@@ -41,7 +41,7 @@ test('staging refuses to serve with anything of production’s, or without what 
   expect(productionProblems(good)).toEqual([]);
   for (const [change, says] of [
     [{ STRIPE_SECRET_KEY: 'sk_live_x' }, 'STRIPE_SECRET_KEY'], [{ STRIPE_SECRET_KEY: 'rk_live_x' }, 'STRIPE_SECRET_KEY'], [{ STRIPE_PRICE_AEROLITE: PRODUCTION.prices[0] }, 'STRIPE_PRICE_AEROLITE'], [{ STRIPE_PRICE_AERO: PRODUCTION.prices[1] }, 'STRIPE_PRICE_AERO'],
-    [{ APP_ORIGIN: 'https://cloud.trypowermove.com' }, 'APP_ORIGIN'], [{ ADMIN_ORIGIN: 'https://admin.TryPowermove.com' }, 'ADMIN_ORIGIN'], [{ HANDLE_MAIL_DOMAIN: 'users.trypowermove.com' }, 'HANDLE_MAIL_DOMAIN'], [{ APP_ORIGIN: '' }, 'APP_ORIGIN'],
+    [{ APP_ORIGIN: 'https://cloud.trypowermove.com' }, 'APP_ORIGIN'], [{ ADMIN_ORIGIN: 'https://admin.TryPowermove.com' }, 'ADMIN_ORIGIN'], [{ REVIEW_ORIGIN: 'https://review.trypowermove.com' }, 'REVIEW_ORIGIN'], [{ HANDLE_MAIL_DOMAIN: 'users.trypowermove.com' }, 'HANDLE_MAIL_DOMAIN'], [{ APP_ORIGIN: '' }, 'APP_ORIGIN'],
     [{ STAGING_PEOPLE: '' }, 'STAGING_PEOPLE'], [{ STAGING_PEOPLE: undefined }, 'STAGING_PEOPLE'], [{ POSTHOG_KEY: 'phc_x' }, 'POSTHOG_KEY'], [{ POSTHOG_LOCAL: '1' }, 'POSTHOG_LOCAL'], [{ MEDIAN_KEY: 'median_key_x' }, 'MEDIAN_KEY'],
     [{ TURNSTILE_SITE_KEY: PRODUCTION.turnstileSiteKey }, 'TURNSTILE_SITE_KEY'], [{ TURNSTILE_SECRET_KEY: '1x0000000000000000000000000000000AA' }, 'TURNSTILE_SECRET_KEY'], [{ TURNSTILE_ENABLED: '0' }, 'TURNSTILE_ENABLED'],
     [{ AERO_GLOBAL_DAILY_USD: '250' }, 'AERO_GLOBAL_DAILY_USD'], [{ AERO_GLOBAL_DAILY_USD: undefined }, 'AERO_GLOBAL_DAILY_USD'], [{ LOOPS_API_KEY: undefined }, 'LOOPS_API_KEY'], [{ LOOPS_CODE_TEMPLATE: '' }, 'LOOPS_CODE_TEMPLATE'], [{ LOOPS_API_BASE: 'http://localhost:1' }, 'LOOPS_API_BASE'], [{ LOCAL_POSTGRES: '1' }, 'LOCAL_POSTGRES'], [{ DEV_LOG_OTP: '1' }, 'DEV_LOG_OTP'],
@@ -63,7 +63,7 @@ test('each refuses the other’s database and every one of the other’s buckets
   // Nothing is marked: that is production's, which serves as it always has.
   expect(await ask(productionOf(data))).toBe(200);
   expect(await ask(stagingOf(data))).toBe(503);
-  for (const name of NAMES.slice(0, 4)) { const env = productionOf(data); await markBuckets(env, [name]); expect([name, await ask(env)]).toEqual([name, 503]); }
+  for (const name of NAMES.slice(0, 5)) { const env = productionOf(data); await markBuckets(env, [name]); expect([name, await ask(env)]).toEqual([name, 503]); }
   // Buckets marked, and production's database.
   const buckets = stagingOf(data);
   await markBuckets(buckets);
@@ -148,7 +148,7 @@ const OPEN = ['GET /health', 'GET /v1/version', 'GET /v1/updates/:file', 'POST /
   'POST /v1/auth/email/send', 'POST /v1/auth/email/verify', 'POST /v1/auth/sign-out', 'GET /v1/auth/oauth2/callback/google', 'GET /v1/auth/error',
   'GET /v1/store/*', 'GET /v1/store/browse', 'GET /v1/store/extensions', 'GET /v1/store/x/:handle/:slug', 'GET /v1/store/x/:handle/:slug/r/:version', 'GET /v1/store/x/:handle/:slug/r/:version/tree', 'GET /v1/store/x/:handle/:slug/r/:version/tar', 'GET /v1/store/x/:handle/:slug/r/:version/file/:path',
   'GET /v1/store/releases/:releaseId', 'GET /v1/store/releases/:releaseId/tree', 'GET /v1/store/releases/:releaseId/tar', 'GET /v1/store/releases/:releaseId/objects', 'GET /v1/store/compare', 'POST /v1/store/versions', 'GET /v1/store/icons/:key',
-  'POST /v2/stripe/webhook', 'GET /v2/billing/return', 'GET /v2/invites/open', 'GET /v2/media/:link'];
+  'POST /v2/stripe/webhook', 'GET /v2/billing/return', 'GET /v2/invites/open', 'GET /v2/media/:link', 'GET /v2/reviews/file/:link'];
 test('without a session everything is closed but this', () => withData(async (data) => {
   const env = await marked(data), app = createApp({ data: () => data });
   const routes = new Set(app.routes.filter(({ path }) => path !== '/*').flatMap(({ method, path }) => (method === 'ALL' ? ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] : [method]).map((one) => `${one} ${path.replace(/\{[^}]*\}/g, '')}`)));
@@ -204,7 +204,7 @@ test('staging sells every plan, and its pages lead to its own app', () => withDa
     expect(await plans()).toEqual(['aerolite']);
     expect(await (await s.app.request('/v2/invites/open', {}, s.env)).text()).toContain('powermove://invites');
     await markDatabase(data);
-    Object.assign(s.env, { ENVIRONMENT: 'staging', APP_ORIGIN: 'http://localhost:8788', ADMIN_ORIGIN: '', HANDLE_MAIL_DOMAIN: 'x.invalid', STAGING_PEOPLE: 'jude@example.com', AERO_GLOBAL_DAILY_USD: '5', UPDATES: new FakeR2() });
+    Object.assign(s.env, { ENVIRONMENT: 'staging', APP_ORIGIN: 'http://localhost:8788', ADMIN_ORIGIN: '', REVIEW_ORIGIN: '', HANDLE_MAIL_DOMAIN: 'x.invalid', STAGING_PEOPLE: 'jude@example.com', AERO_GLOBAL_DAILY_USD: '5', UPDATES: new FakeR2() });
     await markBuckets(s.env);
     expect(await plans()).toEqual(['aerolite', 'aero']);
     expect((await s.request('/v2/billing/checkout', { json: { plan: 'aero' } })).status).toBe(200);
