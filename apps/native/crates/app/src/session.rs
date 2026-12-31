@@ -357,6 +357,9 @@ pub struct Controller {
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
     pub agent_changes: crate::agent_changes::State,
+    /// The edit with what an agent did about a client's note, while it is
+    /// looked at.
+    pub fix_preview: crate::review::fix::Preview,
     pub transcript: crate::transcript_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -2062,6 +2065,7 @@ impl Controller {
             sync: Default::default(),
             review: Default::default(),
             agent_changes: Default::default(),
+            fix_preview: Default::default(),
             transcript: Default::default(),
             shader: Default::default(),
             takes: Default::default(),
@@ -2866,6 +2870,7 @@ impl Controller {
         }
         if saved {
             self.count_unsent(cx);
+            crate::review::fix::saved(self, cx);
         }
         if push_changed {
             self.show_sync(cx);

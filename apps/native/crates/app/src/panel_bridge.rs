@@ -1027,13 +1027,15 @@ async fn handle(
                     .ok_or_else(|| Error::unavailable("This window has no native window to capture."))?;
                 let frame = ns.frame().size;
                 let toolbar = frame.height - ns.contentLayoutRect().size.height;
-                let image = u32::try_from(ns.windowNumber())
+                let mut image = u32::try_from(ns.windowNumber())
                     .ok()
                     .filter(|n| *n > 0)
                     .and_then(|number| pm_shell::window_capture::capture(number, None, false))
                     .ok_or_else(|| Error::unavailable(
                         "The window server returned no pixels for this window. Capture a panel by its id instead.",
                     ))?;
+                let width = image.width();
+                crate::review::veil::cover(&mut image, width, window, cx);
                 Ok((image, frame.width as f32, toolbar as f32))
             })?;
             let panel = panel.clone();
@@ -2173,8 +2175,10 @@ fn grab_window(
     if let Some(number) = pm_shell::appkit::ns_window(window)
         .and_then(|ns| u32::try_from(ns.windowNumber()).ok())
         .filter(|&n| n > 0)
-        && let Some(image) = capture_native_window(number)
+        && let Some(mut image) = capture_native_window(number)
     {
+        let width = image.width();
+        crate::review::veil::cover(&mut image, width, window, cx);
         return Ok(WindowCapture {
             image,
             viewport_w,
@@ -2222,6 +2226,7 @@ fn grab_window(
             255,
         ]);
     }
+    crate::review::veil::cover(&mut out, w, window, cx);
     Ok(WindowCapture {
         image: out,
         viewport_w,
@@ -2390,10 +2395,14 @@ fn grab(
         ));
     }
     let stride = frame.width();
+    let mut frame = frame.into_raw();
+    if panel != AGENT && crate::review::veil::cover(&mut frame, stride, window, cx) {
+        omitted.push("A client's note is on the screen and covered here.");
+    }
     Ok(Grab {
         panel: panel.into(),
         bounds: b,
-        frame: frame.into_raw(),
+        frame,
         stride,
         crop: [x0, y0, w, h],
         ground,

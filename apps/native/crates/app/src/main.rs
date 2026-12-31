@@ -735,20 +735,7 @@ fn main() -> Result<()> {
         {
             let mut automation = tools.automation.lock().unwrap();
             automation.surfaces = Some(Arc::new(bridge));
-            // Only tokens this process issued to its provider runs resolve.
-            automation.agent_workspace = Some(Arc::new(pm_agents::launch::grants::workspace));
-            automation.agent_grants = Some(Arc::new(|token: &str| {
-                pm_agents::launch::grants::resolve(token).map(|(run, access)| {
-                    let access = if access == pm_agents::Access::Editor {
-                        "editor"
-                    } else {
-                        "project"
-                    };
-                    (run, access.to_owned())
-                })
-            }));
-            automation.agent_projects = Some(Arc::new(pm_agents::launch::grants::project));
-            automation.agent_asked = Some(Arc::new(pm_agents::launch::grants::asked));
+            mcp::resolve_runs(&mut automation);
         }
         // The server itself starts once the library is attached (first_run).
         Ok((actor, engine, mcp_host, tools))
@@ -890,6 +877,7 @@ fn main() -> Result<()> {
                 collab::init(&profile, cx);
                 sharing::init(cx);
                 collab::renders::init(cx);
+                review::fix::init(entity.read(cx).kernel.clone(), &profile, cx);
                 library_sync::init(entity.read(cx).kernel.clone(), cx);
                 live::init(cx);
                 let opening = entry::take_for_new_window(cx)
