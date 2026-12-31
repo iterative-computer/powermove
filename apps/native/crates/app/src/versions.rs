@@ -332,6 +332,18 @@ impl Versions {
         })
     }
 
+    /// The project as it is in `state`, with `composition` open, to be looked
+    /// at beside the open one, and the files of it that this Mac has.
+    pub(crate) fn edit(&self, state: &State, composition: &str) -> Result<(Value, pm_engine_service::MediaCatalog), NoFrame> {
+        let want = Want { state: state.clone(), composition: Some(composition.into()), time: 0., longest: 0 };
+        let drawable = self.drawable(&self.open()?, &want)?;
+        let published = &drawable.published;
+        let project = published.snapshot.root().ok_or_else(|| failed("The version is empty."))?.to_value();
+        let cache = crate::media::cache_root(&self.0.profile);
+        let media = crate::media::for_session(&published.snapshot, &published.media, published.path.as_deref(), &cache);
+        Ok((project, media.map_err(failed)?.catalog))
+    }
+
     /// The layer `id` as the timeline has it, from `from` to `to` in its
     /// composition, over `w` points with frames `slot` points wide; `None`
     /// where it isn't in this version.

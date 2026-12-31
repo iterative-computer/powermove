@@ -1,7 +1,7 @@
 //! Window-owned v4 runtime lifecycle and shell integration. The main thread
 //! only publishes immutable trees and enqueues input; JavaScript runs on owners.
 pub(crate) mod screens;
-use crate::{session::Controller, v4_view::SurfaceView};
+use crate::{review::flip, session::Controller, v4_view::SurfaceView};
 use gpui::{prelude::*, *};
 use pm_builtins::{BUILTIN_PANELS, Builtins, PlatformRequest, Publication};
 use serde_json::{Value, json};
@@ -742,6 +742,9 @@ impl Controller {
             *self.builtins.natives.sample_color.borrow_mut() = Some(Rc::new(move |at, cx| {
                 let owner = controller.upgrade().ok_or("Editor closed")?;
                 let v = owner.read(cx);
+                if flip::is_on(v) {
+                    return Err("Go to Mine to pick a color".into());
+                }
                 let slot = v
                     .host
                     .borrow()
@@ -814,6 +817,9 @@ impl Controller {
             });
             comments.update(cx, |c, cx| c.refresh(cx));
             self.builtins.interface_comments = Some(comments);
+            if flip::is_on(self) {
+                flip::look::put(self, cx);
+            }
         }
         self.start_extensions(cx);
         let (tx, rx) = async_channel::bounded(1);
@@ -2974,7 +2980,7 @@ impl Controller {
         Some(view.into_any_element())
     }
 
-    fn timeline_panel_tokens(&self) -> pm_design::Tokens {
+    pub(crate) fn timeline_panel_tokens(&self) -> pm_design::Tokens {
         let mut t = self.host.borrow().tokens.panel("timeline");
         if let Some(p) = &self.published
         {
@@ -3044,6 +3050,19 @@ impl Controller {
     }
 
     pub fn builtin_panel(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if id == "timeline" && flip::is_on(self) {
+            return flip::timeline_panel(self, bounds, window, cx);
+        }
+        self.own_builtin_panel(id, bounds, window, cx)
+    }
+    /// The panel as the editor's own edit has it.
+    pub(crate) fn own_builtin_panel(
         &mut self,
         id: &str,
         bounds: pm_shell::layout::Rect,
@@ -3376,7 +3395,7 @@ impl Controller {
         let header = if slot.is_some() { 0. } else { t.metrics.header };
         let body_h = (bounds.h - header).max(1.);
         // With Studio 3D views the main viewer is the first pane.
-        let split = self.host.borrow().viewer_split.get();
+        let split = if flip::is_on(self) { 1 } else { self.host.borrow().viewer_split.get() };
         let (body_w, body_h) = if split > 1 && slot.is_none() {
             let r = pm_shell::layout::Rect {
                 x: 0.,
@@ -3411,11 +3430,12 @@ impl Controller {
         self.view.cover = slot.is_some_and(|look| look.cover);
         // Free View fills the whole viewer body; the shot keeps its fit.
         let free = self.view.cover
-            || self
-                .builtins
-                .gizmos
-                .as_ref()
-                .is_some_and(|g| g.read(cx).studio_free());
+            || !flip::is_on(self)
+                && self
+                    .builtins
+                    .gizmos
+                    .as_ref()
+                    .is_some_and(|g| g.read(cx).studio_free());
         if self.view.fill.replace(free) != free {
             // The other view's picture still shows: not in this shape.
             self.host.borrow_mut().hold_viewer_picture();
@@ -3679,12 +3699,24 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let header = self.own_builtin_header(id, bounds, tabbed, window, cx)?;
+        let looks = id == "timeline" && flip::is_on(self);
+        Some(if looks { flip::timeline_header(self, header, tabbed, cx) } else { header })
+    }
+    fn own_builtin_header(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        tabbed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         // Ensure the accepted header and body refer to the same native publication.
         // Only a drawn body places the timeline's native playhead and timecode:
         // a header folded over no body leaves them out.
         let place = self.builtins.timeline_place;
         let viewer_place = self.builtins.viewer_place;
-        let _ = self.builtin_panel(id, bounds, window, cx);
+        let _ = self.own_builtin_panel(id, bounds, window, cx);
         self.builtins.timeline_place = place;
         self.builtins.viewer_place = viewer_place;
         let view = self.builtins.views.get(id)?.clone();
@@ -6503,7 +6535,9 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         self.host.borrow_mut().defer_viewer_raster(after.is_some());
-        if let Some(host) = &self.extensions.host {
+        if let Some(host) = &self.extensions.host
+            && !flip::is_on(self)
+        {
             host.shell_state(serde_json::json!({
                 "zoom": self.view.zoom.unwrap_or(1.),
                 "fit": self.view.zoom.is_none(),
@@ -6517,27 +6551,12 @@ impl Controller {
             }
             let Ok(pending) = this.update(cx, |v, cx| {
                 if after.is_some() {
-                    let layer = metal::MetalLayer::new();
-                    let old = v.host.borrow().viewer_layer();
-                    if pm_engine_service::layers::configure_layer(
-                        objc2::MainThreadMarker::new().unwrap(),
-                        &layer,
-                        &old.device(),
-                    )
-                    .is_ok()
-                        && v.host.borrow_mut().stage_viewer_raster(layer.clone())
-                        && let Some(viewer) = &v.viewer
-                    {
-                        let surround = v.host.borrow().tokens.viewer_surround();
-                        v.agent_glow.back(&layer, surround);
-                        let crop = v.host.borrow().viewer_crop.get().map(|[x, y, canvas_width, canvas_height]| pm_engine_service::Crop { x, y, canvas_width, canvas_height });
-                        let _ = viewer.retarget(layer, crop);
-                        v.builtins.frame_outline = Default::default();
-                    }
+                    v.redraw_at_zoom();
                 }
                 v.host.borrow_mut().defer_viewer_raster(false);
                 cx.notify();
-                v.write_ui()
+                // How a client's video is looked at is nobody's to keep.
+                if flip::is_on(v) { None } else { v.write_ui() }
             }) else {
                 return;
             };
@@ -6549,6 +6568,38 @@ impl Controller {
                 v.refresh(cx);
             });
         }));
+    }
+    /// Zooms or pans the picture that is looked at.
+    pub(crate) fn navigate(&mut self, change: crate::gizmo::Navigate, cx: &mut Context<Self>) {
+        let limit = self.zoom_limit();
+        let center = self.viewer_center();
+        self.view.navigate(change, center, limit);
+        self.write_view(Some(crate::gizmo::NAVIGATION_IDLE), cx);
+        let needs_refresh = {
+            let mut host = self.host.borrow_mut();
+            host.viewer_transform(self.dimensions, Some(self.view.scale.get()), self.view.shown_pan());
+            host.place_cached_viewer()
+        };
+        if needs_refresh {
+            self.redraw_at_zoom();
+        }
+        cx.notify();
+    }
+    /// Has the picture that is looked at drawn for the zoom it has now, in a
+    /// layer that takes over once that is there.
+    fn redraw_at_zoom(&mut self) {
+        let Some(viewer) = flip::viewer(self).cloned() else { return };
+        let layer = metal::MetalLayer::new();
+        let old = self.host.borrow().viewer_layer();
+        if pm_engine_service::layers::configure_layer(objc2::MainThreadMarker::new().unwrap(), &layer, &old.device()).is_ok()
+            && self.host.borrow_mut().stage_viewer_raster(layer.clone())
+        {
+            let surround = self.host.borrow().tokens.viewer_surround();
+            self.agent_glow.back(&layer, surround);
+            let crop = self.host.borrow().viewer_crop.get().map(|[x, y, canvas_width, canvas_height]| pm_engine_service::Crop { x, y, canvas_width, canvas_height });
+            let _ = viewer.retarget(layer, crop);
+            self.builtins.frame_outline = Default::default();
+        }
     }
     /// The viewer slot's centre, window points.
     fn viewer_center(&self) -> Point<Pixels> {
@@ -7185,45 +7236,7 @@ impl crate::gizmo::Host for ControllerDelegate {
         });
     }
     fn navigate(&self, change: crate::gizmo::Navigate, cx: &mut App) {
-        let _ = self.0.update(cx, |v, cx| {
-            let limit = v.zoom_limit();
-            let center = v.viewer_center();
-            v.view.navigate(change, center, limit);
-            v.write_view(Some(crate::gizmo::NAVIGATION_IDLE), cx);
-            let needs_refresh = {
-                let mut host = v.host.borrow_mut();
-                host.viewer_transform(v.dimensions, Some(v.view.scale.get()), v.view.shown_pan());
-                host.place_cached_viewer()
-            };
-            if needs_refresh
-                && let Some(viewer) = &v.viewer
-            {
-                let layer = metal::MetalLayer::new();
-                let old = v.host.borrow().viewer_layer();
-                if pm_engine_service::layers::configure_layer(
-                    objc2::MainThreadMarker::new().unwrap(),
-                    &layer,
-                    &old.device(),
-                )
-                .is_ok()
-                    && v.host.borrow_mut().stage_viewer_raster(layer.clone())
-                {
-                    let surround = v.host.borrow().tokens.viewer_surround();
-                    v.agent_glow.back(&layer, surround);
-                    let crop = v.host.borrow().viewer_crop.get().map(
-                        |[x, y, canvas_width, canvas_height]| pm_engine_service::Crop {
-                            x,
-                            y,
-                            canvas_width,
-                            canvas_height,
-                        },
-                    );
-                    let _ = viewer.retarget(layer, crop);
-                    v.builtins.frame_outline = Default::default();
-                }
-            }
-            cx.notify();
-        });
+        let _ = self.0.update(cx, |v, cx| v.navigate(change, cx));
     }
     fn report(&self, message: String, cx: &mut App) {
         crate::timeline_surface::Delegate::report(self, message, cx);

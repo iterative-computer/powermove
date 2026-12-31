@@ -1393,7 +1393,7 @@ fn control_material(
 
 /// A kind badge's ground and ink: its strip's own tint, with the name's dark
 /// shade on the light panel and a pale tint of the hue on the dark one.
-fn kind_badge(kind: &str, t: &Tokens) -> (u32, u32) {
+pub(crate) fn kind_badge(kind: &str, t: &Tokens) -> (u32, u32) {
     let fill = pm_panel_timeline::render::Label::for_kind(kind).color(t);
     let ink = if t.scheme == pm_design::Scheme::Dark {
         pm_design::color::mix(fill, 0xffffff, 0.62)

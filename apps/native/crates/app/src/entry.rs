@@ -132,6 +132,11 @@ fn receive_review(rest: &str, cx: &mut App) -> bool {
                 }
             }
         }
+        "flip" => {
+            if let Some(editor) = editors(cx).first() {
+                crate::review::flip::dev::link(editor, arg, cx);
+            }
+        }
         "skim" => {
             let editors = cx.default_global::<Entries>().editors.clone();
             if let Some((editor, _)) = editors.first() {
