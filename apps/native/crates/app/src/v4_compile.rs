@@ -290,6 +290,8 @@ pub enum Kit {
         midpoint: Option<f64>,
         range: [f64; 2],
     },
+    /// A ramp of colour stops.
+    Stops(crate::v4_ramp::Ramp),
 }
 #[derive(Clone, Debug)]
 pub struct NodeView {
@@ -2504,6 +2506,23 @@ fn kit(node: &Node, component: Option<Component>, panel: &Panel, table: &TokenTa
                     range: [number("min", 0.), number("max", 100.)],
                 }
             }
+        }
+        Some(Component::RampEditor) => {
+            let option = |key: &str| {
+                node.props
+                    .get("metadata")
+                    .and_then(|m| m.get("pmKit"))
+                    .and_then(|k| k.get(key))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.)
+            };
+            Kit::Stops(crate::v4_ramp::Ramp {
+                stops: value
+                    .and_then(|v| pm_fx_defs::handles::validate_stops(v).ok())
+                    .unwrap_or_default(),
+                blend: pm_fx_defs::ramp::Blend::from_value(option("blend")),
+                picked: option("picked").max(0.) as usize,
+            })
         }
         Some(Component::CurveEditor) => Kit::Curve {
             values: numbers(value),

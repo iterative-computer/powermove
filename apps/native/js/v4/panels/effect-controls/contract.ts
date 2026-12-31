@@ -1,3 +1,4 @@
+import type { RampStop } from "../../src/components";
 import type { Json } from "../../src/protocol";
 
 export const PANEL_ID = "layer-effects";
@@ -85,6 +86,21 @@ export interface RampRow {
   effectLabel: string;
   enabled: boolean;
 }
+/** A ramp of colour stops: its editor, and the picked stop's colour and
+ * place. Three rows tall: two spacers follow it. */
+export interface StopsRow {
+  kind: "stops";
+  id: string;
+  effect: string;
+  group: string;
+  label: string;
+  /** The stops, then how they blend when that is a parameter. */
+  parameters: Parameter[];
+  /** The ramps to start from, by name. */
+  presets: string[];
+  effectLabel: string;
+  enabled: boolean;
+}
 /** v1's point: an `…X` and `…Y` pair as one control. */
 export interface PointRow {
   kind: "point";
@@ -109,7 +125,8 @@ export interface MoreRow {
   effectLabel: string;
   enabled: boolean;
 }
-/** Room under a point row for its pad (two rows tall): nothing in it. */
+/** Room under a point row for its pad (two rows tall), or a ramp's editor:
+ * nothing in it. */
 export interface SpacerRow {
   kind: "spacer";
   id: string;
@@ -122,6 +139,7 @@ export type Row =
   | ActionRow
   | SummaryRow
   | RampRow
+  | StopsRow
   | PointRow
   | MoreRow;
 /** Read-only worker projection of pm-panel-inspector, never an editable JS document. */
@@ -157,6 +175,13 @@ export type Intent =
       type: "parameter";
       id: string;
       action: "diamond" | "stopwatch" | "reset";
+    }
+  | {
+      type: "stops";
+      id: string;
+      action: "reverse" | "distribute" | "remove" | "preset";
+      index?: number;
+      preset?: string;
     }
   | { type: "range"; range: [number, number] };
 export interface MenuItem {
@@ -197,6 +222,19 @@ export const emptyProjection = (): Projection => ({
   clipboardCount: 0,
 });
 
+function validStops(value: unknown): value is RampStop[] {
+  return (
+    Array.isArray(value) &&
+    value.length >= 2 &&
+    value.every(
+      (s) =>
+        Number.isFinite(s?.position) &&
+        Array.isArray(s.color) &&
+        s.color.length === 4 &&
+        s.color.every(Number.isFinite),
+    )
+  );
+}
 /** Fail closed on foreign/malformed model output; keep the previous accepted view. */
 export function projection(value: Json): Projection {
   const p = value as unknown as Projection;
@@ -299,9 +337,15 @@ export function projection(value: Json): Projection {
     } else if (
       row.kind === "summary" ||
       row.kind === "ramp" ||
+      row.kind === "stops" ||
       row.kind === "point"
     ) {
       if (
+        (row.kind === "stops" &&
+          (![1, 2].includes(row.parameters?.length ?? 0) ||
+            !validStops(row.parameters[0]?.value) ||
+            !Array.isArray(row.presets) ||
+            row.presets.some((name) => typeof name !== "string"))) ||
         (row.kind === "point" && row.parameters?.length !== 2) ||
         (row.kind === "ramp" &&
           ![2, 3].includes(row.parameters?.length ?? 0)) ||

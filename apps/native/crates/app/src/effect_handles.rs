@@ -11,6 +11,8 @@ pub(super) struct Control {
     values: BTreeMap<String, f64>,
     stops: Vec<Stop>,
     visibility: Option<(String, bool)>,
+    /// The Gradient effect's own ramp, and how its colours blend.
+    ramp: Option<pm_fx_defs::ramp::Blend>,
 }
 pub(super) struct Drag {
     index: usize,
@@ -196,7 +198,7 @@ impl EffectIndex {
                             declarations.push((
                                 format!("{eid}."),
                                 handles,
-                                Some((eid, open, animated)),
+                                Some((eid, open, animated, kind == pm_fx_defs::ramp::GRADIENT)),
                             ));
                         }
                     }
@@ -245,7 +247,7 @@ impl EffectIndex {
             let mirror = mirror.get_or_insert_with(|| QueryMirror::new(p));
             declarations.retain(|(_, handles, effect)| {
                 !handles.is_empty()
-                    && !effect.is_some_and(|(eid, _, animated)| {
+                    && !effect.is_some_and(|(eid, _, animated, _)| {
                         animated
                             && mirror
                                 .queries()
@@ -285,7 +287,7 @@ impl EffectIndex {
                         } => keys.push(k.clone()),
                         _ => (),
                     }
-                    let values = keys
+                    let values: BTreeMap<String, f64> = keys
                         .into_iter()
                         .filter_map(|k| {
                             mirror
@@ -312,6 +314,27 @@ impl EffectIndex {
                     } else {
                         vec![]
                     };
+                    // While the layer's brightness picks the colours, the
+                    // ramp has no line in the frame.
+                    let ramp = effect.is_some_and(|(.., ramp)| ramp);
+                    if ramp
+                        && let Handle::Line { radial: Some(k), .. } = &declaration
+                        && values.get(k) == Some(&pm_fx_defs::ramp::SHAPE_BRIGHTNESS)
+                    {
+                        continue;
+                    }
+                    // Revisions before `blend` mixed in RGB.
+                    let ramp = ramp.then(|| {
+                        mirror
+                            .queries()
+                            .evaluate_property(None, id, &format!("{prefix}blend"), time)
+                            .ok()
+                            .and_then(|v| v.as_f64())
+                            .map_or(
+                                pm_fx_defs::ramp::Blend::Rgb,
+                                pm_fx_defs::ramp::Blend::from_value,
+                            )
+                    });
                     let control = Control {
                         layer: id.clone(),
                         prefix: prefix.clone(),
@@ -319,7 +342,8 @@ impl EffectIndex {
                         world,
                         values,
                         stops,
-                        visibility: effect.map(|(id, open, _)| (id.to_owned(), open)),
+                        visibility: effect.map(|(id, open, ..)| (id.to_owned(), open)),
+                        ramp,
                     };
                     if control.points().len() >= control.declaration.points().len() {
                         controls.push(control);
@@ -569,10 +593,10 @@ impl GizmoSurface {
         }
         if let Some((index, t)) = self.effects_line_hit(at, frame.scale) {
             let c = &mut self.effect_controls[index];
-            if c.stops.len() >= pm_fx_defs::handles::MAX_STOPS {
+            let blend = c.ramp.unwrap_or(pm_fx_defs::ramp::Blend::Rgb);
+            let Some(j) = pm_fx_defs::ramp::add(&mut c.stops, t, blend) else {
                 return true;
-            }
-            let j = pm_fx_defs::handles::add_stop(&mut c.stops, t);
+            };
             if let Some(command) = c.stop_command(self.host.time(cx)) {
                 self.queue
                     .push_back(Job::Transact("Add gradient stop", vec![command], None));
@@ -791,7 +815,9 @@ impl GizmoSurface {
                 radial: Some(k), ..
             } = &c.declaration
             {
-                if c.values.get(k).copied().unwrap_or(0.) > 0.5 {
+                let shape = c.values.get(k).copied().unwrap_or(0.);
+                // The Gradient's other shapes have no radius to show.
+                if shape > 0.5 && (c.ramp.is_none() || shape < 1.5) {
                     let a = c.point(c.declaration.points()[0]).unwrap();
                     let b = c.point(c.declaration.points()[1]).unwrap();
                     let r = (a[0] - b[0]).hypot(a[1] - b[1]);
@@ -1091,7 +1117,7 @@ mod captures {
             let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
             let ch = |v: serde_json::Value| serde_json::json!({"v":v,"kf":[]});
             let source = serde_json::json!({"id":"capture-project","compId":"capture-comp","w":640,"h":360,"fps":30,"dur":2,"bg":"#000000","assets":{},"comps":{},"layers":[{
-            "id":"demo","type":"solid","name":"Gradient Ramp","from":0,"dur":2,"on":true,"p":{"position.x":ch(0.into()),"position.y":ch(0.into()),"scale.x":ch(100.into()),"scale.y":ch(100.into()),"rotation":ch(0.into()),"opacity":ch(100.into())},"d":{"w":640,"h":360,"color":"#FFFFFF"},"fx":[{"id":"ramp","type":"gradient","version":3,"on":true,"open":true,"p":{
+            "id":"demo","type":"solid","name":"Gradient Ramp","from":0,"dur":2,"on":true,"p":{"position.x":ch(0.into()),"position.y":ch(0.into()),"scale.x":ch(100.into()),"scale.y":ch(100.into()),"rotation":ch(0.into()),"opacity":ch(100.into())},"d":{"w":640,"h":360,"color":"#FFFFFF"},"fx":[{"id":"ramp","type":"gradient","version":4,"on":true,"open":true,"p":{
                 "startX":ch(160.into()),"startY":ch(100.into()),"endX":ch(460.into()),"endY":ch(100.into()),"rampShape":ch((if radial{1}else{0}).into()),"stops":ch(serde_json::json!([{"position":0,"color":[0,0,0,1]},{"position":0.5,"color":[0.5,0.5,0.5,1]},{"position":1,"color":[1,1,1,1]}]))
             }}]}]});
             let kernel = actor.handle();

@@ -96,7 +96,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ("chroma", "Chromatic aberration (RGB split)."),
     ("displace", "Wave/noise displacement."),
     ("displacementMap", "Displace pixels by another layer."),
-    ("gradient", "Linear or radial gradient fill."),
+    ("gradient", "Colour ramp of 2 to 16 stops: linear, radial, angle, reflected, diamond, or mapped to the layer's brightness."),
     ("fill", "Fill the layer with a colour."),
     ("stroke", "Draw along a mask path."),
     ("setMatte", "Take this layer's alpha from another layer."),
