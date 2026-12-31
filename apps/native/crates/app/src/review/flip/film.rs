@@ -1,4 +1,4 @@
-//! The video the client watched, for our own viewer to play: the file as the
+//! The video the watcher watched, for our own viewer to play: the file as the
 //! one clip of a composition as large and as fast as it is. It stands where it
 //! was in the composition it was made from, so that both have one time and the
 //! timeline's playhead is the film's.
@@ -84,7 +84,7 @@ fn reel(file: &Path, film: &Film, frames: &Frames) -> Option<Reel> {
     let snapshot = pm_kernel::detached_publication("film", project).snapshot;
     let mut media = MediaCatalog::default();
     media.originals.insert("film".into(), file.to_owned());
-    // It is what the client saw, never a smaller copy of that.
+    // It is what the watcher saw, never a smaller copy of that.
     media.play_original.insert("film".into());
     Some(Reel { snapshot, media })
 }

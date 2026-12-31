@@ -1,4 +1,4 @@
-//! Has an agent see to a client's note. The run can look at this project and
+//! Has an agent see to a watcher's note. The run can look at this project and
 //! change it, and do nothing else: its text is a stranger's. What it changed
 //! stands apart until the editor keeps it.
 //!
@@ -59,7 +59,7 @@ pub enum Fix {
 /// In the profile, a file for each note whose fix was kept.
 const FOLDER: &str = "review-fixes";
 /// As undo names it.
-const LABEL: &str = "Client’s Note";
+const LABEL: &str = "Review Comment";
 
 /// The notes agents see to, and what was kept of it.
 #[derive(Default)]
@@ -451,7 +451,7 @@ fn look(at: Place, note: &Uuid, made: Arc<Made>, cx: &mut App) {
 pub fn keep(controller: &mut Controller, note: &Uuid, cx: &mut Context<Controller>) {
     let Some(document) = controller.published.as_deref().and_then(document_id) else { return };
     let (Some(made), Some(at)) = (made(note, cx), Place::of(controller)) else { return };
-    // The project takes nothing while what the client saw is looked at.
+    // The project takes nothing while what the watcher saw is looked at.
     super::flip::leave(controller, cx);
     let was = at.preview.end(&at.kernel);
     controller.end_before_preview();

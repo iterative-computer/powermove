@@ -343,7 +343,7 @@ pub(crate) fn export_said(title: &str, body: &str, cx: &mut App) {
         say("export", title, body, cx);
     }
 }
-/// The client can watch it: a notice of its own for each video.
+/// The watcher can watch it: a notice of its own for each video.
 pub(crate) fn review_ready(video: &str, title: &str, cx: &mut App) {
     if !frontmost() {
         say(video, title, "Their link plays it now.", cx);

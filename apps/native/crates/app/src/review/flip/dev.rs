@@ -1,5 +1,5 @@
 //! Development builds: `powermove://review/flip/…` turns the front editor to
-//! a client's side without a cloud, and writes what stands to
+//! a watcher's side without a cloud, and writes what stands to
 //! `flip.jsonl` in the profile.
 //! `read/<file>` takes a list of links as the cloud answers them,
 //! `enter/<video>/<frame>`, `go/<frame>`, `leave`, `turns/<how many>` and

@@ -6,14 +6,9 @@ export const kinds = [
   { id: "images", label: "Images" },
   { id: "project", label: "Project" },
 ];
-export const descriptions: Record<Kind, string> = {
-  video: "MP4, WebM or ProRes for delivery and editing.",
-  images: "A single frame, or every frame as a PNG sequence.",
-  project: "An editable .pmv with every layer and its media.",
-};
 export const formats: { v: Format; label: string }[] = [
+  { v: "mp4", label: "MP4 · H.264" },
   { v: "prores", label: "QuickTime · ProRes" },
-  { v: "mp4", label: "MP4 · H.264 or HEVC" },
   { v: "webm", label: "WebM · VP9" },
   { v: "png", label: "PNG sequence" },
   { v: "still", label: "Still frame (PNG)" },
@@ -35,10 +30,34 @@ export const profiles: { v: Profile; label: string }[] = [
   { v: "4444", label: "ProRes 4444" },
   { v: "4444xq", label: "ProRes 4444 XQ" },
 ];
-export const codecs: { v: Codec; label: string }[] = [
-  { v: "h264", label: "H.264" },
-  { v: "hevc", label: "HEVC · 10-bit" },
-];
+export const codecs: Codec[] = ["h264", "hevc"];
+/** An MP4's two codecs are two choices of the Format row, which is all most
+ * people need to know of them. */
+export const hevc = { v: "hevc", label: "MP4 · HEVC" };
+/** What everyone has before they save presets of their own. Size, rate and
+ * range stay as they are. */
+export const builtIns = [
+  {
+    id: "builtin.share",
+    name: "Share (H.264)",
+    set: { format: "mp4", codec: "h264", quality: "high", dynamicRange: "sdr" },
+  },
+  {
+    id: "builtin.small",
+    name: "Small File (HEVC)",
+    set: { format: "mp4", codec: "hevc", quality: "social" },
+  },
+  {
+    id: "builtin.edit",
+    name: "Edit and Grade (ProRes 422 HQ)",
+    set: { format: "prores", profile: "422hq" },
+  },
+  {
+    id: "builtin.transparent",
+    name: "Transparent (ProRes 4444)",
+    set: { format: "prores", profile: "4444", alpha: true },
+  },
+] as const;
 export const depths = [
   { v: 8, label: "8-bit" },
   { v: 16, label: "16-bit" },
@@ -211,12 +230,11 @@ export const rows = {
     "Dynamic Range",
     "HDR keeps the project's light. SDR tone maps it to SDR white.",
   ],
-  format: ["Format", "Container and codec of the exported file."],
+  format: ["Format", "HEVC is 10-bit and smaller than H.264 at the same quality."],
   profile: [
     "Profile",
     "422 HQ for editing and delivery, 4444 to keep transparency.",
   ],
-  codec: ["Codec", "HEVC is 10-bit and smaller than H.264 at the same quality."],
   depth: ["Depth", "16-bit keeps smooth gradients for grading and compositing."],
   scale: [
     "Resolution",
@@ -259,10 +277,10 @@ export const rows = {
     "Caption File",
     "Also write a subtitle file beside the video.",
   ],
-  preset: ["Saved Preset", "Load a set of export settings you saved earlier."],
+  preset: ["Preset", "Settings to start from."],
   presetSave: [
-    "Save as Preset",
-    "Name these settings to reuse them in any project.",
+    "Preset Name",
+    "Name these settings to use them in any project.",
   ],
 } as const;
 export const sizeError = "Enter a size from 16 to 8192 px.";

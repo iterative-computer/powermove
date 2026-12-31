@@ -2,7 +2,7 @@
 //! it changes and kept on this Mac, so that it is there offline.
 //!
 //! It is looked at when a project opens, when the app comes to the front and
-//! when the live line names a link; views follow [`Links`]. A client's words
+//! when the live line names a link; views follow [`Links`]. A watcher's words
 //! are a stranger's: they are in no answer of our own agent tools, and their
 //! file only this person's account on the Mac can read.
 use crate::{collab, takes_panel::document_id};
@@ -36,7 +36,7 @@ struct Known {
     /// Newest first.
     reviews: Vec<Review>,
     notes: BTreeMap<Uuid, Vec<ReviewNote>>,
-    /// The notices of a client's round that this Mac has told.
+    /// The notices of a watcher's round that this Mac has told.
     #[serde(default)]
     told: BTreeSet<Uuid>,
 }
@@ -140,13 +140,13 @@ pub fn review(id: &Uuid, cx: &App) -> Option<Review> {
     let (_, project) = cx.try_global::<Links>()?.of(id)?;
     project.known.reviews.iter().find(|one| one.id == *id).cloned()
 }
-/// The videos the client can have seen, newest first.
+/// The videos the watcher can have seen, newest first.
 pub fn seen(review: &Review) -> Vec<&ReviewVideo> {
     let mut seen: Vec<_> = review.videos.iter().filter(|video| matches!(video.state, VideoState::Ready | VideoState::Removed)).collect();
     seen.sort_by_key(|video| std::cmp::Reverse(video.number));
     seen
 }
-/// The notes the client was shown as done, with a video that came after them.
+/// The notes the watcher was shown as done, with a video that came after them.
 pub fn told(review: &Review) -> BTreeSet<&Uuid> {
     review.videos.iter().filter(|video| video.state != VideoState::Withdrawn).flat_map(|video| &video.done).collect()
 }
@@ -178,7 +178,7 @@ pub fn put(review: Review, cx: &mut App) {
     links.keep(&document);
 }
 
-/// Whether the client's round that `notice` is about wasn't told here yet. From
+/// Whether the watcher's round that `notice` is about wasn't told here yet. From
 /// now on it was.
 pub fn is_news(document: &str, notice: &Uuid, cx: &mut App) -> bool {
     let known = |links: &Links| links.projects.get(document).map(|project| project.known.told.contains(notice));
@@ -358,7 +358,7 @@ pub fn keep_still(review: &Uuid, note: &ReviewNote, jpeg: Vec<u8>, cx: &mut App)
 }
 
 /// Development review link `powermove://review/notes/<story>`: the made-up
-/// cloud's clients wrote on the composition that is open (`fake_reviews`).
+/// cloud's watchers wrote on the composition that is open (`fake_reviews`).
 /// `<story>/reader`: as someone who only reads them.
 #[cfg(debug_assertions)]
 pub fn review_story(story: &str, cx: &mut App) {
@@ -378,7 +378,7 @@ pub fn review_story(story: &str, cx: &mut App) {
         rate: [rate, 1],
         frames: (number("dur") * f64::from(rate)).round().max(1.) as u32,
         reads: as_ == "reader",
-        // What the client watched, a video of what is open.
+        // What the watcher watched, a video of what is open.
         film: std::env::var_os("PM_NATIVE_REVIEW_FILM").and_then(|film| super::files::own(&editor.read(cx).profile, Path::new(&film))),
         commit: editor.update(cx, |v, _| crate::collab::history::of(&v.profile, v.published.as_ref()?)?.head().ok()?.map(|commit| commit.to_string())),
         // `1.jpg`, `2.jpg` and so on, in the folder this names.

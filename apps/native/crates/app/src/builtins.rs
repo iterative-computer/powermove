@@ -486,9 +486,9 @@ pub struct Host {
     /// v4 extensions' viewer overlays (`overlays.viewer`).
     pub overlays: Option<Entity<crate::viewer_overlays::ViewerOverlays>>,
     pub comments: Option<Entity<crate::comments::CommentsSurface>>,
-    /// A client's comments on what they were sent, their switch in the
+    /// A watcher's comments on what they were sent, their switch in the
     /// viewer's header, and their pins on the timeline.
-    pub(crate) client_notes: Option<Entity<crate::review::notes::ClientNotes>>,
+    pub(crate) link_notes: Option<Entity<crate::review::notes::LinkNotes>>,
     client_switch: Option<Entity<crate::review::notes::Switch>>,
     /// Comments on the interface, in a window over this one while in use.
     pub interface_comments: Option<Entity<crate::comments::CommentsSurface>>,
@@ -808,7 +808,7 @@ impl Controller {
                 crate::comments::CommentsSurface::new(kernel, project.clone(), tokens.clone(), host.clone())
             });
             let editor = cx.entity().downgrade();
-            let clients = cx.new(|cx| crate::review::notes::ClientNotes::new(editor, host, comments.clone(), tokens, cx));
+            let clients = cx.new(|cx| crate::review::notes::LinkNotes::new(editor, host, comments.clone(), tokens, cx));
             self.builtins
                 .natives
                 .views
@@ -817,7 +817,7 @@ impl Controller {
             let switch = cx.new(|cx| crate::review::notes::Switch::new(clients.clone(), cx));
             self.builtins.natives.views.borrow_mut().insert(crate::review::notes::SWITCH.into(), switch.clone().into());
             self.builtins.client_switch = Some(switch);
-            self.builtins.client_notes = Some(clients);
+            self.builtins.link_notes = Some(clients);
             comments.update(cx, |c, cx| c.refresh(cx));
             self.builtins.comments = Some(comments);
             let host: Rc<dyn crate::gizmo::Host> =
@@ -1525,9 +1525,9 @@ impl Controller {
         })
         .detach();
     }
-    /// What a client wrote follows the video it is about.
+    /// What a watcher wrote follows the video it is about.
     pub(crate) fn follow_client(&self, cx: &mut Context<Self>) {
-        if let Some(notes) = &self.builtins.client_notes {
+        if let Some(notes) = &self.builtins.link_notes {
             App::notify(cx, notes.entity_id());
         }
     }
@@ -1538,12 +1538,12 @@ impl Controller {
             comments.update(cx, |c, cx| c.refresh(cx));
         }
     }
-    /// `review.turn`, `.next`, `.previous`, `.done` and `.dismiss`: a client's
+    /// `review.turn`, `.next`, `.previous`, `.done` and `.dismiss`: a watcher's
     /// comments from the keyboard. False when not one of them.
     pub(crate) fn client_command(&mut self, what: &str, cx: &mut Context<Self>) -> bool {
         use pm_cloud_client::wire::reviews::NoteState;
-        let Some(notes) = self.builtins.client_notes.clone() else { return false };
-        let does: fn(&mut crate::review::notes::ClientNotes, &mut Context<crate::review::notes::ClientNotes>) = match what {
+        let Some(notes) = self.builtins.link_notes.clone() else { return false };
+        let does: fn(&mut crate::review::notes::LinkNotes, &mut Context<crate::review::notes::LinkNotes>) = match what {
             "turn" => |notes, cx| notes.turn(cx),
             "next" => |notes, cx| notes.step(1, cx),
             "previous" => |notes, cx| notes.step(-1, cx),
@@ -1557,7 +1557,7 @@ impl Controller {
     /// Escape puts the card away. In the editor's own edit it stands beside
     /// the work, so there what is selected goes first.
     pub(crate) fn close_client_note(&self, cx: &mut Context<Self>) -> bool {
-        let Some(notes) = self.builtins.client_notes.clone().filter(|notes| notes.read(cx).shows()) else { return false };
+        let Some(notes) = self.builtins.link_notes.clone().filter(|notes| notes.read(cx).shows()) else { return false };
         let selected = self.published.as_ref().is_some_and(|p| !p.selection.layers().is_empty());
         if selected && !flip::is_on(self) {
             return false;
@@ -5008,7 +5008,7 @@ impl Controller {
                         if retry && result.is_ok() {
                             let _ = this.update(cx, |v, cx| v.render_pending(cx));
                         }
-                        // It may have been a client's video.
+                        // It may have been a watcher's video.
                         cx.update(crate::review::sending::resume);
                         runtime.platform_reply(request.id, result.map(|_| Value::Null));
                     }).detach();
@@ -6617,7 +6617,7 @@ impl Controller {
                 }
                 v.host.borrow_mut().defer_viewer_raster(false);
                 cx.notify();
-                // How a client's video is looked at is nobody's to keep.
+                // How a watcher's video is looked at is nobody's to keep.
                 if flip::is_on(v) {
                     v.update_view_builtins(cx);
                     return None;

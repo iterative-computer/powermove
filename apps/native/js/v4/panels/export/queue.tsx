@@ -26,9 +26,9 @@ const actionsByStatus = {
   Done: ["finder", "remove"],
   Cancelled: ["remove"],
 } as const;
-/** A client's video keeps no place in line: it starts by itself. */
-export const jobActions = (status: QueueJob["status"], client = false) =>
-  client && status === "Pending" ? (["cancel"] as const) : actionsByStatus[status];
+/** A link's video keeps no place in line: it starts by itself. */
+export const jobActions = (status: QueueJob["status"], link = false) =>
+  link && status === "Pending" ? (["cancel"] as const) : actionsByStatus[status];
 const linkStatus: Record<QueueJob["status"], string> = {
   Pending: "Waiting",
   Rendering: "Rendering",
@@ -93,7 +93,7 @@ function JobRow({
   const [hover, setHover] = useState(false);
   const [focus, setFocus] = useState(false);
   const rendering = job.status === "Rendering" || job.status === "Sending";
-  const name = job.client ?? job.name;
+  const name = job.link ?? job.name;
   const symbol = {
     Pending: "clock",
     Rendering: "",
@@ -110,17 +110,17 @@ function JobRow({
         ? "colors.warning"
         : "colors.muted";
   const filename = job.path.split(/[\\/]/).filter(Boolean).at(-1) ?? job.path;
-  const details = job.client
+  const details = job.link
     ? [job.name, job.status === "Interrupted" && job.error ? job.error : linkStatus[job.status]].join(" · ")
     : [jobFormat(job), filename].filter(Boolean).join(" · ");
-  const actions = jobActions(job.status, !!job.client).filter(
+  const actions = jobActions(job.status, !!job.link).filter(
     (action) => action !== "finder" || Boolean(job.path),
   );
   return (
     <div
       id={`queue.job.${job.id}`}
       role="group"
-      label={`${name}, ${job.client ? linkStatus[job.status] : job.status}`}
+      label={`${name}, ${job.link ? linkStatus[job.status] : job.status}`}
       title={job.error || job.path}
       onPointerEnter={() => setHover(true)}
       onPointerLeave={() => setHover(false)}
@@ -192,7 +192,7 @@ function JobRow({
             overflow: "hidden",
             textOverflow: "ellipsis",
           }}
-        >{job.status === "Interrupted" && !job.client ? "Interrupted" : details || job.status}</text>
+        >{job.status === "Interrupted" && !job.link ? "Interrupted" : details || job.status}</text>
       </div>
       {rendering ? (
         <div style={{ ...row, gap: t("space.sm"), flexShrink: 0 }}>
@@ -266,7 +266,7 @@ export function RenderQueue({
 }) {
   const jobs = model.state.queue ?? [];
   const pending = model.activeQueueJobs;
-  const waiting = pending.filter((job) => job.status === "Pending" && !job.client);
+  const waiting = pending.filter((job) => job.status === "Pending" && !job.link);
   const firstWaiting = waiting[0]?.id;
   const lastWaiting = waiting.at(-1)?.id;
   const history = jobs
@@ -302,7 +302,7 @@ export function RenderQueue({
               title="Render pending jobs"
               disabled={
                 !waiting.length ||
-                pending.some((j) => j.status === "Rendering" && !j.client)
+                pending.some((j) => j.status === "Rendering" && !j.link)
               }
               style={{
                 fontSize: t("typography.minimum"),

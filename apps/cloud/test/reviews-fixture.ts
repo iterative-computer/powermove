@@ -89,7 +89,7 @@ export async function reviewing(data: Data, queries?: string[]) {
   type Who = typeof s.owner;
   /** A link of the owner's, in a project of their own unless one is named. */
   const link = async (who: Who = s.member, more: object = {}): Promise<Review> => {
-    const { status, body } = await who.ask('POST', `/v2/workspaces/${s.workspace}/reviews`, { id: crypto.randomUUID(), documentId: 'own-film', comp: 'main', client: 'Nova', title: 'Spring', ...more });
+    const { status, body } = await who.ask('POST', `/v2/workspaces/${s.workspace}/reviews`, { id: crypto.randomUUID(), documentId: 'own-film', comp: 'main', title: 'Spring', ...more });
     if (status !== 201) throw new Error(`no link: ${status} ${JSON.stringify(body)}`);
     return body;
   };

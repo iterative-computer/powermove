@@ -1,4 +1,4 @@
-//! Sends the edit as it is to a client: draws it once, on this Mac, and brings
+//! Sends the edit as it is to a review link: draws it once, on this Mac, and brings
 //! it to their link. It is a job of the render queue, and goes on where it was
 //! after a quit or without the cloud. Cancelled, it was never sent.
 mod film;
@@ -9,7 +9,7 @@ use super::links;
 use crate::{
     export_coordinator::{Frozen, draw, tasks},
     raster_overrides::JobOverrides,
-    render_queue::{Left, ToClient, Store, store},
+    render_queue::{Left, ToLink, Store, store},
     session::Controller,
 };
 use gpui::{App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, Global, Window};
@@ -52,7 +52,7 @@ pub struct Sending {
     pub review: Uuid,
     pub video: Uuid,
     pub number: u32,
-    pub client: String,
+    pub title: String,
     pub stage: Stage,
 }
 /// Those of the project whose own id is `document`, oldest first.
@@ -63,11 +63,11 @@ pub fn under_way(document: &str, cx: &App) -> Vec<Sending> {
     let mut all: Vec<_> = runs.map(|(id, run)| (*id, run.job.send(), run.job.stage())).chain(stopped).collect();
     all.sort_by_key(|(id, ..)| *id);
     let mine = all.into_iter().filter(|(_, send, _)| send.document == document);
-    let sending = |(_, send, stage): (u64, ToClient, Stage)| Sending {
+    let sending = |(_, send, stage): (u64, ToLink, Stage)| Sending {
         review: send.review,
         video: send.video,
         number: send.number,
-        client: send.client,
+        title: send.title,
         stage,
     };
     mine.map(sending).collect()
@@ -128,7 +128,7 @@ pub(super) struct Going {
     account: Option<String>,
     followed: bool,
     all: BTreeMap<u64, Run>,
-    stopped: BTreeMap<u64, ToClient>,
+    stopped: BTreeMap<u64, ToLink>,
 }
 impl Global for Going {}
 struct Run {
@@ -139,7 +139,7 @@ struct Run {
 #[derive(Clone)]
 struct Job {
     id: u64,
-    send: ToClient,
+    send: ToLink,
     cloud: Cloud,
     queue: Store,
     transfer: Transfer,
@@ -149,8 +149,8 @@ struct Job {
     withdrawn: Arc<AtomicBool>,
 }
 impl Job {
-    fn send(&self) -> ToClient {
-        ToClient { number: self.number.load(Ordering::Relaxed), ..self.send.clone() }
+    fn send(&self) -> ToLink {
+        ToLink { number: self.number.load(Ordering::Relaxed), ..self.send.clone() }
     }
     fn stage(&self) -> Stage {
         self.stage.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -219,7 +219,7 @@ pub(crate) fn resume(cx: &mut App) {
     })
     .detach();
 }
-fn go(id: u64, send: ToClient, left: Left, cx: &mut App) {
+fn go(id: u64, send: ToLink, left: Left, cx: &mut App) {
     if left == Left::Stopped {
         cx.global_mut::<Going>().stopped.insert(id, send);
         return;
@@ -301,7 +301,7 @@ async fn over(job: &Job, left: Left, ended: Result<Option<Review>, Error>, cx: &
         Some(why) => queue.send_stopped(id, why),
     }).await;
     if let Err(error) = kept {
-        eprintln!("a client's video: {error}");
+        eprintln!("a review link's video: {error}");
     }
     cx.update(|cx| {
         let run = cx.global_mut::<Going>().all.remove(&id);
@@ -322,9 +322,9 @@ async fn over(job: &Job, left: Left, ended: Result<Option<Review>, Error>, cx: &
         }
     });
 }
-/// The client sees it from now on.
-fn ready(send: &ToClient, url: Option<String>, cx: &mut App) {
-    let text = format!("V{} is ready for {}", send.number, send.client);
+/// It can be watched from now on.
+fn ready(send: &ToLink, url: Option<String>, cx: &mut App) {
+    let text = format!("V{} of “{}” is ready to watch", send.number, send.title);
     let editors = crate::entry::editors(cx);
     let of = |editor: &&Entity<Controller>| editor.read(cx).published.as_ref().is_some_and(|open| own_id(open) == send.document);
     let editor = editors.iter().find(of).or(editors.first()).cloned();

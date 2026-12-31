@@ -330,8 +330,8 @@ pub struct NodeView {
     pub agent_folder: Option<(bool, u8)>,
     pub scroll_y: bool,
     /// `metadata.scrollEdge` (a colour token, the ground under the
-    /// scroller): content past an edge fades into that ground there, so a
-    /// region with no scroller still says there is more (a sheet body).
+    /// scroller): content past an edge fades out there, so a region with no
+    /// scroller still says there is more (a sheet body).
     pub scroll_edge: Option<u32>,
     pub scroll_x: bool,
     pub semantic: Option<SharedString>,

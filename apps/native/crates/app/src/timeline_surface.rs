@@ -834,7 +834,7 @@ pub struct TimelineSurface {
     going: Arc<pm_panel_timeline::changes::Review>,
     review_starts: std::collections::HashMap<String, f64>,
     looking: pm_panel_timeline::changes::Looking,
-    /// Where clients' comments stand on the ruler (`review::pins`): the
+    /// Where watchers' comments stand on the ruler (`review::pins`): the
     /// moment of each stack and how far it reaches past it.
     stood_on: Rc<[(f64, [f64; 2])]>,
     review_step: Option<usize>,
@@ -849,7 +849,7 @@ pub struct TimelineSurface {
     review_asked: bool,
     /// Where the bar was last drawn, in window points.
     change_bar_at: Drawn,
-    /// Where the card of the client's comment under the pointer is drawn.
+    /// Where the card of the watcher's comment under the pointer is drawn.
     note_at: Drawn,
     review_motion: pm_shell::motion::Motion<u64>,
     /// The change bar: the toolbar's glass pill, while a review waits.
@@ -8961,7 +8961,7 @@ impl Render for TimelineSurface {
                                     (left, left + f32::from(text.width) as f64 + gutter)
                                 }).or_else(|| split_ruler_chip.map(|(left, right)| (left + reach, right + reach)));
                                 let cull = Cull::tracks(column, v.width, ruler as f64, 0.);
-                                // The cut markers and clients' comments stand
+                                // The cut markers and watchers' comments stand
                                 // over the ruler: a time label one would cover
                                 // is left out.
                                 let pins = if ruler_review.ghosts.is_empty() {
@@ -10206,7 +10206,7 @@ impl TimelineSurface {
                 .into_any_element(),
         )
     }
-    /// What the playhead leaves clear, with its corners' radius: a client's
+    /// What the playhead leaves clear, with its corners' radius: a watcher's
     /// comment, or the change bar.
     pub(crate) fn covers(&self) -> Option<(Bounds<Pixels>, f32)> {
         if let Some(at) = self.note_at.get() {
@@ -10231,7 +10231,7 @@ impl TimelineSurface {
             .absolute()
             .inset_0()
     }
-    /// Laid into a client's comment that shows over the tracks; and that none
+    /// Laid into a watcher's comment that shows over the tracks; and that none
     /// does any more.
     pub(crate) fn note_drawn(&self) -> impl IntoElement + use<> {
         self.drawn_at(&self.note_at)

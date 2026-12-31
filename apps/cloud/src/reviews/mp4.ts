@@ -1,4 +1,4 @@
-/* A look at a video before a client's browser gets it: H.264 in an MP4 whose index comes before its pictures, of the size and
+/* A look at a video before a browser gets it: H.264 in an MP4 whose index comes before its pictures, of the size and
    length that were said. Only the index is read, in pieces, and of the long tables in it only where they are. */
 
 export interface Look { width: number; height: number; frames: number; /** Seconds. */ duration: number; /** Seconds from the shortest to the longest a frame is shown, but for the last. */ steady: number; tick: number; audio: boolean }
