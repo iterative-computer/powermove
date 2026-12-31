@@ -3,6 +3,7 @@ import { Avatar, Someone } from './avatar';
 import { Handle, IsoDate, typedName, Uuid } from './common';
 import { NoContent, Empty, Req } from './req';
 import { RenderState } from './renders';
+import { ReviewRound } from './reviews';
 
 /* Everything under /v2 fails as `{"error":{"code","reason"?}}`. The people routes' codes:
    unauthorized 401 · not_found 404 (it isn't there, or isn't the caller's to know of) · suspended 403 · owners_only 403 ·
@@ -29,6 +30,7 @@ export const Detail = z.object({
   render: z.object({ id: Uuid, /** Where the request is now, in a notice; without it, nobody knows any more. */ state: RenderState.optional() }).optional(), branch: Named.optional(),
   /** Footage that goes, or went: how much, and from when. */
   footage: z.object({ bytes: z.number().int().nonnegative().optional(), at: IsoDate }).optional(),
+  /** A client's round of notes, in a notice of kind `review_round`. */ review: ReviewRound.optional(),
 });
 export type Detail = z.infer<typeof Detail>;
 

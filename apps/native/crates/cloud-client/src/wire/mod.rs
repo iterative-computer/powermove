@@ -5,6 +5,7 @@ pub mod library;
 pub mod billing;
 pub mod people;
 pub mod renders;
+pub mod reviews;
 pub mod sync;
 
 use pm_ext_history::ObjectId;

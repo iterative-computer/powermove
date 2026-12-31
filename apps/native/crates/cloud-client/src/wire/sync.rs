@@ -319,6 +319,8 @@ pub struct StoredMedia {
 pub enum UploadOf {
     Media { sha: Sha256, size: u64 },
     Object { sha: Sha1, size: u64 },
+    /// A video for a client, under its review link.
+    Review { sha: Sha256, size: u64 },
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase", rename_all_fields = "camelCase")]

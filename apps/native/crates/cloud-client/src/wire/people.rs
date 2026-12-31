@@ -73,6 +73,8 @@ pub struct Detail {
     pub reason: Option<String>,
     pub render: Option<NamedRender>,
     pub footage: Option<NamedFootage>,
+    /// A client's round of notes.
+    pub review: Option<super::reviews::Round>,
     /// A version line of the project beside Main.
     pub branch: Option<Named>,
 }

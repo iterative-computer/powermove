@@ -6,7 +6,7 @@ use crate::{
     http::refusal,
     library,
     person::{Pair, Proof},
-    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, avatar::Avatar, billing::*, library::*, people::*, renders::*, sync::*},
+    wire::{ExtensionCloudId, Sha1, Sha256, Uuid, avatar::Avatar, billing::*, library::*, people::*, renders::*, reviews::*, sync::*},
 };
 use base64::Engine as _;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -27,12 +27,13 @@ pub struct Cloud {
     /// Signs for this Mac where it keeps a workspace's Library in step.
     mac: Option<Arc<library::ThisMac>>,
 }
-/// Whose objects a request moves: a shared project's or a workspace's
-/// Library's.
+/// Whose objects a request moves: a shared project's, a workspace's
+/// Library's, or a review link's.
 #[derive(Clone, Copy, Debug)]
 pub enum Objects<'a> {
     Project(&'a Uuid),
     Library(&'a Uuid),
+    Review(&'a Uuid),
 }
 impl<'a> From<&'a Uuid> for Objects<'a> {
     fn from(project: &'a Uuid) -> Self {
@@ -44,6 +45,7 @@ impl Objects<'_> {
         match self {
             Self::Project(project) => sync(project, what),
             Self::Library(workspace) => library_of(workspace, &format!("/{what}")),
+            Self::Review(review) => review_of(review, &format!("/{what}")),
         }
     }
 }
@@ -786,6 +788,77 @@ impl Cloud {
         self.move_lines(library_of(workspace, "/push"), json!(push), yes)
     }
 
+    // ── Review links ────────────────────────────────────────────────────────
+
+    /// The links of the project whose own id is `document`, newest first.
+    pub fn reviews(&self, document: &str) -> Result<Vec<Review>> {
+        self.get::<Items<_>>(&format!("/v2/reviews?documentId={}", encoded(document))).map(|r| r.items)
+    }
+    /// Every link of a workspace that this account may know of.
+    pub fn workspace_reviews(&self, workspace: &Uuid) -> Result<Vec<ReviewRow>> {
+        self.get::<Items<_>>(&format!("/v2/workspaces/{workspace}/reviews")).map(|r| r.items)
+    }
+    pub fn make_review(&self, workspace: &Uuid, new: &NewReview) -> Result<Review> {
+        self.post(&format!("/v2/workspaces/{workspace}/reviews"), json!(new))
+    }
+    pub fn review(&self, id: &Uuid) -> Result<Review> {
+        self.get(&review_of(id, ""))
+    }
+    pub fn change_review(&self, id: &Uuid, change: &ReviewChange) -> Result<Review> {
+        self.json("PATCH", &review_of(id, ""), json!(change), None)
+    }
+    /// Its address and its notes are gone for good.
+    pub fn end_review(&self, id: &Uuid) -> Result<()> {
+        self.delete(&review_of(id, ""))
+    }
+    /// The video has its number from here on; its file follows, by
+    /// [`Objects::Review`].
+    pub fn send_video(&self, review: &Uuid, video: &NewVideo) -> Result<Review> {
+        self.post(&review_of(review, "/videos"), json!(video))
+    }
+    pub fn set_poster(&self, review: &Uuid, video: &Uuid, jpeg: Vec<u8>) -> Result<()> {
+        self.put_jpeg(video_of(review, video, "/poster"), jpeg)
+    }
+    pub fn set_strip(&self, review: &Uuid, video: &Uuid, jpeg: Vec<u8>) -> Result<()> {
+        self.put_jpeg(video_of(review, video, "/strip"), jpeg)
+    }
+    /// Everything of it is up: the server looks at the file, and the page
+    /// shows it.
+    pub fn video_ready(&self, review: &Uuid, video: &Uuid, file: &Sha256, strip: Option<Strip>) -> Result<Review> {
+        self.post(&video_of(review, video, "/ready"), json!({ "sha256": file, "strip": strip }))
+    }
+    pub fn withdraw_video(&self, review: &Uuid, video: &Uuid) -> Result<Review> {
+        self.post(&video_of(review, video, "/withdraw"), json!({}))
+    }
+    /// Frees its storage. Its notes stay.
+    pub fn remove_video(&self, review: &Uuid, video: &Uuid) -> Result<Review> {
+        self.post(&video_of(review, video, "/remove"), json!({}))
+    }
+    pub fn video_file(&self, review: &Uuid, video: &Uuid) -> Result<FileLink> {
+        self.get(&video_of(review, video, "/file"))
+    }
+    pub fn review_notes(&self, review: &Uuid) -> Result<Vec<ReviewNote>> {
+        self.get::<Items<_>>(&review_of(review, "/notes")).map(|r| r.items)
+    }
+    /// `commit`: the version of the edit it was seen to in.
+    pub fn see_to_note(&self, review: &Uuid, note: &Uuid, state: NoteState, commit: Option<&Sha1>) -> Result<ReviewNote> {
+        self.post(&note_of(review, note, "/state"), json!({ "state": state, "commit": commit }))
+    }
+    pub fn delete_note(&self, review: &Uuid, note: &Uuid) -> Result<()> {
+        self.delete(&note_of(review, note, ""))
+    }
+    /// The frame a note was written on.
+    pub fn note_still(&self, review: &Uuid, note: &Uuid) -> Result<Vec<u8>> {
+        self.plain("GET", &note_of(review, note, "/still"), Value::Null, None).map(|r| r.body)
+    }
+    pub fn set_note_still(&self, review: &Uuid, note: &Uuid, jpeg: Vec<u8>) -> Result<()> {
+        self.put_jpeg(note_of(review, note, "/still"), jpeg)
+    }
+    fn put_jpeg(&self, path: String, bytes: Vec<u8>) -> Result<()> {
+        let body = Body { kind: Some("image/jpeg".into()), bytes };
+        self.ask(Request { body, timeout: LARGE, ..request("PUT", path) }, &mut |_| true).map(drop)
+    }
+
     // ── Sending ─────────────────────────────────────────────────────────────
 
     /// A request that can move a line of a Library, signed by this Mac.
@@ -918,6 +991,15 @@ fn branch_of(project: &Uuid, branch: &Uuid, what: &str) -> String {
 }
 fn library_of(workspace: &Uuid, what: &str) -> String {
     format!("/v2/workspaces/{workspace}/library{what}")
+}
+fn review_of(review: &Uuid, what: &str) -> String {
+    format!("/v2/reviews/{review}{what}")
+}
+fn video_of(review: &Uuid, video: &Uuid, what: &str) -> String {
+    review_of(review, &format!("/videos/{video}{what}"))
+}
+fn note_of(review: &Uuid, note: &Uuid, what: &str) -> String {
+    review_of(review, &format!("/notes/{note}{what}"))
 }
 fn blocked(workspace: &Uuid, version: &ExtensionTree) -> String {
     format!("/v2/workspaces/{workspace}/blocked/{}/{}", version.id, version.tree)
