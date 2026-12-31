@@ -5,7 +5,7 @@ use super::{
     notices::verified,
     paying,
     person::{self, At, agreed},
-    share_sheet,
+    review_links, share_sheet,
     told::Told,
 };
 use crate::{
@@ -22,7 +22,8 @@ use pm_cloud_client::{
     wire::{
         Sha256, Time, Uuid,
         people::{Activity, Mac, MacState, Macs, Person, Project, Role, Workspace, WorkspaceDetail, WorkspaceMember, WorkspaceRole},
-        sync::{ExtensionTree, OldMedia, Storage},
+        reviews::ReviewRow,
+        sync::{EndingWhy, ExtensionTree, OldMedia, Storage},
     },
 };
 use serde_json::{Value, json};
@@ -37,6 +38,8 @@ pub struct Read {
     pub detail: WorkspaceDetail,
     /// Each shared project's guests.
     pub guests: Vec<(Project, Vec<Person>)>,
+    /// The review links the person may know of.
+    pub reviews: Vec<ReviewRow>,
     pub storage: Option<Storage>,
     pub old: Vec<OldMedia>,
     pub activity: Vec<Activity>,
@@ -86,6 +89,7 @@ pub struct Page {
     /// The payment page open in the browser: whose, and whether it is a checkout.
     paying: Option<(String, bool)>,
     more: bool,
+    more_links: bool,
 }
 fn page(cx: &mut App) -> &mut Page {
     &mut cx.global_mut::<super::Collab>().page
@@ -132,7 +136,7 @@ pub(super) fn choose(at: Option<String>, cx: &mut App) {
             page.kept.insert(read.detail.workspace.id.to_string(), read);
         }
         (page.error, page.failed) = (None, None);
-        page.more = false;
+        (page.more, page.more_links) = (false, false);
     }
     page.read_at = None;
     let now = chosen(cx).map(|w| w.id.to_string());
@@ -270,6 +274,7 @@ pub fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
         return Ok(Read {
             detail: WorkspaceDetail { workspace: workspace.clone(), people: vec![], invites: vec![], extensions: vec![] },
             guests: vec![],
+            reviews: vec![],
             storage: None,
             old: vec![],
             activity: vec![],
@@ -288,6 +293,7 @@ pub fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
         let activity = owner.then(|| s.spawn(|| cloud.activity(id, None)));
         let old = owner.then(|| s.spawn(|| cloud.old_media(id)));
         let storage = s.spawn(|| cloud.storage(id));
+        let reviews = s.spawn(|| review_links::read(cloud, id));
         let (billing, next_plan) = billing(cloud, id)?;
         let (guests, blocked) = joined(projects)?;
         let (activity, before) = match activity {
@@ -297,6 +303,7 @@ pub fn read(cloud: &Cloud, workspace: &Workspace) -> Result<Read, Error> {
         Ok(Read {
             detail: joined(detail)?,
             guests,
+            reviews: joined(reviews)?,
             storage: Some(joined(storage)?),
             old: old.map_or(Ok(vec![]), joined)?,
             activity,
@@ -515,6 +522,7 @@ impl Shown<'_> {
         rows.extend(self.people(read));
         rows.extend(self.guests(read));
         rows.extend(self.invites(read));
+        rows.extend(self.links(read));
         rows.extend(self.storage(read));
         rows.extend(self.plan(read));
         if let Some(billing) = &read.billing {
@@ -614,6 +622,11 @@ impl Shown<'_> {
             })
             .collect()
     }
+    fn links(&self, read: &Read) -> Vec<Value> {
+        let ending = read.storage.as_ref().and_then(|storage| storage.ending.as_ref());
+        let stop = ending.filter(|ending| ending.why == EndingWhy::Plan && ending.at.0 > pm_kernel::locks::now_ms() as i64);
+        review_links::rows(&read.reviews, stop.map(|ending| ending.at), self.page.more_links, self.day)
+    }
     fn storage(&self, read: &Read) -> Vec<Value> {
         const STORAGE: &str = "Cloud Storage";
         let Some(storage) = &read.storage else {
@@ -630,7 +643,14 @@ impl Shown<'_> {
         if self.at.hosts || storage.used > 0 {
             rows.extend(self.small_only(STORAGE));
         }
-        rows.extend(paying::storage_rows(storage, self.at, self.day));
+        let links = read.reviews.iter().map(|link| link.bytes).sum();
+        rows.extend(paying::storage_rows(storage, self.at, links, self.day));
+        // Only an owner knows of them all.
+        if self.owner() && links > 0 {
+            let mut only = row("links", STORAGE, "In Review Links", "status");
+            only["value"] = json!(bytes(links));
+            rows.push(only);
+        }
         let old: u64 = read.old.iter().map(|m| m.size).sum();
         if old > 0 {
             let mut only = row("old", STORAGE, "Only in Old Versions", "action");
@@ -1017,14 +1037,18 @@ pub(super) fn change_person(who: For, member: WorkspaceMember, to: &str, workspa
         "member" if member.role != WorkspaceRole::Member => {
             doing(who, cx, move |c| set(c, &workspace.id, &user, WorkspaceRole::Member, None), |_, _| {});
         }
-        "remove" => confirm(
-            &at.window,
-            format!("Remove {name} from {}?", workspace.name),
-            "They can’t open its projects in the cloud any more. What is already on their Mac stays there.",
-            "Remove",
-            cx,
-            move |cx| doing(who, cx, move |c| c.remove_member(&workspace.id, &user), |_, _| {}),
-        ),
+        "remove" => review_links::before_going(&who.clone(), &workspace.id.clone(), user.clone(), cx, move |links, cx| {
+            let ending = review_links::that_end(links, " of projects only they have");
+            let says = "They can’t open its projects in the cloud any more. What is already on their Mac stays there.";
+            confirm(
+                &at.window,
+                format!("Remove {name} from {}?", workspace.name),
+                format!("{says} {ending}").trim_end(),
+                "Remove",
+                cx,
+                move |cx| doing(who, cx, move |c| c.remove_member(&workspace.id, &user), |_, _| {}),
+            )
+        }),
         _ => {}
     }
 }
@@ -1108,6 +1132,18 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
                 });
             }
         }
+        "more-links" => {
+            page(cx).more_links = true;
+            super::changed(cx);
+        }
+        "link" | "end-link" => {
+            let link = page_read(cx).and_then(|read| read.reviews.iter().find(|link| target.as_str() == Some(link.id.as_str()))).cloned();
+            match link {
+                Some(link) if action == "link" => review_links::manage(row, link, at, cx),
+                Some(link) => review_links::end(row, link.id, &link.client, &at.window, cx),
+                None => {}
+            }
+        }
         "leave" => leave(row, workspace, &at, cx),
         "delete" => delete(row, workspace, &at, cx),
         "approve-mac" | "remove-mac" => {
@@ -1121,14 +1157,19 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
     }
 }
 pub(super) fn leave(who: For, workspace: Workspace, at: &At, cx: &mut App) {
-    confirm(
-        &at.window,
-        format!("Leave {}?", workspace.name),
-        "You can’t open its projects in the cloud any more. What is on this Mac stays here.",
-        "Leave",
-        cx,
-        move |cx| doing(who, cx, move |c| c.leave_workspace(&workspace.id), |_, cx| gone(cx)),
-    )
+    let (me, window) = (person::account(cx).unwrap_or_default(), at.window.clone());
+    review_links::before_going(&who.clone(), &workspace.id.clone(), me, cx, move |links, cx| {
+        let ending = review_links::that_end(links, " of projects only you have");
+        let says = "You can’t open its projects in the cloud any more. What is on this Mac stays here.";
+        confirm(
+            &window,
+            format!("Leave {}?", workspace.name),
+            format!("{says} {ending}").trim_end(),
+            "Leave",
+            cx,
+            move |cx| doing(who, cx, move |c| c.leave_workspace(&workspace.id), |_, cx| gone(cx)),
+        )
+    });
 }
 pub(super) fn delete(who: For, workspace: Workspace, at: &At, cx: &mut App) {
     confirm(
@@ -1298,6 +1339,13 @@ pub(crate) fn look_for_plan(cx: &mut App) -> bool {
         super::refresh(cx);
     }
     waiting
+}
+/// Development review link `powermove://review/links/<story>`: the made-up
+/// cloud's Studio has the review links of `fake_links`.
+#[cfg(debug_assertions)]
+pub fn links_story(story: &str, cx: &mut App) {
+    super::fake::tell_links(story);
+    refresh(cx);
 }
 /// Settings › Workspaces at workspace `id`.
 pub(crate) fn show(id: String, cx: &mut App) {
@@ -1496,6 +1544,28 @@ mod tests {
         assert_eq!(can, ["workspaces.leave"]);
         assert!(rows.iter().all(|r| r["control"] != "text"));
         assert!(find(&rows, "delete").is_none());
+    }
+    #[test]
+    fn an_owner_sees_every_review_link_and_what_they_take_up() {
+        let links = |member: bool, more: bool| {
+            let rows = rows(STUDIO, |fake, page, at| {
+                fake.links("forty");
+                page.more_links = more;
+                if member {
+                    fake.set("workspaces", STUDIO, "role", json!("member"));
+                    at.role = WorkspaceRole::Member;
+                }
+            });
+            let count = rows.iter().filter(|r| r["group"] == "Review Links").count();
+            (count, find(&rows, "links").map(|r| r["value"].clone()))
+        };
+        assert_eq!(links(false, false), (13, Some(json!("4.8 GB"))));
+        assert_eq!(links(false, true).0, 40);
+        // A member may not know of them all.
+        assert_eq!(links(true, false).1, None);
+        assert!(find(&rows(STUDIO, |_, _, _| {}), "links").is_none(), "no links, no row");
+        // They are the Studio's.
+        assert!(rows(OWN, |fake, _, _| fake.links("forty")).iter().all(|r| r["group"] != "Review Links"));
     }
     #[test]
     fn an_owner_keeps_full_size_footage_out_and_members_are_told() {

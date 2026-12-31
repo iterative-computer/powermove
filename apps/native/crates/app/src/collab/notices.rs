@@ -2,7 +2,7 @@
 //! people's words: shown, never acted on.
 use super::extensions::{called, called_in_cloud};
 use pm_cloud_client::wire::{
-    people::{Activity, Detail, Named, Notice, ReceivedInvite, WorkspaceRole},
+    people::{Activity, Detail, Named, Notice, ReceivedInvite, SentToo, WorkspaceRole},
     renders::RenderState,
     reviews::{Answer, Round},
     sync::OpenExtension,
@@ -99,13 +99,20 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         "render_finished" => {
             format!("{person} finished rendering {project}. The video is in its Export window.")
         }
-        "footage_ending" => {
-            format!("Footage of {workspace} leaves the cloud{}. Until then it can all be downloaded.", on(detail))
-        }
-        "footage_removed" => {
-            format!("Footage of {workspace} left the cloud. An owner can bring it back by paying for it{}.", until(detail))
-        }
-        "footage_back" => format!("The footage of {workspace} is back in the cloud."),
+        "footage_ending" => match sent(detail) {
+            Some(SentToo::Only) => format!("Videos at the review links of {workspace} leave the cloud{}, as its plan has no links. Comments stay.", on(detail)),
+            Some(SentToo::Too) => format!("Footage of {workspace} and the videos at its review links leave the cloud{}. Until then it can all be downloaded.", on(detail)),
+            None => format!("Footage of {workspace} leaves the cloud{}. Until then it can all be downloaded.", on(detail)),
+        },
+        "footage_removed" => match sent(detail) {
+            Some(SentToo::Only) => format!("Videos at the review links of {workspace} left the cloud. An owner can bring them back by choosing Aero{}.", until(detail)),
+            Some(SentToo::Too) => format!("Footage of {workspace} and the videos at its review links left the cloud. An owner can bring it back by paying for it{}.", until(detail)),
+            None => format!("Footage of {workspace} left the cloud. An owner can bring it back by paying for it{}.", until(detail)),
+        },
+        "footage_back" => match sent(detail) {
+            Some(SentToo::Only) => format!("The videos at the review links of {workspace} are back in the cloud."),
+            _ => format!("The footage of {workspace} is back in the cloud."),
+        },
         "project_finished" => {
             format!("{person} finished {project}. Its footage left the cloud; the edit and its history stay.")
         }
@@ -123,6 +130,9 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         _ => return None,
     })
 }
+fn sent(detail: &Detail) -> Option<SentToo> {
+    detail.footage.as_ref()?.sent
+}
 fn on(detail: &Detail) -> String {
     detail.footage.as_ref().map_or_else(|| " soon".into(), |f| format!(" on {}", super::day(f.at)))
 }
@@ -138,8 +148,9 @@ fn about(detail: &Detail) -> String {
 /// The title of a notice worth a notification while another app is in front:
 /// somebody waits for the person, what they waited for came, or footage goes
 /// unless something is done.
-pub fn aloud(kind: &str) -> Option<&'static str> {
+pub fn aloud(kind: &str, detail: &Detail) -> Option<&'static str> {
     match kind {
+        "footage_ending" if sent(detail) == Some(SentToo::Only) => Some("Review videos leave the cloud"),
         "footage_ending" => Some("Footage leaves the cloud"),
         "review_round" => Some("Review Link"),
         "render_asked" => Some("Render request"),
@@ -211,7 +222,9 @@ pub fn activity(line: &Activity, extensions: &[OpenExtension]) -> Option<String>
         "history_started_again" => format!("started the history of {project} again"),
         "media_removed" => "removed clips only old versions used".into(),
         "media_restored" => "put clips of old versions back".into(),
+        "footage_removed" if sent(detail) == Some(SentToo::Only) => return Some(format!("Videos at review links left {workspace}")),
         "footage_removed" => return Some(format!("Footage past what is paid for left {workspace}")),
+        "footage_back" if sent(detail) == Some(SentToo::Only) => return Some(format!("Videos at the review links of {workspace} came back")),
         "footage_back" => return Some(format!("The footage of {workspace} came back")),
         "project_finished" => format!("finished {project} and took its footage out of the cloud"),
         "proxies_only" => "chose to keep full-size footage out of the cloud".into(),
@@ -278,6 +291,21 @@ mod tests {
             }
         }
         assert_eq!(text("something_new", &Detail::default()), None);
+    }
+    #[test]
+    fn footage_that_goes_is_called_what_it_is() {
+        let said = |kind: &str, sent: serde_json::Value| {
+            let of = json!({"workspace": {"id": "w", "name": "Studio"}, "footage": {"at": "2026-12-24T10:00:00.000Z", "sent": sent}});
+            text(kind, &detail(of)).unwrap()
+        };
+        for (kind, only) in [("footage_ending", "as its plan has no links. Comments stay."), ("footage_removed", "by choosing Aero"), ("footage_back", "are back")] {
+            let one = said(kind, json!("only"));
+            assert!(one.contains("ideos at the review links of Studio") && one.contains(only) && !one.contains("ootage"), "{one}");
+            // What a newer cloud may say reads as before.
+            assert_eq!(said(kind, json!("else")), said(kind, json!(null)));
+            assert!(!said(kind, json!(null)).contains("review"));
+        }
+        assert!(said("footage_ending", json!("too")).starts_with("Footage of Studio and the videos at its review links leave the cloud on"));
     }
     #[test]
     fn a_clients_round_is_one_line() {
