@@ -8970,9 +8970,10 @@ impl Render for TimelineSurface {
                                     pm_panel_timeline::changes::marker_ops(&frame, &ruler_review, &ruler_looking, &ruler_tokens)
                                 };
                                 let stands = pins.iter().filter(|p| p.shape == "cut-pin").map(|p| [p.bounds.x, p.bounds.x + p.bounds.width])
-                                    .chain(stood_on.iter().map(|(at, [from, to])| {
-                                        let x = (v.layer_column + (at - v.scroll_time) * v.pps).max(column - from);
-                                        [x + from, x + to]
+                                    .chain(stood_on.iter().filter_map(|(at, [from, to])| {
+                                        let x = v.layer_column + (at - v.scroll_time) * v.pps;
+                                        // Scrolled away it covers nothing.
+                                        (x + to > column).then(|| x.max(column - from)).map(|x| [x + from, x + to])
                                     }))
                                     .collect::<Vec<_>>();
                                 let covered = |o: &Op| {
