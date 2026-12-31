@@ -37,6 +37,19 @@ unsafe extern "C" {
     fn studio_metalfx_destroy(context: *mut c_void);
     fn studio_metal_allocated_bytes(device:*mut c_void)->u64;
 }
+pub(super) fn picture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Guides {
@@ -202,6 +215,8 @@ pub(super) struct MetalFX {
     /// What `Renderer::draw_ink` draws into, and a single empty pixel.
     ink: Option<wgpu::TextureView>,
     no_ink: wgpu::TextureView,
+    /// What `Renderer::draw_outlines` draws into.
+    outlines: Option<wgpu::TextureView>,
     packed: wgpu::Buffer,
     readback: wgpu::Buffer,
     pub(super) ray_queries: bool,
@@ -441,16 +456,7 @@ impl MetalFX {
             ],
             immediate_size: 0,
         });
-        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
+        let tex_entry = picture;
         // Unpack specular hit distance (normal.w), reactive mask (diffuse.w),
         // and denoise-strength mask (specular.w) in one tiny pass to stay
         // within Metal's 8 storage-texture-per-stage limit in fx_guides.
@@ -808,6 +814,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                     count: None,
                 },
                 tex_entry(5),
+                tex_entry(6),
             ],
         });
         let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
@@ -881,6 +888,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
             pack_params,
             pack_groups: std::array::from_fn(|_| None),
             ink: None,
+            outlines: None,
             no_ink: surface(device, "no ink", wgpu::TextureFormat::Rgba16Float, (1, 1), wgpu::TextureUsages::empty()).create_view(&Default::default()),
             packed,
             readback: device.create_buffer(&wgpu::BufferDescriptor {
@@ -1213,6 +1221,7 @@ fn stabilize(@builtin(global_invocation_id) g: vec3u) {
                 wgpu::BindGroupEntry { binding: 3, resource: self.packed.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&view(self.frame_images[slot].as_ref().unwrap())) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(self.ink.as_ref().unwrap_or(&self.no_ink)) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(self.outlines.as_ref().unwrap_or(&self.no_ink)) },
             ],
         })
     }
@@ -2272,7 +2281,8 @@ impl Renderer {
                     | (u32::from(texture_only) << 1)
                     | (u32::from(neural && self.samples > 2 && self.output_all_objects) << 2)
                     | (u32::from(stable) << 3)
-                    | (u32::from(self.has_ink()) << 4),
+                    | (u32::from(self.has_ink()) << 4)
+                    | (u32::from(self.has_outlines()) << 5),
             ],
             backdrop: self.backdrop,
         }
@@ -2682,6 +2692,17 @@ impl Renderer {
             let fx = self.metalfx.as_mut().unwrap();
             if fx.ink.as_ref() != view {
                 fx.ink = view.cloned();
+                fx.invalidate_pack_groups();
+            }
+        }
+        if self.has_outlines() {
+            let offset = self.pack_params((ow, oh), j, 1., false, false, false, false).mask_offset;
+            let masks = self.metalfx.as_ref().unwrap().inputs[7].create_view(&Default::default());
+            self.draw_outlines(&mut enc, &masks, [offset[0], offset[1]], (ow, oh));
+            let view = self.outline.view();
+            let fx = self.metalfx.as_mut().unwrap();
+            if fx.outlines.as_ref() != view {
+                fx.outlines = view.cloned();
                 fx.invalidate_pack_groups();
             }
         }

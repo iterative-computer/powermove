@@ -553,6 +553,10 @@ fn an_object_that_leaves_while_playing_reloads_nothing_and_is_gone() {
         }
         (blocks, uploads)
     };
+    // What draws outlines is made beside the picture. Here it is made before, for
+    // each to have it from its start: the system keeps it for the next.
+    play(70);
+    std::thread::sleep(std::time::Duration::from_secs(2));
     let (past, uploads) = play(10);
     assert!(uploads.iter().all(|n| *n == 1), "{uploads:?}");
     // Two that never saw it differ by the grain alone. A still scene also comes

@@ -21,6 +21,8 @@ mod frame_doubt;
 mod focus;
 #[cfg(all(feature = "metalfx", target_os = "macos"))]
 mod ink;
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+mod outline;
 mod kept;
 pub use kept::KeptMeshes;
 mod mirrors;
@@ -2810,6 +2812,8 @@ pub struct Renderer {
     stand_in: metalfx::StandIn,
     #[cfg(all(feature = "metalfx", target_os = "macos"))]
     ink: ink::Ink,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
+    outline: outline::Outline,
     pub last_surface:Option<u64>,
     /// See [`Renderer::release_at_rest`].
     film_released: bool,
@@ -3209,6 +3213,8 @@ impl Renderer {
             stand_in: Default::default(),
             #[cfg(all(feature = "metalfx", target_os = "macos"))]
             ink: Default::default(),
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
+            outline: Default::default(),
             resampled_gi: std::env::var_os("STUDIO_NO_RESTIR_GI").is_none(),
             has_gi_surfaces: false,
             photons_emitted: 0.0,

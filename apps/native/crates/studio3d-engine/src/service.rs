@@ -1564,13 +1564,14 @@ impl StudioService {
         }
         // Only a moving picture is too coarse for lettering.
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
-        r.lift_ink(
-            (matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+        {
+            let moves = matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
                 && r.metalfx_enabled
-                && !live_guided)
-            .then_some((request.width, request.height)),
-            self.standing_by || self.synchronous_metalfx_init,
-        );
+                && !live_guided;
+            let wait = self.standing_by || self.synchronous_metalfx_init;
+            r.lift_ink(moves.then_some((request.width, request.height)), wait);
+            r.sharpen_outlines(moves, wait);
+        }
         let camera = ShotCamera {
             illumination: motion::Illumination::from_input(&input, extracted.environment_generation),
             non_camera_start: stable.start,

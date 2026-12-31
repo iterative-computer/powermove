@@ -5,6 +5,8 @@
 @group(0) @binding(4) var frame_image: texture_storage_2d<rgba8unorm, write>;
 // Lettering, premultiplied, and how much of the picture it covers (ink.wgsl).
 @group(0) @binding(5) var ink: texture_2d<f32>;
+// Coverage along outlines, or -1, and whose it is (outline.wgsl).
+@group(0) @binding(6) var outlines: texture_2d<f32>;
 
 fn neutral(c0: vec3f) -> vec3f {
   var c = c0;
@@ -94,11 +96,34 @@ fn clean_residual(pixel: vec2i, center: vec3f) -> vec3f {
   return max(center + delta / total, vec3f(0.));
 }
 
+// The colour of what an outline belongs to, from the covered pixels beside it.
+// The scaler's own share of the background there is not quite this one.
+fn inside(pixel: vec2i, own: vec3f, cov: f32) -> vec3f {
+  let hi = vec2i(Q.dims.xy) - 1;
+  var sum = vec3f(0.);
+  var total = 0.;
+  for (var y = -2; y <= 2; y++) {
+    for (var x = -2; x <= 2; x++) {
+      let at = clamp(pixel + vec2i(x, y), vec2i(0), hi);
+      var there = textureLoad(outlines, at, 0).x;
+      if (there < 0.) {
+        let coarse = vec2i((vec2f(at) + .5) * vec2f(Q.dims.zw) / vec2f(Q.dims.xy));
+        there = textureLoad(masks, coarse, 0).x;
+      }
+      if (there < .999) { continue; }
+      let weight = 1. / f32(x * x + y * y);
+      sum += weight * max(textureLoad(color, at, 0).xyz, vec3f(0.));
+      total += weight;
+    }
+  }
+  return select(own, sum / max(total, 1e-6) * cov, total > 0.);
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let pixel = vec2i(g.xy);
-  let m = sample_mask_coverage(g.xy);
+  var m = sample_mask_coverage(g.xy);
   var linear = max(textureLoad(color, pixel, 0).xyz, vec3f(0.0));
   var cov = clamp(m.coverage, 0.0, 1.0);
   if ((Q.mask.w & 4u) != 0u && cov >= 0.999 && all(m.emission <= vec3f(0.0))) {
@@ -106,6 +131,14 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   }
   if ((Q.mask.w & 8u) == 0u) {
     linear += m.emission;
+  }
+  if ((Q.mask.w & 32u) != 0u) {
+    let outline = textureLoad(outlines, pixel, 0);
+    if (outline.x >= 0.) {
+      cov = outline.x;
+      if (cov > 0.) { m.owner = outline.y; }
+      if (cov < .999) { linear = inside(pixel, linear, cov); }
+    }
   }
   // Whether what the models leave of this pixel is this layer's.
   var mine = true;

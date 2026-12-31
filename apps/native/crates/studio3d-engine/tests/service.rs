@@ -1839,7 +1839,7 @@ fn interactive_focus_cuts_reset_history_but_smooth_pulls_keep_it() {
         source: Source::new(),
         distance: 5.,
     };
-    let mut live = StudioService::default();
+    let mut live = StudioService::for_image_comparison();
     // Only change the focal plane at this tick. Test both entering and leaving strong defocus.
     let distances = [5., 5.005, 5.01, 5.015, 1., 1.001, 4.95, 4.951];
     for (idx, distance) in distances.into_iter().enumerate() {
@@ -1860,7 +1860,7 @@ fn interactive_focus_cuts_reset_history_but_smooth_pulls_keep_it() {
         assert_eq!(frame.timings.reused_history, idx != 0 && !cut, "frame {idx}");
         if cut {
             let actual = pixels(&live, &frame);
-            let mut fresh = StudioService::default();
+            let mut fresh = StudioService::for_image_comparison();
             let reference = fresh.render(&source, req, Tier::QualityLive).unwrap();
             let expected = pixels(&fresh, &reference);
             assert_eq!(actual.len(), 1);
@@ -3619,5 +3619,51 @@ fn flat_lettering_in_play_is_that_of_a_still() {
             }
         }
         assert!(inside > if z > 1. { 12_000 } else { 2_000 } && edge < inside, "{inside} inside, {edge} at the edge");
+    }
+}
+
+/// The two balls, seen from a camera that slides by.
+struct Passing(Source);
+impl SceneSource for Passing {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+        let mut input = self.0.scene(request)?;
+        let x = request.ticks as f32 / FRAME_30 as f32 * 0.013;
+        input.scene.camera = Camera::lens(v3(x, 0., 5.), v3(x, 0., 0.), 32., 0.);
+        Ok(input)
+    }
+}
+/// How much a moving object covers of each pixel at its outline is what a still
+/// has there, for each layer on its own, and what it covers has its own colour.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn outlines_in_play_are_those_of_a_still() {
+    let source = Passing(Source::new());
+    let at = |frame: i64| SceneRequest { ticks: frame * FRAME_30, width: 640, height: 480, ..request() };
+    let mut playing = StudioService::for_image_comparison();
+    for frame in 0..8 {
+        let picture = playing.render(&source, at(frame), Tier::QualityPlayback).unwrap();
+        if !picture.hardware_rt { return; }
+        if frame < 4 { continue; }
+        let moving = pixels(&playing, &picture);
+        let mut fresh = StudioService::for_image_comparison();
+        let picture = fresh.render(&source, at(frame), Tier::Final { samples: 256, salt: 3, denoise: Denoise::None }).unwrap();
+        let still = pixels(&fresh, &picture);
+        assert_eq!(moving.len(), still.len());
+        let (mut edge, mut off, mut dark) = (0, 0., 0);
+        for (moving, still) in moving.iter().zip(&still) {
+            for (m, s) in moving.chunks_exact(4).zip(still.chunks_exact(4)) {
+                if s[3] == 0 || s[3] == 255 {
+                    // A still's own filter reaches a little further than a pixel.
+                    assert!(m[3].abs_diff(s[3]) < 90, "{m:?} for {s:?}");
+                    continue;
+                }
+                edge += 1;
+                off += f32::from(m[3].abs_diff(s[3]));
+                dark += usize::from(m[3] > 128 && m[0] < m[3] / 8);
+            }
+        }
+        let off = off / edge as f32;
+        println!("frame {frame}: {edge} at the edge, {off} off, {dark} dark");
+        assert!(edge > 1000 && off < 24. && dark == 0, "frame {frame}: {edge} at the edge, {off} off, {dark} dark");
     }
 }

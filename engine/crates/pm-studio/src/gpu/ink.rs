@@ -23,9 +23,9 @@ const WIDEST_BLUR: f32 = 6.;
 const RECTANGLES: usize = 16;
 const STRIDE: u64 = 256;
 
-struct Program {
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
+pub(super) struct Program {
+    pub pipeline: wgpu::ComputePipeline,
+    pub layout: wgpu::BindGroupLayout,
 }
 
 #[derive(Default)]
@@ -218,37 +218,46 @@ fn program(device: &wgpu::Device, scene: &wgpu::BindGroupLayout, rays: &wgpu::Bi
     if let wgpu::BindingType::Buffer { has_dynamic_offset, .. } = &mut place.ty {
         *has_dynamic_offset = true;
     }
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("ink"),
-        entries: &[place, wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format: wgpu::TextureFormat::Rgba16Float,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-            count: None,
-        }],
-    });
-    let module = own_query_kernel(device, wgpu::ShaderModuleDescriptor {
-        label: Some("ink"),
-        source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", rt_source(), include_str!("../shaders/ink.wgsl")).into()),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("ink"),
-        layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink"),
-            bind_group_layouts: &[Some(scene), Some(rays), Some(&layout)],
-            immediate_size: 0,
-        })),
-        module: &module,
-        entry_point: Some("draw_ink"),
-        compilation_options: wgpu::PipelineCompilationOptions {
-            constants: &[("cap_mask", f64::from(CAPS)), ("trace_mode", 2.)],
-            zero_initialize_workgroup_memory: false,
+    Program::new(device, scene, rays, &[place, picture_entry(1)], "ink", include_str!("../shaders/ink.wgsl"), "draw_ink")
+}
+
+pub(super) fn picture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::Rgba16Float,
+            view_dimension: wgpu::TextureViewDimension::D2,
         },
-        cache: None,
-    });
-    Program { pipeline, layout }
+        count: None,
+    }
+}
+
+impl Program {
+    /// One that looks at the scene with rays of its own.
+    pub fn new(device: &wgpu::Device, scene: &wgpu::BindGroupLayout, rays: &wgpu::BindGroupLayout,
+        entries: &[wgpu::BindGroupLayoutEntry], name: &str, source: &str, entry: &str) -> Program {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(name), entries });
+        let module = own_query_kernel(device, wgpu::ShaderModuleDescriptor {
+            label: Some(name),
+            source: wgpu::ShaderSource::Wgsl(format!("{}\n{source}", rt_source()).into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(name),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(name),
+                bind_group_layouts: &[Some(scene), Some(rays), Some(&layout)],
+                immediate_size: 0,
+            })),
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("cap_mask", f64::from(CAPS)), ("trace_mode", 2.)],
+                zero_initialize_workgroup_memory: false,
+            },
+            cache: None,
+        });
+        Program { pipeline, layout }
+    }
 }
