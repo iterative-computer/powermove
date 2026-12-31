@@ -125,7 +125,7 @@ struct Coming {
 struct Looked {
     /// Cuts to little: now that it is loaded, the frame itself does the rest.
     light: Vec<(SceneRequest, Option<SceneInput>)>,
-    shot: Option<(SceneRequest, StudioService)>,
+    shot: Option<(SceneRequest, StudioService, Option<pm_render::Renderer>)>,
     /// What stood by until now, if nothing took its place.
     spare: Option<Spare>,
 }
@@ -137,9 +137,21 @@ struct Looked {
 struct Spare {
     shows: Frames,
     service: StudioService,
+    /// What draws its live surfaces, if not the one that draws those on screen:
+    /// it has their pictures, text and programs.
+    capture: Option<pm_render::Renderer>,
     /// It was on screen until now, and still holds what only its next frame
     /// needed. That goes after a frame or two: the GPU may be drawing with it.
     tired: Option<u8>,
+}
+impl Spare {
+    /// See [`StudioService::rest`].
+    fn rest(&mut self) {
+        self.service.rest();
+        if let Some(capture) = &mut self.capture {
+            capture.release_idle_targets();
+        }
+    }
 }
 /// The frames that show the shot a service holds, as far as is known.
 struct Frames {
@@ -220,9 +232,9 @@ impl Coming {
                     let spare = &mut looked.spare;
                     // Nested in the one playing, say: it needs a service of its own.
                     let first = first || request.composition != playing_in;
-                    match Self::look(&gpu, source.as_ref(), &request, tier, first, &given_up, &mut || *spare = None) {
-                        Ok(Ok(service)) => {
-                            looked.shot = Some((request, service));
+                    match Self::look(&gpu, &source, &request, tier, first, &given_up, &mut || *spare = None) {
+                        Ok(Ok((service, capture))) => {
+                            looked.shot = Some((request, service, capture));
                             break;
                         }
                         Ok(Err(input)) => looked.light.push((request, Some(input))),
@@ -240,21 +252,32 @@ impl Coming {
     /// structures on the GPU, pipelines and scaler.
     fn look(
         (device, queue): &(wgpu::Device, wgpu::Queue),
-        source: &dyn Source,
+        source: &Arc<dyn Source>,
         request: &SceneRequest,
         tier: Tier,
         first: bool,
         given_up: &dyn Fn() -> bool,
         make_room: &mut dyn FnMut(),
-    ) -> Result<Result<StudioService, SceneInput>, String> {
+    ) -> Result<Result<(StudioService, Option<pm_render::Renderer>), SceneInput>, String> {
         let start = std::time::Instant::now();
-        // Those are captured by the compositor itself.
+        // What its surfaces show is part of the scene, and the first picture of
+        // that takes the longest: it is drawn here, by a renderer that goes
+        // with the shot.
+        let mut capture = None;
         if source.needs_materials(request)? {
-            return Err("live materials".into());
+            let mut renderer = capture_renderer(device, queue);
+            capture_materials(&mut renderer, source, request, tier)?;
+            capture = (renderer.material_capture_stats().captures > 0).then_some(renderer);
         }
+        if given_up() {
+            return Err("given up".into());
+        }
+        let captured = start.elapsed();
+        let source = source.as_ref();
         let input = source.moving_scene(request, &[])?;
         let triangles: usize = input.instances.iter().map(|i| i.mesh.indices.len()).sum();
         let maps: usize = input.maps.iter().flat_map(|m| m.layers.iter()).map(|l| l.len()).sum();
+        let first = first || capture.is_some();
         if triangles > COMING_TRIANGLES || (!first && triangles <= LIGHT_TRIANGLES && maps <= LIGHT_MAP_BYTES) {
             return Ok(Err(input));
         }
@@ -282,10 +305,10 @@ impl Coming {
         service.standing_by = false;
         service.initialize_in_background();
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
-            eprintln!("STUDIO_SHOT_AHEAD ticks={} triangles={triangles} load_ms={:.1} total_ms={:.1}",
-                request.ticks, loaded.as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.);
+            eprintln!("STUDIO_SHOT_AHEAD ticks={} triangles={triangles} surfaces_ms={:.1} load_ms={:.1} total_ms={:.1}",
+                request.ticks, captured.as_secs_f64() * 1000., loaded.as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.);
         }
-        Ok(Ok(service))
+        Ok(Ok((service, capture)))
     }
     /// What it found, waiting for it.
     fn finish(self) -> Looked {
@@ -294,6 +317,37 @@ impl Coming {
     fn give_up(self) {
         self.reached.store(GIVEN_UP, Ordering::Release);
     }
+}
+
+/// Draws what surfaces show live.
+fn capture_renderer(device: &wgpu::Device, queue: &wgpu::Queue) -> pm_render::Renderer {
+    let mut renderer = pm_render::Renderer::new(device.clone(), queue.clone());
+    // Live screen precomps (e.g. UI mockups with dozens of image layers)
+    // easily exceed the 48 MiB default; keep enough still cache to avoid
+    // re-decoding from disk across cuts and scrubs.
+    renderer.set_image_cache_budget(256 << 20);
+    renderer
+}
+/// The pictures of `request`'s live surfaces, for `source` to answer with.
+/// Whether they changed.
+fn capture_materials(
+    renderer: &mut pm_render::Renderer,
+    source: &Arc<dyn Source>,
+    request: &SceneRequest,
+    tier: Tier,
+) -> Result<bool, String> {
+    renderer.set_studio_source(
+        Some(Arc::new(Adapter(source.clone()))),
+        Settings {
+            revision: request.revision,
+            preview: tier,
+            ..Default::default()
+        },
+    );
+    renderer.begin_material_capture_batch();
+    let changed = source.prepare_materials(renderer, request, tier);
+    renderer.end_material_capture_batch();
+    changed
 }
 
 struct Pass {
@@ -337,6 +391,8 @@ struct Pass {
     /// The request whose materials the source holds, and whether they are
     /// captured for a fast preview and for final output.
     prepared_materials: Option<(SceneRequest, bool, bool)>,
+    /// The request [`Self::take_over`] was called for, ahead of its trace.
+    arrived: Option<SceneRequest>,
 }
 impl Pass {
     pub fn new(source: Arc<dyn Source>) -> Self {
@@ -363,6 +419,7 @@ impl Pass {
             failures: vec![],
             capture: None,
             prepared_materials: None,
+            arrived: None,
         }
     }
     pub fn replace_source(&mut self, source: Arc<dyn Source>) {
@@ -380,6 +437,7 @@ impl Pass {
             self.frames[1] += 1;
         }
         self.prepared_materials = None;
+        self.arrived = None;
         self.failures.clear();
         self.scenes.drain(..self.scenes.len().saturating_sub(1));
         self.scenes
@@ -392,7 +450,7 @@ impl Pass {
             if self.paired && self.traced_in[1].len() < 2 {
                 self.paired = false;
                 if let Some(spare) = &mut self.spare {
-                    spare.service.rest();
+                    spare.rest();
                 }
             }
         }
@@ -417,6 +475,15 @@ impl Pass {
         }
     }
     fn prepare_materials(&mut self, request: &SceneRequest, tier: Tier) -> Result<(), String> {
+        // The shot that begins here may have come with what draws them.
+        if !matches!(tier, Tier::Final { .. })
+            && self.prepared_materials.as_ref().is_none_or(|(prepared, ..)| prepared != request)
+            && self.arrived.as_ref() != Some(request)
+            && self.source.needs_materials(request)?
+        {
+            self.take_over(request, tier);
+            self.arrived = Some(request.clone());
+        }
         let service = self.service.as_ref();
         let gpu = service.and_then(|s| s.device().cloned().zip(s.queue().cloned()));
         let (device, queue) = gpu.ok_or("Studio service is not attached")?;
@@ -440,27 +507,15 @@ impl Pass {
             self.prepared_materials = prepared;
             return Ok(());
         }
-        let capture = self.capture.get_or_insert_with(|| {
-            let mut renderer = pm_render::Renderer::new(device.clone(), queue.clone());
-            // Live screen precomps (e.g. UI mockups with dozens of image layers)
-            // easily exceed the 48 MiB default; keep enough still cache to avoid
-            // re-decoding from disk across cuts and scrubs.
-            renderer.set_image_cache_budget(256 << 20);
-            renderer
-        });
-        capture.set_studio_source(
-            Some(Arc::new(Adapter(self.source.clone()))),
-            Settings {
-                revision: request.revision,
-                preview: tier,
-                ..Default::default()
-            },
-        );
+        // The shot after this one has a renderer of its own for that, or will.
+        let ahead = self.coming.is_some()
+            || self.spare.as_ref().is_some_and(|s| {
+                s.capture.is_some() && s.shows.composition == request.composition && s.shows.ticks.start > request.ticks
+            });
+        let capture = self.capture.get_or_insert_with(|| capture_renderer(device, queue));
+        capture.set_next_shot_captured(ahead);
         let material_start = std::time::Instant::now();
-        capture.begin_material_capture_batch();
-        let changed = self.source.prepare_materials(capture, request, tier);
-        capture.end_material_capture_batch();
-        let changed = changed?;
+        let changed = capture_materials(capture, &self.source, request, tier)?;
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
             eprintln!("STUDIO_MATERIAL_TIMING ticks={} screen_precomp_ms={:.3}", request.ticks, material_start.elapsed().as_secs_f64()*1000.);
         }
@@ -584,9 +639,10 @@ impl Pass {
         let Some(coming) = self.coming.take_if(|c| wait || c.worker.is_finished()) else { return };
         let found = coming.finish();
         self.light.extend(found.light);
-        let spare = found.shot.map(|(first, service)| Spare {
+        let spare = found.shot.map(|(first, service, capture)| Spare {
             shows: Frames { ticks: self.first_ticks(&first)..i64::MAX, composition: first.composition },
             service,
+            capture,
             tired: None,
         });
         // Both services are needed in every frame: the cut can wait.
@@ -627,7 +683,7 @@ impl Pass {
             *frames = frames.saturating_sub(1);
             if *frames == 0 {
                 spare.tired = None;
-                spare.service.rest();
+                spare.rest();
             }
         }
         if !self.traced_in[0].contains(&request.composition) {
@@ -654,10 +710,16 @@ impl Pass {
             if self.shows.composition != request.composition {
                 self.shows = Frames::any(request.composition.clone());
                 self.drawn = None;
+            } else {
+                self.go_back(request, tier);
             }
             return;
         };
         std::mem::swap(&mut spare.service, service);
+        // Without one of its own it goes on with the one there is.
+        if spare.capture.is_some() {
+            std::mem::swap(&mut spare.capture, &mut self.capture);
+        }
         std::mem::swap(&mut spare.shows, &mut self.shows);
         if together {
             self.paired = true;
@@ -686,6 +748,20 @@ impl Pass {
         {
             return false;
         }
+        if !self.set_aside(request) {
+            return false;
+        }
+        self.paired = true;
+        self.short = None;
+        self.drawn = None;
+        if std::env::var_os("STUDIO_TIMINGS").is_some() {
+            eprintln!("STUDIO_PAIRED ticks={} composition={}", request.ticks, request.composition);
+        }
+        true
+    }
+    /// The service held now stands by with its scene, and a new one goes on with
+    /// `request`. False when that is not to be had.
+    fn set_aside(&mut self, request: &SceneRequest) -> bool {
         let Some(service) = self.service.as_mut().filter(|s| (1..=COMING_TRIANGLES).contains(&s.holds().0)) else {
             return false;
         };
@@ -697,18 +773,45 @@ impl Pass {
         let before = Spare {
             service: std::mem::replace(service, new),
             shows: std::mem::replace(&mut self.shows, Frames::any(request.composition.clone())),
+            // Both show the same composition's surfaces, or it makes one.
+            capture: None,
             tired: None,
         };
         if let Some(before) = self.spare.replace(before) {
             Self::retire(before);
         }
-        self.paired = true;
-        self.short = None;
+        true
+    }
+    /// Over a cut that was come across before, to a shot that nothing holds.
+    /// Someone goes back and forth over it: rather than each being loaded over
+    /// the other every time, the one held now stays.
+    fn go_back(&mut self, request: &SceneRequest, tier: Tier) {
+        // Between the two frames that a cut was found between, either may show.
+        let another = self.drawn.is_some_and(|(ticks, ..)| {
+            let last = SceneRequest { ticks, ..request.clone() };
+            !self.source.same_shot(&last, request) || self.source.layers_on(&last) != self.source.layers_on(request)
+        });
+        if !another
+            || !matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
+            || self.paired
+            || self.about_to_cut()
+            || self.short.is_some_and(|at| at.elapsed() < SHARED_FOR)
+        {
+            return;
+        }
+        let left = self.shows.ticks.clone();
+        if !self.set_aside(request) {
+            return;
+        }
+        // It has the frames on the other side of the one that was left.
+        self.shows.ticks = if request.ticks < left.start { i64::MIN..left.start } else { left.end..i64::MAX };
+        if let Some(spare) = &mut self.spare {
+            spare.tired = Some(FRAMES_IN_FLIGHT);
+        }
         self.drawn = None;
         if std::env::var_os("STUDIO_TIMINGS").is_some() {
-            eprintln!("STUDIO_PAIRED ticks={} composition={}", request.ticks, request.composition);
+            eprintln!("STUDIO_SHOT_KEPT ticks={}", request.ticks);
         }
-        true
     }
     /// Learn from a frame just drawn which frames show the shot held now.
     fn note_drawn(&mut self, request: &SceneRequest) {
@@ -726,11 +829,12 @@ impl Pass {
             self.shows.without(&spare.shows, request.ticks);
         }
     }
-    /// `group`'s picture, where the best export takes one for it alone: other 3D
+    /// `group`'s picture, where an export takes one for it alone: other 3D
     /// layers of the frame are not in it.
     fn apart(&self, request: &SceneRequest, tier: Tier, group: &[&str]) -> Option<LayersApart> {
         if !matches!(tier, Tier::Final { .. })
-            || !self.source.final_quality(request).ok().flatten().is_some_and(|q| q.high)
+            || !self.source.final_quality(request).ok().flatten()
+                .is_some_and(|q| q.high || self.source.is_video_sequence())
         {
             return None;
         }
@@ -750,7 +854,9 @@ impl Pass {
         if std::mem::take(&mut self.carried) {
             self.scenes.clear();
         }
-        self.take_over(request, tier);
+        if self.arrived.take().as_ref() != Some(request) {
+            self.take_over(request, tier);
+        }
         let rendered = match self.centred(std::slice::from_ref(request), tier, group)? {
             Some(rendered) => rendered,
             None => {
@@ -1202,7 +1308,7 @@ impl Backend for Pass {
         self.film.clear();
         self.collect_coming(false);
         if let Some(spare) = &mut self.spare {
-            spare.service.rest();
+            spare.rest();
         }
         self.scenes.drain(..self.scenes.len().saturating_sub(1));
         if let Some(service) = &mut self.service {
@@ -1253,7 +1359,7 @@ impl Backend for Pass {
         {
             let capture = self
                 .capture
-                .get_or_insert_with(|| pm_render::Renderer::new(device.clone(), queue.clone()));
+                .get_or_insert_with(|| capture_renderer(device, queue));
             capture.prewarm(document);
             let _ = self.source.prewarm_materials(capture, request);
             capture.prewarm_programs(document);

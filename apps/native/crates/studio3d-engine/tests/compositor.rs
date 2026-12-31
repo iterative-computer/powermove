@@ -372,12 +372,13 @@ fn video_frames_are_averaged_with_their_neighbours_within_a_shot() {
     assert!(apart < 0.01, "{apart}");
 }
 
-/// Two balls, one before the other, in the best export.
+/// Two balls, one before the other, in an export.
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 struct Overlap {
     video: Video,
     /// Whether the layer on top is also the nearer ball.
     top_is_near: bool,
+    high: bool,
 }
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 impl SceneSource for Overlap {
@@ -398,7 +399,11 @@ impl SceneSource for Overlap {
     }
     fn final_quality(&self, request: &SceneRequest) -> Result<Option<pm_studio3d_engine::extract::FinalQuality>, String> {
         let quality = self.video.final_quality(request)?.unwrap();
-        Ok(Some(pm_studio3d_engine::extract::FinalQuality { min_samples: 32, max_samples: 256, noise_threshold: 0.02, high: true, ..quality }))
+        Ok(Some(if self.high {
+            pm_studio3d_engine::extract::FinalQuality { min_samples: 32, max_samples: 256, noise_threshold: 0.02, high: true, ..quality }
+        } else {
+            quality
+        }))
     }
 }
 #[cfg(all(feature = "oidn", target_os = "macos"))]
@@ -411,14 +416,14 @@ impl pm_studio3d_engine::compositor::Source for Overlap {
     fn final_samples(&self, _: &SceneRequest) -> Result<u32, String> { Ok(16) }
 }
 
-/// With a 2D layer between them, the 3D layers of the best export are each a
+/// With a 2D layer between them, the 3D layers of an export are each a
 /// whole picture. Laid over each other they are what one picture of both is.
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 #[test]
 fn layers_drawn_apart_look_as_they_do_together() {
     const W: u32 = 320;
     const H: u32 = 180;
-    let picture = |top_is_near: bool, between: bool, frames: i64| {
+    let picture = |high: bool, top_is_near: bool, between: bool, frames: i64| {
         let prepared = Arc::<std::sync::Mutex<Vec<i64>>>::default();
         let meshes = Source(Arc::new(mesh::sphere(Vec3::ZERO, 0.7, 48, 96)), Arc::default());
         let video = Video { meshes, frames, cut: 100, prepared: prepared.clone() };
@@ -431,7 +436,7 @@ fn layers_drawn_apart_look_as_they_do_together() {
         let document = load(&project(W, H, 1., solid_fill("#204080"), layers));
         let mut renderer = Renderer::headless().unwrap();
         renderer.set_studio_source(
-            Some(Arc::new(pm_studio3d_engine::compositor::Adapter(Arc::new(Overlap { video, top_is_near })))),
+            Some(Arc::new(pm_studio3d_engine::compositor::Adapter(Arc::new(Overlap { video, top_is_near, high })))),
             pm_render::scene3d::provider::Settings { revision: document.revision(), denoise: Denoise::Oidn, ..Default::default() },
         );
         let mut request = RenderRequest::sized(Size::new(W, H), Precision::Float16);
@@ -446,10 +451,10 @@ fn layers_drawn_apart_look_as_they_do_together() {
         let prepared = prepared.lock().unwrap().clone();
         (first.unwrap(), renderer.studio_counters().traces, prepared)
     };
-    for top_is_near in [true, false] {
-        let (together, traces, _) = picture(top_is_near, false, 1);
+    for (high, top_is_near) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (together, traces, _) = picture(high, top_is_near, false, 1);
         assert_eq!(traces, 1);
-        let (apart, traces, _) = picture(top_is_near, true, 1);
+        let (apart, traces, _) = picture(high, top_is_near, true, 1);
         assert_eq!(traces, 2, "each layer has a picture");
         let mut worst = (0f32, 0, 0);
         let mut sum = 0.;
@@ -461,15 +466,18 @@ fn layers_drawn_apart_look_as_they_do_together() {
             if off > worst.0 { worst = (off, x, y); }
         }
         let mean = sum / (W * H) as f32;
-        eprintln!("top_is_near={top_is_near} mean={mean} worst={worst:?}");
+        eprintln!("high={high} top_is_near={top_is_near} mean={mean} worst={worst:?}");
         // A layer in front of the one drawn over it shares its outline with that:
-        // a little of the background comes through there.
-        let most = if top_is_near { 0.1 } else { 0.25 };
-        assert!(mean < 0.002 && worst.0 < most, "top_is_near={top_is_near} mean={mean} worst={worst:?}");
+        // a little of the background comes through there. Fast has more noise
+        // in one pixel.
+        let most = if !top_is_near { 0.25 } else if high { 0.1 } else { 0.2 };
+        assert!(mean < 0.002 && worst.0 < most, "high={high} top_is_near={top_is_near} mean={mean} worst={worst:?}");
     }
-    let (_, traces, prepared) = picture(true, true, 3);
-    assert_eq!(traces, 6);
-    assert_eq!(prepared, [0, 1, 2, 0, 1, 2], "each frame of each layer is traced once");
+    for high in [true, false] {
+        let (_, traces, prepared) = picture(high, true, true, 3);
+        assert_eq!(traces, 6);
+        assert_eq!(prepared, [0, 1, 2, 0, 1, 2], "each frame of each layer is traced once");
+    }
 }
 
 /// Two compositions in one frame each keep the frames beside it. One used to
@@ -499,6 +507,113 @@ impl SceneSource for Cut {
 }
 impl pm_studio3d_engine::compositor::Source for Cut {
     fn final_samples(&self, _: &SceneRequest) -> Result<u32, String> { Ok(4) }
+}
+/// The same with a surface that shows a composition live.
+struct LiveCut {
+    cut: Cut,
+    shown: pm_model::Document,
+    /// Every time its picture was asked for: when, on which thread, and how
+    /// many the renderer asked had drawn before.
+    asked: std::sync::Mutex<Vec<(i64, Option<String>, u64)>>,
+}
+impl SceneSource for LiveCut {
+    fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> { self.cut.scene(request) }
+    fn layers_on(&self, request: &SceneRequest) -> Vec<String> {
+        vec![if request.ticks < CUT { "left" } else { "right" }.into()]
+    }
+}
+impl pm_studio3d_engine::compositor::Source for LiveCut {
+    fn final_samples(&self, _: &SceneRequest) -> Result<u32, String> { Ok(4) }
+    fn needs_materials(&self, _: &SceneRequest) -> Result<bool, String> { Ok(true) }
+    fn prepare_materials(&self, renderer: &mut Renderer, request: &SceneRequest, _: pm_studio3d_engine::service::Tier) -> Result<bool, String> {
+        let before = renderer.material_capture_stats().captures;
+        self.asked.lock().unwrap().push((request.ticks, std::thread::current().name().map(str::to_owned), before));
+        let picture = pm_render::MaterialCaptureRequest {
+            composition: "Ptest-root".into(),
+            layer: None,
+            time: Ticks::new(request.ticks).unwrap(),
+            width: 64,
+            height: 64,
+            source_key: "shown".into(),
+            frame_key: request.ticks.to_string(),
+            cache_bytes: 1 << 20,
+            final_output: false,
+        };
+        renderer.capture_material(&self.shown, &picture, &pm_render::MapResolver::default()).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+/// A shot whose surface shows a composition live is made ready ahead as well,
+/// and its first frame goes on with the renderer that drew that picture. Going
+/// back and forth over the cut loads each shot once.
+#[cfg(all(feature = "metalfx", target_os = "macos"))]
+#[test]
+fn a_shot_with_a_live_surface_is_ready_when_playback_reaches_it() {
+    use pm_studio3d_engine::compositor::Adapter;
+    let document = load(&project(320, 240, 2., no_fill(), vec![
+        camera("camera", [0., 0., 5.], false, 1.),
+        object3d("left", "sphere", json!({}), "#FFFFFF", 64, 64, 2.),
+        object3d("right", "sphere", json!({}), "#FFFFFF", 64, 64, 2.),
+    ]));
+    for ahead in [true, false] {
+        let mut renderer = Renderer::headless().unwrap();
+        // As many triangles in the same order would be one ball that changes.
+        let ball = |radius, around| Arc::new(mesh::sphere(Vec3::ZERO, radius, 300, around));
+        let source = Arc::new(LiveCut {
+            cut: Cut { before: ball(0.7, 400), after: ball(0.8, 420), read: Default::default() },
+            shown: load(&project(64, 64, 2., no_fill(), vec![])),
+            asked: Default::default(),
+        });
+        renderer.set_studio_source(Some(Arc::new(Adapter(source.clone()))), pm_render::scene3d::provider::Settings {
+            revision: document.revision(),
+            preview: pm_studio3d_engine::service::Tier::QualityPlayback,
+            ..Default::default()
+        });
+        let mut request = RenderRequest::sized(Size::new(320, 240), Precision::Float16);
+        request.output_kind = OutputKind::Preview;
+        let draw = |renderer: &mut Renderer, ticks: i64| {
+            let frame = renderer
+                .render(&document, "Ptest-root", Ticks::new(ticks).unwrap(), &request, &pm_render::MapResolver::default())
+                .unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+        };
+        draw(&mut renderer, 0);
+        let shot = [SceneRequest {
+            composition: "Ptest-root".into(),
+            revision: document.revision(),
+            ticks: CUT,
+            width: 320,
+            height: 240,
+            still: None,
+        }];
+        if ahead {
+            renderer
+                .expect_studio_shots(&Adapter(source.clone()), &shot, pm_studio3d_engine::service::Tier::QualityPlayback)
+                .unwrap();
+            draw(&mut renderer, CUT - CUT / 30);
+            draw(&mut renderer, CUT);
+            let asked = std::mem::take(&mut *source.asked.lock().unwrap());
+            let mut first = asked.iter().filter(|(ticks, ..)| *ticks == CUT);
+            assert_eq!(first.next().unwrap().1.as_deref(), Some("pm-studio-shot"), "{asked:?}");
+            assert_eq!(first.next().unwrap().2, 1, "not by the renderer of the shot before: {asked:?}");
+            assert_eq!(renderer.studio_counters().geometry_uploads, 1, "loaded before its frame");
+        }
+        // Nothing stood by at first: the cut is come across, then known.
+        for ticks in [CUT, CUT / 2, CUT] {
+            draw(&mut renderer, ticks);
+        }
+        assert!(renderer.holds_studio_shots());
+        let uploads = renderer.studio_counters().geometry_uploads;
+        for _ in 0..2 {
+            draw(&mut renderer, 0);
+            let back = renderer.studio_counters().geometry_uploads;
+            draw(&mut renderer, CUT);
+            assert_eq!(renderer.studio_counters().geometry_uploads, uploads, "ahead {ahead}");
+            draw(&mut renderer, CUT / 2);
+            assert_eq!(renderer.studio_counters().geometry_uploads, back, "ahead {ahead}");
+            draw(&mut renderer, CUT * 3 / 2);
+        }
+    }
 }
 /// A heavy shot is made while the one before it plays, and its first frame
 /// uploads nothing. A light one leaves the service in place.

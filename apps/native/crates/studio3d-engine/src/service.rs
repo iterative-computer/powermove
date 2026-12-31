@@ -540,7 +540,7 @@ pub struct StudioService {
 }
 
 /// Something 2D lies between the 3D layers of a frame, or one has an effect of
-/// its own: they cannot be one picture. The best export then takes a whole one of
+/// its own: they cannot be one picture. An export then takes a whole one of
 /// each instead of dividing one between them, in which the light behind an outline
 /// is that of the layer in front.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1082,7 +1082,8 @@ impl StudioService {
         }
         if outputs.iter().filter(|(_,_,void)|*void).count()>1{return Err("Studio backdrop has multiple output owners".into());}
         let apart = self.apart.as_ref()
-            .filter(|_| instant_cycles && !strict_sampling && failures.is_empty() && quality.is_some_and(|q| q.high))
+            .filter(|_| instant_cycles && !strict_sampling && failures.is_empty()
+                && quality.is_some_and(|q| q.high || source.is_video_sequence()))
             // The models and what is behind them come out of one picture.
             .filter(|_| outputs.len() != 2 || outputs[1].1 as usize != extracted.layers.len())
             .and_then(|apart| {

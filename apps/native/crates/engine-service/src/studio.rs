@@ -342,18 +342,25 @@ impl ViewerSource {
         observer: Option<RefineObserver>,
         viewer_frame: Option<ViewerFrameProbe>,
         cache: StudioResourceCache,
+        before: Option<&Self>,
     ) -> Result<Option<std::sync::Arc<Self>>, String> {
         if pm_eval::node::is_str(pm_eval::node::member(doc.root(), "render3d"), "electron") {
             return Ok(None);
         }
         camera.validate()?;
-        let document = DocumentSource::new(doc, media.clone())
+        let mut document = DocumentSource::new(doc, media.clone())
             .with_native_fonts(fonts)
             .with_camera_for(&request.composition, camera)
             .with_refine_observer(observer)
             .with_viewer_frame(viewer_frame)
             .with_resource_cache(cache)
             .with_capture_definitions(renderer.definitions());
+        if let Some(before) = before {
+            before.read(|before| {
+                document.share_captures(before);
+                Ok(())
+            })?;
+        }
         let tier = preview_tier(&document, request, preview)?;
         Ok(Some(std::sync::Arc::new(Self {
             revision: document.revision(),

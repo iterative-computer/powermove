@@ -2100,6 +2100,7 @@ impl Engine {
             None,
             self.studio_viewer_frame.clone(),
             self.studio_resources.clone(),
+            self.studio_source.as_deref(),
         );
         if let Ok(Some(source)) = source {
             if self.studio_source.is_none() {
@@ -2580,6 +2581,7 @@ impl Engine {
                         self.studio_progress.clone(),
                         self.studio_viewer_frame.clone(),
                         self.studio_resources.clone(),
+                        self.studio_source.as_deref(),
                     )
                     .map_err(anyhow::Error::msg)?;
                     if let Some(source) = &self.studio_source {

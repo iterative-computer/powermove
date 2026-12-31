@@ -193,7 +193,8 @@ pub struct DocumentSource {
     shared_resources: Option<StudioResourceCache>,
     text: Mutex<pm_render::text::TextContext>,
     capture_id: u64,
-    capture_fonts: Option<pm_render::text::host::RenderFonts>,
+    /// With the registry's generation when this source was made.
+    capture_fonts: Option<(pm_render::text::host::RenderFonts, u64)>,
     capture_definitions: pm_protocol::definitions::DefinitionSetSnapshot,
     capture_bindings: Mutex<Option<material_capture::Bindings>>,
     capture_plans: Mutex<HashMap<(String, String), Arc<material_capture::Plan>>>,
@@ -539,7 +540,7 @@ impl DocumentSource {
         self
     }
     pub fn with_native_fonts(mut self, fonts: Option<&pm_render::text::host::RenderFonts>) -> Self {
-        self.capture_fonts = fonts.cloned();
+        self.capture_fonts = fonts.map(|fonts| (fonts.clone(), fonts.generation()));
         if let Some(fonts) = fonts {
             self.with_text_fonts(Box::new(pm_render::text::host::EngineFonts::new(
                 &fonts.broker,
