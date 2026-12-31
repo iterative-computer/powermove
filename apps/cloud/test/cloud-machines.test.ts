@@ -4,14 +4,14 @@ import { afterEach, expect, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
 import { user } from '../src/db/auth-schema';
-import { moderationLog, projects, subscriptions, uploads, workspaceMembers, workspaces } from '../src/db/schema';
+import { cloudFiles, moderationLog, projects, subscriptions, uploads, workspaceMembers, workspaces } from '../src/db/schema';
 import { CloudRenders } from '../src/cloud/driver';
 import { runGc } from '../src/gc';
 import { letGo } from '../src/cloud/files';
 import { said, studio, type Studio } from './cloud-fixture';
 import { setClock, withData } from './db';
 import { film, machine } from './machines';
-import { bytesOf, settings } from './sync-fixture';
+import { bytesOf, mediaForm, settings } from './sync-fixture';
 
 afterEach(async () => withData((data) => setClock(data)));
 const state = async (s: Studio, id: string) => { const { state, attempt, failure } = await s.row(id); return [state, attempt, failure?.reason]; };
@@ -336,6 +336,81 @@ test('a long video comes in parts, and is read back before anyone has it', () =>
   expect((await s.member.ask('GET', s.at(id))).body).toMatchObject({ state: 'done', video: { sha256: await sha256Hex(long), size: long.length } });
   const end = await s.member.request('GET', s.at(id, '/video'), undefined, { range: `bytes=${long.length - 3}-${long.length - 1}` });
   expect([end.status, await end.text()]).toEqual([206, 'xxx']);
+}));
+
+/** What is in the bucket for renders, whoever knows of it. */
+const bytesLeft = async (s: Studio) => (await s.env.MEDIA.list({ prefix: 'cloud/' })).objects.length;
+/** A small file on its way into the bucket, which stands still before its bytes are there. `killed`: nothing comes after them. */
+async function halfway(s: Studio, id: string, bytes: Uint8Array, killed: boolean) {
+  const { MEDIA } = s.env, put = MEDIA.put.bind(MEDIA) as (...all: unknown[]) => Promise<never>;
+  let reached!: () => void, go!: () => void;
+  const there = new Promise<void>((done) => { reached = done; }), gate = new Promise<void>((done) => { go = done; });
+  MEDIA.put = (async (...all: unknown[]) => { reached(); await gate; const made = await put(...all); if (killed) throw new Error('killed'); return made; }) as never;
+  await s.member.ask('POST', s.at(id, '/files'), { files: await s.naming([bytes], { once: true }) });
+  const answer = s.member.ask('POST', s.at(id, '/media'), await mediaForm([bytes]));
+  await there; MEDIA.put = put as never;
+  return () => { go(); return answer; };
+}
+test('bytes that land after their render was cancelled and cleaned up don’t stay', () => withData(async (data) => {
+  const s = await studio(data), { db } = data, small = bytesOf('kept off the cloud');
+  for (const killed of [false, true]) {
+    const { id } = await s.press(s.member), land = await halfway(s, id, small, killed);
+    await s.member.ask('POST', s.at(id, '/cancel')); await s.go();
+    expect(await s.kept()).toEqual([]);
+    const answer = await land();
+    if (!killed) expect([answer.body, await bytesLeft(s)]).toEqual([{ stored: [], rejected: [{ sha256: await sha256Hex(small), code: 'try_again' }] }, 0]);
+    expect((await s.stored()).used).toBe(0);
+    // Whoever wrote them may be gone too: it is known for as long as somebody may be writing.
+    await s.later(3700); await s.go();
+    expect([await bytesLeft(s), await db.$count(cloudFiles)]).toEqual([0, 0]);
+  }
+  // Sent large meanwhile, that is the file; what the small one still writes is nobody's.
+  const { id } = await s.press(s.member), land = await halfway(s, id, small, true), sha = await sha256Hex(small);
+  const up = (await s.member.ask('POST', s.at(id, '/uploads'), { sha })).body.id;
+  await s.member.request('PUT', s.at(id, `/uploads/${up}/parts/1`), small, { 'content-length': String(small.length) });
+  expect((await s.member.ask('POST', s.at(id, `/uploads/${up}/finish`))).body).toEqual({ state: 'stored' });
+  await land();
+  expect((await s.kept()).map(({ ready }) => ready)).toEqual([true]);
+  await s.later(3700); await s.go();
+  expect([await bytesLeft(s), (await s.member.ask('POST', s.at(id, '/ready'), { manifest: sha, files: 1 })).body.state]).toEqual([1, 'waiting']);
+  await s.member.ask('POST', s.at(id, '/cancel')); await s.go(); await s.later(3700); await s.go();
+  expect([await bytesLeft(s), await db.$count(cloudFiles)]).toEqual([0, 0]);
+}));
+
+test('an upload that couldn’t be stopped is known until it is', () => withData(async (data) => {
+  const s = await studio(data), { MEDIA } = s.env, resume = MEDIA.resumeMultipartUpload.bind(MEDIA), large = bytesOf('a large one'), sha = await sha256Hex(large), { id } = await s.press(s.member);
+  await s.member.ask('POST', s.at(id, '/files'), { files: await s.naming([large], { once: true }) });
+  const { id: up } = (await s.member.ask('POST', s.at(id, '/uploads'), { sha })).body;
+  await s.member.request('PUT', s.at(id, `/uploads/${up}/parts/1`), large, { 'content-length': String(large.length) });
+  const [row] = await data.db.select().from(uploads);
+  MEDIA.resumeMultipartUpload = (key, one) => ({ ...resume(key, one), abort: async () => { throw new Error('no answer'); } });
+  await s.member.ask('POST', s.at(id, '/cancel')); await s.go();
+  // A finish that was on its way gets there after all.
+  await resume(row!.key, row!.multipartId).complete([{ partNumber: 1, etag: `1-${large.length}` }]);
+  MEDIA.resumeMultipartUpload = resume;
+  await s.go();
+  expect([await bytesLeft(s), await data.db.$count(uploads)]).toEqual([0, 0]);
+}));
+
+test('an attempt has one video, on its way or whole', () => withData(async (data) => {
+  const s = await studio(data), { db } = data, id = await s.waiting(s.member), videos = () => db.select().from(uploads).where(eq(uploads.renderId, id));
+  await s.go();
+  const it = await s.boot(), begin = async (one: Uint8Array) => it.call('POST', '/uploads', { sha: await sha256Hex(one), size: one.length }), one = film('one'), two = film('another');
+  const first = (await begin(one)).body.id;
+  await it.call('PUT', `/uploads/${first}/parts/1`, one, { 'content-length': String(one.length) });
+  // Made anew it is another: the one before goes, bytes and all.
+  const second = (await begin(two)).body.id;
+  expect((await videos()).map(({ id }) => id)).toEqual([second]);
+  expect((await it.call('POST', `/uploads/${first}/finish`)).status).toBe(404);
+  await it.call('PUT', `/uploads/${second}/parts/1`, two, { 'content-length': String(two.length) });
+  expect((await it.call('POST', `/uploads/${second}/finish`)).status).toBe(200);
+  expect(said(await begin(one))).toEqual([409, 'changed']);
+  expect((await s.kept()).filter(({ attempt }) => attempt !== null).map(({ id }) => id)).toEqual([second]);
+  // Whatever our code does, the database has no second.
+  const [kept] = (await s.kept()).filter(({ attempt }) => attempt !== null), upload = { workspaceId: s.workspace, renderId: id, attempt: 1, userId: s.member.id, byGuest: false, kind: 'render' as const, size: 1, partBytes: 1, multipartId: 'x', expiresAt: new Date() };
+  await expect(db.insert(cloudFiles).values({ ...kept!, id: crypto.randomUUID(), sha256: 'e'.repeat(64), key: 'cloud/other' }).then()).rejects.toThrow();
+  await db.insert(uploads).values({ ...upload, sha: 'a'.repeat(64), key: 'a' });
+  await expect(db.insert(uploads).values({ ...upload, sha: 'b'.repeat(64), key: 'b' }).then()).rejects.toThrow();
 }));
 
 test('half a video, half a file and what was sent for one render go at once', () => withData(async (data) => {

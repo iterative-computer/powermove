@@ -1,5 +1,5 @@
 /* A studio that renders in the cloud: `sync-fixture`'s, on made-up prices and a made-up provider, with credits to spend. */
-import { eq } from 'drizzle-orm';
+import { eq, isNotNull } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
 import type { Data } from '../src/db/client';
 import { cloudAttempts, cloudFiles, cloudRenders, creditLedger, subscriptions } from '../src/db/schema';
@@ -87,7 +87,8 @@ export async function studio(data: Data) {
     const { headers } = await seedAdmin(data, env, `admin-${crypto.randomUUID()}@example.com`);
     return async (method: string, path: string, body?: unknown) => { const answer = await s.app.request(`/v1/admin${path}`, { method, headers: { ...headers, 'content-type': 'application/json' }, body: body && JSON.stringify(body) } as RequestInit, env); return { status: answer.status, body: answer.status === 204 ? null : await answer.json() as any }; };
   };
-  const kept = () => db.select().from(cloudFiles);
+  /** The files somebody has; one that is nobody's is only known so that its bytes go. */
+  const kept = () => db.select().from(cloudFiles).where(isNotNull(cloudFiles.by));
   return { ...s, door, prices, priced, paid, period, asking, press, at, naming, send, waiting, go, row, attempts, later, boot, draw, credits, us, kept, stored: () => usage(db, workspace) };
 }
 export type Studio = Awaited<ReturnType<typeof studio>>;

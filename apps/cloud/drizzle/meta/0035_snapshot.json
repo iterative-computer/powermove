@@ -1,5 +1,5 @@
 {
-  "id": "810fe725-51f2-4807-929f-29d3ef643249",
+  "id": "f7d98adb-93b2-4037-833b-26cf4b6e064b",
   "prevId": "4d7f7137-7cf5-4d2a-b6a3-ebbd0a349c28",
   "version": "7",
   "dialect": "postgresql",
@@ -686,6 +686,28 @@
           ],
           "isUnique": true,
           "where": "\"cloud_files\".\"attempt\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "cloud_files_one_video": {
+          "name": "cloud_files_one_video",
+          "columns": [
+            {
+              "expression": "render_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "attempt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"cloud_files\".\"attempt\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -6517,6 +6539,28 @@
             }
           ],
           "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "uploads_one_video": {
+          "name": "uploads_one_video",
+          "columns": [
+            {
+              "expression": "render_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "attempt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"uploads\".\"attempt\" is not null",
           "concurrently": false,
           "method": "btree",
           "with": {}

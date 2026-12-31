@@ -19,7 +19,7 @@ export class FakeR2 implements R2Bucket {
   readonly uploads=new Map<string,Map<number,Uint8Array>>();
   async createMultipartUpload(key:string):Promise<R2MultipartUpload>{const id=crypto.randomUUID();this.uploads.set(id,new Map());return this.resumeMultipartUpload(key,id);}
   resumeMultipartUpload(key:string,uploadId:string):R2MultipartUpload{
-    const parts=()=>{const found=this.uploads.get(uploadId);if(!found)throw new Error('NoSuchUpload');return found;};
+    const parts=()=>{const found=this.uploads.get(uploadId);if(!found)throw new Error('The specified multipart upload does not exist. (10024)');return found;};
     return {key,uploadId,
       uploadPart:async(partNumber,value)=>{const bytes=new Uint8Array(await new Response(value as BodyInit).arrayBuffer());parts().set(partNumber,bytes);return {partNumber,etag:`${partNumber}-${bytes.length}`};},
       abort:async()=>{parts();this.uploads.delete(uploadId);},

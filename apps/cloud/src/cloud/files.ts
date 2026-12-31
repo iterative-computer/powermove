@@ -18,6 +18,9 @@ import { V2Error } from '../v2-error';
 /** Days that what someone sent stays for their next render, and that a video does. */
 export const SENT_DAYS = 7, VIDEO_DAYS = 30;
 const sentUntil = sql`now() + ${sql.raw(`interval '${SENT_DAYS} days'`)}`;
+/** How long whoever was given a key may still be writing to it. Its row stays that long, as nobody's: bytes that land after a
+    clean-up are found by the next one, also when whoever wrote them never came back to say so. */
+const WRITING = sql.raw(`interval '1 hour'`);
 export const newKey = () => `cloud/${crypto.randomUUID()}`;
 
 /** Where the bytes of `f` (cloud_render_files) are for its render `r` (cloud_renders), or null. */
@@ -83,7 +86,7 @@ interface Sender { id: string; workspaceId: string; by: string }
 export async function keep(tx: Db, { id, workspaceId, by }: Sender, files: { sha256: string; size: number; once: boolean; key: string; ready: boolean }[]): Promise<{ sha256: string; key: string; ready: boolean }[]> {
   return rowsOf(await tx.execute(sql`insert into cloud_files as c (workspace_id, render_id, by, sha256, size, key, ready, leased_until)
     select ${workspaceId}::uuid, case when r.once then ${id}::uuid end, ${by}, r.sha256, r.size, r.key, r.ready, ${sentUntil} from ${rows(files, 'sha256 text, size bigint, once boolean, key text, ready boolean')} order by r.sha256
-    on conflict (coalesce(render_id, workspace_id), by, sha256) where attempt is null do update set leased_until = excluded.leased_until returning c.sha256, c.key, c.ready`));
+    on conflict (coalesce(render_id, workspace_id), by, sha256) where attempt is null do update set leased_until = excluded.leased_until, at = case when c.ready then c.at else now() end returning c.sha256, c.key, c.ready`));
 }
 /** Stores small files that arrived whole. `open` holds the render as one that still takes files. */
 export async function storeSmall(data: Data, bucket: R2Bucket, sender: Sender, open: (tx: Db) => Promise<unknown>, files: MediaFile[]): Promise<{ stored: string[]; rejected: { sha256: string; code: MediaRejection }[] }> {
@@ -102,15 +105,18 @@ export async function storeSmall(data: Data, bucket: R2Bucket, sender: Sender, o
     await open(tx);
     return keep(tx, sender, good.map(({ file, once }) => ({ sha256: file.sha256, size: file.bytes.length, once, key: newKey(), ready: false })));
   })).map((row) => [row.sha256, row]));
-  await each(good.filter(({ file }) => !at.get(file.sha256)!.ready), async ({ file }) => { await bucket.put(at.get(file.sha256)!.key, file.bytes); });
-  const stored = new Set(rowsOf<{ sha256: string }>(await data.db.execute(sql`update cloud_files c set ready = true from ${rows([...at.values()], 'sha256 text, key text')} where c.key = r.key returning c.sha256`)).map(({ sha256 }) => sha256));
+  const written = good.filter(({ file }) => !at.get(file.sha256)!.ready);
+  await each(written, async ({ file }) => { await bucket.put(at.get(file.sha256)!.key, file.bytes); });
+  const stored = new Set(rowsOf<{ sha256: string }>(await data.db.execute(sql`update cloud_files c set ready = true from ${rows([...at.values()], 'sha256 text, key text')} where c.key = r.key and c.by is not null returning c.sha256`)).map(({ sha256 }) => sha256));
+  // The render ended meanwhile, or the file came another way: these bytes are nobody's.
+  await each(written.filter(({ file }) => !stored.has(file.sha256)), async ({ file }) => { await bucket.delete(at.get(file.sha256)!.key); });
   return { stored: [...stored], rejected: [...rejected, ...good.filter(({ file }) => !stored.has(file.sha256)).map(({ file }) => ({ sha256: file.sha256, code: 'try_again' as const }))] };
 }
 
 /** Holds a render as one that takes what is being sent: its person's files until all are there, or its newest attempt's video.
-    Ending it waits for this, and this for that. */
+    Ending it waits for this, and this for that. A video is alone in it: what else its attempt sends waits too. */
 export async function stillTakes(tx: Db, { id, attempt }: { id: string; attempt: number | null }): Promise<void> {
-  const [open] = rowsOf(await tx.execute(sql`select 1 from cloud_renders where id = ${id}::uuid and ${attempt === null ? sql`state in ('preparing', 'sending')` : sql`ended_at is null and attempt = ${attempt} and state in ('starting', 'drawing', 'checking')`} for share`));
+  const [open] = rowsOf(await tx.execute(sql`select 1 from cloud_renders where id = ${id}::uuid and ${attempt === null ? sql`state in ('preparing', 'sending')` : sql`ended_at is null and attempt = ${attempt} and state in ('starting', 'drawing', 'checking')`} ${attempt === null ? sql`for share` : sql`for update`}`));
   if (!open) throw attempt === null ? new V2Error(409, 'changed') : new V2Error(410, 'over');
 }
 /** A large file that is up, and was read back: what its person sent, or a video, for an hour unless the render takes it.
@@ -120,8 +126,10 @@ export async function keepUpload(tx: Db, { id, attempt }: { id: string; attempt:
   const as = await keptAs(tx, id, sha);
   if (!as || as.size !== size) throw new V2Error(409, 'changed');
   const [kept] = await keep(tx, { id, workspaceId, by: userId }, [{ sha256: sha, size, once: as.once, key, ready: true }]);
-  // A small one's row, whose bytes never came: it has these now.
-  if (kept!.key !== key && !kept!.ready) await tx.execute(sql`update cloud_files set key = ${key}, ready = true where key = ${kept!.key}`);
+  if (kept!.key === key || kept!.ready) return;
+  // A small one's row, whose bytes haven't come: it has these now, and those are nobody's if they still do.
+  await tx.execute(sql`update cloud_files set key = ${key}, ready = true where key = ${kept!.key}`);
+  await tx.insert(cloudFiles).values({ workspaceId, renderId: id, sha256: sha, size: 0, key: kept!.key, ready: false, leasedUntil: sql`now() + ${WRITING}` });
 }
 
 /** Ends the lease of what nobody may have any more. A suspended workspace keeps its own for whoever looks into it. */
@@ -130,14 +138,15 @@ export const letGo = (db: Db) => db.execute(sql`update cloud_files c set leased_
 /** Over, and none that an open render is drawn from. */
 const over = sql`c.leased_until <= now() and not exists (select 1 from cloud_renders r join cloud_render_files f on f.render_id = r.id and f.sha256 = c.sha256 where r.ended_at is null and r.workspace_id = c.workspace_id and r.by = c.by and c.attempt is null and (c.render_id = r.id or c.render_id is null and not f.once))
   and (c.render_id is not null and c.attempt is null or not exists (select 1 from workspaces w where w.id = c.workspace_id and w.suspended_at is not null))`;
-/** Deletes what is over: the bytes under their row's lock, then the row. Whether there may be more. */
+/** Deletes what is over: the bytes under their row's lock, then the row, or for a while only whose it was. Whether there may be more. */
 export async function sweepFiles(data: Data, bucket: R2Bucket, most = 500): Promise<boolean> {
   const found = rowsOf<{ id: string }>(await data.db.execute(sql`select c.id from cloud_files c where ${over} order by c.leased_until limit ${most}`));
   await each(found, ({ id }) => data.tx(async (tx) => {
-    const [file] = rowsOf<{ key: string }>(await tx.execute(sql`select c.key from cloud_files c where c.id = ${id}::uuid and ${over} for update of c skip locked`));
+    const [file] = rowsOf<{ key: string; writing: boolean }>(await tx.execute(sql`select c.key, c.attempt is null and c.at > now() - ${WRITING} as writing from cloud_files c where c.id = ${id}::uuid and ${over} for update of c skip locked`));
     if (!file) return;
     await bucket.delete(file.key);
-    await tx.delete(cloudFiles).where(eq(cloudFiles.id, id));
+    if (file.writing) await tx.update(cloudFiles).set({ by: null, size: 0, ready: false, leasedUntil: sql`${cloudFiles.at} + ${WRITING}` }).where(eq(cloudFiles.id, id));
+    else await tx.delete(cloudFiles).where(eq(cloudFiles.id, id));
   }));
   return found.length === most;
 }

@@ -100,6 +100,23 @@ race('a video that comes in while its render is cancelled leaves nothing behind'
   expect((await s.env.MEDIA.list({ prefix: 'cloud/' })).objects.map(({ key }) => key).filter((key) => !keys.has(key))).toEqual([]);
 });
 
+race('videos of one attempt that come at once: one is whole, and nothing is left of the others', async (s, db) => {
+  s.priced(({ limits }) => { limits.workspaceDayNano = 1e12; limits.dayNano = 1e12; });
+  for (let round = 0; round < ROUNDS; round++) {
+    const id = await s.waiting(s.member); await s.go();
+    const it = await s.boot(); await it.alive('checking', 1000);
+    const sent = await all(4, (n) => it.send(film(`film ${round} ${n}`)));
+    for (const { status } of sent) expect([200, 404, 409]).toContain(status);
+    // All may have been in each other's way; the machine tries again.
+    if (!sent.some(({ status }) => status === 200)) sent.push(await it.send(film(`film ${round}`)));
+    const [whole, ...more] = await db.select().from(cloudFiles).where(sql`${cloudFiles.renderId} = ${id}::uuid and ${cloudFiles.attempt} is not null`);
+    expect([more, sent.filter(({ status }) => status === 200).map((one) => one.id), await db.$count(uploads)]).toEqual([[], [whole!.id], 0]);
+    expect((await it.finish(whole!.id)).status).toBe(204);
+    await s.go(); await s.go();
+  }
+  expect((await s.env.MEDIA.list({ prefix: 'cloud/' })).objects.map(({ key }) => key).sort()).toEqual((await s.kept()).map(({ key }) => key).sort());
+});
+
 race('two machines with one ticket: at most one has a pass, and never both go on', async (s) => {
   s.priced(({ limits }) => { limits.workspaceDayNano = 1e12; limits.dayNano = 1e12; });
   for (let round = 0; round < ROUNDS; round++) {

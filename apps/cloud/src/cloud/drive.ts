@@ -157,6 +157,6 @@ export async function tick(data: Data, env: CloudflareBindings, door: Door | nul
   const over = rowsOf<{ id: string; key: string; multipart_id: string }>(await db.execute(sql`select id, key, multipart_id from uploads where render_id is not null and expires_at < now() order by expires_at limit 200`));
   await safely(over, ({ id, key, multipart_id }) => dropUpload(data, env.MEDIA, { id, key, multipartId: multipart_id }, sql`expires_at < now()`));
   const more = await sweepFiles(data, env.MEDIA) || over.length === 200;
-  const [left] = rowsOf<{ machines: boolean; waiting: boolean; open: boolean }>(await db.execute(sql`select exists (select 1 from cloud_attempts where gone_at is null) as machines, exists (select 1 from cloud_renders where state = 'waiting') as waiting, exists (select 1 from cloud_renders where ended_at is null) as open`));
+  const [left] = rowsOf<{ machines: boolean; waiting: boolean; open: boolean }>(await db.execute(sql`select exists (select 1 from cloud_attempts where gone_at is null) as machines, exists (select 1 from cloud_renders where state = 'waiting') as waiting, exists (select 1 from cloud_renders where ended_at is null) or exists (select 1 from cloud_files where by is null and leased_until > now()) as open`));
   return more ? 1000 : left!.machines ? 5000 : left!.waiting ? 15_000 : left!.open ? 600_000 : null;
 }

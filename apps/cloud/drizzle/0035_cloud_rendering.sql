@@ -98,10 +98,12 @@ ALTER TABLE "cloud_renders" ADD CONSTRAINT "cloud_renders_video_id_cloud_files_i
 CREATE INDEX "cloud_attempts_here_idx" ON "cloud_attempts" USING btree ("ordered_at") WHERE "cloud_attempts"."gone_at" is null;--> statement-breakpoint
 CREATE INDEX "cloud_attempts_ended_idx" ON "cloud_attempts" USING btree ("ended_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "cloud_files_one_each" ON "cloud_files" USING btree (coalesce("render_id", "workspace_id"),"by","sha256") WHERE "cloud_files"."attempt" is null;--> statement-breakpoint
+CREATE UNIQUE INDEX "cloud_files_one_video" ON "cloud_files" USING btree ("render_id","attempt") WHERE "cloud_files"."attempt" is not null;--> statement-breakpoint
 CREATE INDEX "cloud_files_workspace_idx" ON "cloud_files" USING btree ("workspace_id");--> statement-breakpoint
 CREATE INDEX "cloud_files_leased_idx" ON "cloud_files" USING btree ("leased_until");--> statement-breakpoint
 CREATE INDEX "cloud_renders_workspace_idx" ON "cloud_renders" USING btree ("workspace_id","asked_at");--> statement-breakpoint
 CREATE INDEX "cloud_renders_by_idx" ON "cloud_renders" USING btree ("by","asked_at");--> statement-breakpoint
 CREATE INDEX "cloud_renders_open_idx" ON "cloud_renders" USING btree ("state") WHERE "cloud_renders"."ended_at" is null;--> statement-breakpoint
 ALTER TABLE "uploads" ADD CONSTRAINT "uploads_render_id_cloud_renders_id_fk" FOREIGN KEY ("render_id") REFERENCES "public"."cloud_renders"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE UNIQUE INDEX "uploads_one_video" ON "uploads" USING btree ("render_id","attempt") WHERE "uploads"."attempt" is not null;--> statement-breakpoint
 CREATE UNIQUE INDEX "uploads_one_each" ON "uploads" USING btree (coalesce("render_id", "project_id", "workspace_id"),coalesce("attempt", 0),"user_id","kind","sha");
