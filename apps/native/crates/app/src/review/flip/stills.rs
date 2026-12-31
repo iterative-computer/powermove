@@ -72,13 +72,19 @@ pub(super) fn small(cloud: &Cloud, profile: &Path, review: &Uuid, video: &Review
 /// All of a picture.
 pub(super) const WHOLE: Part = [0., 0., 1., 1.];
 
-/// Which notes had their picture made, or were tried, for as long as the
+/// Which notes had their picture made, or were tried, and which videos theirs, for as long as the
 /// project is open.
 #[derive(Default)]
 pub(super) struct Made {
     tried: BTreeSet<Uuid>,
     /// The project is closed.
     pub stop: Arc<AtomicBool>,
+}
+impl Made {
+    /// Whether the small pictures of `video` are asked for now, which is once.
+    pub fn asks(&mut self, video: &Uuid) -> bool {
+        self.tried.insert(video.clone())
+    }
 }
 impl Drop for Made {
     fn drop(&mut self) {

@@ -201,6 +201,7 @@ pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Op
     }
     play_file(v, cx);
     edit::ready(v, video, cx);
+    follow(v, cx);
     look::put(v, cx);
     v.follow_shown(cx);
     v.update_view_builtins(cx);
@@ -215,7 +216,15 @@ pub fn go(v: &mut Controller, frame: u32, cx: &mut Context<Controller>) {
     if v.flip.screen.is_none() {
         stand(v, cx);
     }
+    follow(v, cx);
     changed(v, cx);
+}
+/// Has the timeline show the moment gone to, as it does while it plays.
+fn follow(v: &Controller, cx: &mut Context<Controller>) {
+    let Some(timeline) = v.flip.edit.as_ref().map(|edit| edit.timeline.clone()) else { return };
+    let time = time(v);
+    // It may be what asked to go there.
+    cx.defer(move |cx| timeline.update(cx, |timeline, cx| timeline.follow_playhead(time, cx)));
 }
 /// Back to the editor's own edit, just as it was left.
 pub fn leave(v: &mut Controller, cx: &mut Context<Controller>) {
@@ -268,12 +277,18 @@ pub fn fetch_ahead(v: &mut Controller, review: &Review, video: &ReviewVideo, cx:
     }
     let Some(file) = video.video.clone() else { return };
     if files::has(&v.profile, &file.sha256) {
-        return stills::due(v, review, video, cx);
+        stills::due(v, review, video, cx);
+        if stills::kept(&v.profile, video).any() || !v.flip.stills.asks(&video.id) {
+            return;
+        }
     }
     let (profile, ids) = (v.profile.clone(), (review.id.clone(), video.id.clone()));
     let (this, stop, of) = (cx.entity().downgrade(), v.flip.stills.stop.clone(), (review.clone(), video.clone()));
     let watch = stop.clone();
+    let small = video.clone();
     crate::collab::run(cx, move |cloud| {
+        // The small ones first: they stand in while the video still comes.
+        stills::small(cloud, &profile, &ids.0, &small);
         files::fetch(cloud, &profile, (&ids.0, &ids.1), &file, &mut |_| !watch.load(Ordering::Relaxed))
     }, move |fetched, cx| {
         let _ = this.update(cx, |v, cx| {
