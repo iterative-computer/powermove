@@ -525,7 +525,7 @@ fn h264_generation_psnr_at_matched_rate() {
         s.dither = false;
         let job = full_frame_job_sized(&path, s, engine.clone(), w, h, frames);
         let mut plan = plan_export(&job).unwrap();
-        plan.spec.codec = Codec::H264 { bitrate_bps: bps };
+        plan.spec.codec = Codec::H264 { bitrate_bps: bps, web: false };
         let sink = pm_export::mac::VideoToolboxSink::new(&plan.spec).unwrap();
         run_export_into(
             r,

@@ -102,6 +102,10 @@ pub enum Codec {
     /// are Draft, High and Max at 4, 16 and 40 Mbps.
     H264 {
         bitrate_bps: u32,
+        /// For a page that plays it: the frames in the order they show, so the
+        /// first is at 0 wherever it plays, and a keyframe every second, so a
+        /// press on any frame is quickly there.
+        web: bool,
     },
     /// HEVC Main (8-bit) or Main10 (10-bit), 4:2:0 SDR. With alpha the stream is
     /// HEVC with alpha at 8 bits (S2: 10-bit alpha streams do not play back on
@@ -184,7 +188,7 @@ impl Codec {
     /// The codec's average bit rate, for codecs with rate control.
     pub fn bitrate_bps(self) -> Option<u32> {
         match self {
-            Codec::H264 { bitrate_bps }
+            Codec::H264 { bitrate_bps, .. }
             | Codec::Hevc { bitrate_bps, .. }
             | Codec::Vp9 { bitrate_bps }
             | Codec::Vp8 { bitrate_bps } => Some(bitrate_bps),
@@ -725,7 +729,7 @@ impl ExportSpec {
             Dither::Off => false,
             Dither::Default => match self.codec {
                 Codec::Png { sixteen_bit: false } => true,
-                Codec::H264 { bitrate_bps } => {
+                Codec::H264 { bitrate_bps, .. } => {
                     let pixels_per_second =
                         f64::from(self.width) * f64::from(self.height) * self.rate.num() as f64
                             / self.rate.den() as f64;
@@ -789,6 +793,7 @@ mod tests {
         );
         let h264 = Codec::H264 {
             bitrate_bps: 16_000_000,
+            web: false,
         };
         assert_eq!(h264.input_format(false), InputFormat::V420);
         let hevc = |ten_bit| Codec::Hevc {
@@ -839,6 +844,7 @@ mod tests {
             height,
             ..spec(Codec::H264 {
                 bitrate_bps: 40_000_000,
+                web: false,
             })
         };
         assert!(h264(1280, 720).dither_enabled());
@@ -851,6 +857,7 @@ mod tests {
         assert!(s.dither_enabled());
         s.codec = Codec::H264 {
             bitrate_bps: 4_000_000,
+            web: false,
         };
         s.dither = Dither::Off;
         assert!(!s.dither_enabled());
@@ -868,6 +875,7 @@ mod tests {
         assert!(s.validate().is_err(), "ProRes in MP4");
         let mut s = spec(Codec::H264 {
             bitrate_bps: 16_000_000,
+            web: false,
         });
         s.width = 63;
         assert!(s.validate().is_err(), "odd width");
@@ -971,6 +979,7 @@ mod tests {
         assert!(s.validate().is_err(), "audio in a PNG");
         let mut s = spec(Codec::H264 {
             bitrate_bps: 16_000_000,
+            web: false,
         });
         s.tags = ColorTags::SrgbImage;
         assert!(s.validate().is_err(), "image tags on video");
