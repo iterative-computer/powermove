@@ -96,16 +96,13 @@ pub fn credit_rows(billing: &Billing, owner: bool) -> Vec<Value> {
     rows
 }
 
-/// What past the plan the page says, under what is in use. `links`: what of
-/// that is in review links.
-pub fn storage_rows(storage: &Storage, at: &Workspace, links: u64, day: &dyn Fn(Time) -> String) -> Vec<Value> {
+/// What past the plan the page says, under what is in use.
+pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> String) -> Vec<Value> {
     let mut rows = vec![];
     if let Some(ending) = &storage.ending {
-        // The rest fits: only what a plan without links doesn't hold goes.
-        let plan = at.plan.as_deref();
-        let only = links > 0 && ending.why == EndingWhy::Plan && plan != Some(super::AERO) && storage.used.saturating_sub(links) <= storage.limit;
+        let only = ending.only_reviews;
         let why = match ending.why {
-            EndingWhy::Plan if plan.is_none() => "The workspace has no plan any more.",
+            EndingWhy::Plan if at.plan.is_none() => "The workspace has no plan any more.",
             EndingWhy::Plan if only => "The workspace’s plan has no review links.",
             EndingWhy::Plan => "The workspace stores more than its plan holds.",
             EndingWhy::Extra => "What was paid for extra storage runs out.",
@@ -516,23 +513,20 @@ mod tests {
     }
     #[test]
     fn what_leaves_the_cloud_is_called_what_it_is() {
-        let ending = |plan: Option<&str>, used: u64, links: u64, why: &str, at: &str| {
+        let ending = |plan: Option<&str>, only: bool, at: &str| {
             let storage: Storage = serde_json::from_value(json!({
-                "used": used * GB, "uploading": 0, "held": 0, "limit": if plan.is_some() { 10 * GB } else { 0 }, "ending": {"at": at, "why": why}, "extra": null,
+                "used": 12 * GB, "uploading": 0, "held": 0, "limit": 10 * GB, "ending": {"at": at, "why": "plan", "onlyReviews": only}, "extra": null,
             })).unwrap();
             let fake = pm_cloud_client::Cloud::new(std::sync::Arc::new(super::super::fake::Fake::studio()));
             let at = Workspace { plan: plan.map(str::to_owned), ..fake.workspaces().unwrap()[0].clone() };
-            let one = storage_rows(&storage, &at, links * GB, &|_| "Jan 12".to_owned()).remove(0);
+            let one = storage_rows(&storage, &at, &|_| "Jan 12".to_owned()).remove(0);
             (one["label"].as_str().unwrap().to_owned(), one["detail"].as_str().unwrap().to_owned())
         };
         let (later, before) = ("2100-01-12T09:00:00.000Z", "2020-01-12T09:00:00.000Z");
-        let (label, line) = ending(Some("aerolite"), 12, 5, "plan", later);
+        let (label, line) = ending(Some("aerolite"), true, later);
         assert_eq!((&*label, &*line), ("Review Videos Leave the Cloud on Jan 12", "The workspace’s plan has no review links. Clients can watch them until then. Their comments stay."));
-        assert_eq!(ending(Some("aerolite"), 12, 5, "plan", before).0, "Review Videos Are Leaving the Cloud");
-        assert!(ending(None, 5, 5, "plan", later).1.starts_with("The workspace has no plan any more."));
-        // More goes than what was sent, or something else.
-        for (plan, used, links, why) in [(Some("aerolite"), 20, 5, "plan"), (None, 20, 5, "plan"), (Some("aero"), 12, 5, "plan"), (Some("aerolite"), 12, 5, "extra"), (Some("aerolite"), 12, 0, "plan")] {
-            assert_eq!(ending(plan, used, links, why, later).0, "Footage Leaves the Cloud on Jan 12");
-        }
+        assert_eq!(ending(Some("aerolite"), true, before).0, "Review Videos Are Leaving the Cloud");
+        assert!(ending(None, true, later).1.starts_with("The workspace has no plan any more."));
+        assert_eq!(ending(Some("aerolite"), false, later).0, "Footage Leaves the Cloud on Jan 12");
     }
 }

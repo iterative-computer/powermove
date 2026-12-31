@@ -644,7 +644,7 @@ impl Shown<'_> {
             rows.extend(self.small_only(STORAGE));
         }
         let links = read.reviews.iter().map(|link| link.bytes).sum();
-        rows.extend(paying::storage_rows(storage, self.at, links, self.day));
+        rows.extend(paying::storage_rows(storage, self.at, self.day));
         // Only an owner knows of them all.
         if self.owner() && links > 0 {
             let mut only = row("links", STORAGE, "In Review Links", "status");

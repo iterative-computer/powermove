@@ -100,12 +100,12 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
             format!("{person} finished rendering {project}. The video is in its Export window.")
         }
         "footage_ending" => match sent(detail) {
-            Some(SentToo::Only) => format!("Videos at the review links of {workspace} leave the cloud{}, as its plan has no links. Comments stay.", on(detail)),
+            Some(SentToo::Only) => format!("Videos at the review links of {workspace} leave the cloud{} unless an owner pays for them. Comments stay.", on(detail)),
             Some(SentToo::Too) => format!("Footage of {workspace} and the videos at its review links leave the cloud{}. Until then it can all be downloaded.", on(detail)),
             None => format!("Footage of {workspace} leaves the cloud{}. Until then it can all be downloaded.", on(detail)),
         },
         "footage_removed" => match sent(detail) {
-            Some(SentToo::Only) => format!("Videos at the review links of {workspace} left the cloud. An owner can bring them back by choosing Aero{}.", until(detail)),
+            Some(SentToo::Only) => format!("Videos at the review links of {workspace} left the cloud. An owner can bring them back by paying for them{}.", until(detail)),
             Some(SentToo::Too) => format!("Footage of {workspace} and the videos at its review links left the cloud. An owner can bring it back by paying for it{}.", until(detail)),
             None => format!("Footage of {workspace} left the cloud. An owner can bring it back by paying for it{}.", until(detail)),
         },
@@ -298,7 +298,7 @@ mod tests {
             let of = json!({"workspace": {"id": "w", "name": "Studio"}, "footage": {"at": "2026-12-24T10:00:00.000Z", "sent": sent}});
             text(kind, &detail(of)).unwrap()
         };
-        for (kind, only) in [("footage_ending", "as its plan has no links. Comments stay."), ("footage_removed", "by choosing Aero"), ("footage_back", "are back")] {
+        for (kind, only) in [("footage_ending", "unless an owner pays for them. Comments stay."), ("footage_removed", "by paying for them"), ("footage_back", "are back")] {
             let one = said(kind, json!("only"));
             assert!(one.contains("ideos at the review links of Studio") && one.contains(only) && !one.contains("ootage"), "{one}");
             // What a newer cloud may say reads as before.
