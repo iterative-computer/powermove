@@ -12,6 +12,9 @@ import { moveProject } from '../moving';
 import { guestsOf, limited, membersOf, named, ownersOf, personColumns, record, stillHeld, tell, toPerson, within } from '../people';
 import { projectDto, sharedWith, withDocument } from '../projects';
 import { linksChanged, shareReviews } from '../reviews/files';
+import { settle } from '../sync/guests';
+import { pushLock } from '../sync/lines';
+import { libraryOf } from '../sync/refs';
 import { V2Error } from '../v2-error';
 import { bodyOf } from './session';
 
@@ -109,15 +112,18 @@ export const projectRoutes = new Hono<Env>()
     await c.var.data.tx(async (tx) => {
       const [row] = await tx.select({ workspaceId: projects.workspaceId, documentId: projects.documentId }).from(projects).where(and(eq(projects.id, id), stillHeld(projects.deletedAt))).limit(1);
       if (!row) throw notFound();
+      await pushLock(tx, row.workspaceId);
       // Who isn't an owner of its workspace doesn't learn that there was a project.
       const member = await memberOf(tx, caller, row.workspaceId, { hold: true });
       if (member.role !== 'owner') throw notFound();
       await lockProject(tx, id);
       const [there] = await tx.select({ id: projects.id }).from(projects).where(and(eq(projects.workspaceId, row.workspaceId), eq(projects.documentId, row.documentId), isNull(projects.deletedAt))).limit(1);
       if (there && there.id !== id) throw new V2Error(409, 'project_exists');
-      const [back] = await tx.update(projects).set({ deletedAt: null }).where(and(eq(projects.id, id), stillHeld(projects.deletedAt))).returning({ id: projects.id });
+      const [back] = await tx.update(projects).set({ deletedAt: null }).where(and(eq(projects.id, id), eq(projects.workspaceId, row.workspaceId), stillHeld(projects.deletedAt))).returning({ id: projects.id });
       if (!back) throw notFound();
       await linksChanged(tx, sql`r.project_id = ${id}::uuid`);
+      // Library pushes skip deleted projects. Catch up only the lines their guests may read.
+      await settle(tx, id, await libraryOf(tx, row.workspaceId));
       const project = await about(tx, id);
       await tell(tx, [...await membersOf(tx, row.workspaceId), ...await guestsOf(tx, id)], 'project_restored', { project, person: await named(tx, caller.userId) }, caller.userId);
       await record(tx, row.workspaceId, caller.userId, 'project_restored', { project });

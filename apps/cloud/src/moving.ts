@@ -54,9 +54,14 @@ export async function moveProject(tx: Db, caller: Caller, projectId: string, to:
   const [links] = rowsOf<{ bytes: string }>(await tx.execute(sql`select coalesce(sum(f.size), 0) as bytes from review_files f join reviews r on r.id = f.review_id where r.project_id = ${projectId}::uuid`));
   bytes += Number(links!.bytes);
   await admit(tx, { projectId, workspaceId: to, as: role }, caller.userId, { bytes, back });
+  // A push in the new workspace must be able to keep files sent before the move. Carry the longer lease,
+  // preserving any hold until a push takes the file. A permanent copy on either side wins.
   for (const { table, key, gone, ...hold } of HOLDS) await tx.execute(sql`insert into ${table} as t (workspace_id, ${key}, size, added_by, by_guest, leased_until, ${gone})
     select ${to}::uuid, w.${key}, w.size, w.added_by, w.by_guest, w.leased_until, w.${gone} from ${its({ table, key, gone, ...hold })} order by w.${key}
-    on conflict (workspace_id, ${key}) do update set leased_until = null, ${gone} = null where excluded.leased_until is null and excluded.${gone} is null`);
+    on conflict (workspace_id, ${key}) do update set
+      leased_until = case when excluded.leased_until is not null then greatest(t.leased_until, excluded.leased_until) end,
+      ${gone} = case when excluded.leased_until is not null then t.${gone} end
+    where (t.leased_until is not null or t.${gone} is not null) and (excluded.leased_until is not null or excluded.${gone} is null)`);
   await tx.execute(sql`update uploads set workspace_id = ${to}::uuid where project_id = ${projectId}::uuid`);
   await tx.execute(sql`update review_files f set taken_at = null from reviews r where r.id = f.review_id and r.project_id = ${projectId}::uuid`);
   await tx.execute(sql`update reviews set workspace_id = ${to}::uuid where project_id = ${projectId}::uuid`);
