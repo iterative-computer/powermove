@@ -37,6 +37,15 @@ const CODING_TOOLS: &str = "Bash,Read,Edit,Write,WebSearch,WebFetch,AskUserQuest
 const PROJECT_TOOLS: &str = "Read,Bash,WebSearch,WebFetch,ToolSearch";
 /// A Composition-only run has Powermove's tools and the search that loads them.
 const EDITOR_TOOLS: &str = "ToolSearch";
+const HELD_FLAGS: [&str; 5] =
+    ["--setting-sources", "", "--disable-slash-commands", "--no-chrome", "--restricted"];
+/// Claude Code's own switches for what no flag closes, for a held run.
+pub(crate) const HELD_VARS: [(&str, &str); 4] = [
+    ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
+    ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
+    ("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1"),
+    ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+];
 const DISALLOWED: &str =
     "Bash,Monitor,PowerShell,Read,Glob,Grep,Write,Edit,NotebookEdit,WebSearch,WebFetch";
 const ASKING: &str = "APPROVALS\nThe sandbox confines writes to this workspace. When a command genuinely needs to run outside it, such as installing a font or writing to the user's home folder, retry that one command with dangerouslyDisableSandbox: true and a clear description. Powermove asks the user to approve it; if they decline, do not retry it.";
@@ -59,7 +68,7 @@ impl Options {
             .cloned()
             .ok_or("Invalid external MCP servers")?;
         external.remove("powermove");
-        if authority.access == Access::Editor {
+        if authority.access.confined() {
             external.clear();
         }
         let external_tools = external
@@ -95,15 +104,21 @@ impl Options {
                 json!({"mcpServers":external}).to_string(),
             )?,
         ];
-        if authority.access == Access::Project {
+        let held = authority.access == Access::Held;
+        if held || authority.access == Access::Project {
             args.push("--strict-mcp-config".into());
+        }
+        // Nothing of the person's setup reaches a held run: settings files
+        // (and with them hooks and plugins), skills and commands, Chrome.
+        if held {
+            args.extend(HELD_FLAGS.map(str::to_owned));
         }
         for (flag, value) in [("--model", &self.model), ("--effort", &self.effort)] {
             if let Some(value) = value.as_ref().filter(|s| !s.is_empty()) {
                 args.extend([flag.into(), value.clone()]);
             }
         }
-        if authority.access == Access::Editor {
+        if authority.access.confined() {
             args.push("--no-session-persistence".into());
         }
         if let Some(session) = self.session_id.as_ref().filter(|s| !s.is_empty()) {
@@ -116,7 +131,7 @@ impl Options {
                 CODING_TOOLS.into(),
             ]);
         } else {
-            let editor = authority.access == Access::Editor;
+            let editor = authority.access.confined();
             let mut sandbox = json!({"enabled":true,"autoAllowBashIfSandboxed":!editor,
                 "allowUnsandboxedCommands":asking,"failIfUnavailable":true});
             if !editor {
@@ -125,8 +140,15 @@ impl Options {
                 // pip, gh and the like can't open any https address.
                 sandbox["enableWeakerNetworkIsolation"] = json!(true);
             }
+            let mut settings = json!({"sandbox":sandbox});
+            if held {
+                settings["disableAllHooks"] = json!(true);
+                settings["autoMemoryEnabled"] = json!(false);
+                settings["disableClaudeAiConnectors"] = json!(true);
+            }
+            let own = if held { "" } else { EDITOR_TOOLS };
             let mut tools = if editor {
-                EDITOR_TOOLS.to_owned()
+                own.to_owned()
             } else if asking {
                 PROJECT_TOOLS
                     .split(',')
@@ -137,7 +159,9 @@ impl Options {
                 PROJECT_TOOLS.to_owned()
             };
             if self.native_tools.is_some() {
-                tools.push(',');
+                if !tools.is_empty() {
+                    tools.push(',');
+                }
                 tools.push_str(
                     &if editor {
                         &self.inspection_tool_names
@@ -162,9 +186,9 @@ impl Options {
                 }
                 .into(),
                 "--settings".into(),
-                json!({"sandbox":sandbox}).to_string(),
+                settings.to_string(),
                 "--tools".into(),
-                if editor { EDITOR_TOOLS } else { CODING_TOOLS }.into(),
+                if editor { own } else { CODING_TOOLS }.into(),
                 "--allowedTools".into(),
                 tools,
             ]);
@@ -229,7 +253,7 @@ impl Options {
         process.args = self.argv(&authority, &files)?;
         let client = |options: &Self| {
             let client = claude::Client::new(run.clone(), authority.clone(), 0);
-            if authority.access != Access::Editor {
+            if !authority.access.confined() {
                 client
                     .with_guard_prompt(options.prompt.clone())
                     .automated(options.automated)
@@ -263,10 +287,16 @@ impl Options {
         } else {
             Some(files)
         };
+        let message = if authority.access == Access::Held {
+            claude::message_with(&self.prompt, &self.image_paths)
+                .map_err(|e| format!("The note's picture can't be read: {e}"))?
+        } else {
+            claude::user_message(&self.prompt, &self.image_paths)
+        };
         Ok(transport::spawn_prepared(
             process,
             transport::Machine::Claude(client(self)),
-            vec![claude::user_message(&self.prompt, &self.image_paths)],
+            vec![message],
             before_spawn,
             warm,
         )

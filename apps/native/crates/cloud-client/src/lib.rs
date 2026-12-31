@@ -11,6 +11,7 @@ mod api;
 mod http;
 pub mod library;
 pub mod person;
+pub mod review;
 pub mod shared;
 pub mod transfer;
 pub mod wire;

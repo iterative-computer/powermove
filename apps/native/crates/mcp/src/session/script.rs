@@ -1536,6 +1536,7 @@ impl McpSession {
         name: &str,
         args: &Value,
     ) -> Result<std::result::Result<Value, Option<String>>> {
+        self.check_held(name, args)?;
         if !matches!(
             name,
             STATE | RESULT | SKILLS | "apply_commands" | "get_project_state" | "get_timeline" | "list_media"
@@ -1639,6 +1640,7 @@ impl McpSession {
         name: &str,
         args: &Value,
     ) -> Result<std::result::Result<pm_runtime_v8::Job, Option<String>>> {
+        self.check_held(name, args)?;
         self.wait_for_pause()?;
         let frames = self.script_frames.clone();
         let key = self.read_key(name, args);

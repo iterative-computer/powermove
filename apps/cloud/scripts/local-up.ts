@@ -22,4 +22,4 @@ try {
   if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   console.log('Kept existing .dev.vars.');
 }
-console.log('Next: bun run dev:local (this terminal), then bun run local:seed --publish (another terminal).');
+console.log('Next: bun run dev:local (this terminal), then bun run local:seed --publish and bun run local:review (another terminal).');

@@ -192,7 +192,8 @@ impl Controller {
     /// Per display tick: panes follow `studioViews`, the shell's tiles, the
     /// document and their own choices.
     pub(crate) fn sync_studio_panes(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.published.clone() else {
+        // A client's video has one view.
+        let Some(p) = self.published.clone().filter(|_| !crate::review::flip::is_on(self)) else {
             self.close_studio_panes();
             return;
         };

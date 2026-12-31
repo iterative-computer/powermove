@@ -1,0 +1,2 @@
+ALTER TABLE "moderation_log" ADD COLUMN "review_id" uuid;--> statement-breakpoint
+ALTER TABLE "moderation_log" ADD CONSTRAINT "moderation_log_review_id_reviews_id_fk" FOREIGN KEY ("review_id") REFERENCES "public"."reviews"("id") ON DELETE set null ON UPDATE no action;

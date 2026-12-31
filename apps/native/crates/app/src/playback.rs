@@ -1,5 +1,5 @@
 //! A native transport feed. This updates CALayers without notifying GPUI.
-use crate::session::Controller;
+use crate::{review::flip, session::Controller};
 use gpui::*;
 use objc2::{MainThreadMarker, msg_send};
 use objc2::{rc::Retained, runtime::AnyObject};
@@ -212,12 +212,14 @@ impl Drop for FrameOutline {
 /// its first real frame (PM-384): the frame the viewer last showed for it
 /// (`crate::poster::last_frame_files`), drawn over the viewer's layer, as
 /// the viewer fits its picture. Gone with the first frame of the project.
-struct Placeholder {
+pub(crate) struct Placeholder {
     layer: Retained<AnyObject>,
     doc_id: u64,
 }
 impl Placeholder {
-    fn over(viewer: &metal::MetalLayer, poster: &std::path::Path, doc_id: u64) -> Option<Self> {
+    /// `part` of the picture stands over the viewer: where it begins, and its
+    /// size, 0 to 1 from the top left corner.
+    pub(crate) fn over(viewer: &metal::MetalLayer, poster: &std::path::Path, doc_id: u64, part: [f64; 4]) -> Option<Self> {
         let path = objc2_foundation::NSString::from_str(&poster.to_string_lossy());
         let image = objc2_app_kit::NSImage::initWithContentsOfFile(
             <objc2_app_kit::NSImage as objc2::AnyThread>::alloc(),
@@ -234,11 +236,46 @@ impl Placeholder {
             let _: () = msg_send![&*layer, setContents: &*image];
             let _: () = msg_send![&*layer, setContentsGravity: objc2_quartz_core::kCAGravityResizeAspect];
             let _: () = msg_send![&*layer, setFrame: bounds];
+            let [x, y, w, h] = part;
+            // A layer's unit square stands on the picture's lower left corner.
+            let part = NSRect::new(NSPoint::new(x, 1. - y - h), NSSize::new(w, h));
+            let _: () = msg_send![&*layer, setContentsRect: part];
             // Width and height follow the viewer (kCALayerWidthSizable | kCALayerHeightSizable).
             let _: () = msg_send![&*layer, setAutoresizingMask: 0x2u32 | 0x10u32];
             let _: () = msg_send![parent, addSublayer: &*layer];
             let _: () = msg_send![objc2::class!(CATransaction), commit];
             Some(Self { layer, doc_id })
+        }
+    }
+    /// An empty frame over the viewer that says why there is no picture.
+    pub(crate) fn empty(viewer: &metal::MetalLayer, why: &str, t: &pm_design::Tokens) -> Option<Self> {
+        unsafe {
+            let layer: Retained<AnyObject> = Retained::from_raw(msg_send![objc2::class!(CALayer), new])?;
+            let words: Retained<AnyObject> = Retained::from_raw(msg_send![objc2::class!(CATextLayer), new])?;
+            let parent = foreign_types::ForeignType::as_ptr(viewer) as *mut AnyObject;
+            let bounds: NSRect = msg_send![parent, bounds];
+            let scale: f64 = msg_send![parent, contentsScale];
+            let font = objc2_app_kit::NSFont::systemFontOfSize(t.typography.body as f64);
+            let font_ref = Retained::as_ptr(&font) as *const std::ffi::c_void;
+            let line = f64::from(t.metrics.hit);
+            let _: () = msg_send![objc2::class!(CATransaction), begin];
+            let _: () = msg_send![objc2::class!(CATransaction), setDisableActions: true];
+            let _: () = msg_send![&*layer, setBackgroundColor: &*crate::playhead::colour(t.colors.fill_strong, 1.)];
+            let _: () = msg_send![&*layer, setFrame: bounds];
+            let _: () = msg_send![&*layer, setAutoresizingMask: 0x2u32 | 0x10u32];
+            let _: () = msg_send![&*words, setFont: font_ref];
+            let _: () = msg_send![&*words, setFontSize: t.typography.body as f64];
+            let _: () = msg_send![&*words, setForegroundColor: &*crate::playhead::colour(t.colors.secondary, 1.)];
+            let _: () = msg_send![&*words, setAlignmentMode: objc2_quartz_core::kCAAlignmentCenter];
+            let _: () = msg_send![&*words, setContentsScale: scale];
+            let _: () = msg_send![&*words, setString: &*objc2_foundation::NSString::from_str(why)];
+            let _: () = msg_send![&*words, setFrame: NSRect::new(NSPoint::new(0., (bounds.size.height - line) / 2.), NSSize::new(bounds.size.width, line))];
+            // As wide as the frame, and in its middle (kCALayerMinYMargin | kCALayerMaxYMargin).
+            let _: () = msg_send![&*words, setAutoresizingMask: 0x2u32 | 0x8u32 | 0x20u32];
+            let _: () = msg_send![&*layer, addSublayer: &*words];
+            let _: () = msg_send![parent, addSublayer: &*layer];
+            let _: () = msg_send![objc2::class!(CATransaction), commit];
+            Some(Self { layer, doc_id: 0 })
         }
     }
 }
@@ -375,6 +412,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut studio_status = None;
     let mut measured = None::<((f32, f32), Slot)>;
     let mut last_playhead_style = None::<(pm_design::Playhead, u32, u64)>;
+    // Where the open edit's timeline has its time, from the panel's corner.
+    let mut time_slot = None::<gpui::Bounds<gpui::Pixels>>;
     let mut last_timecode_style = None::<(u64, u32, u32, u32, Option<u32>)>;
     let mut last_playing_event = None::<bool>;
     // The playhead as extensions last heard it (`time`), and when.
@@ -400,7 +439,9 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
             }
             if weak.update(cx, |v,cx| {
                 v.sync_easing_preview(cx);
-                let Some(viewer)=&v.viewer else{
+                // A client's video, or the editor's own picture.
+                let film = flip::shows_film(v);
+                let Some(viewer)=&flip::viewer(v).cloned() else{
                     link.set_paused(true); *current.borrow_mut()=None; binding=None; placeholder=None;
                     // A closed project (Home stays in the window) leaves no playhead.
                     if let Some(p)=&mut playhead { p.hide(); p.place_easing(None, NSRect::default()); }
@@ -411,13 +452,14 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 };
                 let new_viewer = current.borrow().as_ref().map(|v|v.identity()) != Some(viewer.identity());
                 if new_viewer { easing_skim = None; }
-                let layer_id = foreign_types::ForeignType::as_ptr(&host.borrow().viewer_layer()) as usize;
+                let layer = if film { host.borrow().viewer_layer() } else { host.borrow().own_viewer_layer() };
+                let layer_id = foreign_types::ForeignType::as_ptr(&layer) as usize;
                 if new_viewer || bound_layer != Some(layer_id) {
                     bound_layer = Some(layer_id);
                     *current.borrow_mut() = Some(viewer.clone());
                     binding = Some(pm_engine_service::layers::OutputBinding::new(
                         &host.borrow().window,
-                        host.borrow().viewer_layer(),
+                        layer,
                         publish_output.clone(),
                     ));
                     binding.as_ref().unwrap().sync();
@@ -425,14 +467,14 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     // first frame, also across a viewer bound again for the
                     // same document before that frame (PM-384).
                     let doc = v.published.as_ref().map(|p| p.snapshot.doc_id);
-                    let poster = v.viewer_poster.take();
+                    let poster = if film { None } else { v.viewer_poster.take() };
                     // The layer it sits on is the window's, kept across viewers.
-                    if !placeholder_kept(placeholder.as_ref().map(|p| p.doc_id), poster.is_some(), doc) {
+                    if !film && !placeholder_kept(placeholder.as_ref().map(|p| p.doc_id), poster.is_some(), doc) {
                         placeholder = poster.zip(doc)
-                            .and_then(|(poster, doc)| Placeholder::over(&host.borrow().viewer_layer(), &poster, doc));
+                            .and_then(|(poster, doc)| Placeholder::over(&host.borrow().own_viewer_layer(), &poster, doc, [0., 0., 1., 1.]));
                     }
                     crate::diag::line(serde_json::json!({"placeholder": placeholder.is_some()}));
-                    if std::env::var_os("PM_ENGINE_TRACE").is_some() {
+                    if !film && std::env::var_os("PM_ENGINE_TRACE").is_some() {
                         let _ = viewer.command(pm_protocol::clock::TransportCommand::SetLoop { range: Some(pm_protocol::common::TickRange {
                             start: pm_protocol::common::Ticks::ZERO,
                             end: pm_protocol::common::Ticks::new((v.duration() * pm_protocol::common::TICKS_PER_SECOND as f64) as i64).unwrap_or(pm_protocol::common::Ticks::from_whole_seconds(1))
@@ -450,8 +492,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 }
                 let viewer_stamp = sample.stamp;
                 let status = &sample.status;
-                if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| f.stamp.doc_id == p.snapshot.doc_id) && f.gpu_ok && f.completion_host_seconds.is_some()) { v.pro_media.first_frame_ready(); }
-                if status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && !frame.stand_ins && viewer_stamp.is_some_and(|stamp| frame.stamp.generation == stamp.generation && frame.stamp.revision == stamp.revision && frame.stamp.doc_id == stamp.doc_id)) {
+                if !film && status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| f.stamp.doc_id == p.snapshot.doc_id) && f.gpu_ok && f.completion_host_seconds.is_some()) { v.pro_media.first_frame_ready(); }
+                if film == flip::is_on(v) && status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && !frame.stand_ins && viewer_stamp.is_some_and(|stamp| frame.stamp.generation == stamp.generation && frame.stamp.revision == stamp.revision && frame.stamp.doc_id == stamp.doc_id)) {
                     host.borrow_mut().reveal_viewer_raster();
                     if host.borrow_mut().viewer_picture_ready() {
                         let host = host.clone();
@@ -468,71 +510,84 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 if let Some(p) = &placeholder {
                     p.show(!crate::panels::ghost_shows(v, "viewer"));
                 }
-                let next_studio_status = (
-                    status.studio_render, status.refine_progress, status.export_estimate.clone(),
-                    status.effective_quality.to_bits(),
-                );
-                if studio_status.as_ref()!=Some(&next_studio_status) {
-                    studio_status=Some(next_studio_status);
-                    v.update_builtins(cx);
-                }
-                v.tell_presented(status.frame.as_ref());
-                v.settle_gizmos(status.frame.as_ref());
-                v.watch_still(status.frame.as_ref(), cx);
-                // The front window's restored project is on screen: the
-                // other restored windows open theirs now.
-                if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| p.snapshot.doc_id == f.stamp.doc_id)) {
-                    v.release_front();
-                }
-                if placeholder.as_ref().is_some_and(|p| status.frame.as_ref().is_some_and(|f| f.stamp.doc_id == p.doc_id)) {
-                    placeholder = None;
-                    crate::diag::line(serde_json::json!({"placeholder": "first frame"}));
-                }
-                if !status.layer_failures.is_empty() {
-                    let contributions = v.extensions.host.as_ref().and_then(|host| host.contributions());
-                    record_layer_failures(&mut v.errors.borrow_mut(), &status.layer_failures, |failure| {
-                        layer_failure_source(failure, v.published.as_deref(), contributions.as_deref())
-                    });
+                if !film {
+                    let next_studio_status = (
+                        status.studio_render, status.refine_progress, status.export_estimate.clone(),
+                        status.effective_quality.to_bits(),
+                    );
+                    if studio_status.as_ref()!=Some(&next_studio_status) {
+                        studio_status=Some(next_studio_status);
+                        v.update_builtins(cx);
+                    }
+                    v.tell_presented(status.frame.as_ref());
+                    v.settle_gizmos(status.frame.as_ref());
+                    v.watch_still(status.frame.as_ref(), cx);
+                    // The front window's restored project is on screen: the
+                    // other restored windows open theirs now.
+                    if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| p.snapshot.doc_id == f.stamp.doc_id)) {
+                        v.release_front();
+                    }
+                    if placeholder.as_ref().is_some_and(|p| status.frame.as_ref().is_some_and(|f| f.stamp.doc_id == p.doc_id)) {
+                        placeholder = None;
+                        crate::diag::line(serde_json::json!({"placeholder": "first frame"}));
+                    }
+                    if !status.layer_failures.is_empty() {
+                        let contributions = v.extensions.host.as_ref().and_then(|host| host.contributions());
+                        record_layer_failures(&mut v.errors.borrow_mut(), &status.layer_failures, |failure| {
+                            layer_failure_source(failure, v.published.as_deref(), contributions.as_deref())
+                        });
+                    }
                 }
                 // Run through the audio-start wait too: its vsync phase places the start.
                 link.set_paused(!status.wants_display);
-                // One readable line; a longer report goes to Window ▸ Error Log.
-                let line=status.error.as_ref().map(|e|{
-                    let (first,rest)=e.split_once('\n').unwrap_or((e,""));
-                    if rest.trim().is_empty() { format!("Viewer: {first}") } else {
-                        crate::error_log::shared(cx).borrow_mut().push("Viewer",e);
-                        format!("Viewer: {first} Details are in Window ▸ Error Log.")
+                if !film {
+                    // One readable line; a longer report goes to Window ▸ Error Log.
+                    let line=status.error.as_ref().map(|e|{
+                        let (first,rest)=e.split_once('\n').unwrap_or((e,""));
+                        if rest.trim().is_empty() { format!("Viewer: {first}") } else {
+                            crate::error_log::shared(cx).borrow_mut().push("Viewer",e);
+                            format!("Viewer: {first} Details are in Window ▸ Error Log.")
+                        }
+                    }).or_else(|| extension_notice.line(status))
+                        .or_else(|| failures_line(status, v.published.as_deref()))
+                        .or_else(|| status.notice());
+                    if line!=shown {
+                        // Layers newly left out (or back): Properties marks them.
+                        v.update_builtins(cx);
+                        match &line {
+                            Some(text)=>{v.message=text.clone();cx.notify();}
+                            None if shown.as_ref()==Some(&v.message)=>{v.message.clear();cx.notify();}
+                            None=>{}
+                        }
+                        shown=line;
                     }
-                }).or_else(|| extension_notice.line(status))
-                    .or_else(|| failures_line(status, v.published.as_deref()))
-                    .or_else(|| status.notice());
-                if line!=shown {
-                    // Layers newly left out (or back): Properties marks them.
-                    v.update_builtins(cx);
-                    match &line {
-                        Some(text)=>{v.message=text.clone();cx.notify();}
-                        None if shown.as_ref()==Some(&v.message)=>{v.message.clear();cx.notify();}
-                        None=>{}
-                    }
-                    shown=line;
+                    let time = status.clock.map_or(0., |clock| {
+                        clock.media_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
+                    });
+                    v.tick_builtins_at(sample.playing, time, cx);
                 }
-                let time = status.clock.map_or(0., |clock| {
-                    clock.media_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
-                });
-                v.tick_builtins_at(sample.playing, time, cx);
                 let scale=v.host.borrow().window.backingScaleFactor();
                 let mut playing_now = sample.playing;
-                if let Some(clock) = status.clock {
-                    playing_now = v.watch_run(&clock, &sample);
-                    v.flush_change_cards(cx);
-                    v.sync_popout(&clock);
-                    v.sync_studio_pane_clock(&clock);
+                if !film {
+                    if let Some(clock) = status.clock {
+                        playing_now = v.watch_run(&clock, &sample);
+                        v.flush_change_cards(cx);
+                        v.sync_popout(&clock);
+                        v.sync_studio_pane_clock(&clock);
+                    }
+                    v.sync_studio_panes(cx);
                 }
-                v.sync_studio_panes(cx);
-                if let Some(clock)=status.clock {
+                let clock = if flip::is_on(v) {
+                    flip::tick(v, &sample, status.clock, cx)
+                } else {
+                    flip::own_drew(v, &sample);
+                    status.clock
+                };
+                let (length, rate) = flip::measures(v);
+                if let Some(clock)=clock {
                     // Shuttling is a run too: the live timecode shows at every speed.
                     let playing=status.wants_display && clock.state!=pm_protocol::clock::TransportState::Stopped;
-                    v.sync_easing_skim(&mut easing_skim, playing || playing_now, cx);
+                    if !film { v.sync_easing_skim(&mut easing_skim, playing || playing_now, cx); }
                     let cur_ticks = clock.media_time.get();
                     if playing_now || last_activity_time != Some(cur_ticks) {
                         last_activity_time = Some(cur_ticks);
@@ -564,7 +619,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             .detach();
                         }
                     }
-                    if last_playing_event != Some(playing_now) {
+                    if !film && last_playing_event != Some(playing_now) {
                         last_playing_event = Some(playing_now);
                         if let Some(runtime) = &v.builtins.runtime {
                             let seconds = clock.media_time.get() as f64
@@ -616,7 +671,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 && (!playing_now || when.elapsed() >= std::time::Duration::from_millis(33))
                         }
                     };
-                    if due && let Some(runtime) = &v.builtins.runtime {
+                    if due && !film && let Some(runtime) = &v.builtins.runtime {
                         last_time_event = Some((seconds, std::time::Instant::now()));
                         runtime.emit_event("time", &serde_json::json!({ "time": seconds, "playing": playing_now }));
                     }
@@ -627,10 +682,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     // Scrubbing the ruler, the head and timecode stand where the
                     // pointer asked, each refresh: the viewer's clock lands with
                     // its picture, which may come later (PM-310).
-                    let clock=scrub_shown(clock,playing,v.builtins.scrubbing.then_some(v.builtins.scrub_time).flatten());
+                    let clock=scrub_shown(clock,playing,(v.builtins.scrubbing && !flip::is_on(v)).then_some(v.builtins.scrub_time).flatten());
                     let at=shown_at(&clock,vsync,playing);
                     let head_time=clock.media_time_at(at);
-                    let fraction=(head_time.get()as f64/pm_protocol::common::TICKS_PER_SECOND as f64/v.duration()).clamp(0.,1.);
+                    let fraction=(head_time.get()as f64/pm_protocol::common::TICKS_PER_SECOND as f64/length).clamp(0.,1.);
                     // One transaction for the engine's layer feed and this placement.
                     // The feed sets the playhead layer to a 1×1 progress frame; committed
                     // apart, a vsync between the two showed the head as that dot (gone).
@@ -638,7 +693,8 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         let _:()=msg_send![objc2::class!(CATransaction),begin];
                         let _:()=msg_send![objc2::class!(CATransaction),setDisableActions:true];
                     }
-                    let _=layers.update(MainThreadMarker::new().unwrap(),&clock,at,v.rate,fraction,std::array::from_fn(|i|status.levels.as_ref().and_then(|l|l.master.peak.get(i)).copied().unwrap_or(0.) as f64));
+                    let _=layers.update(MainThreadMarker::new().unwrap(),&clock,at,rate,fraction,std::array::from_fn(|i|status.levels.as_ref().and_then(|l|l.master.peak.get(i)).copied().unwrap_or(0.) as f64));
+                    let timeline=flip::timeline(v).cloned();
                     let host=v.host.borrow();
                     let height=host.gpui.bounds().size.height;
                     let metrics=host.tokens.metrics;
@@ -698,7 +754,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         let seconds=head_time.get()as f64/pm_protocol::common::TICKS_PER_SECOND as f64;
                         // Both indicators sample the same presentation time, including
                         // reverse playback, looping and the display link's lookahead.
-                        let easing = v.builtins.timeline.as_ref().and_then(|t| {
+                        let easing = timeline.as_ref().and_then(|t| {
                             t.update(cx, |t, cx| {
                                 if playing { t.follow_playhead(seconds, cx); }
                                 t.easing_playback(seconds, playing, cx)
@@ -710,15 +766,15 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         if let Some(over) = &mut overlay {
                             let picker = v.builtins.natives.cover().map(|at| (at, metrics.popover_radius));
-                            let timeline = v.builtins.timeline.as_ref().map(|t| t.read(cx).covers());
+                            let timeline = timeline.as_ref().map(|t| t.read(cx).covers());
                             let covers: Vec<_> = timeline.into_iter().flatten().chain(picker).collect();
                             over.uncover(&covers, bounds);
                         }
-                        let (pps,scroll_time,column)=v.builtins.timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());
+                        let (pps,scroll_time,column)=timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());
                         // The playhead ends where the tracks do, above the bottom bar.
-                        let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
+                        let bar=timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
                         // Through an open ghost's room, as the tracks draw.
-                        let offset=v.builtins.timeline.as_ref().map_or(column+(seconds-scroll_time)*pps,|t|t.read(cx).shown_x(seconds));
+                        let offset=timeline.as_ref().map_or(column+(seconds-scroll_time)*pps,|t|t.read(cx).shown_x(seconds));
                         let viewer_header_hidden = v.builtins.hidden_panel_headers.contains("viewer")
                             || pm_shell::view::panel_header_hidden(&v.extensions.v4_header_mods, "viewer");
                         let viewer_bar=v.builtins.viewer_place.filter(|_| !viewer_header_hidden);
@@ -737,8 +793,17 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             None
                         } else {
                             geometry.and_then(|(r, _)| {
-                                v.builtins.views.get("timeline")?.read(cx)
-                                    .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w))
+                                let head = gpui::point(gpui::px(r.x), gpui::px(r.y));
+                                // A client's timeline has no slot of its own: the time stays where the
+                                // open edit's shows it, as far as the outline is wide enough.
+                                if crate::review::flip::is_on(v) {
+                                    let slot_at = time_slot? + head;
+                                    return (f32::from(slot_at.left()) + slot.w <= r.x + column as f32).then_some(slot_at);
+                                }
+                                let at = v.builtins.views.get("timeline")?.read(cx)
+                                    .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w));
+                                time_slot = at.map(|at| at - head);
+                                at
                             })
                         };
                         let _:()=msg_send![&*layers.timecode,setHidden:timecode.is_none()];
@@ -765,7 +830,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 if head_shown {
                                     p.place(r.x as f64+offset,height-(r.y+r.h-foot)as f64,tall,timeline_tokens.metrics.ruler as f64,timeline_tokens);
                                     // The Value Graph's readouts ride on the head (v1).
-                                    let marks=v.builtins.timeline.as_ref().map(|t|t.read(cx).graph_marks(seconds)).unwrap_or_default();
+                                    let marks=timeline.as_ref().map(|t|t.read(cx).graph_marks(seconds)).unwrap_or_default();
                                     p.marks(&marks,height,scale,&host.tokens);
                                 }
                                 else { p.hide(); }
@@ -773,7 +838,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         // The skimmer, as the head: outside GPUI, so a scroll under a
                         // resting pointer moves the time under it with no panel draw.
-                        let skim=v.builtins.timeline.as_ref().and_then(|t|t.read(cx).skimmer_mark());
+                        let skim=timeline.as_ref().and_then(|t|t.read(cx).skimmer_mark());
                         if let Some(s)=&mut skimmer {
                             match (geometry,skim) {
                                 (Some((r,y)),Some((x,code)))=>s.place(r.x as f64+x,(r.y+y) as f64,(r.y+r.h) as f64,&code,height,scale,&host.tokens),
@@ -781,7 +846,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             }
                         }
                         if let Some(m)=&mut audio_meter {
-                            if let Some(t)=&v.builtins.timeline {
+                            if let Some(t)=&timeline {
                                 let covered = geometry.zip(t.read(cx).audio_meter_place()).is_some_and(|((r, y), place)| {
                                     let area = gpui::Bounds::new(
                                         gpui::point(gpui::px(r.x + place.x as f32), gpui::px(r.y + y + place.y as f32)),

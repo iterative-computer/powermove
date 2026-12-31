@@ -329,10 +329,13 @@ function RowCopy({
   detail,
   help,
   muted,
+  wraps,
   children,
 }: {
   title: string;
   detail?: string;
+  /** A long title wraps to a second line rather than widen the window. */
+  wraps?: boolean;
   /** The row isn't in use (a speech model under Cloud): its title quiet. */
   muted?: boolean;
   /** The detail explains the row: the window shows it on request (ⓘ)
@@ -341,7 +344,7 @@ function RowCopy({
   children?: ComponentChildren;
 }) {
   return (
-    <div metadata={{ settingsLayout: "copy" }}>
+    <div metadata={{ settingsLayout: "copy", ...(wraps && { wrapTitle: 2 }) }}>
       {muted ? (
         <text metadata={{ settingsLayout: "mutedHeading" }}>{title}</text>
       ) : (
@@ -447,6 +450,7 @@ function SettingRow({
             : row.detail
         }
         help={row.section !== "providers" && !READINGS.has(row.id) && !row.reading}
+        wraps={row.wraps}
       >
         {row.error && (
           <div
@@ -465,7 +469,7 @@ function SettingRow({
         {row.id === "media.location" && row.detail && (
           <text metadata={{ settingsLayout: "path" }}>{row.detail}</text>
         )}
-        <RowControl row={row} model={model} nowrapStatus={Boolean(agentApp)} />
+        <RowControl row={row} model={model} nowrapStatus={Boolean(agentApp || row.wraps)} />
       </div>
       {/* This month's credits (Settings › Workspaces): a meter of what is
           used, and each day's use as thin bars; the window draws both. */}

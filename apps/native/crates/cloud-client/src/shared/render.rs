@@ -381,7 +381,7 @@ impl Renderer<'_> {
             name,
             source: Source::File(video.to_owned()),
         };
-        send_files(self.cloud, &self.project.id, &[file], self.transfer)?;
+        send_files(self.cloud, (&self.project.id).into(), &[file], self.transfer)?;
         self.transfer.ask(|_| self.cloud.finish_render(&self.project.id, &request.id, &sha256))
     }
 }
@@ -389,7 +389,7 @@ fn disk(error: std::io::Error) -> Error {
     eprintln!("[cloud] a render can't be set out: {error}");
     Error::Here("There isn’t room for this render on this Mac’s disk.".into())
 }
-fn digest(path: &Path) -> std::io::Result<(Sha256, u64)> {
+pub(crate) fn digest(path: &Path) -> std::io::Result<(Sha256, u64)> {
     let mut file = fs::File::open(path)?;
     let (mut hasher, mut size) = (sha2::Sha256::new(), 0);
     let mut buffer = vec![0; 1 << 20];

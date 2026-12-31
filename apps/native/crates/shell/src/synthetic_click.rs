@@ -32,7 +32,7 @@ thread_local! {
 }
 /// Commands that are the person's alone: they send their work to others, or
 /// hold it back.
-const PERSONS: [&str; 5] = ["share", "sync", "sync.pause", "sync.resume", "sync.stop"];
+const PERSONS: [&str; 6] = ["share", "reviewLink", "sync", "sync.pause", "sync.resume", "sync.stop"];
 /// Whether `command` is one of them. Looking at what would go or come isn't:
 /// only the button in the panel that shows it.
 fn persons(command: &Command) -> bool {

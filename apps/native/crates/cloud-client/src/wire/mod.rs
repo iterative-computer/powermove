@@ -5,6 +5,7 @@ pub mod library;
 pub mod billing;
 pub mod people;
 pub mod renders;
+pub mod reviews;
 pub mod sync;
 
 use pm_ext_history::ObjectId;
@@ -150,6 +151,21 @@ impl Time {
     }
     pub fn seconds(self) -> i64 {
         self.0.div_euclid(1000)
+    }
+}
+/// As the cloud writes it, for what is kept on this Mac.
+impl Serialize for Time {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let (day, ms) = (self.0.div_euclid(86_400_000) + 719_468, self.0.rem_euclid(86_400_000));
+        // The other way round than `parse`.
+        let of = day.rem_euclid(146_097);
+        let years = (of - of / 1460 + of / 36_524 - of / 146_096) / 365;
+        let rest = of - (365 * years + years / 4 - years / 100);
+        let m = (5 * rest + 2) / 153;
+        let (month, day_of) = (if m < 10 { m + 3 } else { m - 9 }, rest - (153 * m + 2) / 5 + 1);
+        let year = years + day.div_euclid(146_097) * 400 + i64::from(month < 3);
+        let (h, min, sec, ms) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+        s.collect_str(&format_args!("{year:04}-{month:02}-{day_of:02}T{h:02}:{min:02}:{sec:02}.{ms:03}Z"))
     }
 }
 impl<'de> Deserialize<'de> for Time {

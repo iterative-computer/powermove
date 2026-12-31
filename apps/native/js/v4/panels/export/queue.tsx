@@ -20,12 +20,24 @@ const caption = { color: t("colors.muted"), fontSize: t("typography.minimum") };
 const actionsByStatus = {
   Pending: ["moveUp", "moveDown", "cancel"],
   Rendering: ["cancel"],
+  Sending: ["cancel"],
   Interrupted: ["retry", "remove"],
   Failed: ["remove"],
   Done: ["finder", "remove"],
   Cancelled: ["remove"],
 } as const;
-export const jobActions = (status: QueueJob["status"]) => actionsByStatus[status];
+/** A client's video keeps no place in line: it starts by itself. */
+export const jobActions = (status: QueueJob["status"], client = false) =>
+  client && status === "Pending" ? (["cancel"] as const) : actionsByStatus[status];
+const linkStatus: Record<QueueJob["status"], string> = {
+  Pending: "Waiting",
+  Rendering: "Rendering",
+  Sending: "Uploading",
+  Interrupted: "Stopped",
+  Done: "Sent",
+  Failed: "Failed",
+  Cancelled: "Cancelled",
+};
 export function jobFormat(job: QueueJob) {
   if (job.format === "prores")
     return `ProRes ${({ "422proxy": "422 Proxy", "422lt": "422 LT", "422": "422", "422hq": "422 HQ", "4444": "4444", "4444xq": "4444 XQ" } as Record<string, string>)[job.profile ?? "4444"] ?? ""}`.trim();
@@ -80,10 +92,12 @@ function JobRow({
 }) {
   const [hover, setHover] = useState(false);
   const [focus, setFocus] = useState(false);
-  const rendering = job.status === "Rendering";
+  const rendering = job.status === "Rendering" || job.status === "Sending";
+  const name = job.client ?? job.name;
   const symbol = {
     Pending: "clock",
     Rendering: "",
+    Sending: "",
     Interrupted: "pause.circle",
     Done: "checkmark.circle.fill",
     Failed: "exclamationmark.triangle.fill",
@@ -96,15 +110,17 @@ function JobRow({
         ? "colors.warning"
         : "colors.muted";
   const filename = job.path.split(/[\\/]/).filter(Boolean).at(-1) ?? job.path;
-  const details = [jobFormat(job), filename].filter(Boolean).join(" · ");
-  const actions = jobActions(job.status).filter(
+  const details = job.client
+    ? [job.name, job.status === "Interrupted" && job.error ? job.error : linkStatus[job.status]].join(" · ")
+    : [jobFormat(job), filename].filter(Boolean).join(" · ");
+  const actions = jobActions(job.status, !!job.client).filter(
     (action) => action !== "finder" || Boolean(job.path),
   );
   return (
     <div
       id={`queue.job.${job.id}`}
       role="group"
-      label={`${job.name}, ${job.status}`}
+      label={`${name}, ${job.client ? linkStatus[job.status] : job.status}`}
       title={job.error || job.path}
       onPointerEnter={() => setHover(true)}
       onPointerLeave={() => setHover(false)}
@@ -135,7 +151,7 @@ function JobRow({
         {rendering ? (
           <UI.ProgressRow
             id={`queue.ring.${job.id}`}
-            label={`${Math.round(job.progress * 100)} percent rendered`}
+            label={`${Math.round(job.progress * 100)} percent ${job.status === "Sending" ? "uploaded" : "rendered"}`}
             value={job.progress}
             children={[]}
             metadata={{ pmKit: { queueProgress: "ring" } }}
@@ -166,7 +182,7 @@ function JobRow({
             textOverflow: "ellipsis",
           }}
         >
-          {job.name}
+          {name}
         </text>
         <text
           title={job.path}
@@ -176,13 +192,13 @@ function JobRow({
             overflow: "hidden",
             textOverflow: "ellipsis",
           }}
-        >{job.status === "Interrupted" ? "Interrupted" : details || job.status}</text>
+        >{job.status === "Interrupted" && !job.client ? "Interrupted" : details || job.status}</text>
       </div>
       {rendering ? (
         <div style={{ ...row, gap: t("space.sm"), flexShrink: 0 }}>
           <UI.ProgressRow
             id={`queue.bar.${job.id}`}
-            label={`${job.name} progress`}
+            label={`${name} progress`}
             value={job.progress}
             children={[]}
             metadata={{ pmKit: { queueProgress: "bar" } }}
@@ -214,7 +230,7 @@ function JobRow({
             <UI.ToolbarItem
               key={action}
               id={`queue.${action}.${job.id}`}
-              label={`${label} ${job.name}`}
+              label={`${label} ${name}`}
               title={label}
               disabled={
                 (action === "moveUp" && !canMoveUp) ||
@@ -250,7 +266,7 @@ export function RenderQueue({
 }) {
   const jobs = model.state.queue ?? [];
   const pending = model.activeQueueJobs;
-  const waiting = pending.filter((job) => job.status === "Pending");
+  const waiting = pending.filter((job) => job.status === "Pending" && !job.client);
   const firstWaiting = waiting[0]?.id;
   const lastWaiting = waiting.at(-1)?.id;
   const history = jobs
@@ -285,8 +301,8 @@ export function RenderQueue({
               label="Render Pending"
               title="Render pending jobs"
               disabled={
-                !pending.some((j) => j.status === "Pending") ||
-                pending.some((j) => j.status === "Rendering")
+                !waiting.length ||
+                pending.some((j) => j.status === "Rendering" && !j.client)
               }
               style={{
                 fontSize: t("typography.minimum"),

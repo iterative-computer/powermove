@@ -364,6 +364,7 @@ fn the_encoder_places_sound_at_its_sample_at_every_rate() {
                 AudioCodec::Aac,
                 Codec::H264 {
                     bitrate_bps: 4_000_000,
+                    web: false,
                 },
                 Container::Mp4,
             ),

@@ -72,6 +72,9 @@ export interface ViewerHostFacts {
   } | null;
   /** The channel view, as the command that shows it (display only). */
   channels?: string;
+  /** A client was sent this composition: the app's switch between the person's
+   * own edit and what the client saw stands in the bar. */
+  review?: boolean;
 }
 export interface ViewerSnapshot {
   model: ViewerModel | null;
@@ -156,6 +159,8 @@ export function snapshot(value: unknown): ViewerSnapshot {
       h.channels,
       channelViews.map((c) => c.v),
     );
+  if (h.review !== undefined && typeof h.review !== "boolean")
+    throw new TypeError("Invalid review");
   if (h.source !== null) {
     if (root.model === null) throw new TypeError("Source requires a project");
     const s = record(h.source);

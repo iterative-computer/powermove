@@ -110,7 +110,7 @@ fn went(sent: &Sent) -> String {
         false => format!("Invited {}. The email didn’t go out, so tell them to look in Powermove.", sent.invite.to),
     }
 }
-fn small(title: &str, mtm: MainThreadMarker) -> Retained<NSButton> {
+pub(super) fn small(title: &str, mtm: MainThreadMarker) -> Retained<NSButton> {
     let title = NSString::from_str(title);
     unsafe { NSButton::buttonWithTitle_target_action(&title, None, None, mtm) }
 }

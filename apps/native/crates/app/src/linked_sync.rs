@@ -219,6 +219,10 @@ mod tests {
 
 impl crate::session::Controller {
     pub(crate) fn poll_linked_sync(&mut self, cx: &mut gpui::Context<Self>) {
+        // It edits the project, which stands still meanwhile: leaving asks again.
+        if crate::review::flip::is_on(self) {
+            return;
+        }
         let (Some(session), Some(runtime)) = (&self.session, self.builtins.runtime.clone()) else {
             return;
         };

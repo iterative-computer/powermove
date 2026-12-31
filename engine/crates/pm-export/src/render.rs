@@ -757,7 +757,10 @@ pub fn codec_of(settings: &ExportSettings) -> Result<(Codec, Container), JobErro
             WireProRes::P4444 => ProResProfile::P4444,
             WireProRes::P4444Xq => ProResProfile::P4444Xq,
         }),
-        ExportFormat::H264 => Codec::H264 { bitrate_bps },
+        ExportFormat::H264 => Codec::H264 {
+            bitrate_bps,
+            web: settings.delivery.web,
+        },
         ExportFormat::Hevc { ten_bit, .. } => Codec::Hevc {
             bitrate_bps,
             ten_bit,

@@ -73,6 +73,7 @@ pub fn settings(settings: &ExportSettings) -> impl Iterator<Item = Refusal> {
                 without_dolby_vision,
                 compat,
                 bitrate_kbps: _,
+                web: _,
             },
     } = settings;
     let side = size.width.max(size.height);

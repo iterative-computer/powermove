@@ -1260,7 +1260,8 @@ impl Controller {
         lines: Vec<OverlayLine>,
         at: Option<crate::gizmo_layer::Placement>,
     ) {
-        let bare = self.bare_picture;
+        // They are of the editor's own picture.
+        let bare = self.bare_picture || crate::review::flip::is_on(self);
         let host = self.host.borrow();
         let Some(parent) = crate::gizmo_layer::layer_of(&host.viewer_view()) else {
             return;

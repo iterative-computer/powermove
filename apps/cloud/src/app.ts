@@ -34,6 +34,7 @@ import { workspaceRoutes } from './routes/workspaces';
 import { projectRoutes } from './routes/projects';
 import { inviteRoutes, inviteToProject, inviteToWorkspace } from './routes/invites';
 import { noticeRoutes, reportRoutes } from './routes/notices';
+import { reviewRoutes, workspaceReviews } from './routes/reviews';
 import { personRoutes } from './routes/person';
 import { V2Error, v2Body } from './v2-error';
 import { refusal } from './mark';
@@ -163,7 +164,7 @@ export function createApp(deps: {
   ).route('/v1/installs', installRoutes).route('/v2/billing', billing).route('/v2/stripe/webhook', stripeWebhook).route('/v2/aero', aero).route('/v2/transcribe', transcribe).route('/v1/support', support).route('/v1/median', medianTools)
     .route('/v2/workspaces', workspaceRoutes).post('/v2/workspaces/:workspaceId/invites', inviteToWorkspace)
     .route('/v2/projects', projectRoutes).post('/v2/projects/:projectId/invites', inviteToProject).route('/v2/projects', syncRoutes).route('/v2/projects', renderRoutes).route('/v2/workspaces', storageRoutes).route('/v2/media', mediaRoutes).route('/v2/cloud-renders', cloudRenderRoutes).route('/v2/machine', machineRoutes).route('/v2/workspaces', libraryRoutes)
-    .route('/v2/invites', inviteRoutes).route('/v2/person', personRoutes).route('/v2/notices', noticeRoutes).route('/v2/reports', reportRoutes).route('/v2/photos', photoRoutes);
+    .route('/v2/invites', inviteRoutes).route('/v2/person', personRoutes).route('/v2/notices', noticeRoutes).route('/v2/reports', reportRoutes).route('/v2/photos', photoRoutes).route('/v2/reviews', reviewRoutes).route('/v2/workspaces', workspaceReviews);
   // The direct OAuth routes share the auth routes' per-IP edge limit.
   app.post('/v1/auth/sign-in/oauth2', async (c) => {
     await rateAuth(c);
