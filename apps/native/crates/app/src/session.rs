@@ -5098,6 +5098,7 @@ impl Controller {
                 let _ = viewer.adapt_drags(true);
                 // The outline goes on screen with its revision's picture.
                 self.gizmo_lock.restart();
+                #[cfg(target_os = "macos")]
                 let _ = viewer.present_sync(Some(self.gizmo_lock.sync()));
                 *self.drag_feed.lock().unwrap() = self
                     .session
