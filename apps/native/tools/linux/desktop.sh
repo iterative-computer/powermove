@@ -25,7 +25,7 @@ xwayland disable
 output HEADLESS-1 resolution ${PM_SCREEN:-1600x1000} scale ${PM_SCALE:-1} bg #c2683a solid_color
 default_border none
 for_window [app_id=".*"] floating enable, move position 40 40
-exec "$0" "$1"; swaymsg exit
+exec "$0" "$1"
 CONF
   export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER="${WLR_RENDERER:-gles2}"
   WLR_RENDER_DRM_DEVICE="$(printf '%s\n' /dev/dri/renderD* | head -1)"
@@ -60,5 +60,6 @@ wait_window() {
     sleep 0.2
   done
 }
+trap 'swaymsg -q exit' EXIT
 # shellcheck disable=SC1090
 source "$1"
