@@ -56,8 +56,8 @@ impl crate::Renderer {
         let mut noisy = Layers::new();
         loop {
             let before = noisy.len();
-            for (comp, layer) in walk.layers.clone() {
-                if walk.layer(&comp, layer, &noisy) {
+            for (at, (comp, layer)) in walk.layers.clone().into_iter().enumerate() {
+                if walk.layer(&comp, layer, at, &noisy) {
                     noisy.insert((comp, js::layer_id(layer)));
                 }
             }
@@ -78,7 +78,7 @@ fn all_of_it(noise: Noise) -> Noise {
 
 impl Walk<'_, '_> {
     /// Whether the layer's picture has noise in it, given which others' have.
-    fn layer(&mut self, comp: &str, layer: &Node, noisy: &Layers) -> bool {
+    fn layer(&mut self, comp: &str, layer: &Node, at: usize, noisy: &Layers) -> bool {
         let id = js::layer_id(layer);
         let member = |key| node::member(Some(layer), key);
         let text = |n: Option<&Node>| node::string(n).map(|s| s.to_string_lossy());
@@ -99,8 +99,8 @@ impl Walk<'_, '_> {
                 None => false,
             },
             "precomp" => text(content("comp")).is_some_and(|c| within(&c)),
-            // What is beneath it, and what it holds.
-            "adjustment" | "group" => within(comp),
+            "adjustment" => self.beneath(at, noisy),
+            "group" => within(comp),
             _ => false,
         };
         picture |= text(member("matteSource")).is_some_and(|m| has(comp, &m));
@@ -115,13 +115,13 @@ impl Walk<'_, '_> {
                 continue;
             };
             let noise = self.definition(DefinitionKind::Effect, &key);
-            let passes = self.effects.get(DefinitionKind::Effect, &key);
-            let passes = passes.map_or(1, |d| d.flags.passes);
+            let flags = self.effects.get(DefinitionKind::Effect, &key).map(|d| &d.flags);
+            let passes = flags.map_or(1, |f| f.passes);
             let inputs = node::member(Some(fx), "inputs");
             let read = node::for_in_keys(inputs).into_iter().any(|name| {
                 let input = node::member(inputs, &name.to_string_lossy());
                 text(node::member(input, "layerId")).is_some_and(|l| has(comp, &l))
-            });
+            }) || flags.is_some_and(|f| f.backdrop) && self.beneath(at, noisy);
             picture = self.pass(comp, layer, Some(ty), noise, passes, picture || read);
         }
         for key in ["transitionIn", "transitionOut"] {
@@ -131,6 +131,22 @@ impl Walk<'_, '_> {
             }
         }
         picture
+    }
+
+    /// Whether there is noise in a layer that the one `at` this place may lie
+    /// over. The first of a composition is on top, but what is in a group and
+    /// the two sides of a cut are drawn out of turn.
+    fn beneath(&self, at: usize, noisy: &Layers) -> bool {
+        let says = |of: Option<&Node>, key| node::string(node::member(of, key)).is_some();
+        let in_turn = |layer| {
+            let cut = |key| says(node::member(Some(layer), key), "type");
+            !says(Some(layer), "group") && !cut("transitionIn") && !cut("transitionOut")
+        };
+        let (comp, this) = &self.layers[at];
+        self.layers.iter().enumerate().any(|(i, (c, layer))| {
+            let above = i < at && in_turn(layer) && in_turn(this);
+            i != at && !above && c == comp && noisy.contains(&(c.clone(), js::layer_id(layer)))
+        })
     }
 
     /// One program, over pictures that have noise in them when `reads_noise`.
