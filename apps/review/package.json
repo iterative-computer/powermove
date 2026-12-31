@@ -1,0 +1,26 @@
+{
+  "name": "@powermove/review",
+  "license": "AGPL-3.0-or-later",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The page of a review link: a client watches the video and writes on it.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "typecheck": "bun run check"
+  },
+  "dependencies": {
+    "@powermove/registry": "workspace:*",
+    "@videojs/core": "10.10.0",
+    "@videojs/store": "10.10.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "6.2.4",
+    "svelte": "5.56.10",
+    "svelte-check": "4.7.6",
+    "typescript": "5.9.3",
+    "vite": "7.3.6"
+  }
+}

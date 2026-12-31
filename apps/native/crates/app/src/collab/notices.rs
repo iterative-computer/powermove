@@ -4,6 +4,7 @@ use super::extensions::{called, called_in_cloud};
 use pm_cloud_client::wire::{
     people::{Activity, Detail, Named, Notice, ReceivedInvite, WorkspaceRole},
     renders::RenderState,
+    reviews::{Answer, Round},
     sync::OpenExtension,
 };
 
@@ -26,6 +27,21 @@ fn role(role: Option<WorkspaceRole>) -> &'static str {
     match role {
         Some(WorkspaceRole::Owner) => "an owner",
         _ => "a member",
+    }
+}
+/// What a client did, in a line: “Alder left 3 notes”.
+pub fn round(round: &Round) -> String {
+    let client = if round.client.is_empty() { "A client" } else { &round.client };
+    let notes = match round.notes {
+        0 => None,
+        1 => Some("a note".to_owned()),
+        n => Some(format!("{n} notes")),
+    };
+    match (round.answer, notes) {
+        (Some(Answer::Approved), None) => format!("{client} approved V{}", round.number),
+        (Some(Answer::Approved), Some(notes)) => format!("{client} approved V{} and left {notes}", round.number),
+        (_, Some(notes)) => format!("{client} left {notes} on V{}", round.number),
+        (_, None) => format!("{client} asks for changes to V{}", round.number),
     }
 }
 /// `None` for a kind this version doesn't know.
@@ -93,6 +109,7 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         "project_finished" => {
             format!("{person} finished {project}. Its footage left the cloud; the edit and its history stay.")
         }
+        "review_round" => format!("{}.", detail.review.as_ref().map_or_else(|| "A client answered".into(), round)),
         "mac_asking" => format!("{mac} asks to approve things for your account."),
         "mac_recovering" => format!(
             "{mac} is being let in by email. If that isn’t you, refuse it now."
@@ -124,6 +141,7 @@ fn about(detail: &Detail) -> String {
 pub fn aloud(kind: &str) -> Option<&'static str> {
     match kind {
         "footage_ending" => Some("Footage leaves the cloud"),
+        "review_round" => Some("Review Link"),
         "render_asked" => Some("Render request"),
         "render_declined" => Some("Render declined"),
         "render_failed" => Some("Render failed"),
@@ -246,7 +264,7 @@ mod tests {
             "unsuspended", "guest_change_accepted", "extension_blocked", "mac_asking",
             "mac_approved", "mac_recovering", "mac_removed", "signed_in", "render_asked",
             "render_accepted", "render_declined", "render_cancelled", "render_failed", "render_finished",
-            "footage_ending", "footage_removed", "footage_back", "project_finished",
+            "footage_ending", "footage_removed", "footage_back", "project_finished", "review_round",
         ];
         for kind in kinds {
             // With nothing known of it, and with everything.
@@ -260,6 +278,19 @@ mod tests {
             }
         }
         assert_eq!(text("something_new", &Detail::default()), None);
+    }
+    #[test]
+    fn a_clients_round_is_one_line() {
+        let said = |notes: u32, answer: Option<&str>| {
+            let id = "00000000-0000-4000-8000-000000000001";
+            let of = json!({"id": id, "documentId": "P1", "client": "Alder", "title": "Film", "videoId": id, "number": 2, "notes": notes, "answer": answer});
+            text("review_round", &detail(json!({ "review": of }))).unwrap()
+        };
+        assert_eq!(said(1, None), "Alder left a note on V2.");
+        assert_eq!(said(3, Some("changes")), "Alder left 3 notes on V2.");
+        assert_eq!(said(0, Some("changes")), "Alder asks for changes to V2.");
+        assert_eq!(said(0, Some("approved")), "Alder approved V2.");
+        assert_eq!(said(2, Some("approved")), "Alder approved V2 and left 2 notes.");
     }
     #[test]
     fn a_request_to_render_is_a_question_only_while_it_is_open() {
