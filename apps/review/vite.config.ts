@@ -26,9 +26,14 @@ const films = (folder: string): Plugin => ({
 
 export default defineConfig(({ mode }) => ({
   plugins: [svelte(), films(process.env.REVIEW_FILMS ?? join(import.meta.dirname, 'src/page/check/.films'))],
-  build: { target: 'es2022', modulePreload: { polyfill: false }, assetsInlineLimit: 0 },
+  build: {
+    target: 'es2022', modulePreload: { polyfill: false }, assetsInlineLimit: 0,
+    // Always these names, asked about each time (`no-cache`). A deploy keeps nothing of the one before it, so with a new name for
+    // every build, a page that began to load just before one, or an older copy of it, would find no script and no styles.
+    rollupOptions: { output: { entryFileNames: '[name].js', chunkFileNames: '[name].js', assetFileNames: '[name][extname]' } },
+  },
   server: {
     port: 5189, strictPort: true, host: 'localhost',
-    ...(mode === 'worker' && { proxy: { '/api': { target: process.env.REVIEW_WORKER ?? 'http://localhost:8788', ws: true } } }),
+    ...(mode === 'worker' && { proxy: { '/api': { target: process.env.REVIEW_WORKER ?? 'http://localhost:8789', ws: true } } }),
   },
 }));

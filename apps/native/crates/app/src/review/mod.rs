@@ -13,6 +13,7 @@ pub mod notes;
 pub mod pins;
 pub mod sending;
 mod stand_in;
+pub mod veil;
 
 /// The viewer and the timeline are the client's.
 pub fn looks_at_link(controller: &crate::session::Controller, cx: &gpui::App) -> bool {

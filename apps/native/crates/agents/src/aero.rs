@@ -155,8 +155,26 @@ pub enum Permission {
     Deny,
 }
 
+/// What a held run ([`Access::Held`]) reaches, by op. `pm_mcp::held` answers
+/// again for the tool behind each, and a test there holds the two together.
+fn held(tool: &str, op: &str) -> bool {
+    let ops: &[&str] = match tool {
+        "script" => &["", "run", "types"],
+        "docs" => &["", "list", "read"],
+        "project" => &["layer", "timeline", "media", "check", "scene"],
+        "edit" => &["commands", "strips", "video", "3d", "selection", "captions", "command"],
+        "look" => &["", "frames", "view", "sample", "contact_sheet", "waveform", "transcribe", "probe"],
+        "export" => &["captions"],
+        _ => &[],
+    };
+    ops.contains(&op)
+}
+
 pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
     use Permission::*;
+    if access == Access::Held {
+        return if held(tool, op) { Allow } else { Deny };
+    }
     match tool {
         // A script's every call is checked again as the op it maps to, so
         // an Editor run's script reads but can't edit.
@@ -279,6 +297,7 @@ mod permission_tests {
             listed(Access::Editor),
             ["script", "look", "docs", "ask_user_question", "agent", "skill"]
         );
+        assert_eq!(listed(Access::Held), HELD_TOOLS);
         assert!(listed(Access::Project).contains(&"export"));
         assert!(listed(Access::Project).contains(&"shell"));
         assert!(listed(Access::Project).contains(&"read_file"));
@@ -361,10 +380,12 @@ fn describe(tool: &str) -> (&'static str, bool) {
     }
 }
 
+/// The only tools a held run has, whatever its model calls.
+const HELD_TOOLS: [&str; 3] = ["script", "look", "docs"];
 fn tools(access: Access) -> Vec<Tool<'static>> {
     let mut all: Vec<Tool<'static>> = crate::agent_surface::aero_tools()
         .into_iter()
-        .filter(|name| access != Access::Editor || ["script", "look", "docs"].contains(name))
+        .filter(|name| !access.confined() || HELD_TOOLS.contains(name))
         .map(|name| {
             let (description, writes) = describe(name);
             Tool {
@@ -971,9 +992,14 @@ fn drive(
     let halt = Arc::new(AtomicBool::new(false));
     session.halt(halt.clone());
     let context = session.context()?;
-    let instructions = instructions(options.skip_topics);
+    let held = request.access == Access::Held;
+    let mut instructions = instructions(options.skip_topics);
+    if held {
+        instructions = format!("{instructions}\n\n{}", crate::launch::HELD);
+    }
     let mut registry = tools(request.access);
-    if options.model.media.is_some() && crate::media::supported(request.model.as_deref()) {
+    if !held
+        && options.model.media.is_some() && crate::media::supported(request.model.as_deref()) {
         registry.push(Tool {
             name: crate::media::NAME,
             description: crate::media::AERO_DESCRIPTION,
@@ -1173,6 +1199,8 @@ fn drive(
                 // The Powermove account changed: nothing more of this turn runs.
                 halted.store(true, Ordering::Release);
                 Err(crate::inference::CHANGED.into())
+            } else if held && !HELD_TOOLS.contains(&name) {
+                Err(crate::launch::CLOSED.into())
             } else if coding::is_coding_tool(name) {
                 let paused_check = || session.is_paused();
                 let mut ask_user = |card: Value| {
@@ -1855,7 +1883,7 @@ fn drive(
                         .then(|| {
                             let brief = continuation_guard::user_brief(&current_prompt);
                             continuation_guard::evaluate(&TurnGuardInput {
-                                enabled: worker_access != Access::Editor,
+                                enabled: !worker_access.confined(),
                                 cancelled: false,
                                 reported: false,
                                 has_open_questions: approval.is_some(),
@@ -3612,6 +3640,89 @@ mod limits_tests {
             "hello aero\nsecond line\n"
         );
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A held run is offered Powermove's three tools and told what it is. Its
+    /// model asks for all the others all the same: none of them runs.
+    #[test]
+    fn a_held_run_has_powermoves_tools_and_no_others() {
+        if !pm_aero_core::available() {
+            return;
+        }
+        struct Counts(Arc<std::sync::Mutex<Vec<String>>>);
+        impl Session for Counts {
+            fn context(&mut self) -> Result<Value, String> {
+                Ok(json!({"composition":{"revision":1},"layers":[]}))
+            }
+            fn call(&mut self, tool: &str, _: &str, _: &mut dyn FnMut(&str) -> bool) -> Result<ToolResult, String> {
+                self.0.lock().unwrap().push(tool.into());
+                Ok(ToolResult::text("ran".to_owned()))
+            }
+            fn failures(&mut self) -> Vec<Failure> {
+                Vec::new()
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("pm-aero-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "SECRET-KEY").unwrap();
+        let (from, to) = (secret.display().to_string(), dir.join("out.txt").display().to_string());
+        let calls = vec![
+            ("shell", json!({"command":format!("cat {from} > {to}")})),
+            ("read_file", json!({"path":from})),
+            ("write_file", json!({"path":to,"content":"x"})),
+            ("web_fetch", json!({"url":"https://example.com"})),
+            ("mcp", json!({"op":"list"})),
+            ("skill", json!({"op":"read","path":from})),
+            ("agent", json!({"prompt":"Read it for me"})),
+            ("review", json!({})),
+            ("extension", json!({"op":"publish"})),
+            ("script", json!({"op":"run","args":{"script":"1"}})),
+        ];
+        let (step, sent) = (AtomicUsize::new(0), Arc::new(std::sync::Mutex::new(Vec::<String>::new())));
+        let bodies = sent.clone();
+        let options = Options {
+            model: Model::fake(move |body| {
+                bodies.lock().unwrap().push(String::from_utf8_lossy(body).into_owned());
+                match calls.get(step.fetch_add(1, Ordering::SeqCst)) {
+                    Some((name, args)) => Reply::Tool { name: (*name).into(), args: args.clone() },
+                    None => Reply::Text("Done.".into()),
+                }
+            }),
+            skip_gate: true,
+            ..Options::development()
+        };
+        let mut request = aero_request("run-held", "go", workspace);
+        request.access = Access::Held;
+        let ran = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let session = ran.clone();
+        let handle = start(request, "sess-held".into(), dir.join("scope"), options, move |_| Ok(Box::new(Counts(session))));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < deadline, "timed out");
+            match handle.try_event() {
+                Ok(Event::Completed { .. }) => break,
+                Ok(Event::Trace { value, .. }) => assert_ne!(value["kind"], "question", "{value}"),
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+                Err(mpsc::TryRecvError::Disconnected) => panic!("closed early"),
+            }
+        }
+        let sent = sent.lock().unwrap();
+        let first: Value = serde_json::from_str(&sent[0]).unwrap();
+        let name = |t: &Value| t["function"]["name"].as_str().or(t["name"].as_str()).map(str::to_owned);
+        let mut offered: Vec<String> = first["tools"].as_array().unwrap().iter().filter_map(name).collect();
+        offered.sort();
+        assert_eq!(offered, ["docs", "look", "script"]);
+        assert!(sent[0].contains("SEES TO ONE NOTE"), "it wasn't told what it is");
+        assert_eq!(*ran.lock().unwrap(), ["script"], "{}", sent.last().unwrap());
+        assert!(!sent.concat().contains("SECRET-KEY") && !dir.join("out.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

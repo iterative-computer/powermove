@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import type { Ink } from '@powermove/registry/wire';
   import { codeOf, type Net } from './api';
   import Box from './Box.svelte';
@@ -11,8 +11,9 @@
   import Head from './Head.svelte';
   import Icon from './Icon.svelte';
   import { Link, type Said } from './link.svelte';
-  import { Spring, still } from './motion';
+  import { LAYOUT, Spring, still } from './motion';
   import { Player } from './player.svelte';
+  import { CRAMPED, ROOM } from './room';
 
   let { secret, net }: { secret: string; net: Net } = $props();
   // One page is one link for as long as it is open.
@@ -51,6 +52,8 @@
   player.onplay = () => (opened = null);
   player.onrest = (frame) => { if (video) link.keep.set('spots', { ...link.keep.get('spots'), [video.id]: frame }); glow?.look(); };
   $effect(() => { void player.frame; if (!player.playing && player.shows) glow?.look(); });
+  // Sideways the page itself scrolls, for that is when a phone's browser puts its bars away.
+  $effect(() => { document.documentElement.classList.toggle('lying', low); if (!low) scrollTo(0, 0); });
   $effect(() => { document.title = link.page ? link.page.title : 'Powermove'; });
 
   function open(note: Said) {
@@ -62,6 +65,7 @@
     }
     if (note.frame === null) return;
     pen = false; player.pause(); player.seek(note.frame); player.rest(); opened = note;
+    bring(note.id);
   }
   function watch(id: string) { opened = null; hushed = null; link.watch(id); }
 
@@ -72,19 +76,36 @@
     : arrived === link.newest.id ? { says: `V${link.newest.number} is here`, does: 'Watch' } : { says: `This is V${video.number}`, does: `Back to V${link.newest.number}` });
 
   /* ---- the list ---- */
-  let reading = false;
-  $effect(() => {
-    const row = near && list?.querySelector<HTMLElement>(`[data-id="${near}"]`);
-    if (!row || !list || reading || !player.playing || list.scrollHeight <= list.clientHeight) return;
-    list.scrollTo({ top: row.offsetTop - list.clientHeight / 3, behavior: still() ? 'auto' : 'smooth' });
-  });
+  let reading = false, side = $state<HTMLElement>(), glides: Spring | null = null;
+  /** Puts a comment in sight, if it isn't: a quarter in from the edge it was beyond. A hand on the list takes over. */
+  function bring(id: string) {
+    const row = list?.querySelector<HTMLElement>(`[data-id="${id}"]`), on = narrow ? side : list;
+    if (!row || !on || low) return;
+    const r = row.getBoundingClientRect(), o = on.getBoundingClientRect(), pad = o.height / 4;
+    const by = r.top < o.top + 8 ? r.top - o.top - pad : r.bottom > o.bottom - 8 ? r.bottom - o.bottom + pad : 0;
+    if (!by) return;
+    glides?.stop();
+    const from = on.scrollTop, to = Math.min(Math.max(from + by, 0), on.scrollHeight - on.clientHeight);
+    glides = new Spring(0, (v) => { on.scrollTop = from + (to - from) * v; }, { stiffness: 260, damping: 30 });
+    glides.to(1);
+  }
+  $effect(() => { if (near && player.playing && !reading) bring(near); });
+  /** Another video has other comments: the panel goes from the height it had to the one it needs. */
+  let tall = 0;
+  $effect.pre(() => { void video?.id; tall = untrack(() => list?.offsetHeight ?? 0); });
+  const swap = (el: HTMLElement) => {
+    const to = el.offsetHeight;
+    if (!settled || still() || !tall || !to) return { duration: 0 };
+    const from = tall;
+    return { duration: LAYOUT.duration, css: (t: number) => `flex:none;height:${from + (to - from) * LAYOUT.at(t)}px;opacity:${Math.min(1, t * 1.6)}` };
+  };
   /** A sent comment: its face goes from the box to its place, and what it says comes up there. */
   async function sent(id: string, from: HTMLElement) {
     if (player.playing === false) opened = link.here.find((n) => n.id === id) ?? null;
     await tick();
     const row = list?.querySelector<HTMLElement>(`[data-id="${id}"]`), face = row?.querySelector<HTMLElement>('.face');
     if (!row || !face || !list) return;
-    row.scrollIntoView({ block: 'nearest', behavior: still() ? 'auto' : 'smooth' });
+    bring(id);
     if (still()) return;
     const start = from.getBoundingClientRect(), copy = face.cloneNode(true) as HTMLElement, words = row.querySelector<HTMLElement>('.body');
     Object.assign(copy.style, { position: 'fixed', left: '0', top: '0', zIndex: '15', transformOrigin: '0 0', pointerEvents: 'none' });
@@ -99,9 +120,12 @@
   /** Room for a row opens and closes; what is beside it moves with that. */
   const unfold = (row: HTMLElement) => {
     const high = row.offsetHeight;
-    return { duration: still() || !settled ? 0 : 300, css: (t: number) => { const e = 1 - (1 - t) ** 3; return `height:${high * e}px;opacity:${t};overflow:hidden`; } };
+    return { duration: still() || !settled ? 0 : LAYOUT.duration, css: (t: number) => `height:${high * LAYOUT.at(t)}px;opacity:${t * t};overflow:hidden` };
   };
   let settled = false;
+
+  // As at the gate: without room over the keyboard it goes again, and why is said beside the box.
+  $effect(() => { if (composing && high < CRAMPED) { (document.activeElement as HTMLElement).blur(); link.tell({ text: ROOM }); } });
 
   /* ---- keys ---- */
   let space = false;
@@ -138,20 +162,27 @@
     try {
       if (link.state === 'password') return (await link.unlock(text)) ? null : 'That isn’t it. Try again.';
       await link.enter(text);
+      if (low) scrollTo(0, 0);
       return null;
     } catch (error) { return codeOf(error) === 'offline' ? 'You seem to be offline.' : codeOf(error) === 'rate_limited' ? 'Too many tries. Wait a minute.' : 'That didn’t work. Try again.'; }
   }
   /* On a phone the film gives way as one reads on, down to a third of the screen. The keyboard leaves only what is over it. */
-  let room = $state<HTMLElement>(), read = $state(0), wide = $state(innerWidth), high = $state(innerHeight), top = $state(0), hand = $state(0);
+  let read = $state(0), wide = $state(innerWidth), high = $state(innerHeight), top = $state(0), hand = $state(0);
   function scrolled(e: Event) { if (narrow) read = Math.max(0, (e.currentTarget as HTMLElement).scrollTop); }
   const most = $derived(Math.min(wide / ratio, high - 84 - (composing ? hand : Math.max(hand, 58) + 84))), now = $derived(Math.max(Math.min(most, high * 0.34), most - read));
   function fit() {
-    const v = visualViewport;
-    wide = innerWidth; high = v && v.scale < 1.05 ? v.height : innerHeight; top = v && v.scale < 1.05 ? v.offsetTop : 0;
+    // Only a cursor in a field brings a keyboard, and without one Safari can go on leaving out room for it.
+    const v = document.activeElement?.matches('input, textarea') && visualViewport && visualViewport.scale < 1.05 ? visualViewport : null;
+    wide = innerWidth; high = v?.height ?? innerHeight; top = v?.offsetTop ?? 0;
   }
   onMount(() => {
-    fit(); visualViewport?.addEventListener('resize', fit); visualViewport?.addEventListener('scroll', fit); addEventListener('resize', fit);
-    return () => { visualViewport?.removeEventListener('resize', fit); visualViewport?.removeEventListener('scroll', fit); removeEventListener('resize', fit); };
+    // Safari can still have the old sizes when it says that something changed, and doesn't say so again.
+    let later: number[] = [];
+    // Not at once: a field that is taken away says so in the middle of an update.
+    const turned = () => { queueMicrotask(fit); later.forEach(clearTimeout); later = [120, 400, 1000].map((ms) => window.setTimeout(fit, ms)); };
+    const from: [EventTarget | null, string][] = [[visualViewport, 'resize'], [visualViewport, 'scroll'], [window, 'resize'], [window, 'focusin'], [window, 'focusout']];
+    fit(); turned(); for (const [on, name] of from) on?.addEventListener(name, turned);
+    return () => { later.forEach(clearTimeout); for (const [on, name] of from) on?.removeEventListener(name, turned); };
   });
   onMount(() => {
     void link.open().then(() => setTimeout(() => (settled = true), 400));
@@ -161,7 +192,7 @@
     addEventListener('pagehide', leave);
     return () => { lying.removeEventListener('change', turned); thin.removeEventListener('change', turned); removeEventListener('pagehide', leave); };
   });
-  const slip = (_: Element) => ({ duration: still() ? 0 : 280, css: (t: number) => { const e = 1 - (1 - t) ** 3; return `opacity:${t};transform:translateY(${(1 - e) * -10}px) scale(${0.96 + e * 0.04})`; } });
+  const slip = (_: Element) => ({ duration: still() ? 0 : LAYOUT.duration, css: (t: number) => { const e = 1 - LAYOUT.at(t); return `opacity:${Math.min(1, t * 1.8)};transform:translateY(${e * -26}px) scale(${1 - e * 0.12})`; } });
 </script>
 
 <svelte:window onkeydown={keydown} onkeyup={keyup} onblur={() => (space = false)} />
@@ -179,7 +210,7 @@
     {#if link.state === 'away'}<button class="pill main" onclick={() => { link.state = 'opening'; void link.open(); }}>Try Again</button>{/if}
   </main>
 {:else if link.page}
-  <main class="room" class:low class:narrow class:writes={composing && high < 480} class:alone-film={!talks} bind:this={room} style:--ratio={ratio} style:--film={narrow ? `${now}px` : null} style:--gone={narrow ? `${most - now}px` : null} style:height={narrow ? `${high}px` : null} style:top={narrow ? `${top}px` : null} inert={!inside}>
+  <main class="room" class:low class:narrow class:writes={composing && high < 480} class:alone-film={!talks} style:--ratio={ratio} style:--film={narrow ? `${now}px` : null} style:--gone={narrow ? `${most - now}px` : null} style:height={narrow ? `${high}px` : null} style:top={narrow ? `${top}px` : null} inert={!inside}>
     <section class="stage" aria-label="Video">
       {#if video?.src}
         <div class="fit">
@@ -193,7 +224,7 @@
             {/if}
           </Film>
         </div>
-        <div class="under"><Dock {player} notes={link.here} {over} talks={narrow ? null : low || talks} ontalks={() => { if (low) room?.scrollTo({ top: high * 0.86, behavior: still() ? 'auto' : 'smooth' }); else talks = !talks; }} onopen={open} /></div>
+        <div class="under"><Dock {player} notes={link.here} {near} {over} talks={narrow ? null : low || talks} ontalks={() => { if (low) scrollTo({ top: high * 0.86, behavior: still() ? 'auto' : 'smooth' }); else talks = !talks; }} onopen={open} /></div>
       {:else}
         <div class="empty" role="status">
           {#if link.taken !== null}<h2>V{link.taken} was taken back</h2>{#if link.newest}<button class="pill" onclick={() => link.newest && watch(link.newest.id)}>Watch V{link.newest.number}</button>{/if}
@@ -203,19 +234,19 @@
       {/if}
     </section>
 
-    <aside class="side" onscroll={scrolled} inert={!talks && !narrow && !low}>
+    <aside class="side" bind:this={side} onwheel={() => glides?.stop()} onpointerdown={() => glides?.stop()} onscroll={scrolled} inert={!talks && !narrow && !low}>
       <section class="head glass"><Head {link} onwatch={watch} onask={() => { if (!link.here.some((n) => n.mine)) box?.focus(); }} /></section>
       {#if video && (link.here.length || link.earlier.length || link.page.comments)}
         <section class="talk glass" aria-label="Comments">
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           {#if link.here.length || link.earlier.length}
-            <div class="list" bind:this={list} onpointerenter={() => (reading = true)} onpointerleave={() => (reading = false)}>
+            {#key video.id}<div class="list" in:swap|global bind:this={list} onpointerenter={() => (reading = true)} onpointerleave={() => (reading = false)}>
               <ol>{#each link.here as note (note.id)}<li transition:unfold><Comment {note} {link} rate={player.rate} {ratio} near={near === note.id} closed={!link.page.comments} onopen={open} /></li>{/each}</ol>
               {#each link.earlier as { video: v, notes } (v.id)}
                 <h3 class="figures">On V{v.number}</h3>
                 <ol>{#each notes as note (note.id)}<li><Comment {note} {link} old rate={v.frameRate.num / v.frameRate.den} ratio={v.width / v.height} near={false} closed onopen={open} /></li>{/each}</ol>
               {/each}
-            </div>
+            </div>{/key}
           {/if}
           {#if link.notice}
             <div class="notice" transition:slip role="status"><span>{link.notice.text}</span>{#if link.notice.undo}<button class="quiet" onclick={() => { link.notice?.undo?.(); link.tell(null); }}>Undo</button>{/if}</div>
@@ -272,8 +303,8 @@
   .narrow .side { transition: opacity .16s; } .narrow.writes .side { opacity: 0; }
   /* On black, whatever the room. */
   .low .stage, .stage:fullscreen { color-scheme: dark; color: var(--ink); }
-  .low { display: block; overflow-y: auto; padding: 0; }
-  .low .stage { height: 100%; position: relative; background: #000; }
+  .low { display: block; position: relative; padding: 0; }
+  .low .stage { height: 100dvh; position: relative; background: #000; }
   .low .fit { width: min(100cqw, 100cqh * var(--ratio)); border-radius: 0; box-shadow: none; }
   .low .under { position: absolute; bottom: 12px; left: max(16px, env(safe-area-inset-left)); right: max(16px, env(safe-area-inset-right)); width: auto; }
   .low .side { width: auto; padding: 12px max(16px, env(safe-area-inset-right)) 16px max(16px, env(safe-area-inset-left)); }

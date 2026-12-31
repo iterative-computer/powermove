@@ -267,6 +267,7 @@ fn access_name(access: Access) -> &'static str {
         Access::Editor => "editor",
         Access::Project => "project",
         Access::Computer => "computer",
+        Access::Held => "held",
     }
 }
 /// The request JSON a scope keeps for a run (main's `CodexRunRequest` fields
@@ -274,7 +275,7 @@ fn access_name(access: Access) -> &'static str {
 fn request_json(project: &str, thread: &str, request: &Request) -> Value {
     json!({"id":request.run,"projectId":project,"threadId":thread,"provider":request.provider,
         "model":request.model,"reasoningEffort":request.effort,"access":access_name(request.access),
-        "mode":if request.access == Access::Editor { "editor" } else { "autonomous" },
+        "mode":if request.access.confined() { "editor" } else { "autonomous" },
         "prompt":request.prompt,"images":request.images,"attachments":request.files})
 }
 fn result_text(result: &RunResult) -> String {
@@ -1899,7 +1900,7 @@ impl Tasks {
                     );
                 }
             } else if handle.supports_live_steering()
-                && (base.provider != Provider::Chatgpt || base.access == Access::Editor)
+                && (base.provider != Provider::Chatgpt || base.access.confined())
                 && handle
                     .send(Action::Steer {
                         run: child_run.clone(),

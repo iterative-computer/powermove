@@ -3,6 +3,7 @@
 #![cfg_attr(test, recursion_limit = "512")]
 mod agent_context;
 pub mod agent_completion;
+pub mod agent_held;
 mod agent_host;
 mod agent_media;
 mod agent_reader;
@@ -698,7 +699,7 @@ impl Builtins {
             let mut out = json!({"threadId":thread,"runId":session.run.as_ref().map(|r| r.id.clone()),
                 "busy":session.run.is_some(),"provider":session.settings.provider.name(),
                 "model":session.settings.model,"reasoningEffort":session.settings.effort,
-                "access":if session.settings.access == Access::Editor { "editor" } else { "project" },
+                "access":if session.settings.access.confined() { "editor" } else { "project" },
                 "status":if session.run.is_some() { "running" } else if tool == "thread_cancel" { "cancelled" } else { "idle" }});
             if let (Some(out), Some(extra)) = (out.as_object_mut(), extra.as_object()) {
                 out.extend(extra.clone());

@@ -2,7 +2,8 @@
    payment is disputed), and extra storage until what was paid for it is used up. Its people are reminded more than once.
    Then footage goes, only as much as isn't paid for: what is held for deletion first, then files only old versions
    use, then the rest, from the projects changed longest ago. The edit, its history and the extensions are never touched,
-   and until a file goes everyone in its project can download it.
+   and until a file goes everyone in its project can download it. The videos of review links are files like these. On a plan
+   without links they go first, all of them, whatever room there is; what clients wrote on them stays.
 
    This takes people's work, so whatever is unclear keeps it:
    - A lapse is counted from when a run first saw it, and starts over if nobody looked for two days.
@@ -17,13 +18,14 @@ import { and, desc, eq, gte, inArray, isNotNull, isNull, sql } from 'drizzle-orm
 import { forgetPast, keepPaid, lockStorage, renews, settleStorage, storageDisputed, untilEmpty } from './billing/storage';
 import { currentSubscription } from './billing/ledger';
 import { askStripe } from './billing/webhook';
-import { storageLimit } from './billing/workspace-plan';
+import { canLink, storageLimit, workspacePlan } from './billing/workspace-plan';
 import type { Data, Db } from './db/client';
 import { user } from './db/auth-schema';
 import { list, rowsOf } from './db/list';
 import { billingReversals, storageLapses, storageRemovals, workspaceMembers, workspaces } from './db/schema';
 import { blocked, footageEndingEmail } from './email';
 import { keepMedia } from './media/store';
+import { linksChanged } from './reviews/files';
 import { guestsIn, mailFrom, membersOf, record, tell } from './people';
 import { HOLD_DAYS, usage } from './storage';
 import { inUse } from './sync/footage';
@@ -37,17 +39,25 @@ const AT_ONCE = 20;
 type Lapse = typeof storageLapses.$inferSelect;
 const ago = (days: number) => new Date(Date.now() - days * DAY);
 
-/** One file of a workspace, as it was before a lapse took it. */
-interface File { sha256: string; size: number; /** Held for deletion already. */ held: boolean; /** Sent, and in no version yet. */ leased: boolean; planned: Date | null; done: boolean }
-/** Every file, in the order they would go. */
-async function filesOf(tx: Db, workspaceId: string): Promise<File[]> {
+/** One file of a workspace, as it was before a lapse took it. A review link's video goes by its id in place of a hash: the
+    same bytes may be a project's too, and are kept twice. */
+interface File { sha256: string; review: boolean; size: number; /** Held for deletion already. */ held: boolean; /** Sent, and in no version yet. */ leased: boolean; planned: Date | null; done: boolean }
+/** Every file, in the order they would go. `linked`: whether its plan has review links. */
+async function filesOf(tx: Db, workspaceId: string, linked: boolean): Promise<File[]> {
   const used = await inUse(tx, workspaceId);
-  const files = rowsOf<{ sha256: string; size: string; held: boolean; leased: boolean; planned: string | null; done: boolean }>(await tx.execute(sql`select w.sha256, w.size, (case when r.done_at is null then w.removed_at else r.held_since end) is not null as held, w.leased_until is not null as leased, r.planned_at as planned, r.done_at is not null as done
+  type Row = Omit<File, 'size' | 'planned'> & { size: string; planned: string | null };
+  // At a link, what its client sees first is what is used.
+  const videos = rowsOf<Row & { newest: boolean }>(await tx.execute(sql`select f.id::text as sha256, f.size, true as review, false as held, f.leased_until is not null as leased, s.planned_at as planned, s.done_at is not null as done,
+      exists (select 1 from review_videos v where v.review_id = r.id and v.file_id = f.id and not exists (select 1 from review_videos later where later.review_id = r.id and later.number > v.number and later.state = 'ready')) as newest
+    from review_files f join reviews r on r.id = f.review_id left join storage_removals s on s.workspace_id = r.workspace_id and s.sha256 = f.id::text
+    where r.workspace_id = ${workspaceId}::uuid and f.kind = 'video' order by f.created_at, f.id`));
+  for (const { sha256, newest } of videos) if (newest) used.add(sha256);
+  const files = rowsOf<Row>(await tx.execute(sql`select w.sha256, w.size, false as review, (case when r.done_at is null then w.removed_at else r.held_since end) is not null as held, w.leased_until is not null as leased, r.planned_at as planned, r.done_at is not null as done
     from workspace_media w left join storage_removals r on r.workspace_id = w.workspace_id and r.sha256 = w.sha256
     left join lateral (select max(p.updated_at) as at from project_media m join projects p on p.id = m.project_id and p.workspace_id = w.workspace_id where m.sha256 = w.sha256) changed on true
-    where w.workspace_id = ${workspaceId}::uuid order by changed.at nulls first, w.size, w.sha256`)).map((file) => ({ ...file, size: Number(file.size), planned: file.planned ? new Date(file.planned) : null }));
+    where w.workspace_id = ${workspaceId}::uuid order by changed.at nulls first, w.size, w.sha256`)).concat(videos).map((file) => ({ ...file, size: Number(file.size), planned: file.planned ? new Date(file.planned) : null }));
   // What went already stays first, or a project saved meanwhile would have it change places with another file.
-  const rank = (file: File) => (file.held || file.leased ? 0 : used.has(file.sha256) ? 2 : 1) - (file.done ? 3 : 0);
+  const rank = (file: File) => file.review && !linked ? -4 : (file.held || file.leased ? 0 : used.has(file.sha256) ? 2 : 1) - (file.done ? 3 : 0);
   return files.sort((a, b) => rank(a) - rank(b));
 }
 /** The first of them that make up `bytes`, less any that needn't go because a larger one does. */
@@ -61,17 +71,19 @@ function first(files: File[], bytes: number): File[] {
 const told = (lapse: Lapse, people: number) => !people || lapse.told >= 2 && lapse.firstToldAt! <= ago(7) && lapse.toldAt! <= ago(1);
 const due = (lapse: Lapse | undefined, at = Date.now()) => lapse !== undefined && lapse.dueAt.getTime() <= at;
 
-interface Look { lapses: Lapse[]; /** Whether anything of it is out, and could come back. */ out: boolean; members: string[]; guests: string[]; /** Not paid for, whether due yet or not. */ over: number; /** What to take now, and what goes back. */ take: File[]; back: File[]; /** Written down now. */ planned: File[] }
+interface Look { lapses: Lapse[]; /** Whether anything of it is out, and could come back. */ out: boolean; members: string[]; guests: string[]; /** Not paid for, whether due yet or not. */ over: number; /** Videos were sent to clients, and its plan has no links. */ sent: boolean; /** What to take now, and what goes back. */ take: File[]; back: File[]; /** Written down now. */ planned: File[] }
 /** Looks at one workspace, under its storage lock: begins, moves or ends its lapses, and works out what they come to. `paid`:
     a payment asks, not the scheduled run, so that a lapse may only end, and nothing more is written down to go. */
 async function look(tx: Db, env: CloudflareBindings, workspaceId: string, paid = false): Promise<Look> {
   // One that was sent again since, or is deleted, is none of ours any more.
-  const gone = rowsOf<{ size: string }>(await tx.execute(sql`delete from storage_removals r where r.workspace_id = ${workspaceId}::uuid and r.done_at is not null and not exists (select 1 from workspace_media w where w.workspace_id = r.workspace_id and w.sha256 = r.sha256 and w.removed_at is not null) returning r.size`));
+  const gone = rowsOf<{ size: string }>(await tx.execute(sql`delete from storage_removals r where r.workspace_id = ${workspaceId}::uuid and r.done_at is not null and not exists (select 1 from workspace_media w where w.workspace_id = r.workspace_id and w.sha256 = r.sha256 and w.removed_at is not null)
+    and not exists (select 1 from review_files f where f.id::text = r.sha256 and f.review_id is not null and f.taken_at is not null) returning r.size`));
   if (gone.length) await forgetPast(tx, workspaceId, gone.reduce((sum, { size }) => sum + Number(size), 0));
   const { used: all, uploading } = await usage(tx, workspaceId), settled = await settleStorage(tx, workspaceId, all), { balance } = settled;
   // An upload that isn't finished goes by itself, within days: no file goes for it.
   const used = all - uploading;
-  const limit = await storageLimit(tx, workspaceId);
+  const limit = await storageLimit(tx, workspaceId), linked = canLink(await workspacePlan(tx, workspaceId));
+  const sent = !linked && rowsOf(await tx.execute(sql`select 1 from review_files f join reviews r on r.id = f.review_id where r.workspace_id = ${workspaceId}::uuid and f.kind = 'video' limit 1`)).length > 0;
   const before = new Map((await tx.select().from(storageLapses).where(eq(storageLapses.workspaceId, workspaceId))).map((row) => [row.part, row]));
   let past = settled.past(used);
   if (!past && used > limit && due(before.get('plan')) && await keepPaid(tx, workspaceId, all - limit)) past = used - limit;
@@ -79,8 +91,8 @@ async function look(tx: Db, env: CloudflareBindings, workspaceId: string, paid =
   const inPlan = used - past, goesOn = past === 0 || await renews(tx, env, workspaceId);
   const [known] = await tx.select({ sha: storageRemovals.sha256 }).from(storageRemovals).where(eq(storageRemovals.workspaceId, workspaceId)).limit(1);
   // Nearly every workspace, nearly always.
-  if (limit >= inPlan && goesOn && !before.size && !known) return { lapses: [], out: false, members: [], guests: [], over: 0, take: [], back: [], planned: [] };
-  const files = await filesOf(tx, workspaceId), footage = files.length > 0, disputed = await planDisputed(tx, workspaceId), now = new Date(), lapses: Lapse[] = [];
+  if (limit >= inPlan && !sent && goesOn && !before.size && !known) return { lapses: [], out: false, members: [], guests: [], over: 0, sent, take: [], back: [], planned: [] };
+  const files = await filesOf(tx, workspaceId, linked), footage = files.length > 0, disputed = await planDisputed(tx, workspaceId), now = new Date(), lapses: Lapse[] = [];
 
   /** Keeps one part's row as it should be: `ends` is when it may go, by today's figures. */
   const lapse = async (part: Lapse['part'], over: boolean, ends: (since: Date) => Date, sooner: boolean) => {
@@ -98,24 +110,25 @@ async function look(tx: Db, env: CloudflareBindings, workspaceId: string, paid =
     lapses.push(saved!);
   };
   // Objects count too, and never go: only footage past the plan is anyone's to lose.
-  await lapse('plan', limit < inPlan && footage, (since) => new Date(since.getTime() + (disputed ? DISPUTED_DAYS : PLAN_DAYS) * DAY), disputed);
+  await lapse('plan', (limit < inPlan || sent) && footage, (since) => new Date(since.getTime() + (disputed ? DISPUTED_DAYS : PLAN_DAYS) * DAY), disputed);
   // Used up, it ended then: the day people were told stays.
   await lapse('extra', !goesOn && footage, (since) => new Date(Math.max(since.getTime() + 7 * DAY, balance > 0 ? untilEmpty(balance, past).getTime() : 0)), await storageDisputed(tx, workspaceId));
 
   const members = await membersOf(tx, workspaceId), guests = (await guestsIn(tx, workspaceId)).filter((id) => !members.includes(id)), of = (part: Lapse['part']) => lapses.find((row) => row.part === part);
-  /** What isn't paid for: all of it, or only what is due by then. */
+  /** What isn't paid for: all of it, or only what is due by then. Without links in the plan, first all that was sent to them. */
   const unpaid = (by: number | null) => {
-    const plan = of('plan'), extra = of('extra');
-    const kept = (plan && (by === null || due(plan, by)) ? limit : inPlan) + (extra && (by === null || due(extra, by) && (by > Date.now() || balance <= 0)) ? 0 : past);
-    return Math.max(0, used - kept);
+    const plan = of('plan'), extra = of('extra'), over = plan && (by === null || due(plan, by));
+    const kept = (over ? limit : inPlan) + (extra && (by === null || due(extra, by) && (by > Date.now() || balance <= 0)) ? 0 : past);
+    const videos = over && !linked ? files.filter(({ review }) => review) : [];
+    return { bytes: Math.max(0, used - kept, bytesOf(videos)), files: videos.concat(first(files.filter((file) => !videos.includes(file)), used - kept - bytesOf(videos))) };
   };
   const ready = lapses.every((row) => !due(row) || told(row, members.length + guests.length));
-  const going = ready ? first(files, unpaid(Date.now())) : [], soon = new Set(first(files, unpaid(Date.now() + 2 * DAY)).concat(going).map(({ sha256 }) => sha256)), goes = new Set(going.map(({ sha256 }) => sha256));
+  const going = ready ? unpaid(Date.now()).files : [], soon = new Set(unpaid(Date.now() + 2 * DAY).files.concat(going).map(({ sha256 }) => sha256)), goes = new Set(going.map(({ sha256 }) => sha256));
   const planned = paid ? [] : files.filter(({ sha256, planned }) => soon.has(sha256) && !planned);
   if (planned.length) await tx.insert(storageRemovals).values(planned.map(({ sha256, size }) => ({ workspaceId, sha256, size }))).onConflictDoNothing();
   const spared = files.filter(({ sha256, planned, done }) => planned && !done && !soon.has(sha256));
   if (spared.length) await tx.delete(storageRemovals).where(and(eq(storageRemovals.workspaceId, workspaceId), inArray(storageRemovals.sha256, spared.map(({ sha256 }) => sha256)), isNull(storageRemovals.doneAt)));
-  return { lapses, out: files.some(({ done }) => done), members, guests, over: unpaid(null), planned, take: going.filter(({ planned, done }) => !done && planned && planned <= ago(1)), back: files.filter(({ sha256, done }) => done && !goes.has(sha256)) };
+  return { lapses, out: files.some(({ done }) => done), members, guests, over: unpaid(null).bytes, sent, planned, take: going.filter(({ planned, done }) => !done && planned && planned <= ago(1)), back: files.filter(({ sha256, done }) => done && !goes.has(sha256)) };
 }
 
 /** Whether the plan stopped because its payment is disputed. */
@@ -127,6 +140,12 @@ async function planDisputed(db: Db, workspaceId: string): Promise<boolean> {
 
 /** Marks files as taken out, with only `BACK_DAYS` of their hold left; or as they were before that. */
 async function mark(tx: Db, workspaceId: string, files: File[], out: boolean): Promise<void> {
+  const videos = files.filter(({ review }) => review).map(({ sha256 }) => sha256);
+  if (videos.length) {
+    await tx.execute(sql`update review_files set taken_at = ${out ? sql`now()` : null} where id::text in ${list(videos)}`);
+    if (out) await tx.execute(sql`update storage_removals set done_at = now() where workspace_id = ${workspaceId}::uuid and done_at is null and sha256 in ${list(videos)}`);
+    await linksChanged(tx, sql`r.id in (select review_id from review_files where id::text in ${list(videos)})`);
+  }
   const shas = files.map(({ sha256 }) => sha256), these = sql`w.workspace_id = ${workspaceId}::uuid and w.sha256 in ${list(shas)}`;
   if (out) {
     await tx.execute(sql`update storage_removals r set done_at = now(), held_since = w.removed_at from workspace_media w where r.workspace_id = w.workspace_id and r.sha256 = w.sha256 and r.done_at is null and ${these}`);
@@ -162,7 +181,7 @@ export async function putBack(data: Data, env: CloudflareBindings, workspaceId: 
   await data.tx(async (tx) => {
     await lockStorage(tx, workspaceId);
     await pushLock(tx, workspaceId);
-    const { back, ...who } = await look(tx, env, workspaceId, true), files = everything ? (await filesOf(tx, workspaceId)).filter(({ done }) => done) : back;
+    const { back, ...who } = await look(tx, env, workspaceId, true), files = everything ? (await filesOf(tx, workspaceId, true)).filter(({ done }) => done) : back;
     if (!files.length) return;
     await mark(tx, workspaceId, files, false);
     await announce(tx, workspaceId, who, 'footage_back', bytesOf(files), new Date());
@@ -173,7 +192,7 @@ export async function putBack(data: Data, env: CloudflareBindings, workspaceId: 
 export async function runLapses(data: Data, env: CloudflareBindings): Promise<void> {
   const on = env.STORAGE_REMOVAL === '1';
   // Suspended ones stay whole, for whoever looks into them. In any order, so that a run cut short starts elsewhere the next time.
-  const some = rowsOf<{ id: string }>(await data.db.execute(sql`select w.id from workspaces w where w.suspended_at is null and (exists (select 1 from workspace_media m where m.workspace_id = w.id) or exists (select 1 from storage_lapses l where l.workspace_id = w.id)) order by random()`));
+  const some = rowsOf<{ id: string }>(await data.db.execute(sql`select w.id from workspaces w where w.suspended_at is null and (exists (select 1 from workspace_media m where m.workspace_id = w.id) or exists (select 1 from reviews r where r.workspace_id = w.id and r.ended_at is null) or exists (select 1 from storage_lapses l where l.workspace_id = w.id)) order by random()`));
   let taken = 0;
   for (const { id } of some) {
     try {
@@ -220,7 +239,7 @@ async function take(data: Data, env: CloudflareBindings, workspaceId: string): P
 
 /** Reminds everyone in the workspace and its projects: when it begins, a week before, and two days before. It counts once
     an owner's mail was taken too, for an address that surely isn't blocked. */
-async function remind(data: Data, env: CloudflareBindings, lapse: Lapse, { members, guests, over }: Look): Promise<void> {
+async function remind(data: Data, env: CloudflareBindings, lapse: Lapse, { members, guests, over, sent }: Look): Promise<void> {
   const { workspaceId, part, dueAt, toldAt } = lapse, now = Date.now(), left = dueAt.getTime() - now, last = toldAt?.getTime() ?? 0;
   const next = left > 7 * DAY ? 0 : dueAt.getTime() - (left > 2 * DAY ? 7 : 2) * DAY;
   // Late, whatever was missed is made up for, a day apart.
@@ -228,7 +247,7 @@ async function remind(data: Data, env: CloudflareBindings, lapse: Lapse, { membe
   const { db } = data, { name } = await nameOf(db, workspaceId), on = new Date(Math.max(dueAt.getTime(), (lapse.firstToldAt?.getTime() ?? now) + 7 * DAY, now + DAY));
   const owners = new Set((await db.select({ id: workspaceMembers.userId }).from(workspaceMembers).where(and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.role, 'owner')))).map(({ id }) => id));
   const people = await db.select({ id: user.id, email: user.email }).from(user).where(inArray(user.id, [...members, ...guests]));
-  const write = async (id: string, email: string) => await blocked(env, email) === false && mailFrom(db, env, email, footageEndingEmail(name, { why: part, on, bytes: guests.includes(id) ? null : over, owner: owners.has(id) }));
+  const write = async (id: string, email: string) => await blocked(env, email) === false && mailFrom(db, env, email, footageEndingEmail(name, { why: part, sent, on, bytes: guests.includes(id) ? null : over, owner: owners.has(id) }));
   let reached = owners.size === 0;
   for (const { id, email } of people) if (owners.has(id)) reached = await write(id, email) || reached;
   if (!reached) return;

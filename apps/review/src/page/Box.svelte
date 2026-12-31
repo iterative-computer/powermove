@@ -1,5 +1,6 @@
 <script lang="ts">
   /* Where a comment is written. It belongs to the frame of its first letter, or of its drawing, or to the whole video. */
+  import { onDestroy } from 'svelte';
   import type { Ink, PageVideo, Visitor } from '@powermove/registry/wire';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
@@ -12,6 +13,9 @@
     pen: boolean; drawing: { frame: number; ink: Ink } | null; composing: boolean;
     onsent: (id: string, from: HTMLElement) => void;
   } = $props();
+
+  // Turning a phone puts another box in this one's place, and nobody is told that it lost the cursor.
+  onDestroy(() => (composing = false));
 
   let words: HTMLTextAreaElement, face: HTMLSpanElement;
   let text = $state(''), frame = $state<number | null>(null), whole = $state(false);
@@ -31,7 +35,7 @@
 
   export function focus() { words.focus(); }
   function typed() {
-    if (!text.trim() && !ink.length) frame = null; else frame ??= player.frame;
+    if (!text.trim() && !ink.length) frame = null; else frame ??= player.now();
     save();
   }
   /** Drawn on the picture: the comment is that frame's. */
@@ -44,7 +48,7 @@
   function send(e: Event) {
     e.preventDefault();
     if (!ready) return words.focus();
-    const id = link.send({ videoId: video.id, frame: whole ? null : (frame ?? player.frame), text: text.trim(), ink: whole ? [] : ink });
+    const id = link.send({ videoId: video.id, frame: whole ? null : (frame ?? player.now()), text: text.trim(), ink: whole ? [] : ink });
     text = ''; frame = null; whole = false; drawing = null; pen = false; save();
     onsent(id, face);
   }

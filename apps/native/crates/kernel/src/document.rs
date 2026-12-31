@@ -3065,6 +3065,12 @@ impl DocumentStore {
         DocumentStore::from_parts(ProjectFile::untitled(), document, history, true)
     }
 
+    /// A store over `document`, a state of this one's project: what the file
+    /// carries is the same, and it has no history.
+    pub(crate) fn beside(&self, document: Document) -> DocumentStore {
+        DocumentStore::from_parts(self.file.clone(), document, History::new(), true)
+    }
+
     pub(crate) fn inherit_file(&mut self, file: ProjectFile) {
         self.file = file;
         self.file_followed = true;

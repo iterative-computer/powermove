@@ -22,6 +22,8 @@
   --round: 32px;
   --inner: calc(var(--round) - var(--inset));
   --ease: cubic-bezier(.2, .9, .25, 1);
+  /** LAYOUT of motion.ts, over .32s. */
+  --spring: linear(0, .056, .185, .343, .501, .643, .76, .853, .921, .968, .998, 1.016, 1.024, 1.026, 1.025, 1.022, 1.018, 1.013, 1);
   font: 400 15px/1.45 Geist, system-ui, sans-serif;
   letter-spacing: -.006em;
   -webkit-font-smoothing: antialiased;
@@ -30,6 +32,7 @@
 *, *::before, *::after { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; background: var(--page); color: var(--ink); overflow: hidden; overscroll-behavior: none; }
+.lying, .lying body { height: auto; overflow: visible; }
 p, h1, h2, h3, ol, ul { margin: 0; padding: 0; list-style: none; font: inherit; }
 button, input, textarea { font: inherit; letter-spacing: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; border-radius: 0; outline: 0; }
 a { color: inherit; text-decoration: none; }
