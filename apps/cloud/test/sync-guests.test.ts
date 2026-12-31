@@ -387,3 +387,16 @@ test('an extension a guest was given in one project is for a member to say yes t
   expect((await pushed(third, last, both.commit, all, { also: s1.objects })).status).toBe(200);
   expect((await s.owner.ask('GET', `/v2/projects/${last}/exposure`)).body.extensions).toMatchObject([{ id: spark }]);
 }));
+
+test('restoring a project picks up library changes made while it was deleted', () => withData(async (data) => {
+  const s = await shared(data), path = `/v2/projects/${s.film}`;
+  expect((await s.owner.ask('DELETE', path)).status).toBe(204);
+  const next = await lineOf(source('glow', 'two'), [s.v1.commit]);
+  const other = await commitOf(lock({ [glow]: { id: 'glow', tree: next.tree } }));
+  expect((await pushed(s.owner, s.other, null, other, { also: next.objects, extensions: [line(glow, 'glow', s.v1.commit, next.commit)] })).status).toBe(200);
+  expect((await s.owner.ask('POST', `${path}/restore`)).status).toBe(200);
+  for (const who of [s.member, s.guest]) {
+    expect((await refs(who, s.film)).extensions).toMatchObject([{ commit: next.commit, waiting: false }]);
+    expect(await reads(who, s.film, next.tree)).toBe(true);
+  }
+}));
