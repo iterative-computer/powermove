@@ -5,9 +5,10 @@
 //! in pixels followed that raster would change size between playing and
 //! paused, or with the window.
 //!
-//! Every built-in effect, two synthetic extensions (a cell grid in `v_px`,
-//! and a pattern in `gl_FragCoord`, which takes the composition-density
-//! replay) and, when the shader corpus is present (as in `shader_gate.rs`),
+//! Every built-in effect, three synthetic extensions (a cell grid in `v_px`,
+//! a pattern in `gl_FragCoord`, which takes the composition-density replay,
+//! and a horizon in `v_px / u_effectScale`) and, when the shader corpus is
+//! present (as in `shader_gate.rs`),
 //! every effect definition it captured, run on an adjustment layer over a
 //! textured scene at Full (scale 1) and at [`JUDGED`] scales.
 //!
@@ -89,6 +90,11 @@ const CELLS: &str = "#version 300 es\nprecision highp float;\nin vec2 v_st;\nin 
 /// A pattern in physical fragment coordinates (period 25 pixels): it can
 /// only follow the frame's density by drawing at the composition's.
 const FRAGMENT: &str = "#version 300 es\nprecision highp float;\nin vec2 v_st;\nuniform sampler2D u_tex;\nout vec4 o;\nvoid main(){ float k = 0.5 + 0.5 * sin(gl_FragCoord.x * 0.25) * sin(gl_FragCoord.y * 0.25); o = texture(u_tex, v_st) * vec4(vec3(0.25 + 0.75 * k), 1.0); }\n";
+
+/// A wall over a table, as an extension that counts composition pixels itself
+/// draws it (`v_px / u_effectScale`, the documented way), with an offset in
+/// `u_effectScale * u_texel` and a glow measured against `u_coordRes`.
+const HORIZON: &str = "#version 300 es\nprecision highp float;\nin vec2 v_st;\nin vec2 v_px;\nuniform sampler2D u_tex;\nuniform vec2 u_texel;\nuniform vec2 u_coordRes;\nuniform vec2 u_effectScale;\nvec2 effectPixel(){ return v_px / max(u_effectScale, vec2(0.0001)); }\nout vec4 o;\nvoid main(){ vec2 p = effectPixel(); vec2 res = u_coordRes / u_effectScale; vec3 c = texture(u_tex, v_st + vec2(24.0, 0.0) * u_effectScale * u_texel).rgb; float wall = clamp((160.0 - p.y) * 0.25 + 0.5, 0.0, 1.0); o = vec4(mix(c * 0.2, c * 0.5 + 0.5 * smoothstep(0.0, 1.0, p.x / res.x), wall), 1.0); }\n";
 
 fn extension(id: &str, source: &str, params: Value, origin: DefinitionOrigin) -> DefinitionSnapshot {
     let mut def: DefinitionSnapshot = serde_json::from_value(json!({
@@ -308,10 +314,11 @@ fn scaled_viewer_frames_of_pixel_sized_extensions_are_the_full_frame_resampled()
                 origin,
             ),
             extension("synthetic.fragment", FRAGMENT, json!([]), origin),
+            extension("synthetic.horizon", HORIZON, json!([]), origin),
         ];
-        let ids = ["synthetic.cells".to_string(), "synthetic.fragment".to_string()];
+        let ids = ["cells", "fragment", "horizon"].map(|id| format!("synthetic.{id}"));
         let results = measure(definitions, &ids);
-        assert_eq!(results.len(), 2, "the extensions draw natively");
+        assert_eq!(results.len(), 3, "the extensions draw natively");
         assert_resampled(&results, &HashMap::new());
     }
 }

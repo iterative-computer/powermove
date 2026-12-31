@@ -11,7 +11,6 @@ use super::{
     uniform,
 };
 use crate::math::{Vec3, v3};
-use crate::scene::GpuMaterial;
 use std::thread::JoinHandle;
 
 /// All that decides whether something is in the way. The shader checks for each
@@ -23,20 +22,6 @@ const WIDEST_BLUR: f32 = 6.;
 /// Rectangles drawn on their own.
 const RECTANGLES: usize = 16;
 const STRIDE: u64 = 256;
-
-/// Whether nothing but its own colour shows of a material: unlit, two-sided,
-/// unseen by other surfaces, and without pictures.
-pub(super) fn is_ink(m: &GpuMaterial) -> bool {
-    const FLAT: u32 = 4 | 8 | 32;
-    m.policy[1] as u32 & FLAT == FLAT
-        && m.policy[1] as u32 & 1 == 0
-        && m.policy[2] <= 0.
-        && m.policy[3] == 0.
-        && m.spec[1] == 0.
-        && m.spec[3] == 0.
-        && m.imported[5][3] <= 0.5
-        && m.maps.iter().chain(&m.maps2[..3]).all(|&map| map < 0.)
-}
 
 struct Program {
     pipeline: wgpu::ComputePipeline,

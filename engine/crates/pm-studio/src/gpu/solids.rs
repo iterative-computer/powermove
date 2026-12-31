@@ -149,7 +149,7 @@ impl Solids {
         layers: &[bool],
     ) {
         self.materials = materials.iter().map(solidity).collect();
-        self.inks = materials.iter().map(super::ink::is_ink).collect();
+        self.inks = materials.iter().map(is_ink).collect();
         self.whole = placements.is_empty();
         self.spans = if self.whole {
             vec![(0, self.triangles)]
@@ -268,6 +268,20 @@ impl Solids {
         }
         parts
     }
+}
+
+/// Whether nothing but its own colour shows of a material: unlit, two-sided,
+/// unseen by other surfaces, and without pictures.
+fn is_ink(m: &GpuMaterial) -> bool {
+    const FLAT: u32 = 4 | 8 | 32;
+    m.policy[1] as u32 & FLAT == FLAT
+        && m.policy[1] as u32 & 1 == 0
+        && m.policy[2] <= 0.
+        && m.policy[3] == 0.
+        && m.spec[1] == 0.
+        && m.spec[3] == 0.
+        && m.imported[5][3] <= 0.5
+        && m.maps.iter().chain(&m.maps2[..3]).all(|&map| map < 0.)
 }
 
 /// As opaque_shadow() in trace.wgsl decides for one hit, for every hit.
