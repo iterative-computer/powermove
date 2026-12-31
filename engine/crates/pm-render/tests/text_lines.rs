@@ -6,6 +6,9 @@
 //! that were recorded. Runs without the harness (CoreText needs the main
 //! thread). `PM_TEXT_ONLY` limits the cases by prefix; `PM_LINES_SHOTS=<dir>`
 //! writes each frame for looking at.
+//!
+//! `PM_TEXT_ONLY=corpus` draws the private corpus the same way instead: every
+//! sample of its projects, whole and reduced to their text.
 
 mod support;
 
@@ -24,9 +27,12 @@ mod mac {
     use pm_text::compat::{GlyphLayout, GlyphRun, LineRuns, TextContent};
     use pm_text::font::{FaceId, FaceInfo, FontBytes};
     use pm_text::level2::{Run, StyleSpan};
+    use pm_vector::render::svg::SvgDocument;
     use serde_json::{Value, json};
 
-    use crate::support::doc::{ch, composition, keys, layer, load, project, set, solid_fill};
+    use crate::support::doc::{
+        asset, ch, composition, keys, layer, load, project, set, solid_fill,
+    };
     use crate::support::ticks;
 
     const SIZE: (u32, u32) = (1280, 720);
@@ -311,9 +317,18 @@ mod mac {
         case: &Case,
         at: f64,
     ) -> Result<Vec<f32>, String> {
-        let none = MapResolver::default();
+        draw_with(renderer, doc, case, at, &MapResolver::default())
+    }
+
+    fn draw_with(
+        renderer: &mut Renderer,
+        doc: &Document,
+        case: &Case,
+        at: f64,
+        media: &MapResolver,
+    ) -> Result<Vec<f32>, String> {
         let frame = renderer
-            .render(doc, ROOT, ticks(at), &request(case.blur), &none)
+            .render(doc, ROOT, ticks(at), &request(case.blur), media)
             .map_err(|e| e.to_string())?;
         if !frame.failures.is_empty() {
             return Err(format!("{:?}", frame.failures));
@@ -414,6 +429,9 @@ mod mac {
 
     pub fn main() {
         let only = std::env::var("PM_TEXT_ONLY").unwrap_or_default();
+        if only == "corpus" {
+            return corpus();
+        }
         let (mut with, mut without) = (renderer(), renderer());
         let mut failures = Vec::new();
         for case in cases().iter().filter(|c| c.name.starts_with(&only)) {
@@ -441,9 +459,140 @@ mod mac {
             println!("    {census}");
         }
         assert!(failures.is_empty(), "{failures:#?}");
-        if only.is_empty() || "stops".starts_with(&only) {
+        if "text in an SVG".starts_with(&only) {
+            text_in_an_svg(&mut with, &mut without);
+        }
+        if "stops".starts_with(&only) {
             stops_on_what_was_not_asked(&mut with, &mut without);
         }
+    }
+
+    /// An SVG with text, drawn from the file and from its shapes.
+    fn text_in_an_svg(with: &mut Renderer, without: &mut Renderer) {
+        const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="150">
+            <rect width="400" height="150" rx="20" fill="#203050"/>
+            <g transform="rotate(-4 200 75)"><text x="200" y="70" text-anchor="middle"
+                font-family="Georgia" font-weight="700" font-size="42" fill="#FFD27F"
+                stroke="#80200A" stroke-width=".8">Shapes, <tspan fill="#9CF">not text</tspan></text></g>
+            <text x="200" y="120" text-anchor="middle" font-size="22" opacity=".8" fill="#fff"
+                >你好 สวัสดี Привет</text></svg>"##;
+        let shapes = SvgDocument::text_as_shapes(SVG.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&shapes).contains("<text"));
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let mut resolver = MapResolver::default();
+            resolver.paths.insert("art".into(), path);
+            resolver
+        };
+        let (original, sent) = (
+            resolver("a.svg", SVG.as_bytes()),
+            resolver("b.svg", &shapes),
+        );
+        let d = json!({ "asset": "art", "fit": "contain", "w": 800, "h": 300 });
+        let mut art = layer("art", "image", d, 640.0, 360.0, 4.0);
+        let turns = keys(json!(0), &[(0., json!(0)), (2., json!(30))]);
+        set(&mut art, "rotation", turns);
+        let mut doc = project(SIZE.0, SIZE.1, 4.0, solid_fill("#203040"), vec![art]);
+        asset(&mut doc, "art", "image", "svg", 400, 150, 0.0);
+        let case = one("text in an SVG", vec![], &[0.0, 1.0, 2.0]);
+        let doc = load(&doc);
+        without.set_text_fonts(None);
+        for at in &case.times {
+            let mac = draw_with(with, &doc, &case, *at, &original).unwrap();
+            shot(&case, *at, &mac);
+            let sent = draw_with(without, &doc, &case, *at, &sent).unwrap();
+            assert_eq!(differing(&mac, &sent), 0, "{} at {at}", case.name);
+        }
+        let mut packed = flate2::write::DeflateEncoder::new(vec![], Default::default());
+        std::io::Write::write_all(&mut packed, &shapes).unwrap();
+        println!(
+            "{}: {} frames, {} bytes of shapes for {} of SVG ({} packed)",
+            case.name,
+            case.times.len(),
+            shapes.len(),
+            SVG.len(),
+            packed.finish().unwrap().len()
+        );
+    }
+
+    fn corpus() {
+        use crate::support::{load_project, newest_capture, projects};
+        let captures = ["v1-", "text-iso-"].map(newest_capture);
+        let Some(captures) = crate::support::gate_captures(
+            "laid-out text",
+            captures.into_iter().flatten().collect(),
+        ) else {
+            return;
+        };
+        let (mut with, mut without) = (renderer(), renderer());
+        let mut failures = Vec::new();
+        for capture in captures {
+            let (mut same, mut refused, mut most, mut total) = (0, 0, 0, 0);
+            for dir in projects(&capture) {
+                let p = load_project(&capture, &dir);
+                let frames: Vec<_> = p
+                    .samples
+                    .iter()
+                    .map(|s| {
+                        let size = Size::new(s.width, s.height);
+                        let mut request = RenderRequest::sized(size, Precision::Float32);
+                        request.export = true;
+                        request.motion_blur = MotionBlur::Kind(MotionBlurKind::Export);
+                        (ticks(s.time), request)
+                    })
+                    .collect();
+                let (recording, tape) = RecordingFonts::new(fonts());
+                with.set_text_fonts(Some(Box::new(recording)));
+                for (at, request) in &frames {
+                    // What the engine cannot draw at all fails here and below.
+                    let _ = with.plan(&p.document, &p.composition, *at, request, &p.resolver);
+                }
+                let bytes = tape.to_bytes();
+                if tape.census() == Default::default() {
+                    continue;
+                }
+                with.set_text_fonts(Some(fonts()));
+                without.set_text_fonts(Some(Box::new(SentFonts::open(&bytes).unwrap())));
+                for (at, request) in &frames {
+                    let mut draw = |renderer: &mut Renderer| {
+                        renderer
+                            .render(&p.document, &p.composition, *at, request, &p.resolver)
+                            .map_err(|e| e.to_string())
+                            .map(|frame| {
+                                let failed = format!("{:?}", frame.failures);
+                                (renderer.read_rgba(&frame).unwrap(), failed)
+                            })
+                    };
+                    match (draw(&mut with), draw(&mut without)) {
+                        (Ok(mac), Ok(sent))
+                            if differing(&mac.0, &sent.0) == 0 && mac.1 == sent.1 =>
+                        {
+                            same += 1
+                        }
+                        (Err(mac), Err(sent)) if mac == sent => refused += 1,
+                        (mac, sent) => failures.push(format!(
+                            "{} at {at:?}: {:?} against {:?}",
+                            p.name,
+                            mac.map(|m| m.1),
+                            sent.map(|s| s.1)
+                        )),
+                    }
+                }
+                most = most.max(bytes.len());
+                total += bytes.len();
+            }
+            println!(
+                "{}: {same} frames the same, {refused} the engine draws neither way; \
+                 {total} bytes laid out, at most {most} for a project",
+                capture.file_name().unwrap().to_string_lossy()
+            );
+            assert!(same > 0, "nothing was compared");
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Another time, another text, no fonts: each an error that names the text.
