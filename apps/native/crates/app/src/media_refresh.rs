@@ -444,6 +444,7 @@ impl Controller {
             let mut sources = self.media.originals.clone();
             let small = self.builtins.small.iter();
             sources.extend(small.filter_map(|id| Some((id.clone(), self.media.proxies.get(id)?.clone()))));
+            crate::waveforms::set_sources(&sources);
             timeline.update(cx, |t, cx| {
                 t.set_offline_media(offline, cx);
                 t.set_audio_sources(sources, cx);

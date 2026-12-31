@@ -793,10 +793,32 @@ impl Backend {
         {
             vm.chrome.effective_quality = scale;
         }
+        // A client's video is looked at: its size, time and zoom are none of
+        // the open composition's.
+        let look = self.native.facts["look"].clone();
+        let looks = look.is_object();
+        if looks {
+            let number = |key: &str| look[key].as_f64().filter(|n| n.is_finite() && *n > 0.);
+            if let (Some(width), Some(height)) = (number("w"), number("h")) {
+                vm.size = pm_panel_viewerchrome::Size { width, height };
+            }
+            vm.chrome.navigation = match number("zoom") {
+                Some(zoom) => vm.chrome.navigation.set_zoom(zoom).map_err(|e| e.to_string())?,
+                None => vm.chrome.navigation.fit(),
+            };
+            vm.transport.duration = number("duration").unwrap_or(vm.transport.duration);
+            vm.transport.fps = number("fps").unwrap_or(vm.transport.fps);
+        }
+        let (time, playing) = if looks {
+            (look["time"].as_f64().unwrap_or(0.), look["playing"] == true)
+        } else {
+            (self.time(), self.native.facts["playing"] == true)
+        };
         let effective = vm.chrome.effective_quality;
         let viewport = self.viewer_viewport(&vm)?;
         let model = if let Some((stamp, previous_viewport, previous_effective, projection)) =
             &self.native.viewer_projection
+            && !looks
             && *stamp == vm.stamp
             && *previous_viewport == viewport
             && *previous_effective == effective
@@ -811,7 +833,7 @@ impl Backend {
                     .map_err(|e| e.to_string())?,
             );
             self.native.viewer_projection =
-                Some((vm.stamp.clone(), viewport, effective, projection.clone()));
+                (!looks).then(|| (vm.stamp.clone(), viewport, effective, projection.clone()));
             projection
         };
         let mut model = model;
@@ -840,7 +862,7 @@ impl Backend {
         }
         // The bar's transport: the same time, run and loop the timeline's
         // header shows (one state); while playing the time is a native layer.
-        let time = self.time().clamp(0., vm.transport.duration);
+        let time = time.clamp(0., vm.transport.duration);
         let (now, spoken) = timecode(time, vm.transport.fps);
         // With a timeline in the workspace, its header owns play and the
         // timecode; the viewer shows neither (one set of controls on screen).
@@ -852,7 +874,7 @@ impl Backend {
             "timecode": now,
             "spokenTime": spoken,
             "duration": timecode(vm.transport.duration, vm.transport.fps).0,
-            "playing": self.native.facts["playing"].as_bool().unwrap_or(false),
+            "playing": playing,
             "looping": self.native.facts["looping"].as_bool().unwrap_or(false),
             })
         };

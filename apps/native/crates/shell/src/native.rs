@@ -8892,6 +8892,8 @@ pub struct Host {
     viewer_staged: Option<(SlotGeometry, f64, [f64; 2])>,
     /// The picture on the glass is another view's (`hold_viewer_picture`).
     viewer_held: Option<HeldPicture>,
+    /// The viewer's own picture, while another has its place (`viewer_over`).
+    viewer_under: Option<ViewerUnder>,
     /// The drawable's window onto the zoomed canvas ([`viewer_window`]), set
     /// before the drawable size so its observers read the matching window.
     pub viewer_crop: Rc<Cell<Option<[u32; 4]>>>,
@@ -9183,6 +9185,7 @@ impl Host {
             viewer_cover: None,
             viewer_staged: None,
             viewer_held: None,
+            viewer_under: None,
             viewer_crop: Rc::new(Cell::new(None)),
             last_geometry: None,
             _toolbar: toolbar,
@@ -12020,6 +12023,61 @@ impl Host {
         self.layer = layer;
         self.last_geometry = None;
     }
+    /// Gives the viewer's place to another picture, drawn in `layer`: zoom,
+    /// pan, resizing and full screen are that one's until [`Self::viewer_back`].
+    /// The viewer's own picture stays as it is, and is seen until
+    /// [`Self::viewer_covered`].
+    pub fn viewer_over(&mut self, layer: metal::MetalLayer) {
+        if self.viewer_under.is_some() {
+            return;
+        }
+        viewer_slot::cover(&self.viewer, &layer);
+        self.viewer_under = Some(ViewerUnder {
+            layer: std::mem::replace(&mut self.layer, layer),
+            transform: self.viewer_transform,
+            raster: self.viewer_raster.take(),
+            cover: self.viewer_cover.take(),
+            staged: self.viewer_staged.take(),
+            held: self.viewer_held.take(),
+            covered: false,
+        });
+        self.last_geometry = None;
+    }
+    /// Shows the picture in front, or the viewer's own one behind it: both
+    /// have what they last drew, so that it is seen at once.
+    pub fn viewer_covered(&mut self, covered: bool) {
+        let Some(under) = &mut self.viewer_under else { return };
+        under.covered = covered;
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        // One being drawn anew at another zoom stays behind its old picture.
+        let own = under.cover.as_ref().map_or(&under.layer, |(cover, ..)| cover);
+        viewer_slot::hide(own, covered);
+        if self.viewer_cover.is_none() {
+            viewer_slot::faint(&self.layer, !covered);
+        }
+        CATransaction::commit();
+    }
+    /// The viewer's own picture has its place again. Gives back the layer the
+    /// other one was last drawn in, to be put over it another time.
+    pub fn viewer_back(&mut self) -> Option<metal::MetalLayer> {
+        self.viewer_under.as_ref()?;
+        self.viewer_raster = None;
+        self.reveal_viewer_raster();
+        self.viewer_covered(false);
+        let under = self.viewer_under.take()?;
+        let other = std::mem::replace(&mut self.layer, under.layer);
+        viewer_slot::uncover(&other);
+        self.viewer_transform = under.transform;
+        (self.viewer_raster, self.viewer_cover) = (under.raster, under.cover);
+        (self.viewer_staged, self.viewer_held) = (under.staged, under.held);
+        self.last_geometry = None;
+        Some(other)
+    }
+    /// The layer of the viewer's own picture, whether or not it is seen.
+    pub fn own_viewer_layer(&self) -> metal::MetalLayer {
+        self.viewer_under.as_ref().map_or(&self.layer, |under| &under.layer).clone()
+    }
     pub fn set_viewer_label(&self, label: &str) {
         self.viewer
             .setAccessibilityLabel(Some(&NSString::from_str(label)));
@@ -12103,7 +12161,12 @@ impl Host {
                     self.viewer.setFrame(g.frame);
                     viewer_slot::round(&self.viewer, g.corners);
                 } else {
-                    viewer_slot::show(&self.viewer, &self.layer, true);
+                    if self.viewer_under.as_ref().is_some_and(|under| !under.covered) {
+                        // The viewer's own picture is still the one seen.
+                        self.viewer.setHidden(false);
+                    } else {
+                        viewer_slot::show(&self.viewer, &self.layer, true);
+                    }
                     self.viewer.setFrame(g.frame);
                     viewer_slot::round(&self.viewer, g.corners);
                     // Without a transform the Metal layer is the view's own backing
@@ -12772,6 +12835,11 @@ impl Host {
         );
         window.makeFirstResponder(Some(&target.ivars().text));
         *self.definition.borrow_mut() = Some(target);
+    }
+    /// Whether the key pressed as `token` offers one of these after what it
+    /// offers now.
+    pub fn offers_later(&self, token: u64, one: impl Fn(&str) -> bool) -> bool {
+        self.resolver.later(token).any(one)
     }
     /// Sends `name` once when the key that sent the pending `token` comes up
     /// (or the window stops being key). False: the token has no key event.
@@ -17197,6 +17265,18 @@ enum HeldPicture {
     Ready,
 }
 
+/// What of the viewer's own picture is kept while another has its place.
+struct ViewerUnder {
+    layer: metal::MetalLayer,
+    transform: Option<([f64; 2], Option<f64>, [f64; 2])>,
+    raster: Option<(SlotGeometry, f64, [f64; 2])>,
+    cover: Option<(metal::MetalLayer, SlotGeometry, f64, [f64; 2])>,
+    staged: Option<(SlotGeometry, f64, [f64; 2])>,
+    held: Option<HeldPicture>,
+    /// The other picture is the one seen.
+    covered: bool,
+}
+
 pub mod viewer_slot {
     use objc2::{msg_send, runtime::AnyObject};
     use objc2_app_kit::NSView;
@@ -17237,6 +17317,32 @@ pub mod viewer_slot {
             let _: () = msg_send![picture, setMasksToBounds: false];
             let _: () = msg_send![&*root, addSublayer: picture];
             objc2_quartz_core::CATransaction::commit();
+        }
+    }
+    /// Puts another picture over all that the slot shows, not yet seen.
+    pub fn cover(view: &NSView, content: &metal::MetalLayerRef) {
+        faint(content, true);
+        let Some(root) = view.layer() else { return };
+        unsafe {
+            let _: () = msg_send![&*root, addSublayer: foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject];
+        }
+    }
+    pub fn uncover(content: &metal::MetalLayerRef) {
+        unsafe {
+            let _: () = msg_send![foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject, removeFromSuperlayer];
+        }
+    }
+    /// Nobody sees it, and it is drawn all the same: of a layer that is hidden
+    /// the display never says that its picture is there.
+    pub fn faint(content: &metal::MetalLayerRef, faint: bool) {
+        let opacity: f32 = if faint { 0.004 } else { 1. };
+        unsafe {
+            let _: () = msg_send![foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject, setOpacity: opacity];
+        }
+    }
+    pub fn hide(content: &metal::MetalLayerRef, hidden: bool) {
+        unsafe {
+            let _: () = msg_send![foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject, setHidden: hidden];
         }
     }
     /// Frames the picture's layer. A layer that changes size stretches the

@@ -822,6 +822,14 @@ impl Cloud {
     pub fn set_strip(&self, review: &Uuid, video: &Uuid, jpeg: Vec<u8>) -> Result<()> {
         self.put_jpeg(video_of(review, video, "/strip"), jpeg)
     }
+    /// The first picture of a video, which is there before the video is.
+    pub fn poster(&self, review: &Uuid, video: &Uuid) -> Result<Vec<u8>> {
+        self.plain("GET", &video_of(review, video, "/poster"), Value::Null, None).map(|r| r.body)
+    }
+    /// Its sheet of small frames.
+    pub fn strip(&self, review: &Uuid, video: &Uuid) -> Result<Vec<u8>> {
+        self.plain("GET", &video_of(review, video, "/strip"), Value::Null, None).map(|r| r.body)
+    }
     /// Everything of it is up: the server looks at the file, and the page
     /// shows it.
     pub fn video_ready(&self, review: &Uuid, video: &Uuid, file: &Sha256, strip: Option<Strip>) -> Result<Review> {
