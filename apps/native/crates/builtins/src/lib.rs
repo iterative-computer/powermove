@@ -3,6 +3,7 @@
 #![cfg_attr(test, recursion_limit = "512")]
 mod agent_context;
 pub mod agent_completion;
+pub mod agent_held;
 mod agent_host;
 mod agent_media;
 mod agent_reader;
