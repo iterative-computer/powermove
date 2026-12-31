@@ -288,7 +288,6 @@ fn a_project_that_is_looked_at_takes_nothing_from_the_person() {
         EditCall::Mutate { label: label(), ops: vec![] }.into(),
         GestureCall::Begin { label: label() }.into(),
         SelectionCall::Layers { ids: vec!["layer0".into()], add: false }.user().into(),
-        WorkspaceCall::Mutate { next: parse("{\"a\":1}").unwrap(), threw: None }.into(),
     ];
     let number = tries.len();
     for call in tries {
@@ -304,6 +303,8 @@ fn a_project_that_is_looked_at_takes_nothing_from_the_person() {
     let told = events.try_iter().filter(|e| matches!(e, KernelEvent::LooksOnly { .. })).count();
     assert_eq!(told, number * 2);
 
+    let panels = WorkspaceCall::Mutate { next: parse("{\"a\":1}").unwrap(), threw: None };
+    kernel.call_blocking("P", Request::new(Caller::realm(9, 1, Origin::Interface), panels)).unwrap();
     let agent = Caller::realm(9, 1, Origin::Agent);
     kernel.call_blocking("P", Request::new(agent, opacity(20.))).unwrap();
     assert!(kernel.published("P").unwrap().revision() > was.revision());

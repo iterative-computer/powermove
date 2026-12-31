@@ -341,7 +341,6 @@ impl Call {
                     | HistoryCall::Seal
                     | HistoryCall::Lapse
             ) && !self.only_reads(),
-            Call::Workspace(call) => !matches!(call, WorkspaceCall::Get),
             Call::Memory(_)
             | Call::AdmitMedia(_)
             | Call::Selection(_)
@@ -351,7 +350,9 @@ impl Call {
             | Call::TransactWithSelection { .. }
             | Call::DirectWrite { .. }
             | Call::OpenComposition { .. } => true,
-            Call::Extension(_)
+            // How the panels stand is the app's, and no edit.
+            Call::Workspace(_)
+            | Call::Extension(_)
             | Call::TakeShared { .. }
             | Call::FindOriginals
             | Call::ReconcileMissingDefinitions { .. }
