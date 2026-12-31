@@ -112,7 +112,7 @@ impl One {
             _ => format!("the version of {day}, {time}"),
         }
     }
-    /// "Sent to Nike", nothing for one that nobody was sent.
+    /// "Sent to Alder", nothing for one that nobody was sent.
     fn sent_to(&self) -> String {
         if self.sent.is_empty() {
             return String::new();
@@ -745,10 +745,10 @@ mod tests {
         assert_eq!(called(|one| one.what = "Merged Warm Evening".into()), "Merged Warm Evening");
         assert_eq!(called(|one| (one.touched, one.base) = (Some(String::new()), None)), "First version");
         open.at = 1;
-        open.all[1].sent = vec!["Nike".into(), "Dana".into()];
+        open.all[1].sent = vec!["Alder".into(), "Dana".into()];
         let shown = spec(&open, &people, None, &t);
-        assert_eq!((&*shown.entries[1].aside, &*shown.entries[0].aside), ("Sent to Nike and Dana", ""));
-        assert!(shown.note.ends_with(" · Sent to Nike and Dana"));
+        assert_eq!((&*shown.entries[1].aside, &*shown.entries[0].aside), ("Sent to Alder and Dana", ""));
+        assert!(shown.note.ends_with(" · Sent to Alder and Dana"));
         assert_eq!((shown.button.as_deref(), &*shown.title, shown.other), (Some("Restore This Version"), "First Cut", None));
         // The first there is was made from nothing.
         open.all[1].base = None;

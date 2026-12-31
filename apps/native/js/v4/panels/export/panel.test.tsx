@@ -1379,7 +1379,7 @@ test("nobody who can: the sheet says why, and the host can turn it to them", asy
 
 const nike = (links = 1): NonNullable<ExportSnapshot["send"]> => ({
   title: "Launch Film",
-  links: ["Nike", "Dana at Meridian", "Test Screening"].slice(0, links).map((client, i) => ({
+  links: ["Alder", "Dana at Meridian", "Test Screening"].slice(0, links).map((client, i) => ({
     id: `link-${i + 1}`,
     client,
     next: 3 - i,
@@ -1411,7 +1411,7 @@ test("a video goes to the only client with one press, told what is done", async 
   f.model.goTo("link");
   await Bun.sleep(5);
   const { lines } = read(f.commits);
-  expect(lines).toContain('ListItem "Nike" selected');
+  expect(lines).toContain('ListItem "Alder" selected');
   expect(lines).toContain('Button "Send V3"');
   // What a link already has isn't asked again, nor anything a file needs.
   for (const gone of ["Options", "Destination", "Add to Queue", "Codec"])
@@ -1454,7 +1454,7 @@ test("what stands in the way is said with the way out, before anything is drawn"
   s.send = { ...nike(0), problem };
   const f = await mounted(s);
   f.model.goTo("link");
-  f.model.draft(() => (f.model.link.client = "Nike"));
+  f.model.draft(() => (f.model.link.client = "Alder"));
   await Bun.sleep(5);
   expect(read(f.commits).lines).toContain('"Review links need Aero."');
   expect(f.model.canSend).toBe(false);
@@ -1485,7 +1485,7 @@ test("the host turns the sheet to a link, chosen", async () => {
 });
 test("a video on its way leaves the sheet free and keeps no place in line", async () => {
   const s = initial();
-  const job = { name: "Launch Film", format: "link", path: "", progress: 0.4, error: "", client: "Nike · V3" };
+  const job = { name: "Launch Film", format: "link", path: "", progress: 0.4, error: "", client: "Alder · V3" };
   s.queue = [
     { ...job, id: 1, status: "Sending" },
     { ...job, id: 2, status: "Pending", client: "Dana · V1" },

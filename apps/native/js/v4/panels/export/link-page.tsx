@@ -128,6 +128,12 @@ function Options({ model, busy }: { model: ExportModel; busy: boolean }) {
               label="Allow Download"
               value={link.download}
               disabled={busy}
+              style={{
+                ...row,
+                width: token("metrics.hit"),
+                height: token("metrics.row"),
+                justifyContent: "end",
+              }}
               onChange={(e) => model.draft(() => (link.download = !!e.value))}
             />
           }

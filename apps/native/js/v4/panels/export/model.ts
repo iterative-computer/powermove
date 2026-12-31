@@ -108,7 +108,7 @@ export type QueueJob = {
   finishedAt?: number;
   path: string;
   status: "Pending" | "Rendering" | "Sending" | "Interrupted" | "Done" | "Failed" | "Cancelled";
-  /** A video on its way to a client: whose, and which ("Nike · V3"). */
+  /** A video on its way to a client: whose, and which ("Alder · V3"). */
   client?: string;
   progress: number;
   error: string;

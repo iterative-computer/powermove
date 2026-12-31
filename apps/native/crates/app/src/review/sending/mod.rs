@@ -1,8 +1,6 @@
 //! Sends the edit as it is to a client: draws it once, on this Mac, and brings
 //! it to their link. It is a job of the render queue, and goes on where it was
 //! after a quit or without the cloud. Cancelled, it was never sent.
-#[cfg(debug_assertions)]
-pub(crate) mod fake;
 mod film;
 mod pictures;
 pub(crate) mod sheet;

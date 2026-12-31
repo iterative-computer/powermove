@@ -139,10 +139,6 @@ fn ends_at(days: u32) -> String {
 }
 /// The links of `document` that its open composition can be sent to.
 fn links_of(document: &str, comp: &str, cx: &App) -> Vec<(Review, Vec<ReviewNote>)> {
-    #[cfg(debug_assertions)]
-    if let Some(made) = super::fake::links(comp) {
-        return made;
-    }
     let mut all = links::of(document, cx);
     all.retain(|review| review.comp == comp && review.state == ReviewState::On && review.may == May::Send);
     all.into_iter().map(|review| { let notes = links::notes(&review.id, cx); (review, notes) }).collect()
@@ -515,14 +511,20 @@ fn new_link(pressed: &Pressed, document: &str, comp: &str, project: Option<Uuid>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collab::{fake::Fake, fake_reviews::Scene};
 
     #[test]
     fn a_client_is_told_once_what_is_done() {
-        let (mut review, mut notes) = super::super::fake::made("done", "C").remove(0);
+        let cloud = Fake::studio();
+        cloud.reviews("approved", &Scene::default());
+        let read = |path: String| cloud.answer("GET", &path, &Value::Null).unwrap()["items"].clone();
+        let mut review = serde_json::from_value::<Vec<Review>>(read("/v2/reviews?documentId=P1".into())).unwrap().remove(0);
+        let mut notes: Vec<ReviewNote> = serde_json::from_value(read(format!("/v2/reviews/{}/notes", review.id))).unwrap();
         notes[1].state = NoteState::Open;
+        notes[3].text = String::new();
         let done = |review: &Review, notes: &[ReviewNote]| {
             let shown = offered(review, notes);
-            assert_eq!((&shown["client"], &shown["next"]), (&json!("Harbour Films"), &json!(3)));
+            assert_eq!((&shown["client"], &shown["next"]), (&json!("Alder"), &json!(3)));
             shown["done"].as_array().unwrap().iter().map(|note| note["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
         let shown = done(&review, &notes);
@@ -536,14 +538,14 @@ mod tests {
     #[test]
     fn a_new_link_is_what_was_typed_and_no_more() {
         let make = |change: Value| {
-            let mut input = json!({"to": null, "client": " Nike ", "title": "Spring  Campaign", "size": "hd", "all": true, "password": "", "ends": null, "download": false, "done": []});
+            let mut input = json!({"to": null, "client": " Alder ", "title": "Spring  Campaign", "size": "hd", "all": true, "password": "", "ends": null, "download": false, "done": []});
             for (key, value) in change.as_object().unwrap() {
                 input[key] = value.clone();
             }
             new_link(&serde_json::from_value(input).unwrap(), "D", "C", None, Uuid::random().unwrap())
         };
         let new = make(json!({})).unwrap();
-        assert_eq!((&*new.client, &*new.title, new.password, new.ends_at), ("Nike", "Spring Campaign", None, None));
+        assert_eq!((&*new.client, &*new.title, new.password, new.ends_at), ("Alder", "Spring Campaign", None, None));
         let new = make(json!({"password": "tulip", "ends": 7})).unwrap();
         assert!(new.password.as_deref() == Some("tulip") && new.ends_at.unwrap().ends_with('Z'));
         for (field, value) in [("client", "  "), ("password", "abc"), ("title", "")] {

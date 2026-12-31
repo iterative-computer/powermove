@@ -114,7 +114,7 @@ pub struct ToClient {
     pub stopped: Option<String>,
 }
 impl ToClient {
-    /// “Nike · V3”.
+    /// “Alder · V3”.
     pub fn called(&self) -> String {
         match self.number {
             0 => self.client.clone(),
@@ -725,7 +725,7 @@ mod tests {
         let id = |n: u8| Uuid::new(&format!("7a37bb09-0bbb-404a-ae16-8883a046ebb{n}")).unwrap();
         let nike = |video| ToClient {
             account: "me".into(), document: "film".into(), review: id(0), video: id(video),
-            number: 0, client: "Nike".into(), stopped: None,
+            number: 0, client: "Alder".into(), stopped: None,
         };
         let mut queue = Queue::load(path.clone());
         let first = queue.add_send(json!({"name":"Film"}), nike(1)).unwrap();
@@ -738,7 +738,7 @@ mod tests {
         let mut queue = Queue::load(path.clone());
         let left = |queue: &Queue| queue.sends().into_iter().map(|(id, _, left)| (id, left)).collect::<Vec<_>>();
         assert_eq!(left(&queue), [(first, Left::Draw)]);
-        assert_eq!(queue.projection()[0]["client"], "Nike · V3");
+        assert_eq!(queue.projection()[0]["client"], "Alder · V3");
         assert_eq!(queue.projection()[1]["status"], "Interrupted", "an export waits for the person");
         queue.action(export, "retry").unwrap();
         assert!(queue.draw_send(first).unwrap());
