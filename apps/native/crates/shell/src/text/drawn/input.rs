@@ -147,12 +147,12 @@ impl TextField {
                     } else {
                         text[at..].find('\n').map_or(text.len(), |i| at + i + 1)
                     };
-                    self.editor.select(
-                        self.editor.selection.move_or_select_to(
-                            CaretPosition::attached_to_next_cluster(index),
-                            shift,
-                        ),
-                    );
+                    let caret = CaretPosition::attached_to_next_cluster(index);
+                    self.editor.select(if shift {
+                        self.editor.selection.with_caret(caret)
+                    } else {
+                        caret.into()
+                    });
                     self.moved(cx);
                 } else {
                     self.navigate(direction.with_boundary(boundary), shift, window, cx);
