@@ -419,7 +419,7 @@ test('a clip uploaded before a move and pushed after it survives cleanup of an o
   expect((await pushed(s.owner, s.film, null, film)).status).toBe(200);
   await data.db.execute(sql`update workspace_media set removed_at = removed_at - interval '31 days', leased_until = leased_until - interval '31 days'`);
   await data.db.execute(sql`update media_blobs set last_seen_at = last_seen_at - interval '31 days'`);
-  await sweepStorage(data, s.env.MEDIA);
+  await sweepStorage(data, s.env);
   const [file] = (await s.member.ask('POST', `/v2/projects/${s.film}/downloads`, { media: [sha256] })).body.media;
   const response = await s.member.request('GET', file.url);
   expect(response.status).toBe(200);

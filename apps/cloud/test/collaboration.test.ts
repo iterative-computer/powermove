@@ -113,7 +113,7 @@ async function sweep(data: Data, s: Studio, expire: boolean) {
       uploads: ['expires_at'], objects: ['last_seen_at'], media_blobs: ['last_seen_at'],
     })) for (const column of columns) await data.db.execute(sql.raw(`update ${table} set ${column} = ${column} - interval '31 days' where ${column} is not null`));
   }
-  await sweepStorage(data, s.env.MEDIA);
+  await sweepStorage(data, s.env);
   await sweepClaimed(data, s.env, await claimGcCandidates(data));
 }
 
