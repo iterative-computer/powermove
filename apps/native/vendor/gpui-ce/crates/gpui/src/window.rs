@@ -1337,6 +1337,8 @@ pub struct Window {
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
+    /// What the window's close button asks first (P-REQUEST-CLOSE).
+    should_close: RefCell<Option<Rc<dyn Fn(&mut Window, &mut App) -> bool>>>,
     display_id: Option<DisplayId>,
     is_resizable: bool,
     is_minimizable: bool,
@@ -2209,6 +2211,7 @@ impl Window {
             invalidator,
             removed: false,
             platform_window,
+            should_close: RefCell::default(),
             display_id,
             is_resizable,
             is_minimizable,
@@ -8122,10 +8125,22 @@ impl Window {
         cx: &App,
         f: impl Fn(&mut Window, &mut App) -> bool + 'static,
     ) {
+        let f = Rc::new(f);
+        *self.should_close.borrow_mut() = Some(f.clone());
         let mut cx = self.to_async(cx);
         self.platform_window.on_should_close(Box::new(move || {
             cx.update(|window, cx| f(window, cx)).unwrap_or(true)
         }))
+    }
+
+    /// Powermove: closes the window as its close button does, once
+    /// [`Self::on_window_should_close`]'s callback agrees (P-REQUEST-CLOSE).
+    /// For platforms where the app draws that button.
+    pub fn request_close(&mut self, cx: &mut App) {
+        let asked = self.should_close.borrow().clone();
+        if asked.is_none_or(|agrees| agrees(self, cx)) {
+            self.remove_window();
+        }
     }
 
     /// Register an action listener on this node for the next frame. The type of action

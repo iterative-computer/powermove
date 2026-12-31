@@ -1,16 +1,6 @@
 //! AppKit presentation of main-delta-ui.md §3. No document writes here.
 use crate::appkit::native_color;
 use super::*;
-#[derive(Clone, Debug)]
-pub enum FlowchartRow {
-    Heading(String),
-    Empty(String),
-    Composition {
-        id: String,
-        name: String,
-        current: bool,
-    },
-}
 pub(super) struct Popover {
     popover: Retained<NSPopover>,
     _target: Retained<FlowchartTarget>,

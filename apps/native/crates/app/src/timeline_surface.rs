@@ -3700,7 +3700,7 @@ impl TimelineSurface {
         Mods {
             shift: modifiers.shift,
             alt: modifiers.alt,
-            meta: modifiers.platform,
+            meta: modifiers.secondary(),
             control: modifiers.control,
         }
     }
@@ -4020,7 +4020,7 @@ impl TimelineSurface {
         {
             let mode = if event.modifiers.shift {
                 "extend"
-            } else if event.modifiers.platform {
+            } else if event.modifiers.secondary() {
                 "toggle"
             } else {
                 "replace"
@@ -4737,7 +4737,7 @@ impl TimelineSurface {
                         v0,
                         v1,
                         grip,
-                        centred: event.modifiers.platform || event.modifiers.control,
+                        centred: event.modifiers.secondary() || event.modifiers.control,
                     };
                     let (anchor_time, anchor_value) = b.anchor();
                     self.transform = Some(b);
@@ -5448,7 +5448,7 @@ impl TimelineSurface {
                     // In Speed Graph, magnetically snap within 5px of 0 px/s
                     // (unless Cmd/Ctrl is held) so horizontal influence drags
                     // along the bottom zero line stay razor-flat at 0.
-                    if graph.speed && !event.modifiers.platform && !event.modifiers.control {
+                    if graph.speed && !event.modifiers.secondary() && !event.modifiers.control {
                         let zero_band = 5. * graph.value_per_point(area.height);
                         if raw_v.abs() <= zero_band {
                             raw_v = 0.;
@@ -5900,7 +5900,7 @@ impl TimelineSurface {
         }
         // ⌘, ⌥ or Control with the wheel zooms the time (v1, as a trackpad
         // pinch reads).
-        if event.modifiers.alt || event.modifiers.platform || event.modifiers.control {
+        if event.modifiers.alt || event.modifiers.secondary() || event.modifiers.control {
             if x >= self.view.layer_column {
                 self.zoom_at(x, (dy * WHEEL_ZOOM).exp(), cx);
             }

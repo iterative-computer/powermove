@@ -544,6 +544,7 @@ impl StoreCompatRunner {
         bundle: &str,
         init: &Value,
     ) -> Result<Self> {
+        require_walls()?;
         if init["id"] != host.session.data_store.extension.as_str()
             || init["manifest"]["id"] != init["id"]
         {
@@ -588,9 +589,7 @@ impl StoreCompatRunner {
         runner.eval(bundle)?;
         runner.eval(include_str!("store-bootstrap.js"))?;
         runner.json(&format!("__storeCheck.create({init})"))?;
-        if runner.helper.status().confinement.get("seatbelt") != Some(&Value::Bool(true))
-            && cfg!(target_os = "macos")
-        {
+        if runner.helper.status().confinement.get("seatbelt") != Some(&Value::Bool(true)) {
             return Err(Error::Invalid("Store confinement was not established"));
         }
         Ok(runner)

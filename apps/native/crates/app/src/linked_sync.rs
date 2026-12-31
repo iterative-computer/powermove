@@ -13,6 +13,8 @@ pub struct Sync {
     key: Option<(u64, Vec<(String, std::path::PathBuf)>)>,
     cancel: Option<Arc<AtomicBool>>,
     changed: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    rescan: Arc<AtomicBool>,
     errors: Arc<std::sync::Mutex<Vec<String>>>,
     seen: u64,
     folders: Option<pm_model::Node>,
@@ -26,6 +28,11 @@ impl Drop for Sync {
     }
 }
 impl Sync {
+    #[cfg(target_os = "linux")]
+    pub fn activated(&self) {
+        self.rescan.store(true, Ordering::Release);
+    }
+
     pub fn update(
         &mut self,
         p: &pm_kernel::Published,
@@ -61,6 +68,8 @@ impl Sync {
             let cancel = Arc::new(AtomicBool::new(false));
             self.cancel = Some(cancel.clone());
             let changed = self.changed.clone();
+            #[cfg(target_os = "linux")]
+            let rescan = self.rescan.clone();
             let errors = self.errors.clone();
             let document = p.snapshot.doc_id;
             if roots.is_empty() {
@@ -161,6 +170,10 @@ impl Sync {
                             if cancel.load(Ordering::Acquire) {
                                 return;
                             }
+                            #[cfg(target_os = "linux")]
+                            if rescan.swap(false, Ordering::AcqRel) {
+                                break vec![(std::path::PathBuf::new(), linked::watch::MUST_SCAN)];
+                            }
                             if retry && std::time::Instant::now() >= deadline {
                                 break vec![(std::path::PathBuf::new(), linked::watch::MUST_SCAN)];
                             }
@@ -175,6 +188,12 @@ impl Sync {
                                 return;
                             }
                         }
+                        // Reinstall recursive watches after a root was replaced
+                        // or the kernel dropped part of the event stream.
+                        #[cfg(target_os = "linux")]
+                        if batch.iter().any(|(_, f)| f & (linked::watch::ROOT_CHANGED | linked::watch::MUST_SCAN) != 0) {
+                            watcher = None;
+                        }
                         events = Some(batch);
                     }
                 });
@@ -187,6 +206,13 @@ impl Sync {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(target_os = "macos")]
 /// An open directory descriptor follows Finder renames and moves on its volume.
 fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
     use std::os::fd::AsRawFd;

@@ -409,18 +409,22 @@ fn dock_label(id: &str) -> String {
         None => "Dock".into(),
     }
 }
-/// The window session file. `PM_NATIVE_SHELL_STATE` names an isolated state
-/// file; its directory then holds the session.
+/// The shell's state file; what else it keeps stands beside it.
+/// `PM_NATIVE_SHELL_STATE` names an isolated one.
+pub(crate) fn shell_state() -> Option<PathBuf> {
+    std::env::var_os("PM_NATIVE_SHELL_STATE").map(PathBuf::from).or_else(|| {
+        #[cfg(target_os = "macos")]
+        return std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library/Application Support/Powermove Native/Shell/layouts.json")
+        });
+        #[cfg(not(target_os = "macos"))]
+        Some(pm_environment::folders().data.join("Powermove Native/Shell/layouts.json"))
+    })
+}
+/// The window session file.
 pub fn session_path() -> Option<PathBuf> {
-    let state = std::env::var_os("PM_NATIVE_SHELL_STATE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| {
-                PathBuf::from(h)
-                    .join("Library/Application Support/Powermove Native/Shell/layouts.json")
-            })
-        })?;
-    Some(state.with_file_name("session.json"))
+    Some(shell_state()?.with_file_name("session.json"))
 }
 impl Editor {
     pub fn new(tokens: Tokens, host: Option<Rc<RefCell<Host>>>, cx: &mut Context<Self>) -> Self {
@@ -1681,7 +1685,7 @@ impl Editor {
             cx.stop_propagation();
             return;
         }
-        if event.modifiers.control || event.modifiers.platform || event.modifiers.shift {
+        if event.modifiers.control || event.modifiers.secondary() || event.modifiers.shift {
             return;
         }
         let by = -f32::from(
@@ -2544,6 +2548,7 @@ impl Editor {
             }
             ("panel", "close") => {
                 // The frame that shows it closed: its feel line (`PM_FEEL_TRACE`).
+                #[cfg(target_os = "macos")]
                 gpui_macos::feel::note_now("panel.close");
                 self.layout.close_panel(rest).map(|_| {
                     self.parked.remove(rest);
@@ -2878,7 +2883,7 @@ impl Editor {
                 );
                 let action = action.to_string();
                 window.defer(cx, move |window, cx| {
-                    crate::macos::review_splitter(&action, x, y, offset, window, cx);
+                    crate::launch::review_splitter(&action, x, y, offset, window, cx);
                 });
             }
             return;
@@ -2907,7 +2912,7 @@ impl Editor {
         ) {
             let name = cmd.name.clone();
             window.defer(cx, move |window, cx| {
-                crate::macos::review_pointer(&name, window, cx);
+                crate::launch::review_pointer(&name, window, cx);
             });
             return;
         }
@@ -3870,7 +3875,7 @@ impl Editor {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(50))
                     .await;
-                let held = crate::macos::left_button_held();
+                let held = crate::launch::left_button_held();
                 let Ok(going) = this.update(cx, |v, cx| {
                     if v.gesture.is_none() {
                         return false;
@@ -4008,8 +4013,8 @@ impl Editor {
     pub fn region(&self, id: &str) -> Option<Rect> {
         let (w, h, top) = {
             let host = self.host.as_ref()?.try_borrow().ok()?;
-            let size = host.gpui.bounds().size;
-            (size.width as f32, size.height as f32, host.toolbar_inset())
+            let [w, h] = host.size();
+            (w, h, host.toolbar_inset())
         };
         let docks = self.dock_bounds.y + self.dock_bounds.h;
         match id {
@@ -4670,7 +4675,7 @@ impl Editor {
     fn mounted_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let focused_target = self.mounted_input_focus.borrow().clone();
         if let Some(target) = focused_target
-            && !e.keystroke.modifiers.platform
+            && !e.keystroke.modifiers.secondary()
             && !e.keystroke.modifiers.control
             && !e.keystroke.modifiers.function
         {
@@ -7039,7 +7044,7 @@ impl Editor {
                                 if !scrolling
                                     || this.gesture.is_some()
                                     || event.modifiers.control
-                                    || event.modifiers.platform
+                                    || event.modifiers.secondary()
                                 {
                                     return;
                                 }
@@ -7571,7 +7576,7 @@ impl Editor {
                         .get_or_init(std::time::Instant::now)
                         .elapsed()
                         .as_secs_f64();
-                    empty = empty.child(crate::welcome_view::spinner(
+                    empty = empty.child(crate::spinner::spinner(
                         if t.accessibility.reduce_motion {
                             0.
                         } else {
@@ -8846,7 +8851,7 @@ mod keyboard_tests {
                         && ((extent - u) / extent).powf(power) + ((extent - v) / extent).powf(power)
                             > 1.)
             };
-            objc2::rc::autoreleasepool(|_| {
+            crate::released(|| {
                 let mut cx = HeadlessAppContext::with_platform(
                     Arc::new(gpui_parley::ParleyTextSystem::new(
                         gpui_parley::SystemFonts::Load,
@@ -8955,7 +8960,7 @@ mod keyboard_tests {
         } else {
             pm_design::Scheme::Dark
         };
-        objc2::rc::autoreleasepool(|_| {
+        crate::released(|| {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(
                     gpui_parley::SystemFonts::Load,
@@ -11948,7 +11953,7 @@ mod tests {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (name, scheme) in [("dark", pm_design::Scheme::Dark), ("light", pm_design::Scheme::Light)] {
-            objc2::rc::autoreleasepool(|_| {
+            crate::released(|| {
                 let mut cx = gpui::HeadlessAppContext::with_platform(
                     std::sync::Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
                     std::sync::Arc::new(()),
@@ -13317,7 +13322,7 @@ mod dock_tab_capture_tests {
         let Ok(dir) = std::env::var("PM_DOCK_CAPTURE") else {
             return;
         };
-        objc2::rc::autoreleasepool(|_| {
+        crate::released(|| {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(
                     gpui_parley::SystemFonts::Load,
@@ -13394,7 +13399,7 @@ mod library_capture_tests {
             ("dark", pm_design::Scheme::Dark),
         ] {
             for reduced in [false, true] {
-                objc2::rc::autoreleasepool(|_| {
+                crate::released(|| {
                     let mut cx = HeadlessAppContext::with_platform(
                         Arc::new(gpui_parley::ParleyTextSystem::new(
                             gpui_parley::SystemFonts::Load,

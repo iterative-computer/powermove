@@ -37,8 +37,6 @@ use std::{
     time::Duration,
 };
 
-const APPLICATION_SUPPORT: &str = "Library/Application Support";
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// Absent on an override with no source: isolated dev and test profiles.
@@ -63,7 +61,7 @@ impl Plan {
         let support = home
             .clone()
             .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join(APPLICATION_SUPPORT));
+            .map(|home| pm_environment::folders_in(&PathBuf::from(home)).data);
         let isolated = profile.is_some();
         let defaults = support.as_deref().map(pm_first_launch::default_paths);
         let profile = profile.or_else(|| defaults.as_ref().map(|c| c.native_profile.clone()))?;
@@ -2567,7 +2565,7 @@ impl Driver {
                     request::set_onboarding_up(true);
                     // The app's windows open unseen: off every display,
                     // drawing, never taking the keys, until setup ends.
-                    gpui_macos::hold_windows();
+                    crate::gpui_system::hold_windows();
                     (driver.finish)(cx);
                     driver.watch_interface(cx);
                 }
@@ -2676,7 +2674,7 @@ impl Driver {
         if self.started.replace(true) {
             // The app's first window, at work behind the steps: it comes
             // forward as they leave.
-            gpui_macos::release_held_windows();
+            crate::gpui_system::release_held_windows();
         } else {
             (self.finish)(cx);
         }
@@ -2717,7 +2715,7 @@ impl Library {
         if !self.attached.load(Ordering::Acquire) {
             attach_with_handoff(&self.kernel, &self.plan.profile)?;
             if let Err(error) =
-                gpui_macos::clear_incoming_drops(&self.plan.profile.join("media/received"))
+                crate::gpui_system::clear_incoming_drops(&self.plan.profile.join("media/received"))
             {
                 eprintln!("Could not clear unfinished media drops: {error}");
             }

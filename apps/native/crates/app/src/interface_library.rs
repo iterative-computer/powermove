@@ -77,6 +77,7 @@ fn cards(rows: Vec<Value>, when: impl Fn(u64) -> String) -> Vec<Value> {
 }
 
 /// A moment as the system says it ("Today at 1:44 PM").
+#[cfg(target_os = "macos")]
 fn when(seconds: u64) -> String {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
     let formatter = NSDateFormatter::new();
@@ -84,6 +85,11 @@ fn when(seconds: u64) -> String {
     formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
     formatter.setDoesRelativeDateFormatting(true);
     formatter.stringFromDate(&NSDate::dateWithTimeIntervalSince1970(seconds as f64)).to_string()
+}
+#[cfg(target_os = "linux")]
+fn when(seconds: u64) -> String {
+    use crate::platform::{Date, date};
+    date(Date::RelativeTime, seconds as i64)
 }
 
 /// A window's picture at a card's size, or `None` for an empty one (the

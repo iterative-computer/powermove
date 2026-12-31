@@ -4077,7 +4077,8 @@ impl Controller {
         let _ = handle.update(cx, |_, w, _| w.remove_window());
         self.sync_agent_launcher(cx);
         self.update_builtins(cx);
-        gpui_macos::child_window::raise_if_active(&self.host.borrow().window);
+        let window = self.host.borrow().window.clone();
+        crate::gpui_system::raise_if_active(&window, cx);
         cx.notify();
     }
     pub(crate) fn open_agent_from_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4362,6 +4363,7 @@ impl Controller {
             // displayLayer guard. AppKit has aborted in addSubview when that
             // first draw mounts a text field. Queue native attachments until
             // the next main-queue turn, just as for an AppKit-driven draw.
+            #[cfg(target_os = "macos")]
             let first_draw = gpui_macos::hierarchy::DisplayPass::enter();
             let result = cx.open_window(
                 options
@@ -7670,7 +7672,7 @@ impl PopoverKeys {
     /// Plain Escape, the popover's dismissal key.
     pub(crate) fn dismisses(e: &KeyDownEvent) -> bool {
         let m = e.keystroke.modifiers;
-        e.keystroke.key == "escape" && !(m.platform || m.control || m.alt || m.shift)
+        e.keystroke.key == "escape" && !(m.secondary() || m.control || m.alt || m.shift)
     }
 }
 impl Render for SurfaceWindow {
@@ -7735,7 +7737,7 @@ impl Render for SurfaceWindow {
                         // Typed before the composer was there to take it:
                         // kept for it (nothing inside has focus yet).
                         let m = e.keystroke.modifiers;
-                        if !(m.platform || m.control || m.function)
+                        if !(m.secondary() || m.control || m.function)
                             && let Some(text) = e.keystroke.key_char.clone()
                             && !text.chars().any(char::is_control)
                             && let Some(view) =

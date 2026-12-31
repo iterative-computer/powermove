@@ -1,0 +1,427 @@
+//! ALSA's default PCM. PipeWire and PulseAudio route it to the desktop's
+//! current sink. Only the difference between cpal's two instants is a
+//! duration we can use on the presenter's monotonic clock.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{atomic::AtomicU32, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{BufferSize, SampleFormat, SupportedBufferSize};
+
+mod transition;
+pub(crate) use transition::Transition;
+
+use super::*;
+use crate::clock::host_now_us;
+
+fn device() -> Result<cpal::Device> {
+    cpal::default_host()
+        .default_output_device()
+        .ok_or_else(|| AudioError::Device("no output device".into()))
+}
+
+fn error(e: cpal::Error) -> AudioError {
+    AudioError::Device(e.to_string())
+}
+
+fn interactive_buffer(supported: &SupportedBufferSize) -> BufferSize {
+    match *supported {
+        SupportedBufferSize::Range { min, max } => BufferSize::Fixed(512.clamp(min, max)),
+        SupportedBufferSize::Unknown => BufferSize::Default,
+    }
+}
+
+fn presentation(now_us: u64, ts: cpal::OutputStreamTimestamp) -> u64 {
+    now_us.saturating_add(ts.playback.duration_since(ts.callback).as_micros() as u64)
+}
+
+pub fn default_output_info() -> Result<DeviceInfo> {
+    let device = device()?;
+    let config = device.default_output_config().map_err(error)?;
+    Ok(DeviceInfo {
+        name: device.description().map_err(error)?.name().to_owned(),
+        sample_rate: config.sample_rate(),
+        channels: config.channels() as usize,
+        // Each callback already includes the current delay in its host time.
+        latency_frames: 0,
+        safety_offset_frames: 0,
+        buffer_frames: match interactive_buffer(config.buffer_size()) {
+            BufferSize::Fixed(n) => n,
+            BufferSize::Default => 0,
+        },
+    })
+}
+
+pub fn default_output_state(_: u32) -> Option<(u32, u32)> {
+    let mut id = DefaultHasher::new();
+    device().ok()?.description().ok()?.name().hash(&mut id);
+    // cpal names the ALSA alias "Default Audio Device" even after the
+    // user remaps it. Desktop sink moves happen inside the sound server.
+    // For a direct PCM also notice card reordering and ALSA config edits.
+    std::fs::read("/proc/asound/cards").ok().hash(&mut id);
+    let user = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".asoundrc"));
+    for path in user
+        .into_iter()
+        .chain([std::path::PathBuf::from("/etc/asound.conf")])
+    {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .hash(&mut id);
+    }
+    Some(((id.finish() as u32).max(1), 0))
+}
+
+pub(crate) fn playback_info() -> DeviceInfo {
+    default_output_info().unwrap_or_else(|_| DeviceInfo {
+        name: "Default Audio Device".into(),
+        sample_rate: 48_000,
+        channels: 2,
+        latency_frames: 0,
+        safety_offset_frames: 0,
+        buffer_frames: 512,
+    })
+}
+
+/// The idle pause closes the PCM. Some ALSA drivers cannot pause, and
+/// keeping an exclusive device open would make it unavailable to others.
+pub(super) struct Stream {
+    commands: mpsc::Sender<Command>,
+    worker: Option<JoinHandle<()>>,
+    route: Arc<AtomicU32>,
+}
+
+enum Command {
+    Pause,
+    Play,
+    Close,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Close);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Hand the one ring consumer back when cpal drops its callback, including
+/// on a failed open. No lock, allocation or channel send in a render cycle.
+struct Loan<F> {
+    callback: Option<F>,
+    back: mpsc::SyncSender<F>,
+}
+
+impl<F> Drop for Loan<F> {
+    fn drop(&mut self) {
+        if let Some(callback) = self.callback.take() {
+            let _ = self.back.send(callback);
+        }
+    }
+}
+
+/// Raw hardware PCMs may only accept integers. Keep the mixer in float,
+/// converting into the driver's buffer with scratch allocated before play.
+fn convert<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    data: &mut cpal::Data,
+    scratch: &mut [f32],
+    mut render: impl FnMut(&mut [f32], usize),
+) {
+    let out = data.as_slice_mut::<T>().unwrap();
+    let block = scratch.len();
+    for (i, chunk) in out.chunks_mut(block).enumerate() {
+        render(&mut scratch[..chunk.len()], i * block);
+        for (sample, &mixed) in chunk.iter_mut().zip(scratch.iter()) {
+            *sample = T::from_sample(mixed.clamp(-1., 1.));
+        }
+    }
+}
+
+struct Output<F> {
+    info: DeviceInfo,
+    callbacks: Arc<AtomicU64>,
+    overloads: Arc<AtomicU64>,
+    route: Arc<AtomicU32>,
+    next_frame: Arc<AtomicU64>,
+    back: mpsc::SyncSender<F>,
+    returned: mpsc::Receiver<F>,
+}
+
+impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
+    fn connect(&self, id: u32) -> Result<cpal::Stream> {
+        let device = device()?;
+        let channels = self.info.channels;
+        let config = cpal::StreamConfig {
+            channels: channels as u16,
+            sample_rate: self.info.sample_rate,
+            buffer_size: match self.info.buffer_frames {
+                0 => BufferSize::Default,
+                n => BufferSize::Fixed(n),
+            },
+        };
+        let format = device
+            .default_output_config()
+            .map_err(error)?
+            .sample_format();
+        let mut scratch = match format {
+            SampleFormat::F32 => Vec::new(),
+            SampleFormat::I16 | SampleFormat::I24 | SampleFormat::I32 | SampleFormat::U16 => {
+                vec![0.; 4096 * channels]
+            }
+            _ => {
+                return Err(AudioError::Device(format!(
+                    "unsupported output format {format}"
+                )));
+            }
+        };
+        let rate = u64::from(self.info.sample_rate);
+        let count = self.callbacks.clone();
+        let overload = self.overloads.clone();
+        let route = self.route.clone();
+        let next_frame = self.next_frame.clone();
+        let mut loan = Loan {
+            callback: self.returned.recv().ok(),
+            back: self.back.clone(),
+        };
+        let stream = device
+            .build_output_stream_raw(
+                config,
+                format,
+                move |data, cb| {
+                    let now = host_now_us();
+                    let host_us = presentation(now, cb.timestamp());
+                    let frames = data.len() / channels;
+                    next_frame.store(
+                        host_us + frames as u64 * 1_000_000 / rate,
+                        Ordering::Relaxed,
+                    );
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let callback = loan.callback.as_mut().unwrap();
+                    let mut render = |samples: &mut [f32], offset: usize| {
+                        let elapsed = (offset / channels) as u64 * 1_000_000 / rate;
+                        callback(samples, channels, host_us + elapsed);
+                    };
+                    match format {
+                        SampleFormat::F32 => render(data.as_slice_mut().unwrap(), 0),
+                        SampleFormat::I16 => convert::<i16>(data, &mut scratch, render),
+                        SampleFormat::I24 => convert::<cpal::I24>(data, &mut scratch, render),
+                        SampleFormat::I32 => convert::<i32>(data, &mut scratch, render),
+                        SampleFormat::U16 => convert::<u16>(data, &mut scratch, render),
+                        _ => unreachable!(),
+                    }
+                },
+                move |e| {
+                    if e.kind() == cpal::ErrorKind::Xrun {
+                        overload.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        route.store(0, Ordering::Release);
+                    }
+                },
+                None,
+            )
+            .map_err(error)?;
+        self.next_frame.store(host_now_us(), Ordering::Relaxed);
+        self.route.store(id, Ordering::Release);
+        if let Err(e) = stream.play() {
+            self.route.store(0, Ordering::Release);
+            return Err(error(e));
+        }
+        Ok(stream)
+    }
+
+    /// Keep the same transport and ring across a route change. When the
+    /// output disappears, run them silently on CLOCK_MONOTONIC until a PCM
+    /// opens again. A disconnected USB device can simply stop calling back.
+    fn run(self, mut stream: Option<cpal::Stream>, commands: mpsc::Receiver<Command>) {
+        let rate = self.info.sample_rate;
+        let mut route = self.route.load(Ordering::Acquire);
+        let mut next_probe = Instant::now() + Duration::from_secs(1);
+        let mut paused = false;
+        let mut silence = vec![0.; 512 * self.info.channels];
+        let mut next = host_now_us();
+        loop {
+            let wait = if paused {
+                Duration::from_secs(60)
+            } else if stream.is_some() {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_micros(next.saturating_sub(host_now_us()))
+            };
+            match commands.recv_timeout(wait) {
+                Ok(Command::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(Command::Pause) => {
+                    paused = true;
+                    stream = None;
+                    self.route.store(0, Ordering::Release);
+                    continue;
+                }
+                Ok(Command::Play) => {
+                    paused = false;
+                    next = host_now_us();
+                    next_probe = Instant::now();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if paused => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let probe = Instant::now() >= next_probe;
+            let changed = if probe {
+                next_probe = Instant::now() + Duration::from_secs(1);
+                let old = route;
+                route = default_output_state(rate).map_or(0, |s| s.0);
+                old != route
+            } else {
+                false
+            };
+            if stream.is_some()
+                && (changed
+                    || self.route.load(Ordering::Acquire) == 0
+                    || host_now_us().saturating_sub(self.next_frame.load(Ordering::Relaxed))
+                        > 60_000)
+            {
+                stream = None;
+                self.route.store(0, Ordering::Release);
+                // Continue at the end of the last submitted buffer. Bound
+                // catch-up after system sleep or a suspended sound server.
+                next = self
+                    .next_frame
+                    .load(Ordering::Relaxed)
+                    .max(host_now_us().saturating_sub(80_000));
+            }
+            if stream.is_none() && probe && route != 0 {
+                stream = self.connect(route).ok();
+            }
+            if stream.is_none() && next <= host_now_us() {
+                let Ok(mut callback) = self.returned.recv() else {
+                    break;
+                };
+                callback(&mut silence, self.info.channels, next);
+                let _ = self.back.send(callback);
+                next = (next + 512_000_000 / u64::from(rate))
+                    .max(host_now_us().saturating_sub(80_000));
+            }
+        }
+    }
+}
+
+impl OutputStream {
+    pub fn open(callback: impl FnMut(&mut [f32], usize, u64) + Send + 'static) -> Result<Self> {
+        Self::with_info(default_output_info()?, callback)
+    }
+
+    pub(crate) fn with_info(
+        mut info: DeviceInfo,
+        callback: impl FnMut(&mut [f32], usize, u64) + Send + 'static,
+    ) -> Result<Self> {
+        let (back, returned) = mpsc::sync_channel(1);
+        let _ = back.send(callback);
+        let output = Output {
+            info: info.clone(),
+            callbacks: Arc::default(),
+            overloads: Arc::default(),
+            route: Arc::default(),
+            next_frame: Arc::default(),
+            back,
+            returned,
+        };
+        let active =
+            default_output_state(info.sample_rate).and_then(|(id, _)| output.connect(id).ok());
+        if let Some(stream) = &active {
+            info.buffer_frames = stream.buffer_size().unwrap_or(info.buffer_frames);
+        }
+        let callbacks = output.callbacks.clone();
+        let overloads = output.overloads.clone();
+        let route = output.route.clone();
+        let (commands, rx) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("pm-alsa".into())
+            .spawn(move || output.run(active, rx))?;
+        Ok(Self {
+            stream: Stream {
+                commands,
+                worker: Some(worker),
+                route,
+            },
+            info,
+            callbacks,
+            overloads,
+        })
+    }
+
+    /// Polling the device from the producer must never open another PCM
+    /// or make the producer wait on the file system.
+    pub(crate) fn watcher(&self) -> impl Fn() -> Option<(u32, u32)> + Send + 'static {
+        let route = self.stream.route.clone();
+        move || {
+            let id = route.load(Ordering::Acquire);
+            (id != 0).then_some((id, 0))
+        }
+    }
+
+    pub(crate) fn connected(&self) -> bool {
+        self.stream.route.load(Ordering::Acquire) != 0
+    }
+
+    pub fn pause(&self) -> Result<()> {
+        self.stream
+            .commands
+            .send(Command::Pause)
+            .map_err(|_| AudioError::Device("output stopped".into()))
+    }
+
+    pub fn play(&self) -> Result<()> {
+        self.stream
+            .commands
+            .send(Command::Play)
+            .map_err(|_| AudioError::Device("output stopped".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alsa_uses_only_the_queue_delay() {
+        let now = 9_800_000_000;
+        for origin in [0, 3600, 120_000] {
+            let callback = cpal::StreamInstant::new(origin, 999_000_000);
+            let playback = cpal::StreamInstant::new(origin + 1, 2_500_000);
+            let ts = cpal::OutputStreamTimestamp { callback, playback };
+            assert_eq!(presentation(now, ts), now + 3500);
+            assert_eq!(
+                presentation(
+                    now,
+                    cpal::OutputStreamTimestamp {
+                        callback: playback,
+                        playback: callback
+                    }
+                ),
+                now
+            );
+        }
+    }
+
+    #[test]
+    fn alsa_period_respects_device_limits() {
+        use SupportedBufferSize::*;
+        assert_eq!(
+            interactive_buffer(&Range { min: 64, max: 2048 }),
+            BufferSize::Fixed(512)
+        );
+        assert_eq!(
+            interactive_buffer(&Range { min: 32, max: 128 }),
+            BufferSize::Fixed(128)
+        );
+        assert_eq!(
+            interactive_buffer(&Range {
+                min: 1024,
+                max: 4096
+            }),
+            BufferSize::Fixed(1024)
+        );
+        assert_eq!(interactive_buffer(&Unknown), BufferSize::Default);
+    }
+}

@@ -273,7 +273,7 @@ fn main() {
         );
     }
     // An owner-dismissed form forgets its waiting entry.
-    let sheets = include_str!("../../app/src/sheets.rs");
+    let sheets = include_str!("../../app/src/sheets/mac.rs");
     let close = sheets
         .find("pub fn close(&self)")
         .expect("OpenSheet::close");
@@ -302,7 +302,7 @@ fn main() {
             let source = std::fs::read_to_string(&path).unwrap();
             // An alert asks at once in a normal launch; in a lane launch in
             // the background it answers itself first (`would_hold`).
-            if path.ends_with("app/src/alert.rs") {
+            if path.ends_with("app/src/alert/mac.rs") {
                 assert!(source.contains("child_window::would_hold()"));
                 sites += source.matches("beginSheetModalForWindow").count();
                 continue;
@@ -339,7 +339,7 @@ fn main() {
             "gpui_macos window",
             include_str!("../../../vendor/gpui-ce/crates/gpui_macos/src/window.rs"),
         ),
-        ("shell native", include_str!("../src/native.rs")),
+        ("shell native", include_str!("../src/native/mac.rs")),
         ("app builtins", include_str!("../../app/src/builtins.rs")),
         ("app session", include_str!("../../app/src/session.rs")),
         (
@@ -378,7 +378,7 @@ fn main() {
             "gpui_macos window",
             include_str!("../../../vendor/gpui-ce/crates/gpui_macos/src/window.rs"),
         ),
-        ("shell native", include_str!("../src/native.rs")),
+        ("shell native", include_str!("../src/native/mac.rs")),
     ];
     for (name, source) in sources {
         for banned in [

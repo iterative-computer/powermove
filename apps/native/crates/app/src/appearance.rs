@@ -34,7 +34,7 @@ thread_local! {
 
 /// Applies the profile's appearance if it changed. Called at launch and on
 /// every state change; a development override (`--appearance`) wins.
-pub fn follow(state: &StateSnapshot) {
+pub fn follow(state: &StateSnapshot, cx: &gpui::App) {
     if std::env::var_os("PM_NATIVE_APPEARANCE").is_some() {
         return;
     }
@@ -42,9 +42,20 @@ pub fn follow(state: &StateSnapshot) {
     if APPLIED.with(|a| a.replace(Some(mode))) == Some(mode) {
         return;
     }
-    apply_later(mode);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        apply_later(mode);
+    }
+    #[cfg(not(target_os = "macos"))]
+    cx.set_window_appearance(match mode {
+        Mode::System => None,
+        Mode::Light => Some(gpui::WindowAppearance::Light),
+        Mode::Dark => Some(gpui::WindowAppearance::Dark),
+    });
 }
 
+#[cfg(target_os = "macos")]
 /// Sets the app's appearance on the main run loop's next turn: windows tell
 /// GPUI of their new appearance as they change, and GPUI can only take that
 /// while no app code is running (as with the Mac's own switch).
@@ -57,6 +68,7 @@ pub fn apply_later(mode: Mode) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn apply_now(mode: Mode) {
     use objc2_app_kit::{
         NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,

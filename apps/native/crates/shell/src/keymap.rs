@@ -155,6 +155,97 @@ pub fn normalize(text: &str) -> Option<String> {
     chord.push_str(&key);
     Some(chord)
 }
+/// The physical chord. Keep the portable spelling in the file and in the
+/// shortcut editor, including when recording a replacement.
+#[cfg(not(target_os = "macos"))]
+pub fn platform_chord(chord: &str) -> String {
+    if let Some(rest) = chord.strip_prefix("cmd+ctrl+") {
+        format!("ctrl+alt+{}", rest.strip_prefix("alt+").unwrap_or(rest))
+    } else if let Some(rest) = chord.strip_prefix("cmd+") {
+        format!("ctrl+{rest}")
+    } else {
+        chord.to_owned()
+    }
+}
+
+/// Collapse the old Control twins only after applying the preset and edits.
+/// A reassigned Command key supersedes its old twin, even if they now name
+/// different commands. Keep the table's ordered fallbacks on the same key.
+#[cfg(not(target_os = "macos"))]
+pub fn platform_assignments(mut table: Vec<Binding>) -> Vec<Binding> {
+    use std::collections::HashMap;
+    let mut owners = HashMap::new();
+    let commands: HashMap<_, _> = table
+        .iter()
+        .filter_map(|b| Some((b.chord.strip_prefix("cmd+")?.to_owned(), b.command.clone())))
+        .collect();
+    let priority = |b: &Binding| (b.id.starts_with("user."), b.chord.starts_with("cmd+"));
+    for b in &mut table {
+        // These are independent Control shortcuts, not aliases. Keep the
+        // frame keys and Save As, and give their neighbours unused keys.
+        if b.chord
+            .strip_prefix("ctrl+")
+            .is_some_and(|key| commands.get(key).is_some_and(|cmd| *cmd != b.command))
+        {
+            match (b.command.as_str(), b.chord.as_str()) {
+                ("timeline.adjacentKeyframe:prev", "ctrl+left") => b.chord = "ctrl+pageup".into(),
+                ("timeline.adjacentKeyframe:next", "ctrl+right") => {
+                    b.chord = "ctrl+pagedown".into()
+                }
+                ("timeline.toggleLink", "ctrl+shift+s") => b.chord = "ctrl+alt+l".into(),
+                ("lockSelectedLayers", "ctrl+l") => b.chord = "ctrl+alt+l".into(),
+                ("zoomIn", "ctrl+=") => b.chord = "ctrl+alt+=".into(),
+                ("zoomOut", "ctrl+-") => b.chord = "ctrl+alt+-".into(),
+                _ => {}
+            }
+        }
+        let rank = priority(b);
+        let owner = owners.entry(platform_chord(&b.chord)).or_insert(rank);
+        *owner = (*owner).max(rank);
+    }
+    table.retain(|b| priority(b) == owners[&platform_chord(&b.chord)]);
+    table
+}
+
+/// Give the resolver physical chords. Settings keeps the portable spelling.
+#[cfg(not(target_os = "macos"))]
+pub fn platform_bindings(table: Vec<Binding>) -> Vec<Binding> {
+    let mut table = platform_assignments(table);
+    for binding in &mut table {
+        binding.chord = platform_chord(&binding.chord);
+    }
+    table
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn shortcut_label(chord: &str) -> String {
+    let Some(normalized) = normalize(&chord.replace("CommandOrControl+", "cmd+")) else {
+        return chord.into();
+    };
+    let physical = platform_chord(&normalized);
+    let mut key = physical.as_str();
+    let mut label = String::new();
+    for (prefix, name) in [("ctrl+", "Ctrl+"), ("alt+", "Alt+"), ("shift+", "Shift+")] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            label.push_str(name);
+            key = rest;
+        }
+    }
+    match key {
+        "pageup" => label.push_str("Page Up"),
+        "pagedown" => label.push_str("Page Down"),
+        "escape" => label.push_str("Esc"),
+        _ => {
+            let mut chars = key.chars();
+            if let Some(first) = chars.next() {
+                label.extend(first.to_uppercase());
+                label.push_str(chars.as_str());
+            }
+        }
+    }
+    label
+}
+
 fn key_name(text: &str) -> Option<String> {
     let lower = text.to_lowercase();
     let named = match lower.as_str() {
@@ -266,6 +357,8 @@ fn menu_bar_keys() -> Vec<(String, String, String)> {
         .into_iter()
         .flat_map(|(_, items)| items)
         .filter(|i| i.role.is_some() || crate::menu::is_equivalent(&i.command))
+        .filter(|i| cfg!(target_os = "macos") || i.role.is_none()
+            || matches!(i.role, Some("performMiniaturize:" | crate::menu::QUIT_ACTION)))
         .filter_map(|i| Some((normalize(&i.chord)?, i.command, i.label)))
         .collect()
 }
@@ -488,6 +581,46 @@ mod tests {
             .collect()
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn control_shortcuts_keep_their_commands_and_find_physical_clashes() {
+        assert_eq!(shortcut_label("cmd+shift+s"), "Ctrl+Shift+S");
+        assert_eq!(shortcut_label("Command+Control+F"), "Ctrl+Alt+F");
+        assert_eq!(shortcut_label("cmd+shift++"), "Ctrl+Shift++");
+        for (id, _) in list_presets() {
+            let map = from_preset(id).unwrap();
+            let original = effective(&map);
+            let physical = platform_bindings(original.clone());
+            for b in &original {
+                assert!(
+                    physical
+                        .iter()
+                        .any(|p| p.command == b.command && p.args == b.args),
+                    "{id} lost {b:?}"
+                );
+            }
+            // A deliberate fallback already shares a portable key. Detect
+            // new collisions, even where the two rows have equal priority.
+            for (i, a) in physical.iter().enumerate() {
+                for b in &physical[..i] {
+                    if a.chord == b.chord {
+                        let source = |row: &Binding| {
+                            &original.iter().find(|o| o.id == row.id).unwrap().chord
+                        };
+                        assert_eq!(source(a), source(b), "{id}: {a:?} clashes with {b:?}");
+                    }
+                }
+            }
+        }
+        let mut map = Keymap::default();
+        map.bind("mine", &["cmd+s".into()], vec![]).unwrap();
+        let bindings = platform_bindings(effective(&map));
+        let mut save = bindings.iter().filter(|b| b.chord == "ctrl+s");
+        assert_eq!(save.next().unwrap().command, "mine");
+        assert!(save.next().is_none());
+        assert_eq!(map.bindings[0].keys, ["cmd+s"]);
+    }
+
     #[test]
     fn chords_read_from_the_table_form_glyphs_and_words() {
         for (text, chord) in [
@@ -698,9 +831,14 @@ mod tests {
         assert_eq!(s.commands[0].0, "timeline.keyProperty:s");
         assert_eq!(s.commands[1].0, "toggleAudioSkimming");
         // Option-Command-H: Toggle Hold Keyframe, then the menu bar's Hide Others.
-        let h = at("cmd+alt+h").expect("⌥⌘H is shared");
-        assert_eq!(h.commands, [("timeline.toggleHold".to_owned(), vec![])]);
-        assert_eq!(h.menu.as_deref(), Some("Hide Others"));
+        #[cfg(target_os = "macos")]
+        {
+            let h = at("cmd+alt+h").expect("⌥⌘H is shared");
+            assert_eq!(h.commands, [("timeline.toggleHold".to_owned(), vec![])]);
+            assert_eq!(h.menu.as_deref(), Some("Hide Others"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(at("cmd+alt+h").is_none());
         // A Control alias of the same command is not a conflict.
         assert!(at("ctrl+s").is_none());
     }

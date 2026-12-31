@@ -212,7 +212,7 @@ impl gpui::Render for Docked {
             // keys to GPUI. TestPlatform uses the same resolver here.
             .capture_key_down(move |event, _, cx| {
                 let key = event.keystroke.key.as_str();
-                let chord = if key == "a" && event.keystroke.modifiers.platform {
+                let chord = if key == "a" && event.keystroke.modifiers.secondary() {
                     "cmd+a"
                 } else if matches!(key, "u" | "m") {
                     key
@@ -1155,8 +1155,7 @@ fn row_click_modifiers_select_without_reorder(cx: &mut TestAppContext) {
     let mut s = stage(cx, 3);
     let mut shift = Modifiers::none();
     shift.shift = true;
-    let mut command = Modifiers::none();
-    command.platform = true;
+    let command = Modifiers::secondary_key();
     for (id, mods, expected) in [
         ("l0", Modifiers::none(), vec!["l0"]),
         ("l2", shift, vec!["l0", "l1", "l2"]),

@@ -227,6 +227,9 @@ The session locked before the after-patch display and OS IME checks; those are o
   popup key monitors return marked-text events directly to AppKit. Native Edit
   menu roles expose spelling, Writing Tools and Emoji & Symbols; Services retains
   its standard application menu. No dictation permission is requested by tests.
+- **P-REQUEST-CLOSE:** `Window::request_close` asks the callback of
+  `on_window_should_close` and removes the window when it agrees, for a close
+  button the app draws itself.
 - **P-120:** retain the existing per-display CoreVideo link and its safe immortal
   registry. Starting an already subscribed display is now a no-op; a display move
   changes subscriptions, and occlusion/no-screen stops them. No fixed 60-Hz timer

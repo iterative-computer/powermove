@@ -53,6 +53,7 @@ pub fn equivalents() -> &'static [Equivalent] {
         let key = |command| shipped.iter().find(|b| b.command == command && b.args.is_empty());
         OWN_KEYS
             .iter()
+            .filter(|(command, _, _)| cfg!(target_os = "macos") || !matches!(*command, "hide" | "hideOthers"))
             .map(|&(command, label, chord)| Equivalent {
                 command,
                 label,
@@ -918,6 +919,12 @@ pub fn accelerator(s: &str) -> (String, u64) {
     }
     (key, mods)
 }
+#[cfg(not(target_os = "macos"))]
+pub fn glyphs(chord: &str) -> String {
+    crate::keymap::shortcut_label(chord)
+}
+
+#[cfg(target_os = "macos")]
 /// Human-readable shortcut (`⇧⌘K`) for a W1 chord or Electron accelerator.
 pub fn glyphs(chord: &str) -> String {
     if chord.is_empty() {

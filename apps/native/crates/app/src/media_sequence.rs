@@ -255,7 +255,7 @@ impl Controller {
         folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let received = gpui_macos::ReceivedDrop::for_paths(&paths);
+        let received = crate::gpui_system::ReceivedDrop::for_paths(&paths);
         let mut choice = Choice::new(paths, required);
         if let Some(picked) = picked {
             choice = choice.picked(picked);
