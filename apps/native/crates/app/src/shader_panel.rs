@@ -588,7 +588,7 @@ fn render(
         .flex()
         .flex_col()
         .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
-            if e.keystroke.key == "enter" && e.keystroke.modifiers.platform {
+            if e.keystroke.key == "enter" && e.keystroke.modifiers.secondary() {
                 v.shader_compile(cx);
                 cx.stop_propagation();
             }

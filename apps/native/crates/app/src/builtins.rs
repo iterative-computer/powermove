@@ -7672,7 +7672,7 @@ impl PopoverKeys {
     /// Plain Escape, the popover's dismissal key.
     pub(crate) fn dismisses(e: &KeyDownEvent) -> bool {
         let m = e.keystroke.modifiers;
-        e.keystroke.key == "escape" && !(m.platform || m.control || m.alt || m.shift)
+        e.keystroke.key == "escape" && !(m.secondary() || m.control || m.alt || m.shift)
     }
 }
 impl Render for SurfaceWindow {
@@ -7737,7 +7737,7 @@ impl Render for SurfaceWindow {
                         // Typed before the composer was there to take it:
                         // kept for it (nothing inside has focus yet).
                         let m = e.keystroke.modifiers;
-                        if !(m.platform || m.control || m.function)
+                        if !(m.secondary() || m.control || m.function)
                             && let Some(text) = e.keystroke.key_char.clone()
                             && !text.chars().any(char::is_control)
                             && let Some(view) =
