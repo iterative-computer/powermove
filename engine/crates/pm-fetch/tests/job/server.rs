@@ -44,6 +44,14 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 impl Server {
+    /// A folder that a Mac packed (`docs/engine/sent-folder.md`).
+    pub fn of(folder: &std::path::Path) -> Server {
+        let files = std::fs::read_dir(folder.join("files")).unwrap();
+        let files: Vec<_> = files.map(|file| std::fs::read(file.unwrap().path()).unwrap()).collect();
+        let manifest = std::fs::read_to_string(folder.join("manifest.json")).unwrap();
+        Server::new(&manifest, &files.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    }
+
     /// `manifest`, and what else the render is drawn from.
     pub fn new(manifest: &str, files: &[&[u8]]) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -55,7 +63,7 @@ impl Server {
         let bytes: usize = state.files.values().map(Vec::len).sum();
         let order = json!({
             "pass": PASS, "holds": 180, "engine": "trial", "manifest": hash(manifest.as_bytes()),
-            "files": state.files.len(), "bytes": bytes, "seconds": if manifest == "stays" { 1 } else { 30 }, "room": 64 << 20,
+            "files": state.files.len(), "bytes": bytes, "seconds": if ["stays", "opener dies"].contains(&manifest) { 1 } else { 60 }, "room": 64 << 20,
         });
         let server =
             Server { origin, state: Arc::new(Mutex::new(state)), order: Arc::new(Mutex::new(order)) };
@@ -105,8 +113,8 @@ impl Server {
 
     /// Waits until the machine is there.
     pub fn reaches(&self, step: &str) {
-        let until = Instant::now() + Duration::from_secs(30);
-        while !self.said().iter().any(|s| s == step) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !self.said().iter().any(|s| s.starts_with(step)) {
             assert!(Instant::now() < until, "no {step}: {:?}", self.said());
             std::thread::sleep(Duration::from_millis(2));
         }

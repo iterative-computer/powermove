@@ -39,11 +39,18 @@ base)
 engine)
   VERSION="${3:?the version of the app}"
   LIBS="${PM_LIBS:?where the libraries are}"
-  if [[ -n "${PM_LOSSLESS:-}" ]]; then echo "a build for tests is never shipped" >&2; exit 1; fi
+  export PM_ENGINE_BUILD="$VERSION"
+  FEATURES=()
+  if [[ -n "${PM_LOSSLESS:-}" ]]; then
+    # Encodes without a card, and draws what a build of the source packed. No
+    # server asks for this version.
+    [[ "$VERSION" == trial ]] || { echo "a build for tests is called trial" >&2; exit 1; }
+    unset PM_ENGINE_BUILD
+    FEATURES=(--features pm-frames/lossless)
+  fi
   "$HERE/../linux/libs.sh" "$LIBS" "$LIBS.work"
   export PM_FFMPEG_DIR="$LIBS/ffmpeg" PM_MEDIA_NATIVE_DIR="$LIBS/media" LD_LIBRARY_PATH="$LIBS/ffmpeg/lib"
-  export PM_ENGINE_BUILD="$VERSION"
-  (cd "$HERE/../.." && cargo build --locked --profile "$PROFILE" -p pm-frames -p pm-glsl --bins)
+  (cd "$HERE/../.." && cargo build --locked --profile "$PROFILE" -p pm-frames -p pm-glsl --bins ${FEATURES[@]+"${FEATURES[@]}"})
   engine="$OUT/engines/$VERSION"
   for name in pm-movie pm-open pm-glsl-compiler; do
     install -D -t "$engine/bin" "$BUILT/$PROFILE/$name"

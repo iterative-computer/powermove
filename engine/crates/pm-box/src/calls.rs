@@ -35,6 +35,8 @@ const ALL: &[i64] = &[
     libc::SYS_clock_gettime, libc::SYS_clock_getres, libc::SYS_clock_nanosleep, libc::SYS_nanosleep,
     libc::SYS_gettimeofday, libc::SYS_getrandom, libc::SYS_getrusage, libc::SYS_prlimit64, libc::SYS_uname,
     libc::SYS_sysinfo, libc::SYS_restart_syscall, libc::SYS_exit, libc::SYS_exit_group,
+    // Between the two boxes. Nobody can make a socket that leads elsewhere.
+    libc::SYS_recvfrom, libc::SYS_sendto,
     // Its own folders, and nothing else, can be written to.
     libc::SYS_ftruncate, libc::SYS_fallocate, libc::SYS_unlinkat, libc::SYS_mkdirat, libc::SYS_symlinkat,
     libc::SYS_fsync, libc::SYS_fdatasync, libc::SYS_flock, libc::SYS_fchmod,
@@ -53,10 +55,8 @@ const OLD: &[i64] = &[
 const OLD: &[i64] = &[];
 
 const OPEN: &[i64] = &[
-    // The shader compiler: waited for, and ended when it takes too long. The
-    // only sockets are the pairs that connect the two.
-    libc::SYS_wait4, libc::SYS_waitid, libc::SYS_kill, libc::SYS_recvfrom, libc::SYS_sendto, libc::SYS_chdir,
-    libc::SYS_setrlimit,
+    // The shader compiler: waited for, and ended when it takes too long.
+    libc::SYS_wait4, libc::SYS_waitid, libc::SYS_kill, libc::SYS_chdir, libc::SYS_setrlimit,
 ];
 
 const DRAW: &[i64] = &[
@@ -73,9 +73,9 @@ const DRAW: &[i64] = &[
 /// Not `unshare`: anybody may make a place of their own with more rights in it,
 /// and only the lists keep the renderer from that.
 const REACH: &[i64] = &[
-    libc::SYS_socket, libc::SYS_connect, libc::SYS_getsockopt, libc::SYS_sendto, libc::SYS_recvfrom, libc::SYS_kill,
-    libc::SYS_mount, libc::SYS_umount2, libc::SYS_setns, libc::SYS_mknodat, libc::SYS_setresuid,
-    libc::SYS_setresgid, libc::SYS_ptrace, libc::SYS_process_vm_readv, libc::SYS_pidfd_open, libc::SYS_chroot,
+    libc::SYS_socket, libc::SYS_connect, libc::SYS_getsockopt, libc::SYS_kill, libc::SYS_mount, libc::SYS_umount2,
+    libc::SYS_setns, libc::SYS_mknodat, libc::SYS_setresuid, libc::SYS_setresgid, libc::SYS_ptrace,
+    libc::SYS_process_vm_readv, libc::SYS_pidfd_open, libc::SYS_chroot,
 ];
 
 const NEW_PLACES: u32 = (libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC

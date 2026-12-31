@@ -91,6 +91,9 @@ mod machine {
                 control::send(&ours, &machine.answer(&asked), None)?;
             }
             if let Some((ended, video)) = machine.over() {
+                if cfg!(feature = "trial") {
+                    eprintln!("{ended}");
+                }
                 control::send(&ours, &ended, video.as_ref())?;
             }
         }
@@ -194,6 +197,7 @@ mod machine {
             } else {
                 environment.push("LD_LIBRARY_PATH=/lib".into());
             }
+            let memory = quarters(self.memory, if draws { 2 } else { 1 });
             Ok(Program {
                 run: vec![],
                 environment,
@@ -206,9 +210,11 @@ mod machine {
                 shows,
                 devices: paths,
                 handles: vec![],
-                memory: quarters(self.memory, if draws { 2 } else { 1 }),
+                memory,
                 processes: 1024,
-                file: if draws { self.room } else { MORE },
+                // A driver may keep the card's memory in one file. The video
+                // is limited by the disk, and looked at when it is handed over.
+                file: if draws { self.room.max(memory) } else { MORE },
             })
         }
 
@@ -315,8 +321,10 @@ mod machine {
             if job.drawer.ended().is_some_and(|end| end != End::Exit(0)) {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            let ended = match (job.drawer.ended(), job.opener.ended()) {
-                (Some(end), None | Some(End::Exit(0))) | (Some(end @ End::Exit(0)), _) => ("draw", Some(end)),
+            // An opener that only gave up leaves the other to say why.
+            let opener = job.opener.ended().filter(|end| !matches!(end, End::Exit(_)));
+            let ended = match (job.drawer.ended(), opener) {
+                (Some(end), None) | (Some(end @ End::Exit(0)), _) => ("draw", Some(end)),
                 (_, Some(end)) => ("open", Some(end)),
                 (None, None) if Instant::now() > job.until => ("draw", None),
                 (None, None) => return None,

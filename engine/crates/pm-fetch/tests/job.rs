@@ -5,6 +5,10 @@
 //! ```text
 //! cargo test -p pm-fetch --test job -- --ignored --test-threads 1
 //! ```
+//!
+//! The tests of a project take the renderer's own folder (`PM_MACHINE`, from
+//! `tools/cloud-machine/machine.sh`, as version `trial`) and a folder that a
+//! Mac packed (`PM_SENT`).
 #![cfg(target_os = "linux")]
 
 #[path = "job/server.rs"]
@@ -56,7 +60,7 @@ fn start_in(folder: &Path, server: &Server) -> Child {
 }
 
 fn ends(machine: &mut Child) -> i32 {
-    let until = Instant::now() + Duration::from_secs(40);
+    let until = Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(status) = machine.try_wait().unwrap() {
             nothing_is_left();
@@ -145,6 +149,7 @@ fn what_it_does_ends_in_a_code() {
         ("eats", "memory"),
         ("opener eats", "memory"),
         ("opener dies", "crashed"),
+        ("too large", "crashed"),
         ("stays", "crashed"),
         ("crashes", "crashed"),
         ("anything else", "crashed"),
@@ -160,8 +165,6 @@ fn what_it_does_ends_in_a_code() {
 #[ignore = "root in a container"]
 fn nothing_it_says_does_more_than_move_a_number() {
     assert_eq!(job("talks").done().unwrap(), b"\0\0\0\x18ftypisoma film");
-    // As large as it may be, and no byte more.
-    assert_eq!(job("too large").done().unwrap().len(), 64 << 20);
     assert_eq!(job("multiplies").done().unwrap(), b"\0\0\0\x18ftypisomthreads end");
 }
 
@@ -222,6 +225,50 @@ fn killed_at_any_step_it_leaves_nothing() {
             ends(&mut machine);
         }
         println!("{step}");
+    }
+}
+
+/// The machine's folder with the renderer in it, and a project.
+fn project() -> (PathBuf, Server) {
+    let from = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+    (from("PM_MACHINE"), Server::of(&from("PM_SENT")))
+}
+
+/// The renderer itself, in both boxes. What it makes goes to `PM_FILM`.
+#[test]
+#[ignore = "root in a container, a build of the renderer and a project"]
+fn a_project_becomes_its_video() {
+    let (folder, server) = project();
+    let started = Instant::now();
+    assert_eq!(ends(&mut start_in(&folder, &server)), 0, "{:?} {:?}", server.stopped(), server.said());
+    println!("{:.1} s, {:?}", started.elapsed().as_secs_f64(), server.said());
+    if let Some(film) = std::env::var_os("PM_FILM") {
+        fs::write(film, server.done().unwrap()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "root in a container, a build of the renderer and a project"]
+fn a_project_killed_at_any_step_leaves_nothing() {
+    // At the step, or so many seconds into it: shaders, pictures, the check.
+    for (step, seconds) in [
+        ("file", 0.),
+        ("alive drawing 0", 0.),
+        ("alive drawing 0", 1.),
+        ("alive drawing 0", 12.),
+        ("alive checking", 0.),
+        ("uploads", 0.),
+        ("finish", 0.),
+    ] {
+        let (folder, server) = project();
+        let mut machine = start_in(&folder, &server);
+        server.reaches(step);
+        std::thread::sleep(Duration::from_secs_f64(seconds));
+        // SAFETY: a process this test started.
+        unsafe { libc::kill(machine.id() as i32, libc::SIGKILL) };
+        ends(&mut machine);
+        assert_eq!(server.stopped(), None, "{step} {seconds}");
+        println!("{step} {seconds}: {}", server.said().last().unwrap());
     }
 }
 
