@@ -19,7 +19,7 @@ impl SvgDocument {
             return Ok(None);
         };
         let shaped = shaped.into_bytes();
-        if original.drawn() != Self::parse(&shaped)?.drawn() {
+        if !original.draws_like(&Self::parse(&shaped)?) {
             return Err(SvgError(
                 "its text cannot be turned into shapes that draw the same".into(),
             ));
@@ -27,26 +27,37 @@ impl SvgDocument {
         Ok(Some(shaped))
     }
 
-    /// Everything the picture is made of, at two placements: one that moves
-    /// no point and one that shows where every transform sits.
-    fn drawn(&self) -> String {
+    /// Whether the whole of `other` draws the same, at two placements: one
+    /// that moves no point and one that shows where every transform sits.
+    /// Where only pixels can tell, a picture past `MAX_TILES` counts as
+    /// different.
+    fn draws_like(&self, other: &Self) -> bool {
+        const TILE: u32 = 2048;
+        const MAX_TILES: f64 = 64.0;
         let (w, h) = self.size();
         let turned = Affine::translate((3.1, 7.3)) * Affine::rotate(0.7) * Affine::scale(1.37);
-        [Affine::IDENTITY, turned]
-            .map(|m| match self.float_scene(m, &[]) {
-                Some(scene) => format!("{:?} {scene:?}", self.size()),
-                None => {
-                    let side = |v: f64| v.ceil().clamp(1.0, 2048.0) as u32;
-                    let rect = PixelRect {
-                        x: 0,
-                        y: 0,
-                        width: side(w),
-                        height: side(h),
-                    };
-                    format!("{:?}", self.raster_device(m, rect, None))
+        (w, h) == other.size()
+            && [Affine::IDENTITY, turned].into_iter().all(|m| {
+                match (self.float_scene(m, &[]), other.float_scene(m, &[])) {
+                    (Some(a), Some(b)) => format!("{a:?}") == format!("{b:?}"),
+                    (None, None) => {
+                        let all = m.transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, w, h));
+                        let tile = f64::from(TILE);
+                        let (x0, y0) = ((all.x0 / tile).floor(), (all.y0 / tile).floor());
+                        let (x1, y1) = ((all.x1 / tile).ceil(), (all.y1 / tile).ceil());
+                        (x1 - x0) * (y1 - y0) <= MAX_TILES
+                            && (y0 as i32..y1 as i32).all(|y| {
+                                (x0 as i32..x1 as i32).all(|x| {
+                                    let side = TILE as i32;
+                                    let rect = PixelRect::new(x * side, y * side, TILE, TILE);
+                                    self.raster_device(m, rect, None).rgba
+                                        == other.raster_device(m, rect, None).rgba
+                                })
+                            })
+                    }
+                    _ => false,
                 }
             })
-            .concat()
     }
 }
 
@@ -292,5 +303,11 @@ mod tests {
             let error = SvgDocument::text_as_shapes(svg(body).as_bytes()).unwrap_err();
             assert!(error.0.contains(why), "{error}: {body}");
         }
+        // Drawn as pixels, and the text is far from the corner.
+        let far = r#"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096">
+            <style>text{opacity:.4}</style><rect width="9" height="9" shape-rendering="crispEdges"/>
+            <text x="3500" y="3500" font-size="60">Far</text></svg>"#;
+        let error = SvgDocument::text_as_shapes(far.as_bytes()).unwrap_err();
+        assert!(error.0.contains("draw the same"), "{error}");
     }
 }
