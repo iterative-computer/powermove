@@ -477,3 +477,68 @@ fn continue_with_google_moves_nothing_on_the_account_step() {
         assert_eq!(laid[1], laid[2], "something moved for the news line");
     });
 }
+
+/// An agent has the library: each choice on its own line, whole in the window,
+/// and the middle one at one place with and without a primary above it.
+#[test]
+fn each_choice_while_an_agent_works_has_its_own_line() {
+    objc2::rc::autoreleasepool(|_| {
+        let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+        let m = tokens.metrics;
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(
+                gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
+                    .with_automatic_optical_sizing(),
+            ),
+            Arc::new(()),
+            || {
+                Some(Box::new(
+                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                ))
+            },
+        );
+        let window_size = size(px(m.welcome_width), px(m.welcome_height));
+        let mut middle = vec![];
+        for again in [false, true] {
+            let mut buttons = vec![
+                Button::new("quit", "Quit Powermove").leading(),
+                Button::new("stop_agent", "Stop Agent and Open…").wide(),
+            ];
+            if again {
+                buttons.push(Button::new("try_again", "Try Again"));
+            }
+            let frame = Frame {
+                surface: "N001".into(),
+                title: "An agent is still working".into(),
+                buttons,
+                default: again.then(|| "try_again".into()),
+                ..Frame::default()
+            };
+            let window = cx
+                .open_window(window_size, |_, cx| {
+                    cx.new(|cx| {
+                        let mut view =
+                            WelcomeView::new(tokens.clone(), frame, Rc::new(|_, _| {}), cx);
+                        view.stage = true;
+                        view.ground = true;
+                        view.clock = Some(1.);
+                        view
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut bounds = |id: &str| cx.debug_bounds(window.into(), id).unwrap();
+            assert_eq!(bounds("welcome-try_again").is_some(), again);
+            let (primary, stop, quit) = (
+                bounds("welcome-primary").expect("the primary's place"),
+                bounds("welcome-stop_agent").expect("Stop Agent and Open"),
+                bounds("welcome-quit").expect("Quit"),
+            );
+            assert!(stop.top() > primary.bottom(), "{stop:?} on {primary:?}");
+            assert!(quit.top() > stop.bottom(), "{quit:?} on {stop:?}");
+            assert!(quit.bottom() <= window_size.height - px(16.), "{quit:?}");
+            middle.push(stop);
+        }
+        assert_eq!(middle[0], middle[1]);
+    });
+}
