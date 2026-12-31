@@ -246,13 +246,6 @@
       "when": 1798438767735,
       "tag": "0034_project_pictures",
       "breakpoints": true
-    },
-    {
-      "idx": 35,
-      "version": "7",
-      "when": 1798735477051,
-      "tag": "0035_cloud_rendering",
-      "breakpoints": true
     }
   ]
 }

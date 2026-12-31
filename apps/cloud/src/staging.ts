@@ -22,7 +22,8 @@ export const letsInAccount = (env: CloudflareBindings, account: { email: string;
   !isStaging(env) || account.emailVerified && letsIn(env, account.email);
 
 /** What staging answers without a session: signing in and what leads there, the Store as anyone may browse it, Stripe's
-    webhook (signed), and a file's download link (sealed, and its person is asked about again). routes/staging.ts comes before. */
+    webhook (signed), a file's download link (sealed, and its person is asked about again), and what a machine that renders asks
+    (by its ticket and pass, routes/machine.ts). routes/staging.ts comes before. */
 const OPEN: readonly (readonly [method: string, path: RegExp])[] = [
   ['GET', /^\/health\/?$/],
   ['GET', /^\/v1\/human$/], ['POST', /^\/v1\/human\/(verify|result)$/],
@@ -33,6 +34,7 @@ const OPEN: readonly (readonly [method: string, path: RegExp])[] = [
   ['POST', /^\/v2\/stripe\/webhook$/],
   ['GET', /^\/v2\/(billing\/return|invites\/open)$/],
   ['GET', /^\/v2\/media\/[^/]+$/],
+  ['POST', /^\/v2\/machine\/(exchange|alive|uploads|uploads\/[^/]+\/finish|finish|stop)$/], ['GET', /^\/v2\/machine\/files(\/[^/]+)?$/], ['PUT', /^\/v2\/machine\/uploads\/[^/]+\/parts\/[^/]+$/],
 ];
 /** Refuses whoever has no session, everywhere but `OPEN`. Asked twice: first whoever brings none at all, so that nobody passing
     by wakes staging's database, and again once the session is known. */
