@@ -16,11 +16,13 @@
 mod server;
 
 use std::fs;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use pm_box::sys::{addresses, pair, pairs_apart};
 use server::{Server, TICKET};
 
 /// A machine's folder, with the stranger in the renderer's places.
@@ -50,14 +52,18 @@ fn start(server: &Server) -> Child {
 }
 
 fn start_in(folder: &Path, server: &Server) -> Child {
-    Command::new(folder.join("pm-machine"))
+    machine(folder, server).spawn().unwrap()
+}
+
+fn machine(folder: &Path, server: &Server) -> Command {
+    let mut machine = Command::new(folder.join("pm-machine"));
+    machine
         .env_clear()
         .env("POWERMOVE_TICKET", TICKET)
         .env("POWERMOVE_ORIGIN", &server.origin)
         .env("A_SECRET_OF_THE_MACHINE", "secret")
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap()
+        .stdin(Stdio::null());
+    machine
 }
 
 fn ends(machine: &mut Child) -> i32 {
@@ -135,6 +141,48 @@ fn a_stranger_sees_nothing_of_ours() {
     assert!(seen.contains("HOME=/tmp") && seen.contains("0 \"/dev/null\""), "{seen}");
 }
 
+/// Even a fetcher that was taken over can't have a job drawn before the walls
+/// were tried, or after they didn't hold.
+#[test]
+#[ignore = "root in a container"]
+fn nothing_is_drawn_before_the_walls_were_tried() {
+    let folder = folder();
+    fs::copy(folder.join("engines/trial/bin/pm-movie"), folder.join("pm-fetch")).unwrap();
+    assert_eq!(ends(&mut start_in(&folder, &Server::new("good", &[]))), 0);
+}
+
+/// Neither the fetcher, which has the pass, nor a box.
+#[test]
+#[ignore = "root in a container"]
+fn nobody_is_dumped() {
+    let server = Server::new("slow", &[b"one file"]);
+    let mut machine = start(&server);
+    server.reaches("alive drawing 0");
+    let mut limited = vec![];
+    for entry in fs::read_dir("/proc").unwrap().flatten() {
+        let read = |name: &str| fs::read_to_string(entry.path().join(name)).unwrap_or_default();
+        if let Some(user) = read("status").lines().find_map(|line| line.strip_prefix("Uid:\t6100")) {
+            let limits = read("limits");
+            let line = limits.lines().find(|line| line.starts_with("Max core file size")).unwrap();
+            assert!(line.split_whitespace().rev().skip(1).take(2).eq(["1", "1"]), "{line}");
+            limited.push(user.chars().next().unwrap());
+        }
+    }
+    limited.sort();
+    assert_eq!(limited, ['1', '2', '3']);
+    assert_eq!(ends(&mut machine), 0);
+}
+
+/// A socket tells about the network it was made in, wherever it is.
+#[test]
+#[ignore = "root in a container"]
+fn a_link_knows_no_network() {
+    let known = |(a, b): &(_, _)| [a, b].map(|end: &OwnedFd| addresses(end.as_raw_fd()).unwrap());
+    assert!(known(&pair(libc::SOCK_STREAM).unwrap()).iter().all(|&n| n > 0));
+    let apart = pairs_apart(8).unwrap();
+    assert!(apart.len() == 8 && apart.iter().all(|pair| known(pair) == [0, 0]));
+}
+
 #[test]
 #[ignore = "root in a container"]
 fn what_it_does_ends_in_a_code() {
@@ -190,6 +238,25 @@ fn files_that_are_not_what_they_are_called_stop_it() {
     }
 }
 
+/// A sequence has more pictures than a process may have files open.
+#[test]
+#[ignore = "root in a container"]
+fn a_job_has_more_files_than_may_be_open() {
+    use std::os::unix::process::CommandExt;
+    let files: Vec<_> = (0..300).map(|n| format!("picture {n}")).collect();
+    let files: Vec<_> = files.iter().map(String::as_bytes).collect();
+    let server = Server::new("good", &files);
+    let mut machine = machine(&folder(), &server);
+    let few = || {
+        let few = libc::rlimit { rlim_cur: 256, rlim_max: 4096 };
+        // SAFETY: a limit of the process that is about to start.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &few) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    };
+    // SAFETY: one call, and nothing that allocates.
+    unsafe { machine.pre_exec(few) };
+    assert_eq!(ends(&mut machine.spawn().unwrap()), 0, "{:?} {:?}", server.stopped(), server.said());
+}
+
 /// More than fits into memory, or more than the machine has.
 #[test]
 #[ignore = "root in a container"]
@@ -227,6 +294,39 @@ fn killed_at_any_step_it_leaves_nothing() {
         }
         println!("{step}");
     }
+}
+
+/// Killed while the encrypted disk is made, which nobody else could take away
+/// but the next one: it finds no name taken.
+#[test]
+#[ignore = "root in a container"]
+fn killed_while_it_makes_room_it_is_in_nobodys_way() {
+    let large = || {
+        let server = Server::new("good", &[b"one file"]);
+        server.room(3 << 30);
+        server
+    };
+    let names = ["/dev/mapper/powermove", "/var/tmp/powermove"];
+    let mut left = 0;
+    for step in 0..30 {
+        let server = large();
+        let mut machine = start(&server);
+        server.reaches("exchange");
+        std::thread::sleep(Duration::from_millis(step * 12));
+        machine.kill().unwrap();
+        machine.wait().unwrap();
+        left += u32::from(names.iter().any(|name| Path::new(name).exists()));
+    }
+    println!("{left} of 30 left something");
+    assert_eq!(ends(&mut start(&large())), 0);
+
+    // All that can be left, at once.
+    fs::File::create_new(names[1]).unwrap().set_len(16 << 20).unwrap();
+    let key = ["open", "--type", "plain", "--cipher", "aes-xts-plain64", "--key-size", "512", "--key-file"];
+    let opened = Command::new("cryptsetup").args(key).args(["/proc/self/exe", names[1], "powermove"]).status();
+    assert!(opened.unwrap().success() && Path::new(names[0]).exists());
+    let server = large();
+    assert_eq!(ends(&mut start(&server)), 0, "{:?}", server.stopped());
 }
 
 /// The machine's folder with the renderer in it, and a project.

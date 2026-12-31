@@ -53,6 +53,18 @@ pub fn limit(resource: c_int, most: u64) -> Result<()> {
     ok(unsafe { libc::setrlimit(resource as _, &most) }).map(drop)
 }
 
+/// No dump is made of this process and what it starts: it would write what is
+/// in memory where others read it.
+pub fn no_dumps() -> Result<()> {
+    // No limit says so of one that goes through a socket.
+    let dumps = std::fs::read_to_string("/proc/sys/kernel/core_pattern")?;
+    if dumps.starts_with('@') {
+        return Err(Error::other("dumps go through a socket"));
+    }
+    // 0 still hands one to a program, 1 doesn't, and is too small for a file.
+    limit(libc::RLIMIT_CORE as c_int, 1)
+}
+
 pub fn prctl(what: c_int, value: c_ulong) -> Result<()> {
     const NONE: c_ulong = 0;
     // SAFETY: only options that take numbers are asked for.
@@ -66,6 +78,30 @@ pub fn pair(kind: c_int) -> Result<(OwnedFd, OwnedFd)> {
     unsafe {
         ok(libc::socketpair(libc::AF_UNIX, kind | libc::SOCK_CLOEXEC, 0, ends.as_mut_ptr()))?;
         Ok((OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])))
+    }
+}
+
+/// `count` pairs that belong to no network of this machine. A socket keeps the
+/// network it was made in and answers for it, whoever holds it. The thread
+/// that makes them is gone when this returns.
+pub fn pairs_apart(count: usize) -> Result<Vec<(OwnedFd, OwnedFd)>> {
+    let made = std::thread::spawn(move || {
+        unshare(libc::CLONE_NEWNET)?;
+        (0..count).map(|_| pair(libc::SOCK_STREAM)).collect()
+    });
+    made.join().unwrap_or_else(|_| Err(Error::other("no pairs")))
+}
+
+/// How many addresses the network that `socket` belongs to has.
+pub fn addresses(socket: RawFd) -> Result<usize> {
+    // SAFETY: valid when zero, and room for as many as it says there is.
+    unsafe {
+        let mut all: [libc::ifreq; 8] = std::mem::zeroed();
+        let mut ask: libc::ifconf = std::mem::zeroed();
+        ask.ifc_len = size_of_val(&all) as c_int;
+        ask.ifc_ifcu.ifcu_req = all.as_mut_ptr();
+        ok(libc::ioctl(socket, libc::SIOCGIFCONF as _, &mut ask))?;
+        Ok(ask.ifc_len as usize / size_of::<libc::ifreq>())
     }
 }
 

@@ -27,11 +27,13 @@ folder from a build).
 - a network, processes, mounts, names and groups of its own, all empty;
 - a root with only the folders it is shown, in memory and read-only, and a
   `/tmp` that counts as its memory;
-- the handles it is given and no others;
+- the handles it is given and no others; the links between the two boxes are
+  made in an empty network, since a socket answers for the one it was made in;
 - a user of its own, without any right, and no way to gain one;
 - limits on memory (no swap), processes, open files, the size of a file, the
   size of the disk and time;
-- a list of system calls it may make (`pm_box::calls`). Any other is refused.
+- a list of system calls it may make (`pm_box::calls`). Any other is answered as
+  by a kernel that has no such call.
 
 The walls are put up from inside, before the program starts, and then looked at
 from outside: the process waits while `pm-machine` compares its places, users,
@@ -108,7 +110,13 @@ movies take as long to read there as in one process
 A job's files are in memory when they are few. Otherwise they are on the
 machine's disk, encrypted with a random key that only the kernel has; the file
 they are in has no name any more. Both are gone when the last process is, however
-it ended. Nothing is swapped, nothing is dumped, and what is logged is a number.
+it ended, and if it was while that disk was made, the next start takes away what
+is left of it. Nothing is swapped, and what is logged is a number.
+
+No process is dumped, the fetcher with its pass no more than a box:
+`pm-machine` says so of itself before it starts anything. On a machine whose
+dumps go through a socket, which no limit stops, it ends right there, and the
+server only hears that nobody comes.
 
 What a box writes on its standard error names files and layers. It goes nowhere.
 
@@ -131,7 +139,7 @@ is never opened as a video there.
 | the video failed its check (60) | `broken` |
 | a box used up its memory | `memory` |
 | too much time, a signal, or anything else | `crashed` |
-| a file isn't what the list says | `lost` |
+| a file isn't what the list says, or the server's name leads nowhere | `lost` |
 | a wall isn't there, or doesn't hold | `walls` |
 
 With it go the frame, and the short ids of the composition, the layer and the

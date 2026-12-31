@@ -6,7 +6,7 @@
 //! | --- | --- |
 //! | `room <bytes> <video>` | `ready`, or `full` |
 //! | `try <address:port>...` | `ready`, `out <n>`, or `wall <n>` |
-//! | `draw <engine> <seconds>` | `ready`, or `wall <n>`; and when it is over `ended <who> <how> <n>`, with the video when there is one |
+//! | `draw <engine> <seconds>` | `ready`, or `wall <n>`, `wall 7` before a `try` that was `ready`; and when it is over `ended <who> <how> <n>`, with the video when there is one |
 
 use std::io::{Error, ErrorKind, Result};
 use std::mem::{size_of, zeroed};

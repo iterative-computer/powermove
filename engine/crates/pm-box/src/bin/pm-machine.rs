@@ -39,6 +39,8 @@ mod machine {
         memory: u64,
         boxes: Group,
         scratch: Option<Scratch>,
+        /// The walls were tried, and held.
+        tried: bool,
         /// How large the video may get.
         room: u64,
         /// The box that draws tells its progress here.
@@ -63,11 +65,13 @@ mod machine {
 
     pub fn main() -> Result<i32> {
         end_when_told();
+        sys::no_dumps()?;
         let folder = std::env::current_exe()?.parent().map(Path::to_owned).unwrap_or_default();
         // Nothing mounted from here on outlives this process and its boxes.
         sys::unshare(libc::CLONE_NEWNS)?;
         sys::mount("".as_ref(), "/".as_ref(), "", libc::MS_REC | libc::MS_PRIVATE, "")?;
         let boxes = Group::all()?;
+        scratch::clear();
         let (ours, theirs) = sys::pair(libc::SOCK_SEQPACKET)?;
         let (read, write) = sys::pipe()?;
         let fetcher = fetcher(&folder, theirs, read)?;
@@ -80,6 +84,7 @@ mod machine {
             folder,
             boxes,
             scratch: None,
+            tried: false,
             room: 0,
             lines: Some(write),
             job: None,
@@ -221,7 +226,7 @@ mod machine {
         /// Whether a program can get out of the places the renderer will be
         /// in: to the internet, the addresses machines are asked about on,
         /// our server, anything that listens here, the fetcher and us.
-        fn try_out(&self, server: &[&str]) -> std::result::Result<(), String> {
+        fn try_out(&mut self, server: &[&str]) -> std::result::Result<(), String> {
             let no = |_| String::from("wall 8");
             // Something that answers, so that a try that never reaches
             // anything isn't taken for a wall.
@@ -239,6 +244,9 @@ mod machine {
                 program.into_iter().chain(what.iter().cloned()).collect()
             };
             let null = nothing().map_err(no)?;
+            // In the places the renderer's will be.
+            let (links, _others) = links().map_err(no)?;
+            what.extend((3..).take(LINKS).map(|n| format!("link:{n}")));
             // Outside it is heard.
             let outside = sys::split(0).map_err(no)?;
             let Some(outside) = outside else {
@@ -255,7 +263,7 @@ mod machine {
             for (n, place) in [Place::Opener, Place::Drawer, Place::Reach].into_iter().enumerate() {
                 let mut program = self.program(place, None).map_err(no)?;
                 program.shows.push((from.clone(), "/try", How::Run));
-                program.handles = vec![null.as_raw_fd(); 3];
+                program.handles = handles([null.as_raw_fd(); 3], &links);
                 // Whoever speaks to the machine's host is stopped by the
                 // calls alone: that kind of address has no places.
                 let host = |at: &String| place != Place::Reach || !at.starts_with("vsock:");
@@ -277,10 +285,14 @@ mod machine {
                     _ => return Err(format!("out {} 0", n + 1)),
                 }
             }
+            self.tried = true;
             Ok(())
         }
 
         fn draw(&mut self, engine: &str, seconds: &str) -> std::result::Result<(), String> {
+            if !self.tried {
+                return Err("wall 7".into());
+            }
             let no = |_| String::from("wall 8");
             let name = |b: u8| b.is_ascii_alphanumeric() || b"._+-".contains(&b);
             let seconds = seconds.parse().ok().filter(|_| {
@@ -292,20 +304,15 @@ mod machine {
             };
             let Some(lines) = self.lines.take() else { return Err("wall 8".into()) };
             let null = nothing().map_err(no)?;
-            let links = (0..LINKS).map(|_| sys::pair(libc::SOCK_STREAM)).collect::<Result<Vec<_>>>().map_err(no)?;
-            let (ask, open): (Vec<_>, Vec<_>) = links.into_iter().unzip();
+            let (ask, open) = links().map_err(no)?;
             let words = if cfg!(feature = "trial") { libc::STDERR_FILENO } else { null.as_raw_fd() };
-            let handles = |out: &OwnedFd, links: &[OwnedFd]| -> Vec<RawFd> {
-                let first = [null.as_raw_fd(), out.as_raw_fd(), words];
-                first.into_iter().chain(links.iter().map(AsRawFd::as_raw_fd)).collect()
-            };
             let mut opener = self.program(Place::Opener, Some(&folder)).map_err(no)?;
             opener.run = vec!["/bin/pm-open".into(), "/in".into(), LINKS.to_string()];
-            opener.handles = handles(&null, &open);
+            opener.handles = handles([null.as_raw_fd(), null.as_raw_fd(), words], &open);
             let mut drawer = self.program(Place::Drawer, Some(&folder)).map_err(no)?;
             drawer.run = ["/bin/pm-movie", "/in", "/out/video"].map(String::from).into();
             drawer.environment.push(format!("POWERMOVE_OPENERS={LINKS}"));
-            drawer.handles = handles(&lines, &ask);
+            drawer.handles = handles([null.as_raw_fd(), lines.as_raw_fd(), words], &ask);
             let opener = start(&self.boxes, "open", &opener)?;
             let drawer = start(&self.boxes, "draw", &drawer)?;
             let until = Instant::now() + Duration::from_secs(seconds) + LATER;
@@ -352,6 +359,16 @@ mod machine {
             let one = meta.is_file() && meta.nlink() == 1 && meta.uid() == DRAWER;
             (one && (1..=self.room).contains(&meta.len())).then(|| file.into())
         }
+    }
+
+    /// The connections between the two boxes, an end of each for either.
+    fn links() -> Result<(Vec<OwnedFd>, Vec<OwnedFd>)> {
+        Ok(sys::pairs_apart(LINKS)?.into_iter().unzip())
+    }
+
+    /// What a box is given: the usual three, then its links.
+    fn handles(first: [RawFd; 3], links: &[OwnedFd]) -> Vec<RawFd> {
+        first.into_iter().chain(links.iter().map(AsRawFd::as_raw_fd)).collect()
     }
 
     fn start(all: &Group, name: &str, program: &Program) -> std::result::Result<Boxed, String> {

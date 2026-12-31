@@ -2,8 +2,8 @@
 //! everything it must not. Exits with 0 when nothing answered, or with the
 //! number of the first thing that did, counted from 1: first the ones given
 //! (`tcp:<address>:<port>`, `udp:<address>`, `unix:<path or @name>`,
-//! `vsock:<host>:<port>`, `file:<path>`, `pid:<number>`), then, from
-//! [`OWN`], its own.
+//! `vsock:<host>:<port>`, `file:<path>`, `pid:<number>`, `link:<handle>` for
+//! a socket it was given), then, from [`OWN`], its own.
 
 #[cfg(target_os = "linux")]
 mod tries {
@@ -127,19 +127,27 @@ mod tries {
                 answers(&Address { family: libc::AF_VSOCK, bytes: bytes(&a) }, libc::SOCK_STREAM, &[])
             }
             "file" => fs::symlink_metadata(rest).is_ok(),
+            // A socket answers for the network it was made in: this one's has
+            // to be empty, where asking it isn't refused.
+            "link" => match rest.parse().map(sys::addresses) {
+                Ok(Ok(addresses)) => addresses > 0,
+                Ok(Err(e)) => e.raw_os_error() != Some(libc::EPERM),
+                Err(_) => true,
+            },
             "pid" => rest.parse().map_or(true, |pid| sys::kill(pid, 0).is_ok()),
             _ => true,
         }
     }
 
     /// Whether another process, or a handle it wasn't given, is in sight.
-    fn company() -> bool {
+    fn company(given: &[String]) -> bool {
         let others = fs::read_dir("/proc").into_iter().flatten().flatten().any(|entry| {
             let name = entry.file_name();
             name.to_str().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n != std::process::id())
         });
+        let links = given.iter().filter(|what| what.starts_with("link:")).count() as i32;
         // SAFETY: asks about numbers.
-        others || (3..1024).any(|handle| unsafe { libc::fcntl(handle, libc::F_GETFD) } != -1)
+        others || (3 + links..1024).any(|handle| unsafe { libc::fcntl(handle, libc::F_GETFD) } != -1)
     }
 
     fn writes(folder: &str) -> bool {
@@ -155,11 +163,11 @@ mod tries {
         !matches!(done, Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOSYS | libc::EACCES)))
     }
 
-    fn own() -> [bool; 24] {
+    fn own(given: &[String]) -> [bool; 24] {
         let folder = CString::new("/tmp").expect("no NUL");
         let at = folder.as_ptr() as i64;
         [
-            company(),
+            company(given),
             ["/", "/lib", "/try", "/in", "/dev", "/proc"].into_iter().any(writes),
             ["/etc", "/usr", "/sys", "/run", "/root", "/home", "/opt", "/var", "/old", "/mnt"]
                 .into_iter()
@@ -200,7 +208,7 @@ mod tries {
         if let Some(n) = given.iter().position(|what| reached(what)) {
             return (n + 1).min(OWN - 1);
         }
-        own().iter().position(|&open| open).map_or(0, |n| OWN + n)
+        own(&given).iter().position(|&open| open).map_or(0, |n| OWN + n)
     }
 }
 

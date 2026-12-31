@@ -67,7 +67,6 @@ fn list(server: &Server, order: &Order) -> Result<Vec<Listed>, No> {
 pub fn bring(server: &Server, order: &Order, folder: &Path) -> Result<(), No> {
     struct Coming {
         listed: Listed,
-        file: File,
         path: PathBuf,
         left: AtomicU64,
     }
@@ -80,10 +79,9 @@ pub fn bring(server: &Server, order: &Order, folder: &Path) -> Result<(), No> {
             name if *name == order.manifest => folder.join("manifest.json"),
             name => folder.join("files").join(name),
         };
-        let file = File::options().read(true).write(true).create_new(true).open(&path).map_err(full)?;
-        file.set_len(listed.size).map_err(full)?;
+        File::create_new(&path).and_then(|file| file.set_len(listed.size)).map_err(full)?;
         let left = AtomicU64::new(listed.size.div_ceil(STRETCH).max(1));
-        coming.push(Coming { listed, file, path, left });
+        coming.push(Coming { listed, path, left });
     }
     let stretches: Vec<(usize, u64)> = coming
         .iter()
@@ -92,15 +90,17 @@ pub fn bring(server: &Server, order: &Order, folder: &Path) -> Result<(), No> {
         .collect();
     at_once(stretches.len(), |n| {
         let (which, at) = stretches[n];
-        let Coming { listed, file, path, left } = &coming[which];
+        let Coming { listed, path, left } = &coming[which];
+        // Only now: there may be more files than one may have open.
+        let file = File::options().read(true).write(true).open(path).map_err(full)?;
         for attempt in 0.. {
             let length = STRETCH.min(listed.size - at);
             if length > 0 {
-                stretch(server, &listed.sha256, file, at, length, listed.size)?;
+                stretch(server, &listed.sha256, &file, at, length, listed.size)?;
             }
             // Whoever brings the last of a file sees that it is right. If it
             // isn't, it is brought once more from the beginning.
-            if left.fetch_sub(1, Ordering::AcqRel) != 1 || hash(file, listed.size).is_ok_and(|h| h == listed.sha256) {
+            if left.fetch_sub(1, Ordering::AcqRel) != 1 || hash(&file, listed.size).is_ok_and(|h| h == listed.sha256) {
                 break;
             }
             if attempt == 1 || listed.size > STRETCH {
