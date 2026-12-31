@@ -112,14 +112,15 @@ bun run local:billing
 
 This starts Postgres (Compose), the fake Stripe, the AI simulator, runs
 `stripe:setup` against the fake, starts the Worker (`wrangler dev`) and seeds
-Jude on Free and Mara on Aerolite with four days of usage. It prints both
-session tokens. Ctrl-C stops the Worker and the fakes; `bun run local:down`
+Jude on Free, Mara on Aerolite with four days of usage and Kit on Aero with a
+few review links, whose page runs beside it (`apps/review/README.md`). It
+prints their session tokens. Ctrl-C stops the Worker and the fakes; `bun run local:down`
 removes Postgres. Nothing leaves the machine and no real key is read.
 
 To run a second stack beside the usual one (another lane or checkout), give it
 a name and a port base: Postgres on base+0, the Worker on base+1, its inspector
-on base+2, the fake Stripe on base+3, the AI simulator on base+4. The same two
-variables go in front of `local:down`.
+on base+2, the fake Stripe on base+3, the AI simulator on base+4, the page of
+review links on base+5. The same two variables go in front of `local:down`.
 
 ```sh
 PM_CLOUD_STACK=w113 PM_CLOUD_PORT_BASE=54410 bun run local:billing

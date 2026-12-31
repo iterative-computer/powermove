@@ -7,10 +7,11 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "dev:local": "wrangler dev --port 8787 --test-scheduled",
+    "dev:local": "bun scripts/local-dev.ts",
     "db:migrate": "bun scripts/migrate.ts",
     "local:up": "bun scripts/local-up.ts",
     "local:seed": "bun scripts/local-seed.ts",
+    "local:review": "bun scripts/local-review.ts",
     "local:samples": "bun scripts/local-samples.ts",
     "local:down": "bun scripts/local-down.ts",
     "local:billing": "bun scripts/local-billing.ts",
@@ -30,7 +31,8 @@
     "build": "wrangler deploy --dry-run --outdir dist",
     "deploy:production": "bun scripts/deploy-check.ts && PM_DEPLOY=production wrangler deploy",
     "types": "wrangler types --env-interface CloudflareBindings",
-    "typecheck": "bun run types && tsc --noEmit",
+    "typecheck": "bun run types && tsc --noEmit && bun run typecheck:review",
+    "typecheck:review": "cd ../review && ../cloud/node_modules/.bin/wrangler types && ../cloud/node_modules/.bin/tsc -p tsconfig.worker.json",
     "test": "bun test",
     "types:emit": "bun run types && tsc -p tsconfig.types.json"
   },
