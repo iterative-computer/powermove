@@ -130,10 +130,6 @@ xim = { version = "0.4.0-zed", package = "zed-xim", features = [
 ], optional = true }
 x11-clipboard = { version = "0.9.3", optional = true }
 
-# examples/window.rs draws a picture with the engine's own device.
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
-pm-gpu = { path = "../../../../../../engine/crates/pm-gpu", default-features = false }
-
 [[example]]
 name = "window"
 required-features = ["wayland"]

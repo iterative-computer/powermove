@@ -1,5 +1,5 @@
 //! A window on Linux with everything the renderer has to draw, and a picture
-//! the engine draws on the same device, painted without a copy. It says which
+//! that a thread of its own draws on the same device, painted without a copy. It says which
 //! card it is on, what the last pointer, wheel and key events were, and every
 //! five seconds how many frames it drew and what each cost the main thread.
 //!
@@ -19,8 +19,7 @@ use gpui::{
     Styled as _, Window, WindowBounds, WindowOptions, canvas, div, hsla, img, linear_color_stop,
     linear_gradient, point, px, rgb, size,
 };
-use gpui_ce_wgpu::{WgpuContextHandle, WgpuDeviceRequirements, wgpu};
-use pm_gpu::device::Gpu;
+use gpui_wgpu::{WgpuContextHandle, wgpu};
 
 const PICTURE: (u32, u32) = (1920, 1080);
 
@@ -37,21 +36,21 @@ struct Time { seconds: f32 }
     return vec4f(mix(sky, vec3f(1.0), bar), 1.0);
 }";
 
-/// The engine's part: draws a picture on a thread of its own each time one is
+/// Another part of the program: draws a picture on a thread of its own each time one is
 /// asked for, into a texture nobody shows.
-struct Engine {
+struct Painter {
     ask: Sender<()>,
     newest: Arc<Mutex<Option<Arc<wgpu::Texture>>>>,
 }
 
-impl Engine {
-    fn new(gpu: Arc<Gpu>) -> Self {
+impl Painter {
+    fn new(gpu: WgpuContextHandle) -> Self {
         let (ask, asked) = channel::<()>();
         let newest = Arc::<Mutex<Option<Arc<wgpu::Texture>>>>::default();
         let slot = newest.clone();
         std::thread::spawn(move || {
             let format = wgpu::TextureFormat::Rgba8Unorm;
-            let device = &gpu.device;
+            let device = gpu.device();
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("picture"),
                 source: wgpu::ShaderSource::Wgsl(PICTURE_SHADER.into()),
@@ -116,7 +115,7 @@ impl Engine {
                     }
                 };
                 let now = start.elapsed().as_secs_f32();
-                gpu.queue.write_buffer(&seconds, 0, &now.to_ne_bytes());
+                gpu.queue().write_buffer(&seconds, 0, &now.to_ne_bytes());
                 let view = texture.create_view(&Default::default());
                 let mut encoder = device.create_command_encoder(&Default::default());
                 {
@@ -134,7 +133,7 @@ impl Engine {
                     pass.set_bind_group(0, &bindings, &[]);
                     pass.draw(0..3, 0..1);
                 }
-                gpu.queue.submit([encoder.finish()]);
+                gpu.queue().submit([encoder.finish()]);
                 *slot.lock().unwrap() = Some(texture);
             }
         });
@@ -143,7 +142,7 @@ impl Engine {
 }
 
 /// The picture alone, so that a new one draws nothing else again.
-struct Picture(Engine);
+struct Picture(Painter);
 
 impl Render for Picture {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -436,18 +435,8 @@ fn photo() -> Arc<RenderImage> {
 }
 
 fn main() {
-    let gpu = Arc::<Mutex<Option<Arc<Gpu>>>>::default();
     gpui::Application::with_platform(gpui_ce_linux::current_platform(false)).run(
-        move |cx: &mut App| {
-            let made = gpu.clone();
-            cx.set_gpu_requirements(Box::new(WgpuDeviceRequirements {
-                device: Some(Arc::new(move |adapter| {
-                    let gpu = Arc::new(Gpu::from_adapter(adapter, "powermove")?);
-                    *made.lock().unwrap() = Some(gpu.clone());
-                    Ok((gpu.device.clone(), gpu.queue.clone()))
-                })),
-                ..Default::default()
-            }));
+        |cx: &mut App| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Point::default(),
@@ -461,10 +450,8 @@ fn main() {
                 let context = WgpuContextHandle::from_window(window).expect("a GPU context");
                 let info = context.adapter_info();
                 println!("{} ({:?}, {})", info.name, info.backend, info.driver_info);
-                let gpu = gpu.lock().unwrap().clone().expect("the engine's device");
-                assert_eq!(context.device(), &gpu.device, "one device for both");
                 count_frames(Meter::new(), window);
-                let picture = cx.new(|_| Picture(Engine::new(gpu)));
+                let picture = cx.new(|_| Picture(Painter::new(context.clone())));
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     focus.focus(window, cx);
