@@ -5,7 +5,8 @@
 //! first: two cards whose sines differ by nothing anyone sees give two
 //! unrelated numbers. As grain that is no matter. Where it decides *which
 //! place* of a picture is read, one machine bends the picture another way than
-//! the next. [`of`] follows the values through a translated program and tells
+//! the next; a table in the program is a picture too (the letters of an ASCII
+//! effect). [`of`] follows the values through a translated program and tells
 //! the two apart, whatever the author called them.
 
 use std::collections::HashMap;
@@ -18,13 +19,22 @@ use naga::{
 /// What a program does with such noise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Noise {
-    /// It decides a place a picture is read at.
+    /// It decides a place a picture, or a table, is read at.
     pub bends: bool,
     /// It is in what the program draws.
     pub draws: bool,
     /// The program reads a picture at a place another picture gives: noise
     /// drawn by the pass before would bend this one.
     pub follows: bool,
+}
+
+impl Noise {
+    /// A program that can't be looked at.
+    pub const UNKNOWN: Noise = Noise {
+        bends: true,
+        draws: true,
+        follows: true,
+    };
 }
 
 /// A sine times at least this much, cut to its fraction, is noise. Waves that
@@ -243,9 +253,10 @@ impl<'m> Walk<'m> {
             }
             Statement::Store { pointer, value } => {
                 let value = self.value(call, *value);
+                let index = self.index(call, *pointer);
                 let stored = Value {
                     known: value.known,
-                    ..value.and(call.why)
+                    ..value.and(index).and(call.why)
                 };
                 store(call, *pointer, stored);
             }
@@ -347,12 +358,21 @@ impl<'m> Walk<'m> {
             }
             Expression::Access { base, index } => {
                 let index = self.value(call, *index);
+                self.place(index);
                 self.value(call, *base).and(index)
             }
             Expression::AccessIndex { base, .. } => self.value(call, *base),
             Expression::FunctionArgument(i) => self.held(call, Place::Argument(*i)),
             Expression::Load { pointer } => match whole(call.function, *pointer) {
-                Some((place, _)) => self.held(call, place),
+                Some((place, _)) => {
+                    let index = self.index(call, *pointer);
+                    self.place(index);
+                    let held = self.held(call, place);
+                    Value {
+                        known: held.known,
+                        ..held.and(index)
+                    }
+                }
                 None => Value::default(),
             },
             Expression::ImageSample {
@@ -441,11 +461,28 @@ impl<'m> Walk<'m> {
         value
     }
 
+    /// What decides which part of its variable `pointer` leads to.
+    fn index(&mut self, call: &mut Call<'m>, pointer: Handle<Expression>) -> Value {
+        match call.function.expressions[pointer] {
+            Expression::Access { base, index } => {
+                let index = self.value(call, index);
+                index.and(self.index(call, base))
+            }
+            Expression::AccessIndex { base, .. } => self.index(call, base),
+            _ => Value::default(),
+        }
+    }
+
+    /// Something is read at a place this decides.
+    fn place(&mut self, place: Value) {
+        self.found.bends |= place.noise;
+        self.found.follows |= place.read;
+    }
+
     fn sample(&mut self, call: &mut Call<'m>, places: &[Handle<Expression>]) -> Value {
         let places = places.iter().map(|p| self.value(call, *p));
         let place = places.fold(Value::default(), Value::and);
-        self.found.bends |= place.noise;
-        self.found.follows |= place.read;
+        self.place(place);
         Value {
             noise: place.noise,
             read: true,

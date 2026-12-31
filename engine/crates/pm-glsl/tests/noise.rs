@@ -46,6 +46,10 @@ fn noise_that_moves_the_picture_bends_it() {
         // The fraction written out, and by `mod`.
         "void main(){ float n = sin(v_uv.x * 91.) * 47453.; n = n - floor(n); o = texture(u_tex, v_st + n); }",
         "void main(){ float n = mod(sin(v_uv.x) * 9999., 1.); o = texture(u_tex, v_st + n); }",
+        // Which letter it draws, out of a table.
+        "const int font[4] = int[](1, 7, 9, 12);
+         void main(){ int n = int(speckle(floor(v_px / 8.)) * 4.); o = vec4(float((font[n] >> int(v_px.x)) & 1)); }",
+        "void main(){ float at[3]; at[0] = .1; at[1] = .2; at[2] = .3; o = texture(u_tex, v_st) * at[int(speckle(v_uv) * 3.)]; }",
         // How far it blurs.
         "void main(){ o = textureLod(u_tex, v_st, speckle(v_uv) * 4.); }",
         // The size nobody says.
@@ -65,6 +69,8 @@ fn grain_and_waves_do_not() {
         // One helper, called for both.
         "float half_of(float x){ return x * .5; }
          void main(){ o = texture(u_tex, v_st * half_of(2.)); o += half_of(speckle(v_uv)); }",
+        // A table read in turn.
+        "void main(){ float at[3]; at[0] = .1; at[1] = .2; at[2] = .3; for(int i = 0; i < 3; i++) o += texture(u_tex, v_st * at[i]); o += speckle(v_uv); }",
         // A wave, also one that wraps around.
         "void main(){ o = texture(u_tex, v_st + sin(v_uv.y * 40. + u_time) * .02); }",
         "void main(){ o = texture(u_tex, fract(v_st + sin(v_uv.y * 40.) * .1)); }",
