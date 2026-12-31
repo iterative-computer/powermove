@@ -3,7 +3,7 @@
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import type { Said } from './link.svelte';
-  import { still, springs } from './motion';
+  import { still, POP } from './motion';
   import type { Player } from './player.svelte';
   import { clock } from './time';
 
@@ -72,8 +72,7 @@
   const dot = $derived(Math.round(Math.min(Math.max((long / pins.length) * 0.34, 4), 10)));
   const half = $derived((hover?.note ? Math.max(wide, 224) : Math.max(wide, 60)) / 2 + 6);
   const rise = (_: Element) => ({ duration: still() ? 0 : 140, css: (t: number) => `opacity:${t};transform:translateY(${(1 - t) * 6}px)` });
-  const { duration: long1, at: pop } = springs(600, 26);
-  const drip = (_: Element) => ({ duration: still() ? 0 : long1, css: (t: number) => `scale:${pop(t)}` });
+  const drip = (_: Element) => ({ duration: still() ? 0 : POP.duration, css: (t: number) => `scale:${POP.at(t)}` });
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
@@ -132,9 +131,9 @@
   .track:hover .line, .held .line { scale: 1 1.5; }
   .done { position: absolute; inset: 0; background: var(--ink); transform-origin: 0 0; }
   .pin { position: absolute; top: 20px; width: 0; height: 0; }
-  .dot { --size: calc(var(--dot) * 1px); position: absolute; left: calc(var(--size) / -2); top: calc(var(--size) / -2); width: var(--size); height: var(--size); border-radius: 50%; background: var(--quiet); box-shadow: 0 0 0 calc(var(--size) / 5) var(--dock); transition: scale .2s var(--ease), background .16s; }
+  .dot { --size: calc(var(--dot) * 1px); position: absolute; left: calc(var(--size) / -2); top: calc(var(--size) / -2); width: var(--size); height: var(--size); border-radius: 50%; background: var(--quiet); box-shadow: 0 0 0 calc(var(--size) / 5) var(--dock); transition: scale .32s var(--spring), background .16s; }
   /* It stands on the line, and on its mark where that is. */
-  .stands { position: absolute; left: -10px; bottom: 2px; transform-origin: 50% 100%; transition: translate .24s var(--ease); }
+  .stands { position: absolute; left: -10px; bottom: 2px; transform-origin: 50% 100%; transition: translate .32s var(--spring); }
   .peopled .dot { scale: 0; }
   .lit { z-index: 1; } .lit .dot { background: var(--mark); scale: calc(12 / var(--dot)); }
   .peopled.lit .dot { scale: calc(7 / var(--dot)); } .peopled.lit .stands { translate: 0 -3px; }

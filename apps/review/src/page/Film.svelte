@@ -1,10 +1,10 @@
 <script lang="ts">
   /* The film and what lies on it. Pressing it plays, holding it runs fast, and with the pen it is drawn on. */
-  import { onMount, type Snippet } from 'svelte';
+  import { onMount, untrack, type Snippet } from 'svelte';
   import type { Ink } from '@powermove/registry/wire';
   import Icon from './Icon.svelte';
   import { line } from './ink';
-  import { still } from './motion';
+  import { Spring, still } from './motion';
   import type { Player } from './player.svelte';
 
   let { player, pen, composing, drawing, onink, over, children }: {
@@ -26,6 +26,25 @@
   const ratio = $derived(player.film ? player.film.width / player.film.height : 16 / 9);
   const strokes = $derived(drawing && !player.playing && player.frame === drawing.frame ? drawing.ink : []);
   const quiet = $derived(over && !player.awake && !player.scrubbing && (player.playing || touch || strokes.length > 0));
+  /** Somebody else's drawing is drawn again as its comment opens. One's own is there as it is made. */
+  let drawn = $state(1);
+  const pens = new Spring(1, (v) => (drawn = v), { stiffness: 260, damping: 32 });
+  const laid = $derived.by(() => {
+    if (drawn > 0.995) return strokes;
+    let left = Math.ceil(strokes.reduce((n, s) => n + s.length, 0) * drawn);
+    return strokes.map((s) => { const some = s.slice(0, Math.max(left, 0)); left -= s.length; return some; }).filter((s) => s.length);
+  });
+  let before = '', begins = false;
+  $effect(() => {
+    const now = strokes.length ? `${player.frame} ${strokes.length} ${strokes[0]![0]}` : '';
+    if (now !== before) {
+      before = now;
+      begins = !!now && !untrack(() => pen || stroking || composing);
+      pens.snap(begins ? 0 : 1);
+    }
+    // Not over the picture that is about to go.
+    if (begins && !player.going) { begins = false; pens.to(1); }
+  });
   export const element = () => video;
 
   onMount(() => player.attach(video, video.closest<HTMLElement>('.stage')!));
@@ -90,8 +109,8 @@
   {#if player.film?.poster && !player.shows}<img src={player.film.poster} alt="" />{/if}
   <canvas bind:this={frozen} class:held aria-hidden="true"></canvas>
   <svg class="ink" viewBox="0 0 1000 {1000 / ratio}" aria-hidden="true">
-    {#each strokes as stroke}<path class="edge" d={line(stroke, ratio)} />{/each}
-    {#each strokes as stroke}<path d={line(stroke, ratio)} />{/each}
+    {#each laid as stroke}<path class="edge" d={line(stroke, ratio)} />{/each}
+    {#each laid as stroke}<path d={line(stroke, ratio)} />{/each}
   </svg>
   <div class="touch" onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={cancel}
     onmousedown={(e) => composing && e.preventDefault()} ondblclick={() => !pen && !touch && player.fullscreen()} oncontextmenu={(e) => touch && e.preventDefault()}></div>

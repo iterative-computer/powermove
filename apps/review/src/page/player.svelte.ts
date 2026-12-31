@@ -44,6 +44,8 @@ export class Player {
   onrest?: (frame: number) => void;
 
   readonly frame = $derived(this.wanted ?? this.shown);
+  /** Sent somewhere, and not there yet. */
+  readonly going = $derived(this.wanted !== null);
   readonly rate = $derived(this.film ? this.film.frameRate.num / this.film.frameRate.den : 25);
   readonly frames = $derived(this.film?.frames ?? 1);
   readonly second = $derived(Math.floor(this.frame / this.rate + 0.001));
@@ -129,15 +131,22 @@ export class Player {
   private told: VideoFrameCallbackMetadata | null = null;
   /** The frame on the screen this very moment. `frame` is the last one the page was told of, and a busy page is told late
       while the film runs on. Chrome can be asked for the picture that stands there. The others can't, and their clocks are
-      late too, but the film has gone on for as long as it is since they told. */
+      late too, but the film has gone on for as long as the page heard nothing. */
   now() {
     const { told, video } = this;
     if (!told || !this.playing || this.wanted !== null || video.readyState < 3) return this.frame;
     let at = 0;
     try { const picture = new VideoFrame(video); at = picture.timestamp / 1e6; picture.close(); } catch { /* not every browser has it */ }
-    at ||= told.mediaTime + (Math.max(0, performance.now() - told.expectedDisplayTime) / 1000) * video.playbackRate;
+    // Never older than the one it told of: a browser that says so (Firefox does, now and then) doesn't know.
+    if (!at || at < told.mediaTime - 0.5 / this.rate) {
+      // Up to the page's own last beat it would have told, so a film that stood still until then isn't counted on.
+      const heard = Math.max(told.expectedDisplayTime, this.beaten);
+      at = told.mediaTime + (Math.max(0, performance.now() - heard) / 1000) * video.playbackRate;
+    }
     return Math.min(Math.max(Math.floor((at - (this.first ?? 0)) * this.rate + 0.25), 0), this.frames - 1);
   }
+  private beaten = 0;
+  private beat = () => { this.beaten = performance.now(); if (this.playing) requestAnimationFrame(this.beat); };
   private show(frame: number) {
     this.shown = Math.min(Math.max(frame, 0), this.frames - 1);
     if (this.wanted !== null && !this.video.seeking && this.sent === this.wanted) this.wanted = this.sent = null;
@@ -186,7 +195,7 @@ export class Player {
     // How long it is since it told means nothing where the film stood meanwhile.
     if (was !== this.playing || store.waiting) this.told = null;
     if (was === this.playing) return;
-    if (this.playing) { this.onplay?.(); this.wake(); return; }
+    if (this.playing) { this.onplay?.(); this.wake(); this.beat(); return; }
     // The picture may be one ahead of what was told of it: it is put on the frame that counts.
     setTimeout(() => { if (!this.playing && this.wanted === null && this.first !== null && !this.video.ended) this.seek(this.shown); }, 60);
     this.onrest?.(this.frame);

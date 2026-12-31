@@ -81,6 +81,14 @@ const parts = {
     await p.mouse.click(x(214) + 2, y); say('a dot pressed goes there, and opens it', await p.till(() => Math.abs(document.querySelector('video').currentTime - 214.5 / 25) < 0.03 && document.querySelector('.one.near')?.textContent.includes('Love the light')), await p.evaluate(() => [document.querySelector('video').currentTime, document.querySelector('.one.near')?.textContent].join()));
     say('a dot for each comment', (await p.locator('.dot').count()) === 4);
   },
+  async pins() {
+    const p = await open('demo'), orange = 'rgb(250, 99, 16)', colours = (q) => q.locator('.dot').evaluateAll((all) => all.map((e) => getComputedStyle(e).backgroundColor));
+    say('faces on the line while there is room', (await p.locator('.pin .stands').count()) === 4);
+    const m = await open('forty'); say('dots where they would touch', !(await m.has('.pin .stands')) && (await m.locator('.dot').count()) > 30);
+    await m.mouse.move(700, 20); await wait(300); say('and none of them orange', !(await colours(m)).includes(orange));
+    const t = await m.locator('.track').boundingBox(), dot = await m.locator('.dot').nth(30).boundingBox(); await m.mouse.move(dot.x + dot.width / 2, t.y + t.height / 2); await wait(400); say('but the one pointed at', (await colours(m)).filter((c) => c === orange).length === 1);
+    await m.mouse.down(); await m.mouse.up(); say('pressed, its comment comes in sight', await m.till(() => { const r = document.querySelector('.one.near')?.getBoundingClientRect(), l = document.querySelector('.list').getBoundingClientRect(); return r && r.top >= l.top && r.bottom <= l.bottom && document.querySelector('.list').scrollTop > 0; }));
+  },
   async writing() {
     const p = await open('demo');
     await p.tapKey('Space'); await wait(400); await p.click('textarea'); await p.evaluate(() => addEventListener('input', () => { window.first ??= document.querySelector('video').currentTime; }, true)); await p.keyboard.press('N'); const first = await p.evaluate(() => first);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import type { Ink } from '@powermove/registry/wire';
   import { codeOf, type Net } from './api';
   import Box from './Box.svelte';
@@ -11,7 +11,7 @@
   import Head from './Head.svelte';
   import Icon from './Icon.svelte';
   import { Link, type Said } from './link.svelte';
-  import { Spring, still } from './motion';
+  import { LAYOUT, Spring, still } from './motion';
   import { Player } from './player.svelte';
   import { CRAMPED, ROOM } from './room';
 
@@ -65,6 +65,7 @@
     }
     if (note.frame === null) return;
     pen = false; player.pause(); player.seek(note.frame); player.rest(); opened = note;
+    bring(note.id);
   }
   function watch(id: string) { opened = null; hushed = null; link.watch(id); }
 
@@ -75,19 +76,36 @@
     : arrived === link.newest.id ? { says: `V${link.newest.number} is here`, does: 'Watch' } : { says: `This is V${video.number}`, does: `Back to V${link.newest.number}` });
 
   /* ---- the list ---- */
-  let reading = false;
-  $effect(() => {
-    const row = near && list?.querySelector<HTMLElement>(`[data-id="${near}"]`);
-    if (!row || !list || reading || !player.playing || list.scrollHeight <= list.clientHeight) return;
-    list.scrollTo({ top: row.offsetTop - list.clientHeight / 3, behavior: still() ? 'auto' : 'smooth' });
-  });
+  let reading = false, side = $state<HTMLElement>(), glides: Spring | null = null;
+  /** Puts a comment in sight, if it isn't: a quarter in from the edge it was beyond. A hand on the list takes over. */
+  function bring(id: string) {
+    const row = list?.querySelector<HTMLElement>(`[data-id="${id}"]`), on = narrow ? side : list;
+    if (!row || !on || low) return;
+    const r = row.getBoundingClientRect(), o = on.getBoundingClientRect(), pad = o.height / 4;
+    const by = r.top < o.top + 8 ? r.top - o.top - pad : r.bottom > o.bottom - 8 ? r.bottom - o.bottom + pad : 0;
+    if (!by) return;
+    glides?.stop();
+    const from = on.scrollTop, to = Math.min(Math.max(from + by, 0), on.scrollHeight - on.clientHeight);
+    glides = new Spring(0, (v) => { on.scrollTop = from + (to - from) * v; }, { stiffness: 260, damping: 30 });
+    glides.to(1);
+  }
+  $effect(() => { if (near && player.playing && !reading) bring(near); });
+  /** Another video has other comments: the panel goes from the height it had to the one it needs. */
+  let tall = 0;
+  $effect.pre(() => { void video?.id; tall = untrack(() => list?.offsetHeight ?? 0); });
+  const swap = (el: HTMLElement) => {
+    const to = el.offsetHeight;
+    if (!settled || still() || !tall || !to) return { duration: 0 };
+    const from = tall;
+    return { duration: LAYOUT.duration, css: (t: number) => `flex:none;height:${from + (to - from) * LAYOUT.at(t)}px;opacity:${Math.min(1, t * 1.6)}` };
+  };
   /** A sent comment: its face goes from the box to its place, and what it says comes up there. */
   async function sent(id: string, from: HTMLElement) {
     if (player.playing === false) opened = link.here.find((n) => n.id === id) ?? null;
     await tick();
     const row = list?.querySelector<HTMLElement>(`[data-id="${id}"]`), face = row?.querySelector<HTMLElement>('.face');
     if (!row || !face || !list) return;
-    row.scrollIntoView({ block: 'nearest', behavior: still() ? 'auto' : 'smooth' });
+    bring(id);
     if (still()) return;
     const start = from.getBoundingClientRect(), copy = face.cloneNode(true) as HTMLElement, words = row.querySelector<HTMLElement>('.body');
     Object.assign(copy.style, { position: 'fixed', left: '0', top: '0', zIndex: '15', transformOrigin: '0 0', pointerEvents: 'none' });
@@ -102,7 +120,7 @@
   /** Room for a row opens and closes; what is beside it moves with that. */
   const unfold = (row: HTMLElement) => {
     const high = row.offsetHeight;
-    return { duration: still() || !settled ? 0 : 300, css: (t: number) => { const e = 1 - (1 - t) ** 3; return `height:${high * e}px;opacity:${t};overflow:hidden`; } };
+    return { duration: still() || !settled ? 0 : LAYOUT.duration, css: (t: number) => `height:${high * LAYOUT.at(t)}px;opacity:${t * t};overflow:hidden` };
   };
   let settled = false;
 
@@ -160,9 +178,10 @@
   onMount(() => {
     // Safari can still have the old sizes when it says that something changed, and doesn't say so again.
     let later: number[] = [];
-    const turned = () => { fit(); later.forEach(clearTimeout); later = [120, 400, 1000].map((ms) => window.setTimeout(fit, ms)); };
+    // Not at once: a field that is taken away says so in the middle of an update.
+    const turned = () => { queueMicrotask(fit); later.forEach(clearTimeout); later = [120, 400, 1000].map((ms) => window.setTimeout(fit, ms)); };
     const from: [EventTarget | null, string][] = [[visualViewport, 'resize'], [visualViewport, 'scroll'], [window, 'resize'], [window, 'focusin'], [window, 'focusout']];
-    turned(); for (const [on, name] of from) on?.addEventListener(name, turned);
+    fit(); turned(); for (const [on, name] of from) on?.addEventListener(name, turned);
     return () => { later.forEach(clearTimeout); for (const [on, name] of from) on?.removeEventListener(name, turned); };
   });
   onMount(() => {
@@ -173,7 +192,7 @@
     addEventListener('pagehide', leave);
     return () => { lying.removeEventListener('change', turned); thin.removeEventListener('change', turned); removeEventListener('pagehide', leave); };
   });
-  const slip = (_: Element) => ({ duration: still() ? 0 : 280, css: (t: number) => { const e = 1 - (1 - t) ** 3; return `opacity:${t};transform:translateY(${(1 - e) * -10}px) scale(${0.96 + e * 0.04})`; } });
+  const slip = (_: Element) => ({ duration: still() ? 0 : LAYOUT.duration, css: (t: number) => { const e = 1 - LAYOUT.at(t); return `opacity:${Math.min(1, t * 1.8)};transform:translateY(${e * -26}px) scale(${1 - e * 0.12})`; } });
 </script>
 
 <svelte:window onkeydown={keydown} onkeyup={keyup} onblur={() => (space = false)} />
@@ -215,19 +234,19 @@
       {/if}
     </section>
 
-    <aside class="side" onscroll={scrolled} inert={!talks && !narrow && !low}>
+    <aside class="side" bind:this={side} onwheel={() => glides?.stop()} onpointerdown={() => glides?.stop()} onscroll={scrolled} inert={!talks && !narrow && !low}>
       <section class="head glass"><Head {link} onwatch={watch} onask={() => { if (!link.here.some((n) => n.mine)) box?.focus(); }} /></section>
       {#if video && (link.here.length || link.earlier.length || link.page.comments)}
         <section class="talk glass" aria-label="Comments">
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           {#if link.here.length || link.earlier.length}
-            <div class="list" bind:this={list} onpointerenter={() => (reading = true)} onpointerleave={() => (reading = false)}>
+            {#key video.id}<div class="list" in:swap|global bind:this={list} onpointerenter={() => (reading = true)} onpointerleave={() => (reading = false)}>
               <ol>{#each link.here as note (note.id)}<li transition:unfold><Comment {note} {link} rate={player.rate} {ratio} near={near === note.id} closed={!link.page.comments} onopen={open} /></li>{/each}</ol>
               {#each link.earlier as { video: v, notes } (v.id)}
                 <h3 class="figures">On V{v.number}</h3>
                 <ol>{#each notes as note (note.id)}<li><Comment {note} {link} old rate={v.frameRate.num / v.frameRate.den} ratio={v.width / v.height} near={false} closed onopen={open} /></li>{/each}</ol>
               {/each}
-            </div>
+            </div>{/key}
           {/if}
           {#if link.notice}
             <div class="notice" transition:slip role="status"><span>{link.notice.text}</span>{#if link.notice.undo}<button class="quiet" onclick={() => { link.notice?.undo?.(); link.tell(null); }}>Undo</button>{/if}</div>

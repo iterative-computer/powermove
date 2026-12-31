@@ -4,6 +4,7 @@
   import Grow from './Grow.svelte';
   import Icon from './Icon.svelte';
   import type { Link } from './link.svelte';
+  import { LAYOUT, still } from './motion';
   import Roll from './Roll.svelte';
   import { day } from './time';
 
@@ -23,6 +24,8 @@
     try { await link.report(reason.trim()); reporting = 'sent'; reason = ''; setTimeout(close, 1400); } catch { reporting = 'writes'; link.tell({ text: 'Couldn’t send the report' }); }
   }
   const focus = (el: HTMLElement) => el.focus();
+  /** What was a word becomes a button. */
+  const bloom = (_: Element) => ({ duration: still() ? 0 : LAYOUT.duration, css: (t: number) => `opacity:${Math.min(1, t * 2)};scale:${0.8 + 0.2 * LAYOUT.at(t)}` });
 </script>
 
 <header>
@@ -32,7 +35,7 @@
   </div>
   <div class="tools">
     {#if several && video}
-      <button class="chip" bind:this={chip} onclick={() => (open = 'videos')} aria-haspopup="dialog" aria-label="Video {video.number} of {link.videos.length}, watch another">{@render which()}</button>
+      <button class="chip" bind:this={chip} in:bloom onclick={() => (open = 'videos')} aria-haspopup="dialog" aria-label="Video {video.number} of {link.videos.length}, watch another">{@render which()}</button>
     {:else if video}<span class="chip only figures" title="Video {video.number}">V{video.number}</span>{/if}
     <button class="round more" bind:this={more} onclick={() => { reporting = 'no'; open = 'more'; }} aria-haspopup="dialog" aria-label="More"><Icon name="more" /></button>
   </div>
@@ -56,7 +59,7 @@
   {/if}
 {/if}
 
-{#snippet which()}<span class="which figures">V{video?.number}<Icon name="chevron" size={12} /></span>{/snippet}
+{#snippet which()}<span class="which figures"><Roll text="V{video?.number}" /><Icon name="chevron" size={12} /></span>{/snippet}
 {#snippet dots()}<span class="round"><Icon name="more" /></span>{/snippet}
 
 {#if open === 'videos' && chip}
