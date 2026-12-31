@@ -16,7 +16,8 @@ window shows it. `open_project` of a project a window shows makes that window
 MCP's; otherwise it opens in the key window if empty, else in an empty window,
 else the key window is told, keeps its own project and hands the new one over
 (`hand_over`) to a window or tab it opens. Tools find the project on that way
-too. MCP never closes a project a window still shows. A windowless host uses
+too. Several can wait for one window, which takes them in order. MCP never
+closes a project a window still shows or has yet to take. A windowless host uses
 slot 0.
 
 A connection's next session works in the project it last created or opened,

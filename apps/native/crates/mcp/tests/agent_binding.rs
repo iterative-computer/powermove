@@ -516,3 +516,47 @@ fn a_project_that_closed_between_windows_is_not_the_default() {
     assert_eq!(app.current().unwrap().project, b);
     assert_eq!(app.session_of(&moving.project), None);
 }
+/// Two clients create a project each before the window they were placed in
+/// catches up: neither is closed, and each client works in its own.
+#[test]
+fn two_projects_created_before_a_window_catches_up_both_stay_open() {
+    let (_root, _actor, app, host, a, b) = two_windows();
+    app.activate_window(2);
+    let host = Arc::new(Mutex::new(host));
+    let (mut one, mut two) = (client(&host), client(&host));
+    let first = created(&mut one, "Synthetic first");
+    let second = created(&mut two, "Synthetic second");
+    assert_eq!(app.current().unwrap().project, second);
+    // The window hands them over in turn; the later one stays MCP's.
+    assert_eq!(app.hand_over(2).unwrap().project, first);
+    assert_eq!(app.current().unwrap().project, second);
+    assert_eq!(app.hand_over(2).unwrap().project, second);
+    assert_eq!(app.current().unwrap().project, second);
+    assert_eq!(app.hand_over(2), None);
+    assert_eq!(started_in(&mut one), first);
+    assert_eq!(started_in(&mut two), second);
+    ok(add_layer(&mut one, "mine"));
+    ok(add_layer(&mut two, "mine"));
+    let counts = [&first, &second, &a, &b].map(|id| layers(&host, id));
+    assert_eq!(counts, [1, 1, 0, 0]);
+}
+/// Opening a project that waits behind another makes it MCP's again, and it
+/// stays so as the window hands both over.
+#[test]
+fn opening_a_project_that_waits_behind_another_makes_it_the_default() {
+    let (_root, _actor, app, mut host, _a, _b) = two_windows();
+    app.activate_window(2);
+    let mut create = |name: &str| {
+        host.create_project(&json!({ "name": name })).unwrap()["projectId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = create("Synthetic first");
+    let second = create("Synthetic second");
+    host.open_project(&first).unwrap();
+    assert_eq!(app.current().unwrap().project, first);
+    assert_eq!(app.hand_over(2).unwrap().project, first);
+    assert_eq!(app.hand_over(2).unwrap().project, second);
+    assert_eq!(app.current().unwrap().project, first);
+}
