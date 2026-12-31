@@ -341,3 +341,35 @@ fn what_a_picture_doesnt_show_is_said() {
     });
     assert!(late.iter().any(|line| line.contains("Late") && line.contains("at 1:00")), "{late:?}");
 }
+
+/// Whatever else the picture shows of the same layer.
+#[test]
+fn what_a_picture_shows_only_part_of_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut project = titles("Anna");
+    let clip = title(&mut project);
+    (clip["type"], clip["name"], clip["d"]) = (json!("video"), json!("Clip"), json!({"asset": "a", "trim": 0}));
+    project["assets"] = json!({"a": {"id": "a", "kind": "video", "name": "Clip.mp4", "duration": 5}});
+    let (actor, _versions) = open_file(dir.path(), &project);
+    let kernel = actor.handle();
+    let said = |change: fn(&mut Value)| {
+        let draft = apart::Draft::open(&kernel, "p").unwrap();
+        edit(&kernel, &draft.id, |project| change(title(project)));
+        let made = draft.made().unwrap().expect("a change");
+        made.unseen(&made.changes().unwrap(), "main", [0., 5.])
+    };
+    let line = |change: fn(&mut Value)| said(change).join("\n");
+    // Seen, all of it.
+    assert_eq!(line(|clip| clip["p"]["rotation"] = json!({"v": 20, "kf": []})), "");
+    // Seen and heard.
+    assert_eq!(line(|clip| {
+        clip["p"]["rotation"] = json!({"v": 20, "kf": []});
+        clip["d"]["audioMuted"] = json!(true);
+    }), "Clip: muted and rotation changed");
+    // Only heard.
+    assert_eq!(line(|clip| clip["d"]["audioMuted"] = json!(true)), "Clip muted");
+    // Neither.
+    assert_eq!(line(|clip| clip["shy"] = json!(true)), "Clip: shy on");
+    assert!(line(|clip| clip["lock"] = json!(true)).starts_with("Clip"));
+    assert!(line(|clip| clip["color"] = json!("#ff0000")).starts_with("Clip"));
+}

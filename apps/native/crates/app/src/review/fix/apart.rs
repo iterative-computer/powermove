@@ -120,22 +120,33 @@ impl Made {
         };
         let told = change.kind != Kind::Changed
             || change.shows == Shows::Clip
+            || self.partly_unseen(change)
             || change.said.is_empty()
             || line.contains("expression")
             || change.parts.iter().any(unseen);
         told.then_some(line)
     }
+    /// Some of what changed in the layer is nothing its picture shows.
+    fn partly_unseen(&self, change: &Change) -> bool {
+        let Some(file) = layer_file(change) else { return false };
+        let read = |files: &Files| pm_model::json::parse(std::str::from_utf8(files.get(&file)?).ok()?).ok();
+        // What can't be compared is told.
+        read(&self.base).zip(read(&self.theirs)).is_none_or(|(was, is)| project_changes::unseen(&was, &is))
+    }
     /// The layer is off, or can't be seen through and through.
     fn hidden(&self, change: &Change) -> bool {
-        let Some(place) = &change.place else { return false };
-        let path = format!("comps/{}/layers/{}.json", encode_name(&place.composition.as_str().into()), encode_name(&change.id.as_str().into()));
-        let layer = self.theirs.get(&path).and_then(|file| serde_json::from_slice::<serde_json::Value>(file).ok());
+        let Some(file) = layer_file(change) else { return false };
+        let layer = self.theirs.get(&file).and_then(|file| serde_json::from_slice::<serde_json::Value>(file).ok());
         layer.is_some_and(|layer| {
             let opacity = &layer["value"]["p"]["opacity"];
             let still = opacity["kf"].as_array().is_none_or(Vec::is_empty);
             layer["value"]["on"] == false || still && opacity["v"].as_f64().is_some_and(|v| v <= 0.)
         })
     }
+}
+fn layer_file(change: &Change) -> Option<String> {
+    let place = change.place.as_ref()?;
+    Some(format!("comps/{}/layers/{}.json", encode_name(&place.composition.as_str().into()), encode_name(&change.id.as_str().into())))
 }
 /// `1:05`, as the ruler has it.
 fn clock(seconds: f64) -> String {

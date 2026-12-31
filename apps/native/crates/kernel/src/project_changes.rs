@@ -572,6 +572,19 @@ impl Both<'_> {
         }
     }
 }
+/// Of when a layer runs, how it sounds and what it is called.
+fn of_clip(path: &[&str]) -> bool {
+    matches!(path, [_, "from" | "dur" | "name" | "audioFx", ..])
+        || matches!(path, [_, "d", "trim" | "speed" | "timeRemap" | "reverse" | "gain" | "audioMuted" | "pan" | "fadeIn" | "fadeOut" | "preservePitch", ..])
+}
+/// Something differs between two versions of a layer's file that its picture
+/// doesn't show, whatever else does.
+pub fn unseen(was: &Value, is: &Value) -> bool {
+    project_merge::differing(was, is).iter().any(|path| {
+        let path: Vec<_> = path.iter().map(String::as_str).collect();
+        of_clip(&path) || matches!(path[..], [_, "shy" | "lock" | "color" | "scaleLinked" | "separateDimensions", ..])
+    })
+}
 /// How a layer's change shows, by where in its file it is.
 fn shows<'a>(kind: Kind, layer: Option<&str>, paths: impl Iterator<Item = &'a [String]> + Clone) -> Shows {
     if layer == Some("audio") {
@@ -581,11 +594,7 @@ fn shows<'a>(kind: Kind, layer: Option<&str>, paths: impl Iterator<Item = &'a [S
         let mut paths = paths.clone().map(|path| path.iter().map(String::as_str).collect::<Vec<_>>()).peekable();
         kind == Kind::Changed && paths.peek().is_some() && paths.all(|path| of(&path))
     };
-    let clip = |path: &[&str]| {
-        matches!(path, [_, "from" | "dur" | "name" | "audioFx", ..])
-            || matches!(path, [_, "d", "trim" | "speed" | "timeRemap" | "reverse" | "gain" | "audioMuted" | "pan" | "fadeIn" | "fadeOut" | "preservePitch", ..])
-    };
-    if all(clip) {
+    if all(of_clip) {
         return Shows::Clip;
     }
     if all(|path| matches!(path, [_, "fx" | "blend", ..] | [_, "p", "opacity", ..])) {
