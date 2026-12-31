@@ -86,12 +86,13 @@ pub struct Client {
 }
 /// Whether Claude Code says at its start that it has Powermove's tools and
 /// nothing else: no tool, server, skill, command or added plugin of its own.
+/// Without ours it could only talk.
 /// The plugins built into it are its own code, and bring none of those here.
 fn held(init: &Value) -> bool {
     let all = |key: &str, ours: fn(&Value) -> bool| init[key].as_array().is_none_or(|all| all.iter().all(ours));
     init["tools"].is_array()
         && all("tools", |tool| tool.as_str().is_some_and(|name| name.starts_with("mcp__powermove__")))
-        && all("mcp_servers", |server| server["name"] == "powermove")
+        && all("mcp_servers", |server| server["name"] == "powermove" && server["status"] != "failed")
         && all("plugins", |plugin| plugin["path"] == "builtin")
         && ["skills", "slash_commands"].iter().all(|key| all(key, |_| false))
 }
