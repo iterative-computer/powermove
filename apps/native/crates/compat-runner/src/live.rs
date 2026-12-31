@@ -24,6 +24,8 @@ pub enum Heard {
     SignedOut,
     Project(String),
     Workspace(String),
+    /// A link to a client's video: a note on it, or how it stands.
+    Review(String),
     /// Something of the person's own: their invites, notices, workspaces.
     You,
 }
@@ -32,7 +34,7 @@ impl Heard {
         let said: Value = serde_json::from_str(said).ok()?;
         let id = |key: &str| said[key].as_str().map(str::to_owned);
         let you = || (said["you"] == true).then_some(Self::You);
-        id("project").map(Self::Project).or_else(|| id("workspace").map(Self::Workspace)).or_else(you)
+        id("project").map(Self::Project).or_else(|| id("workspace").map(Self::Workspace)).or_else(|| id("review").map(Self::Review)).or_else(you)
     }
 }
 
@@ -494,11 +496,11 @@ mod tests {
         let cloud = Cloud::start(waits());
         let mut end = cloud.opens();
         assert_eq!(cloud.hears(), Heard::Open);
-        for said in ["not json", r#"{"other":"p"}"#, r#"{"you":false}"#, r#"{"project":"p"}"#, r#"{"workspace":"w"}"#, r#"{"you":true}"#] {
+        for said in ["not json", r#"{"other":"p"}"#, r#"{"you":false}"#, r#"{"project":"p"}"#, r#"{"workspace":"w"}"#, r#"{"review":"r"}"#, r#"{"you":true}"#] {
             end.says(said);
         }
-        let heard = [cloud.hears(), cloud.hears(), cloud.hears()];
-        assert_eq!(heard, [Heard::Project("p".into()), Heard::Workspace("w".into()), Heard::You]);
+        let heard = [cloud.hears(), cloud.hears(), cloud.hears(), cloud.hears()];
+        assert_eq!(heard, [Heard::Project("p".into()), Heard::Workspace("w".into()), Heard::Review("r".into()), Heard::You]);
         drop(end);
         assert_eq!(cloud.hears(), Heard::Lost);
         let mut end = cloud.opens();

@@ -41,6 +41,8 @@ pub mod fake;
 pub mod fake_project;
 #[cfg(debug_assertions)]
 mod fake_renders;
+#[cfg(debug_assertions)]
+pub mod fake_reviews;
 mod finds;
 mod form;
 mod held;
@@ -179,13 +181,15 @@ fn account_changed(who: Option<String>, cx: &mut App) {
         }
         _ => Default::default(),
     };
-    collab.account = who;
+    collab.account = who.clone();
     collab.lists = None;
     collab.read_at = None;
     collab.seen = None;
     collab.error = None;
     cx.global_mut::<Collab>().library = Default::default();
     settings::forget(cx);
+    let profile = cx.global::<Collab>().profile.clone();
+    crate::review::links::signed_in(who, &profile, cx);
     refresh(cx);
     changed(cx);
 }

@@ -52,6 +52,22 @@
         "wrangler": "4.156.2",
       },
     },
+    "apps/review": {
+      "name": "@powermove/review",
+      "version": "0.0.0",
+      "dependencies": {
+        "@powermove/registry": "workspace:*",
+        "@videojs/core": "10.10.0",
+        "@videojs/store": "10.10.0",
+      },
+      "devDependencies": {
+        "@sveltejs/vite-plugin-svelte": "6.2.4",
+        "svelte": "5.56.10",
+        "svelte-check": "4.7.6",
+        "typescript": "5.9.3",
+        "vite": "7.3.6",
+      },
+    },
     "apps/www": {
       "name": "@powermove/www",
       "version": "0.0.0",
@@ -295,6 +311,8 @@
 
     "@powermove/registry": ["@powermove/registry@workspace:packages/registry"],
 
+    "@powermove/review": ["@powermove/review@workspace:apps/review"],
+
     "@powermove/tokens": ["@powermove/tokens@workspace:packages/tokens"],
 
     "@powermove/www": ["@powermove/www@workspace:apps/www"],
@@ -382,6 +400,14 @@
     "@types/trusted-types": ["@types/trusted-types@2.0.7", "", {}, "sha512-ScaPdn1dQczgbl0QFTeTOmVHFULt394XJgOQNoyVhZ6r2vLnMLJfBPd53SB52T/3G36VI1/g2MZaX0cwDuXsfw=="],
 
     "@vercel/oidc": ["@vercel/oidc@3.2.0", "", {}, "sha512-UycprH3T6n3jH0k44NHMa7pnFHGu/N05MjojYr+Mc6I7obkoLIJujSWwin1pCvdy/eOxrI/l3uDLQsmcrOb4ug=="],
+
+    "@videojs/core": ["@videojs/core@10.10.0", "", { "dependencies": { "@videojs/media": "10.10.0", "@videojs/store": "10.10.0", "@videojs/utils": "10.10.0", "video.js": "10.10.0" } }, "sha512-0ckQTOrWyWwKnR5wH6Etdi1XOiJBWyVKhVVVU6AdKRvJkk6FPXi4cw5hFbba9jrL2S8tzsPTZIw72rbOfzX4QA=="],
+
+    "@videojs/media": ["@videojs/media@10.10.0", "", { "dependencies": { "@videojs/utils": "10.10.0" } }, "sha512-mA1rAAVM5XWAtkAWHD0C2YGrsNjeFqG+c2EguogozAljDL6ftKGs1DyphCbpZ9TLqhXlR5wPq/vpYcEXw7Gtkw=="],
+
+    "@videojs/store": ["@videojs/store@10.10.0", "", { "dependencies": { "@videojs/utils": "10.10.0" }, "peerDependencies": { "@videojs/element": "10.10.0", "react": "^18.0.0 || ^19.0.0" }, "optionalPeers": ["@videojs/element", "react"] }, "sha512-iYhCazSBxJ03108WuX7Wz1taClI780HhCggVxXmkf7oz1CgHaP/pMfNpq7SGnOJpSmyFDlBGsPgw4ZqEa5PwPQ=="],
+
+    "@videojs/utils": ["@videojs/utils@10.10.0", "", {}, "sha512-et1KMR3BJirWFpDkyUFbVmTGbFQ2x3N3RRl5o45MyGNr3ifAHt+WuvdHaAC6dyF9ElFgFjF868nu66UPCaURBA=="],
 
     "@workflow/serde": ["@workflow/serde@4.1.0", "", {}, "sha512-pav4F2BoirECWR7Nf1TKt+2eETcBj7jj4cBefQ8VXQCA6NPkaKeLfj/zMgi+3zYV5ZIBT4GuUiphsj0/b9hPQQ=="],
 
@@ -564,6 +590,8 @@
     "undici-types": ["undici-types@8.3.0", "", {}, "sha512-j375ScV60dom+YkPFIfTLcOiPxkN/buHz5GobjLhixFuANaNs3C9l4GmrWqejgXWJ7BbJcFYpTEUkS1Ge8bpZQ=="],
 
     "unenv": ["unenv@2.0.0-rc.24", "", { "dependencies": { "pathe": "^2.0.3" } }, "sha512-i7qRCmY42zmCwnYlh9H2SvLEypEFGye5iRmEMKjcGi7zk9UquigRjFtTLz0TYqr0ZGLZhaMHl/foy1bZR+Cwlw=="],
+
+    "video.js": ["video.js@10.10.0", "", {}, "sha512-cjOEzhiyYkK5lngmEbjm1LZYFm0F4nC3DN0tmIh9RCyQgF/1yGnZ0XrQjZswfmacr66TpSGTuS/Df4JPzhoeng=="],
 
     "vite": ["vite@7.3.6", "", { "dependencies": { "esbuild": "^0.27.0 || ^0.28.0", "fdir": "^6.5.0", "picomatch": "^4.0.3", "postcss": "^8.5.6", "rollup": "^4.43.0", "tinyglobby": "^0.2.15" }, "optionalDependencies": { "fsevents": "~2.3.3" }, "peerDependencies": { "@types/node": "^20.19.0 || >=22.12.0", "jiti": ">=1.21.0", "less": "^4.0.0", "lightningcss": "^1.21.0", "sass": "^1.70.0", "sass-embedded": "^1.70.0", "stylus": ">=0.54.8", "sugarss": "^5.0.0", "terser": "^5.16.0", "tsx": "^4.8.1", "yaml": "^2.4.2" }, "optionalPeers": ["@types/node", "jiti", "less", "lightningcss", "sass", "sass-embedded", "stylus", "sugarss", "terser", "tsx", "yaml"], "bin": { "vite": "bin/vite.js" } }, "sha512-4XP60spRGjSZFf1qYH+dJIkK2znL3zQfl9KkOV9MkkRR/3Dls0dxaBsQPTloEc5BLXWPL9vsOxopxyKoMmDueg=="],
 
