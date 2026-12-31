@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! pack <capture> <root>
-//! pack <project.pmv> <root> [--definitions <file>] [--movie [--planes]] <seconds>...
+//! pack <project.pmv> <root> [--definitions <file>] [--movie | --hevc] [--planes] [--export] <seconds>...
 //! pack --check <project.pmv> <root> [--definitions <file>]
 //! ```
 //!
@@ -12,7 +12,9 @@
 //! and files, is drawn at them into `<root>/mac/<name>/`.
 //!
 //! `--definitions` is a `DefinitionSetSnapshot` of the extensions it uses.
-//! `--movie` packs an H.264 movie with sound instead of pictures, and
+//! `--movie` packs an H.264 movie with sound instead of pictures, `--hevc`
+//! one in HEVC with 10 bits. `--export` makes the movie here too, as the app
+//! does, at `<root>/mac/<name>.mp4`, and says how long packing and that took.
 //! `--planes` writes what the Mac's encoder would be given for it: every
 //! frame's planes to `<root>/mac/<name>.yuv`, one after another, and the mix
 //! to `<name>.f32`. `--check` only says what keeps the project on the Mac.
@@ -44,10 +46,13 @@ mod mac {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
 
     use pm_export::convert::PlaneData;
-    use pm_export::render::{Unrestricted, composition_size, plan_export_for, run_export_into};
-    use pm_export::{EncoderInput, Error, Sink};
+    use pm_export::render::{
+        Unrestricted, composition_size, plan_export_for, run_export_into, sink_for,
+    };
+    use pm_export::{EncoderInput, Error, Overwrite, Sink};
     use pm_frames::pack::{Export, Locked, Mac};
     use pm_frames::{Frames, save};
     use pm_model::{Document, Value};
@@ -55,7 +60,7 @@ mod mac {
     use pm_protocol::common::{FrameRate, Size, TickRange, Ticks};
     use pm_protocol::definitions::{DefinitionOrigin, DefinitionSetSnapshot, DefinitionSnapshot};
     use pm_protocol::priority::{
-        AlphaOutput, DeliveryOptions, ExportFormat, ExportSettings, QualityTier,
+        AlphaOutput, Container, DeliveryOptions, ExportFormat, ExportSettings, QualityTier,
     };
     use pm_render::Renderer;
 
@@ -75,8 +80,9 @@ mod mac {
     #[derive(Default)]
     struct Options {
         definitions: Vec<DefinitionSnapshot>,
-        movie: bool,
+        movie: Option<ExportFormat>,
         planes: bool,
+        export: bool,
         check: bool,
     }
 
@@ -86,8 +92,13 @@ mod mac {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--check" => options.check = true,
-                "--movie" => options.movie = true,
+                "--movie" => options.movie = Some(ExportFormat::H264),
+                "--hevc" => {
+                    options.movie =
+                        Some(ExportFormat::Hevc { ten_bit: true, container: Container::Mp4 });
+                }
                 "--planes" => options.planes = true,
+                "--export" => options.export = true,
                 "--definitions" => {
                     let file = args.next().ok_or("--definitions <file>")?;
                     let bytes = std::fs::read(&file).map_err(|e| format!("{file}: {e}"))?;
@@ -139,10 +150,14 @@ mod mac {
             }
             return Ok(());
         }
+        let started = Instant::now();
         let packed = locked.pack(&folder, &mac).map_err(failed)?;
         packed.complete(&cancel).map_err(failed)?;
-        let rate = f64::from(if options.movie { rate(project)?.num } else { 30 })
-            / f64::from(if options.movie { rate(project)?.den } else { 1 });
+        let took = started.elapsed().as_secs_f64();
+        let rate = match options.movie {
+            Some(_) => rate(project).map(|rate| f64::from(rate.num) / f64::from(rate.den))?,
+            None => 30.,
+        };
         let mut times: Vec<_> =
             project.times.iter().map(|t| ((t * rate).round() / rate).to_string()).collect();
         times.dedup();
@@ -165,6 +180,19 @@ mod mac {
             let planes = Planes::create(&root.join("mac"), &project.name)?;
             run_export_into(&mut renderer, &job, plan, planes, &Unrestricted, &cancel, &mut |_| {})
                 .map_err(|e| e.to_string())?;
+        }
+        if options.export {
+            println!("packed {took:.3}");
+            job.destination = root.join("mac").join(format!("{}.mp4", project.name));
+            job.overwrite = Overwrite::Replace;
+            std::fs::create_dir_all(root.join("mac")).map_err(|e| e.to_string())?;
+            let started = Instant::now();
+            let mut renderer = renderer()?;
+            let plan = plan_export_for(&job, &renderer).map_err(|e| e.to_string())?;
+            let sink = sink_for(&plan).map_err(|e| e.to_string())?;
+            run_export_into(&mut renderer, &job, plan, sink, &Unrestricted, &cancel, &mut |_| {})
+                .map_err(|e| e.to_string())?;
+            println!("exported {:.3}", started.elapsed().as_secs_f64());
         }
         let mut frames = Frames::new(job.clone(), renderer()?).map_err(failed)?;
         for time in &times {
@@ -238,7 +266,7 @@ mod mac {
     }
 
     /// An opaque export of the whole composition at its own size and depth.
-    fn settings(project: &Project, movie: bool) -> Result<ExportSettings> {
+    fn settings(project: &Project, movie: Option<ExportFormat>) -> Result<ExportSettings> {
         let (document, composition) = (&project.document, &project.composition);
         let (width, height) =
             composition_size(document, composition).map_err(|e| e.to_string())?;
@@ -264,18 +292,17 @@ mod mac {
             draft_from_proxies: false,
             delivery: DeliveryOptions::default(),
         };
-        Ok(if movie {
-            ExportSettings {
-                format: ExportFormat::H264,
+        Ok(match movie {
+            Some(format) => ExportSettings {
+                format,
                 size: Size::new(width & !1, height & !1),
                 frame_rate: rate(project)?,
                 audio: true,
                 color: OutputColor::Rec709Broadcast,
                 dither: true,
                 ..still
-            }
-        } else {
-            still
+            },
+            None => still,
         })
     }
 
