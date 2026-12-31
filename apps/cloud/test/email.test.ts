@@ -45,7 +45,7 @@ test('a name is only ever a name: never markup, a link or another variable, in t
     loops.outbox.length = 0;
     const from = { name, email: 'jude@example.com' };
     for (const mail of [inviteEmail(from, { project: name }, 'https://cloud.trypowermove.com/open'), inviteEmail(from, { workspace: name }, 'https://cloud.trypowermove.com/open'), projectGoneEmail(name), macCodeEmail('123456', name, null),
-      footageEndingEmail(name, { why: 'plan', on: new Date(), bytes: 1e9, owner: true })]) expect(await deliver(env, 'mara@example.com', mail)).toBe(true);
+      footageEndingEmail(name, { why: 'plan', sent: false, on: new Date(), bytes: 1e9, owner: true })]) expect(await deliver(env, 'mara@example.com', mail)).toBe(true);
     for (const { subject, preview, html, text } of loops.outbox) {
       // The only markup is the template's own, and the only link ours.
       expect(html.replace(/<\/?div>|<a href="https:\/\/cloud\.trypowermove\.com\/open">Open Powermove<\/a>/g, '')).not.toMatch(/[<>{}]|&#?\w+;/);
@@ -60,7 +60,7 @@ test('a name is only ever a name: never markup, a link or another variable, in t
 
 test('an ordinary name reads as it was typed', async () => {
   const { env, loops } = setup();
-  await deliver(env, 'mara@example.com', footageEndingEmail('Tom & Mara’s “Film” #2', { why: 'extra', on: new Date('2026-12-30T00:00:00Z'), bytes: null, owner: false }));
+  await deliver(env, 'mara@example.com', footageEndingEmail('Tom & Mara’s “Film” #2', { why: 'extra', sent: false, on: new Date('2026-12-30T00:00:00Z'), bytes: null, owner: false }));
   expect(loops.outbox[0]!.subject.replaceAll('\u2060', '')).toBe('Footage in “Tom & Mara’s “Film” #2” leaves the cloud on December 30');
 });
 

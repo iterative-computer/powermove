@@ -54,10 +54,11 @@ export const projectGoneEmail = (project: string): Mail => messageEmail('A proje
 ]);
 
 /** A reminder that footage is about to go. `why`: no plan holds it any more, or what was paid for past the plan runs out. */
-export const footageEndingEmail = (workspace: string, { why, on, bytes, owner }: { why: 'plan' | 'extra'; on: Date; /** Null for a guest, who isn't to know. */ bytes: number | null; owner: boolean }): Mail => {
+export const footageEndingEmail = (workspace: string, { why, sent, on, bytes, owner }: { why: 'plan' | 'extra'; /** Videos at review links, on a plan without them. */ sent: boolean; on: Date; /** Null for a guest, who isn't to know. */ bytes: number | null; owner: boolean }): Mail => {
   const day = dayOf(on), amount = bytes === null ? '' : bytes < 1e9 ? `${Math.max(1, Math.round(bytes / 1e6))} MB` : `${Math.round(bytes / 1e9)} GB`;
   return messageEmail(`Footage in “${plain(workspace)}” leaves the cloud on ${day}`, [
-    why === 'plan' ? `“${plain(workspace)}” stores more than its plan covers.` : `The extra storage “${plain(workspace)}” paid for runs out, and nothing renews it.`,
+    why === 'plan' ? `“${plain(workspace)}” stores what its plan doesn’t cover.` : `The extra storage “${plain(workspace)}” paid for runs out, and nothing renews it.`,
+    ...sent && why === 'plan' ? ['Videos sent to clients by review links go too: this plan has no links. Notes stay.'] : [],
     `From ${day} we’ll take ${amount && `${amount} of `}footage out of the cloud, files only old versions use first. Until then, open its projects in Powermove to download what you need.`,
     'Edits, their history and extensions stay in the cloud, and nothing on your Mac changes.',
     owner ? 'To keep the footage in the cloud, open Settings in Powermove and choose a plan, or fix the payment.' : 'An owner can keep it in the cloud by paying for it in Settings.',

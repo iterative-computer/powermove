@@ -13,10 +13,13 @@ export const REQUEST_ID = /^[A-Za-z0-9._:-]{8,128}$/;
 
 /** The body as text, at most `max` bytes; 413 past that. */
 export async function readLimited(c: Context<Env>, max: number): Promise<string> {
+  return new TextDecoder().decode(await readBytesLimited(c, max));
+}
+export async function readBytesLimited(c: Context<Env>, max: number): Promise<Uint8Array<ArrayBuffer>> {
   const declared = c.req.header('content-length');
   if (declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) > max)) throw new V2Error(413, 'too_large');
   const body = c.req.raw.body;
-  if (!body) return '';
+  if (!body) return new Uint8Array(0);
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -30,7 +33,7 @@ export async function readLimited(c: Context<Env>, max: number): Promise<string>
   const all = new Uint8Array(size);
   let at = 0;
   for (const chunk of chunks) { all.set(chunk, at); at += chunk.byteLength; }
-  return new TextDecoder().decode(all);
+  return all;
 }
 
 /** The body as JSON under the cap, or null when it isn't JSON. */

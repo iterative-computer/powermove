@@ -11,6 +11,7 @@ import { aeroOverview } from '../billing/analytics';
 import { user, session, account as authAccount } from '../db/auth-schema';
 import { listing } from './repo-management';
 import { outer } from '../db/list';
+import { linksChanged } from '../reviews/files';
 import { requireAdmin, requireSession } from './session';
 import { enforce, rateLimited } from '../abuse';
 
@@ -241,6 +242,7 @@ export const adminRoutes = new Hono<Env>()
       if (!row) throw new ApiError({ error: 'not_found' });
       if ((row.suspendedAt !== null) === suspended) return;
       await tx.update(workspaces).set({ suspendedAt: suspended ? new Date() : null }).where(eq(workspaces.id, workspaceId));
+      await linksChanged(tx, sql`r.workspace_id = ${workspaceId}::uuid`);
       await suspension(tx, s.userId, suspended, reason, { workspace: { id: row.id, name: row.name } }, workspaceId);
     });
     return c.body(null, 204);
@@ -254,6 +256,7 @@ export const adminRoutes = new Hono<Env>()
       if (!row) throw new ApiError({ error: 'not_found' });
       if ((row.suspendedAt !== null) === suspended) return;
       await tx.update(projects).set({ suspendedAt: suspended ? new Date() : null }).where(eq(projects.id, projectId));
+      await linksChanged(tx, sql`r.project_id = ${projectId}::uuid`);
       await suspension(tx, s.userId, suspended, reason, { project: { id: row.id, name: row.name } }, row.workspaceId);
     });
     return c.body(null, 204);
