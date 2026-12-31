@@ -143,7 +143,8 @@ pub fn measured_estimate_scaled(
             let about = |s: f64| pm_panel_studio3d::properties::about(s);
             // A number keeps its unit on one line (no-break space).
             let keep = |t: String| t.replace(' ', "\u{a0}");
-            Some(if (hi - lo) / hi.max(1.) < 0.25 {
+            // Ends that round to the same words are one figure, not "2–2 min".
+            Some(if (hi - lo) / hi.max(1.) < 0.25 || about(lo) == about(hi) {
                 let a = about((lo + hi) / 2.);
                 let rest = a.trim_start_matches("about ");
                 format!("{ESTIMATE}about {}", keep(rest.to_owned()))
@@ -1365,6 +1366,7 @@ mod estimate_tests {
         assert_eq!(say(&ready(660_000., 3_780_000.), 1920).unwrap(), "3D render: 11–63\u{a0}min");
         assert_eq!(say(&ready(2_280_000., 11_520_000.), 1920).unwrap(), "3D render: 38\u{a0}min–3.2\u{a0}h");
         assert_eq!(say(&ready(400_000., 440_000.), 1920).unwrap(), "3D render: about 7\u{a0}min");
+        assert_eq!(say(&ready(95_000., 140_000.), 1920).unwrap(), "3D render: about 2\u{a0}min");
         // Another size's measurement: the new one is on its way.
         assert_eq!(say(&ready(660_000., 3_780_000.), 960).unwrap(), "3D render: measuring…");
         // Nothing measured, or a failure: the static guess stays.
