@@ -52,14 +52,18 @@ fn start(server: &Server) -> Child {
 }
 
 fn start_in(folder: &Path, server: &Server) -> Child {
-    Command::new(folder.join("pm-machine"))
+    machine(folder, server).spawn().unwrap()
+}
+
+fn machine(folder: &Path, server: &Server) -> Command {
+    let mut machine = Command::new(folder.join("pm-machine"));
+    machine
         .env_clear()
         .env("POWERMOVE_TICKET", TICKET)
         .env("POWERMOVE_ORIGIN", &server.origin)
         .env("A_SECRET_OF_THE_MACHINE", "secret")
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap()
+        .stdin(Stdio::null());
+    machine
 }
 
 fn ends(machine: &mut Child) -> i32 {
@@ -232,6 +236,25 @@ fn files_that_are_not_what_they_are_called_stop_it() {
         assert_eq!(ends(&mut start(&server)), 1);
         assert_eq!(server.stopped().as_deref(), Some(reason), "{what}: {:?}", server.said());
     }
+}
+
+/// A sequence has more pictures than a process may have files open.
+#[test]
+#[ignore = "root in a container"]
+fn a_job_has_more_files_than_may_be_open() {
+    use std::os::unix::process::CommandExt;
+    let files: Vec<_> = (0..300).map(|n| format!("picture {n}")).collect();
+    let files: Vec<_> = files.iter().map(String::as_bytes).collect();
+    let server = Server::new("good", &files);
+    let mut machine = machine(&folder(), &server);
+    let few = || {
+        let few = libc::rlimit { rlim_cur: 256, rlim_max: 4096 };
+        // SAFETY: a limit of the process that is about to start.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &few) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    };
+    // SAFETY: one call, and nothing that allocates.
+    unsafe { machine.pre_exec(few) };
+    assert_eq!(ends(&mut machine.spawn().unwrap()), 0, "{:?} {:?}", server.stopped(), server.said());
 }
 
 /// More than fits into memory, or more than the machine has.
