@@ -81,6 +81,12 @@ pub enum GroupCommand {
         name: Option<String>,
         controls: Value,
     },
+    /// Store a legacy control's starting value in the same transaction as its first edit.
+    RememberControlDefault {
+        group_id: String,
+        layer_id: String,
+        path: String,
+    },
     /// Scale member offsets, spans and layer-local animation about the group in point.
     Stretch { group_id: String, factor: f64 },
     /// `ungroup_layers` (Cmd+Shift+G): dissolves the groups, moving members
@@ -102,6 +108,7 @@ impl GroupCommand {
         match self {
             GroupCommand::Group { .. } => "Group Layers",
             GroupCommand::Smart { .. } => "Set Agent Group",
+            GroupCommand::RememberControlDefault { .. } => "Change Property",
             GroupCommand::Stretch { .. } => "Stretch Agent Group",
             GroupCommand::Ungroup { .. } => "Ungroup",
             GroupCommand::MoveToGroup { .. } => "Move to Group",
@@ -134,6 +141,11 @@ impl GroupCommand {
                 }
                 publish_controls(cx, group_id, controls)
             }
+            GroupCommand::RememberControlDefault {
+                group_id,
+                layer_id,
+                path,
+            } => remember_control_default(cx, group_id, layer_id, path),
             GroupCommand::Stretch { group_id, factor } => stretch(cx, group_id, *factor),
             GroupCommand::Ungroup { group_ids, time } => ungroup(cx, group_ids, *time),
             GroupCommand::MoveToGroup {
@@ -549,8 +561,8 @@ fn move_to_group(
     layers::write_order(cx, comp.as_deref(), &next)
 }
 
-/// Only direct property addresses are stored. A group never owns a second
-/// copy of a child value, keyframe or expression.
+/// Live values and animation stay on the child. Keep the original scalar as
+/// the Reset destination, even if controls are later renamed or reordered.
 fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), CommandError> {
     let (loc, mut group) = cx.layer_mut_checked(id)?;
     if values::text(&group, "type") != Some("group") {
@@ -565,6 +577,16 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
         .into_iter()
         .collect();
     let mut seen = HashSet::new();
+    let previous: std::collections::HashMap<_, _> = group
+        .get("smartControls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let key = (values::text(item, "layer")?, values::text(item, "path")?);
+            Some((key, item.get("default")?))
+        })
+        .collect();
     let mut clean = Vec::new();
     for control in controls {
         let target = values::text(control, "layer").unwrap_or("");
@@ -580,6 +602,7 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
             ));
         }
         let (_, child) = cx.layer(target)?;
+        let initial = control_default(&child, path);
         let supported = if let Some(field) = path.strip_prefix("c.") {
             channels::can_animate_content(&child, field)
                 && matches!(
@@ -603,14 +626,11 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
                         | "speed"
                 )
         } else {
-            channels::find(&child, path)
-                .and_then(|p| channels::get(&child, &p))
-                .and_then(|p| p.get("v"))
-                .is_some_and(|v| {
-                    v.as_f64().is_some()
-                        || v.as_bool().is_some()
-                        || v.as_str().is_some_and(|s| s.starts_with('#'))
-                })
+            initial.as_ref().is_some_and(|v| {
+                v.as_f64().is_some()
+                    || v.as_bool().is_some()
+                    || v.as_str().is_some_and(|s| s.starts_with('#'))
+            })
         };
         if !supported {
             return Err(CommandError::Invalid(format!(
@@ -621,6 +641,9 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
         for (k, v) in [("layer", target), ("path", path), ("label", label)] {
             item.insert(k, values::s(v));
         }
+        if let Some(value) = previous.get(&(target, path)).copied().cloned().or(initial) {
+            item.insert("default", value);
+        }
         clean.push(Value::Object(item));
     }
     if group.get("smartControls").is_none() {
@@ -628,6 +651,66 @@ fn publish_controls(cx: &mut Cx<'_>, id: &str, controls: &Value) -> Result<(), C
     }
     values::obj(&mut group).insert("smartControls", Value::Array(clean));
     cx.put_layer(&loc, group)
+}
+
+/// The static scalar behind a published control, independent of playback time.
+pub fn control_default(child: &Value, path: &str) -> Option<Value> {
+    let channel = channels::find(child, path)
+        .and_then(|p| channels::get(child, &p))
+        .and_then(|p| p.get("v"));
+    let value = channel.cloned().or_else(|| {
+        // Content may still be a plain value until its first keyframe.
+        let field = path.strip_prefix("c.")?;
+        child
+            .get("d")?
+            .get(field)
+            .cloned()
+            .or_else(|| layers::content_default(field))
+    })?;
+    matches!(value, Value::Number(_) | Value::Bool(_) | Value::String(_)).then_some(value)
+}
+
+fn remember_control_default(
+    cx: &mut Cx<'_>,
+    group: &str,
+    layer: &str,
+    path: &str,
+) -> Result<(), CommandError> {
+    use crate::model::str_of;
+    let loc = cx.find(group)?;
+    let items = pm_eval::node::array(cx.layer_node(&loc)?.get("smartControls")).unwrap_or_default();
+    let Some((index, item)) = items.iter().enumerate().find(|(_, item)| {
+        item.get("layer").and_then(str_of) == Some(layer)
+            && item.get("path").and_then(str_of) == Some(path)
+    }) else {
+        return Err(CommandError::Invalid(
+            "Agent Group control no longer available".into(),
+        ));
+    };
+    if item.get("default").is_some() {
+        return Ok(());
+    }
+    cx.check_lock(&loc, group)?;
+    let (child_loc, child) = cx.layer_mut_checked(layer)?;
+    if child_loc.comp_id != loc.comp_id
+        || !cx
+            .hierarchy(loc.comp_id.as_deref())
+            .inside(child_loc.index, &HashSet::from([group]))
+    {
+        return Err(CommandError::Invalid(
+            "Agent Group control is outside its group".into(),
+        ));
+    }
+    if let Some(value) = control_default(&child, path) {
+        let mut field = loc.path();
+        field.extend([
+            "smartControls".into(),
+            pm_model::patch::PathPart::Index(index as f64),
+            "default".into(),
+        ]);
+        cx.set(field, value)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn remap_controls(layer: &mut Value, mapped: impl Fn(&str) -> Option<String>) {

@@ -1225,9 +1225,9 @@ impl Backend {
                 ))
             }
             Some("extensions.retry") => Ok(NativeCommand::Value(self.settings_snapshot()?)),
-            Some(kind @ ("tweak.toggle" | "tweak.rename" | "tweak.delete" | "tweak.keep" | "tweak.reset")) => {
+            Some(kind @ ("tweak.toggle" | "tweak.rename" | "tweak.delete" | "tweak.keep")) => {
                 let id = action["id"].as_str().unwrap_or_default();
-                if !matches!(kind, "tweak.keep" | "tweak.reset")
+                if kind != "tweak.keep"
                     && !self.native.facts["interfaceMods"]["tweaks"].as_array()
                         .is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
                 {

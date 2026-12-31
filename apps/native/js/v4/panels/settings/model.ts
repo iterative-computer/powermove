@@ -234,7 +234,6 @@ export type Action =
   | { type: "tweak.toggle"; id: string; enabled: boolean }
   | { type: "tweak.rename"; id: string; name: string }
   | { type: "tweak.delete"; id: string }
-  | { type: "tweak.reset" }
   | { type: "tweak.keep"; enabled: boolean }
   | { type: "mod.use"; id: string; everywhere?: boolean }
   | { type: "mod.rename" | "mod.delete"; id: string }
@@ -415,8 +414,7 @@ export class SettingsModel {
   }
   extensionGroupOpen(category: ExtensionCategory) {
     return this.openExtensionGroups.has(category) ||
-      ((extensionSection(category) === "interface" ? !!this.query.trim() : this.autoExpandExtensionGroups) &&
-        !this.closedSearchGroups.has(category));
+      (this.autoExpandExtensionGroups && !this.closedSearchGroups.has(category));
   }
   setExtensionGroupOpen(category: ExtensionCategory, open: boolean) {
     if (open) {

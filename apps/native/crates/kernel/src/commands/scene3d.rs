@@ -522,7 +522,7 @@ fn apply(
         }
         validate_layer(&Value::Object(fields))?;
     }
-    pm_scene3d::contract::validate_composition(&planning_composition(current, true)?)
+    pm_scene3d::contract::validate_composition(&planning_composition(current, true)?, &json)
         .map_err(invalid)?;
     Ok(())
 }

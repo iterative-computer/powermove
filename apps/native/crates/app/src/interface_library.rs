@@ -343,11 +343,7 @@ impl Controller {
             .find(|row| row["id"] == args[1]).and_then(|row| row["name"].as_str()) else { return };
         let answer = Alert::new(
             format!("Delete “{name}”?"),
-            if args[1].as_str().is_some_and(|id| id.starts_with("custom.")) {
-                "This removes the tweak from Powermove. You can’t undo this."
-            } else {
-                "Reset Tweaks restores all built-in tweaks and their default settings."
-            },
+            "This removes the tweak from Powermove. You can’t undo this.",
             vec![Button::new("Cancel", false).default().cancel(), Button::new("Delete", true).destructive()],
         ).sheet(&self.settings_owner(cx));
         cx.spawn(async move |this, cx| {
@@ -495,7 +491,7 @@ fn delete_interfaces(c: &Entity<Controller>, ids: &[String], cx: &mut App) -> pm
     }
     drop_interface_pictures(c, String::new(), cx);
     // An extension that was the whole of it goes off with it, or it would be
-    // offered again at once. Its switch in the list of extensions brings it back.
+    // offered again at once. Its switch, found by searching Settings, brings it back.
     let still: BTreeSet<String> = shelf.all().iter().filter_map(|(_, it)| window_of(&it.saved))
         .chain(other_windows(c, cx).into_iter().map(|(_, editor)| editor)
             .chain(c.read(cx).shell.as_ref().and_then(WeakEntity::upgrade))

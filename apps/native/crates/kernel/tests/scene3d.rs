@@ -1195,6 +1195,65 @@ fn studio_environment_quality_channels_undo_and_pmv_are_exact() {
     assert_eq!(saved["comps"]["C"]["studioQuality"]["preset"], "custom");
 }
 
+/// One World per shot, as pasting a shot's layers leaves them.
+fn two_worlds(first: (f64, f64), second: (f64, f64)) -> DocumentStore {
+    let mut s = store();
+    apply(&mut s, json!({"operation":"set_world","id":"first"}));
+    let mut copy = layer(&s, "first");
+    copy["id"] = json!("second");
+    let mut root = project(&s);
+    let layers = root["comps"]["C"]["layers"].as_array_mut().unwrap();
+    // The later shot on top, as a paste puts it.
+    layers.insert(0, copy);
+    for l in layers {
+        let (from, dur) = if l["id"] == "first" { first } else { second };
+        (l["from"], l["dur"]) = (json!(from), json!(dur));
+    }
+    DocumentStore::new_untitled(to_model(&root))
+}
+
+#[test]
+fn a_world_per_shot_leaves_the_composition_editable() {
+    // 3.4 + 3.0333… is no exact float: shots that touch don't overlap.
+    let mut s = two_worlds((0., 3.4), (3.4, 3.0333333333333337));
+    let before = project(&s);
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"laptop","object":{"source":{"primitive":"box"}}}),
+    );
+    assert_eq!(layer(&s, "laptop")["d"]["data"]["object"]["source"]["primitive"], "box");
+    s.undo().unwrap();
+    assert_eq!(project(&s), before);
+}
+
+#[test]
+fn set_world_edits_the_named_world_or_the_one_on_screen() {
+    let intensity = |s: &DocumentStore, id: &str| {
+        layer(s, id)["d"]["data"]["object"]["world"]["p"]["intensity"]["v"].as_f64()
+    };
+    let mut s = two_worlds((0., 3.), (3., 3.));
+    apply(&mut s, json!({"operation":"set_world","target":"first","world":{"p":{"intensity":2}}}));
+    assert_eq!((intensity(&s, "first"), intensity(&s, "second")), (Some(2.), Some(1.)));
+    // At 0 s, where `command` edits, only the first shot's World is up.
+    apply(&mut s, json!({"operation":"set_world","world":{"p":{"intensity":3}}}));
+    assert_eq!((intensity(&s, "first"), intensity(&s, "second")), (Some(3.), Some(1.)));
+}
+
+#[test]
+fn worlds_that_already_overlap_block_only_another_overlap() {
+    let mut s = two_worlds((0., 4.), (2., 4.));
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"laptop","object":{"source":{"primitive":"box"}}}),
+    );
+    let before = project(&s);
+    let error = s
+        .execute(command(json!({"operation":"duplicate","target":"first"})), Origin::Interface)
+        .unwrap_err();
+    assert!(error.to_string().contains("one World layer"), "{error}");
+    assert_eq!(project(&s), before);
+}
+
 #[test]
 fn environment_cycles_and_invalid_ranges_fail_atomically() {
     let mut s = store();

@@ -1360,7 +1360,13 @@ interface CompositionOptions { id?: string; name?: string; width?: number; heigh
 interface CompositionPatch { name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color; workArea?: [Seconds, Seconds]; audioGain?: number; /** The master limiter's true-peak ceiling in dBTP (−24 to 0), the mix's last stage; null turns it off. */ audioLimit?: number | null; colorDepth?: 8 | 16 | 32; shutter?: number }
 interface LayerFilter { type?: LayerType | readonly LayerType[]; name?: string | RegExp; at?: Seconds; group?: LayerId; /** only video and audio clips (as pm.layers.isClip) */ clips?: boolean }
 /** A live Inspector control for a descendant. Use c.text, c.font, c.color, c.size, c.tracking, c.leading, c.w, c.h, c.radius, c.stroke, c.strokeColor, c.points, c.gain, c.audioGain, c.fadeIn, c.fadeOut, c.speed or a numeric, boolean or hex colour property path such as opacity or position.x. */
-interface AgentControl { layer: LayerId; path: string; label: string }
+interface AgentControl {
+  layer: LayerId;
+  path: string;
+  label: string;
+  /** Base value saved by Powermove for Reset. May be absent in older groups. */
+  readonly default?: number | boolean | string;
+}
 /** @deprecated Use AgentControl. */
 type SmartControl = AgentControl;
 /** One layer as the timeline shows it. Times are composition seconds. */
