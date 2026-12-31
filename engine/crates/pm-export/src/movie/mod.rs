@@ -1,0 +1,167 @@
+//! MOV and MP4 off the Mac: H.264 and HEVC from an NVIDIA card's encoder
+//! (`encoder`), sound and container from FFmpeg (`mux`), then the check every
+//! export's file gets (`verify`) over what FFmpeg reads back on the processor
+//! (`reader`), and the atomic move.
+//!
+//! The frames, their conversion and the mix are the ones the Mac's sink gets.
+//! What a card does not make is refused before a frame is drawn: ProRes,
+//! Dolby Vision and HEVC with alpha here, what this card lacks by
+//! [`CardLacks`](crate::CardLacks).
+
+mod encoder;
+mod mux;
+mod reader;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::atomic::AtomicOutput;
+use crate::convert::{EncoderInput, FrameLight};
+use crate::mp4box::Movie;
+use crate::pipeline::Sink;
+use crate::settings::{AlphaOutput, AudioCodec, Codec, Container, ExportSpec, Overwrite};
+use crate::verify::{self, Evidence, Expected, VerifyReport};
+use crate::{Delivered, Error};
+
+/// The sink of a movie off the Mac.
+pub struct MovieSink {
+    // Drop order: the muxer closes its file before `output` removes it.
+    encoder: encoder::Encoder,
+    muxer: mux::Muxer,
+    output: AtomicOutput,
+    spec: ExportSpec,
+    evidence: Evidence,
+    /// Frames of the written file checked so far.
+    checked: Arc<AtomicU64>,
+    /// An HDR export's MaxCLL and MaxFALL so far.
+    light: Option<FrameLight>,
+}
+
+impl MovieSink {
+    pub fn new(spec: &ExportSpec) -> Result<Self, Error> {
+        spec.validate()?;
+        let refused = match spec.codec {
+            Codec::H264 { .. } | Codec::Hevc { .. } if spec.alpha != AlphaOutput::None => {
+                Some("HEVC with alpha")
+            }
+            Codec::H264 { .. } => None,
+            Codec::Hevc { .. } if verify::expected_dolby_vision(spec) == Some(true) => {
+                Some("Dolby Vision")
+            }
+            Codec::Hevc { .. } => None,
+            Codec::ProRes(_) => Some("ProRes"),
+            _ => Some("this format"),
+        };
+        if let Some(what) = refused {
+            return Err(Error::MacOnly(what));
+        }
+        pm_media::ff::init();
+        let output = match spec.overwrite {
+            Overwrite::InPlace => {
+                AtomicOutput::in_place(&spec.destination, spec.container.extension(), spec.mode)?
+            }
+            _ => AtomicOutput::new(&spec.destination, spec.overwrite, spec.mode)?,
+        };
+        let encoder = encoder::Encoder::new(spec)?;
+        let muxer = mux::Muxer::new(output.temp_path(), spec, encoder.parameters())?;
+        Ok(Self {
+            encoder,
+            muxer,
+            output,
+            spec: spec.clone(),
+            evidence: Evidence::default(),
+            checked: Arc::default(),
+            light: None,
+        })
+    }
+
+    fn complete(mut self, cancel: &AtomicBool) -> Result<Delivered, Error> {
+        let muxer = &mut self.muxer;
+        self.encoder.finish(|packet, unit| muxer.video(packet, unit))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        // The light levels are measured from the frames: the file says them
+        // and its check holds it to them.
+        let light = self.light.filter(|_| self.spec.tags.hdr_metadata().is_some());
+        if let Some(light) = light {
+            self.spec.tags = self.spec.tags.with_content_light(light);
+        }
+        let sound = self.muxer.finish(self.spec.tags.hdr_metadata())?;
+        let temp = self.output.temp_path();
+        let (mut report, problems) =
+            examine(temp, &self.spec, self.evidence, sound, cancel, &self.checked)?;
+        if !problems.is_empty() {
+            return Err(Error::Verify(problems.join("; ")));
+        }
+        report.hardware_encoder = Some(encoder::ON_A_CARD);
+        report.content_light = light;
+        report.bytes = std::fs::metadata(temp).map_or(0, |m| m.len());
+        Ok(Delivered {
+            path: self.output.commit()?,
+            report,
+        })
+    }
+}
+
+/// The check of a written file: what the Mac asks of its own
+/// ([`verify::examine`]), over every frame and sample FFmpeg decodes from it,
+/// and the index before the media in an MP4.
+fn examine(
+    path: &Path,
+    spec: &ExportSpec,
+    evidence: Evidence,
+    sound: u64,
+    cancel: &AtomicBool,
+    checked: &AtomicU64,
+) -> Result<(VerifyReport, Vec<String>), Error> {
+    let movie = Movie::read(path)?;
+    let (decoded, samples) = reader::decode(path, spec, cancel, checked)?;
+    let expected = Expected::new(spec, spec.timing()?, sound, evidence);
+    let (report, mut problems) = verify::examine(&expected, &movie, &decoded)?;
+    if spec.container == Container::Mp4 && !movie.index_first {
+        problems.push("the index comes after the media".into());
+    }
+    // AAC comes in packets of 1024: a decoder may give the last one's rest.
+    let rest = match spec.audio {
+        Some(a) if a.codec == AudioCodec::Aac => 1023,
+        _ => 0,
+    };
+    if !(sound..=sound + rest).contains(&samples) {
+        problems.push(format!("{samples} audio samples decoded, expected {sound}"));
+    }
+    Ok((report, problems))
+}
+
+impl Sink for MovieSink {
+    type Output = Delivered;
+
+    fn video(&mut self, index: u64, input: &EncoderInput) -> Result<(), Error> {
+        self.evidence.add(index, self.spec.frames, input);
+        if let Some(frame) = input.light {
+            let all = self.light.get_or_insert_default();
+            all.peak = all.peak.max(frame.peak);
+            all.average = all.average.max(frame.average);
+        }
+        let muxer = &mut self.muxer;
+        self.encoder
+            .encode(index, input, |packet, unit| muxer.video(packet, unit))
+    }
+
+    fn audio(&mut self, interleaved: &[f32]) -> Result<(), Error> {
+        self.muxer.sound(interleaved)
+    }
+
+    fn count_checked(&mut self, checked: Arc<AtomicU64>) {
+        self.checked = checked;
+    }
+
+    fn finish(self) -> Result<Delivered, Error> {
+        self.complete(&AtomicBool::new(false))
+    }
+
+    fn finish_with_cancel(self, cancel: &AtomicBool) -> Result<Delivered, Error> {
+        self.complete(cancel)
+    }
+}

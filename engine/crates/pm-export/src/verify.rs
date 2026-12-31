@@ -336,7 +336,9 @@ pub fn examine(
     };
     let visual = video.visual.clone().unwrap_or_default();
     let codec = fourcc(video.sample_entry);
-    if video.sample_entry != expected.codec.fourcc() {
+    // A test's stand-in for the card's stream says nothing of itself.
+    let lossless = cfg!(feature = "lossless") && &video.sample_entry == b"FFV1";
+    if video.sample_entry != expected.codec.fourcc() && !lossless {
         fail(format!(
             "codec '{codec}', expected '{}'",
             fourcc(expected.codec.fourcc())
@@ -344,6 +346,12 @@ pub fn examine(
     }
     let want_alpha = expected.alpha != AlphaOutput::None;
     let (profile, pixel_format, depth, alpha) = match expected.codec {
+        codec if lossless => (
+            "lossless".into(),
+            expected_pixel_format(codec, false).into(),
+            codec.depth(),
+            false,
+        ),
         Codec::ProRes(p) => {
             let alpha = visual.depth == 32;
             let fmt = if p.is_4444() {
@@ -555,7 +563,11 @@ pub fn examine(
         (Some((spec, pushed)), Some(got)) => {
             let want_codec = match spec.codec {
                 AudioCodec::Aac => "mp4a",
-                _ => "lpcm",
+                _ if cfg!(target_os = "macos") => "lpcm",
+                // FFmpeg writes PCM under QuickTime's older names.
+                AudioCodec::Pcm16 => "sowt",
+                AudioCodec::Pcm24 => "in24",
+                _ => "fl32",
             };
             if got.codec != want_codec {
                 fail(format!(

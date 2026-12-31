@@ -9,11 +9,14 @@ publish.workspace = true
 
 [features]
 default = ["engine"]
-# Renderer and media integration. Encoding to a movie needs the Mac; on Linux the
-# engine draws frames. The encoding core builds anywhere without this feature.
+# Renderer and media integration. Off the Mac a movie needs an NVIDIA card. The
+# encoding core builds anywhere without this feature.
 engine = ["dep:pm-gpu", "dep:pm-protocol", "dep:pm-model", "dep:pm-eval", "dep:pm-render", "dep:pm-audio", "dep:pm-media", "dep:wgpu"]
 # Test-only sinks (in-memory and raw-file encoder-input sinks) for other crates' tests.
 test-sinks = []
+# For tests on a machine without a card: off the Mac, movies hold their frames without
+# loss (FFV1, which only a PM_LOSSLESS build of tools/linux/libs.sh has). Never shipped.
+lossless = ["engine"]
 
 [dependencies]
 pm-perf = { path = "../pm-perf" }
