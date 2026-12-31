@@ -1067,6 +1067,175 @@ impl Builtins {
         link.touch();
         Ok(effect.is_some())
     }
+    /// Onboarding's prompt box (`firstRunInterface`): a thread in this
+    /// window's Agent panel asking for the interface, on the provider, effort
+    /// and access picked there; `follow` sends it to the thread of the
+    /// request before. Sent at once when the provider is signed in, else it
+    /// waits in that thread's composer. Answers whether it was sent. Call it
+    /// off the main thread.
+    pub fn send_interface_request(&self, r: &InterfaceRequest) -> std::result::Result<bool, String> {
+        use pm_agents::Provider;
+        let closed = || "Open the Agent panel to send the request.".to_owned();
+        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
+        let provider = match r.provider.as_str() {
+            "chatgpt" => Provider::Chatgpt,
+            "claude" => Provider::Claude,
+            _ => Provider::Aero,
+        };
+        let (agent, link) = {
+            let backend = self.backend("agent").map_err(|_| closed())?;
+            let backend = backend.shared();
+            let agent = backend.native.agent.clone().ok_or_else(closed)?;
+            (agent, backend.native.agent_link.clone())
+        };
+        // A window that just opened is still reading its sign-ins (and reads
+        // as signed out until then): only a connection ends the wait early.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let stopped = || INTERFACE_STOPPED.load(std::sync::atomic::Ordering::Acquire) >= r.number;
+        while !link.available(provider) && !stopped() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
+            agent_host::run_effect(
+                &agent,
+                &link,
+                &self.broker.kernel,
+                self.broker.application,
+                effect,
+            )
+        };
+        let now = agent_host::now_ms();
+        let before = interface_thread()
+            .filter(|(_, thread)| r.follow && agent.shared().panel.session(thread).is_ok());
+        // The model picked is one this window's sign-in lists too, a moment
+        // after it reads as connected.
+        while !r.model.is_empty()
+            && !link.catalog(provider).accepts(&r.model)
+            && !stopped()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        // Taken back (Edit Request) before it went: no thread, no run.
+        if stopped() {
+            return Ok(true);
+        }
+        let thread = match before {
+            Some((_, thread)) => thread,
+            None => agent
+                .shared()
+                .panel
+                .new_thread(&pm_kernel::new_id("agent-thread"), now)
+                .map_err(failed)?,
+        };
+        // What the box says, on the first request and on each after it.
+        let access = agent
+            .shared()
+            .panel
+            .set_access(&thread, &r.access)
+            .map_err(failed)?;
+        if let Some(effect) = access {
+            run_effect(&effect)?;
+        }
+        {
+            let mut state = agent.shared();
+            let catalog = link.catalog(provider);
+            // A model no longer listed gives way to the provider's own.
+            let model = if catalog.accepts(&r.model) { r.model.clone() } else { String::new() };
+            let _ = state.panel.set_provider(&thread, provider, model.clone(), catalog);
+            // The level picked, when the model takes it (else its own stays).
+            if !r.effort.is_empty() {
+                let _ = state.panel.set_model(&thread, model, r.effort.clone());
+            }
+        }
+        let effect = {
+            let mut state = agent.shared();
+            let effect = if link.available(provider)
+                && agent_host::admit_send(&state, &thread).is_ok()
+            {
+                Some(
+                    state
+                        .panel
+                        .send_message(
+                            &thread,
+                            &r.prompt,
+                            &[],
+                            &pm_kernel::new_id("run"),
+                            &pm_kernel::new_id("request"),
+                            now,
+                        )
+                        .map_err(failed)?,
+                )
+            } else {
+                state
+                    .panel
+                    .set_draft_text(&thread, &r.prompt, now)
+                    .map_err(failed)?;
+                None
+            };
+            state
+                .panel
+                .save(
+                    &mut models::KernelStore::new(
+                        self.broker.kernel.clone(),
+                        self.broker.application,
+                    ),
+                    now,
+                )
+                .map_err(failed)?;
+            effect
+        };
+        if let Some(effect) = &effect {
+            run_effect(effect)?;
+        }
+        link.touch();
+        // Unsent, no run republishes the panel: its composer shows the request.
+        link.publish_now();
+        *INTERFACE.lock().unwrap_or_else(|p| p.into_inner()) = Some(InterfaceRun {
+            agent: agent.clone(),
+            thread,
+            number: r.number,
+            sent: effect.is_some(),
+        });
+        // Taken back while it went: the run just started stops.
+        if stopped() {
+            self.stop_interface_request(r.number)?;
+        }
+        Ok(effect.is_some())
+    }
+    /// Stops the interface request `number` (onboarding's Edit Request): its
+    /// run if it is still going, and its start if it has yet to go. Call it
+    /// off the main thread.
+    pub fn stop_interface_request(&self, number: u64) -> std::result::Result<(), String> {
+        INTERFACE_STOPPED.fetch_max(number, std::sync::atomic::Ordering::AcqRel);
+        let Some((agent, thread)) = interface_thread() else {
+            return Ok(());
+        };
+        let link = {
+            let backend = self.backend("agent").map_err(|e| format!("{e:?}"))?;
+            let backend = backend.shared();
+            backend.native.agent_link.clone()
+        };
+        let effect = {
+            let mut state = agent.shared();
+            let running = state.panel.session(&thread).is_ok_and(|s| s.run.is_some());
+            running
+                .then(|| state.panel.stop(&thread))
+                .transpose()
+                .map_err(|e| format!("{e:?}"))?
+        };
+        if let Some(effect) = effect {
+            agent_host::run_effect(
+                &agent,
+                &link,
+                &self.broker.kernel,
+                self.broker.application,
+                &effect,
+            )?;
+        }
+        link.touch();
+        Ok(())
+    }
     /// A panel's button asks the Agent (`agent.ask`): a new thread in this
     /// window's Agent panel, with Project access, on the model the panel
     /// runs now, sending `prompt` at once when that model can run and
@@ -5044,67 +5213,70 @@ impl Builtins {
     }
 }
 
-/// The thread onboarding's request started (`send_agent_request`), and the
-/// agent state that holds it: onboarding shows it working.
-static INTERFACE_FEED: std::sync::Mutex<Option<(agent_host::SharedAgent, String)>> =
-    std::sync::Mutex::new(None);
-/// One line of the agent's work on the person's interface: its kind
-/// (`thought`, `tool`, `answer`…), what it says, and whether it is done.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FeedStep {
-    pub kind: String,
-    pub text: String,
-    pub running: bool,
+/// What onboarding's prompt box asks the Agent for (`send_interface_request`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InterfaceRequest {
+    pub prompt: String,
+    /// `claude`, `chatgpt` or `aero`.
+    pub provider: String,
+    /// The provider's model; empty for its own default.
+    pub model: String,
+    /// The reasoning level; empty for the model's own.
+    pub effort: String,
+    /// `editor`, `supervised` or `auto`, as the Agent panel's menu.
+    pub access: String,
+    /// To the thread the request before started.
+    pub follow: bool,
+    /// Rises with each request, so an answer is matched to its own.
+    pub number: u64,
 }
-/// The agent building the person's interface, as onboarding shows it: every
-/// step so far, oldest first, and whether its run is still going.
-#[derive(Clone, Debug, Default, PartialEq)]
+struct InterfaceRun {
+    agent: agent_host::SharedAgent,
+    thread: String,
+    number: u64,
+    sent: bool,
+}
+/// The last interface request's thread, and the agent state that holds it.
+static INTERFACE: std::sync::Mutex<Option<InterfaceRun>> = std::sync::Mutex::new(None);
+/// The last interface request taken back: it and those before it never start.
+static INTERFACE_STOPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn interface_thread() -> Option<(agent_host::SharedAgent, String)> {
+    let run = INTERFACE.lock().unwrap_or_else(|p| p.into_inner());
+    run.as_ref().map(|r| (r.agent.clone(), r.thread.clone()))
+}
+/// How the interface request `number` stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterfaceFeed {
-    pub steps: Vec<FeedStep>,
-    pub working: bool,
+    pub number: u64,
+    pub state: InterfaceState,
 }
-/// The interface request's thread as it stands, once a window has sent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterfaceState {
+    Working,
+    /// The agent finished.
+    Done,
+    /// It could not start, or stopped with an error.
+    Failed,
+}
+/// The last interface request as it stands, once a window has taken it.
 pub fn interface_feed() -> Option<InterfaceFeed> {
-    let (agent, thread) = INTERFACE_FEED.lock().ok()?.clone()?;
+    let (agent, thread, number, sent) = {
+        let run = INTERFACE.lock().ok()?;
+        let run = run.as_ref()?;
+        (run.agent.clone(), run.thread.clone(), run.number, run.sent)
+    };
+    if !sent {
+        return Some(InterfaceFeed { number, state: InterfaceState::Failed });
+    }
     let state = agent.try_shared()?;
     let session = state.panel.session(&thread).ok()?;
-    let step = |v: &serde_json::Value| -> Option<FeedStep> {
-        let kind = v["kind"].as_str().unwrap_or_default();
-        if kind == "answer-end" {
-            return None;
-        }
-        let text = [&v["label"], &v["text"], &v["toolName"]]
-            .iter()
-            .filter_map(|t| t.as_str())
-            .map(str::trim)
-            .find(|t| !t.is_empty())?
-            .to_owned();
-        // A host target marker is the panel's, never words.
-        if text.starts_with("POWERMOVE_") {
-            return None;
-        }
-        Some(FeedStep {
-            kind: kind.to_owned(),
-            text,
-            running: v["live"] == true || v["status"] == "running",
-        })
+    let last = session.conversation.values().filter(|m| m["role"] == "assistant").last();
+    let state = if session.run.is_some() {
+        InterfaceState::Working
+    } else if last.is_none_or(|m| m["error"] == true) {
+        InterfaceState::Failed
+    } else {
+        InterfaceState::Done
     };
-    let mut steps = vec![];
-    for value in session.conversation.values() {
-        match value["role"].as_str() {
-            Some("trace") => steps.extend(
-                value["steps"].as_array().into_iter().flatten().filter_map(step),
-            ),
-            Some("assistant") => steps.extend(step(&serde_json::json!({
-                "kind": "answer",
-                "text": value["text"],
-            }))),
-            _ => {}
-        }
-    }
-    steps.extend(session.trace.rows.values().filter_map(step));
-    Some(InterfaceFeed {
-        steps,
-        working: session.run.is_some(),
-    })
+    Some(InterfaceFeed { number, state })
 }

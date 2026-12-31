@@ -3089,6 +3089,72 @@ impl NativeControl {
         self.height = v.fittingSize().height as f32;
         self.width = width;
     }
+    /// Onboarding's way on, or beside it: a glass capsule `height` high, as
+    /// wide as given or as its title with `PAD` at each end; a page's one
+    /// action (`strong`) has a heavier title.
+    pub fn glass_capsule(&mut self, width: Option<f32>, height: f32, strong: bool) {
+        const PAD: f32 = 17.;
+        let Control::Button(v) = &self.control else {
+            return;
+        };
+        let large = height > 36.;
+        v.setControlSize(if large {
+            NSControlSize::ExtraLarge
+        } else {
+            NSControlSize::Large
+        });
+        v.setBorderShape(NSControlBorderShape::Capsule);
+        let (size, weight) = match (large, strong) {
+            (true, true) => (16., unsafe { objc2_app_kit::NSFontWeightSemibold }),
+            (true, false) => (15., unsafe { objc2_app_kit::NSFontWeightMedium }),
+            _ => (14., unsafe { objc2_app_kit::NSFontWeightMedium }),
+        };
+        v.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
+        self.height = height;
+        self.width = width.unwrap_or_else(|| {
+            let title = v.attributedTitle().size().width as f32;
+            (title + 2. * PAD).ceil()
+        });
+    }
+    /// Back: a glass circle `side` across holding only the button's symbol;
+    /// VoiceOver and its tip have the words.
+    pub fn glass_circle(&mut self, side: f32, label: &str) {
+        let Control::Button(v) = &self.control else {
+            return;
+        };
+        v.setTitle(&NSString::from_str(""));
+        v.setImagePosition(NSCellImagePosition::ImageOnly);
+        v.setControlSize(NSControlSize::Large);
+        v.setBorderShape(NSControlBorderShape::Circle);
+        let label = NSString::from_str(label);
+        v.setAccessibilityLabel(Some(&label));
+        v.setToolTip(Some(&label));
+        self.height = side;
+        self.width = side;
+    }
+    /// Another title on a push button that stays while the page under it
+    /// changes (onboarding's way on).
+    pub fn stand_for(&mut self, label: &str, identifier: &str) {
+        let Control::Button(v) = &self.control else {
+            return;
+        };
+        let title = NSString::from_str(label);
+        let shown = match &mut self.busy {
+            // The spinner stands in it: the title comes back with it gone.
+            Some((kept, _)) => std::mem::replace(kept, title.clone()),
+            None => {
+                let shown = v.title();
+                if *shown != *title {
+                    v.setTitle(&title);
+                }
+                shown
+            }
+        };
+        if *shown != *title {
+            v.setAccessibilityLabel(Some(&title));
+        }
+        v.setAccessibilityIdentifier(Some(&NSString::from_str(identifier)));
+    }
     /// An image before the title (a sign-in provider's mark).
     pub fn set_leading_image(&mut self, image: &objc2_app_kit::NSImage) {
         let Control::Button(v) = &self.control else {

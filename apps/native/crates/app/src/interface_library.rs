@@ -282,6 +282,10 @@ impl Controller {
             _ => self.delete_interface(&id, cx),
         }
     }
+    /// Powermove's own interface, whichever is in use now (onboarding's Undo).
+    pub(crate) fn use_standard_interface(&mut self, cx: &mut Context<Self>) {
+        self.interface_command("modUse", &[STANDARD.into()], cx);
+    }
     /// Runs `act` outside this update; what goes wrong is the window's message.
     fn on_interfaces(
         &self, failed: &'static str, cx: &mut Context<Self>,

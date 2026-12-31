@@ -23,8 +23,9 @@ use pm_first_launch::{
 use pm_kernel::locks::{ElectronOwner, electron_owner};
 use pm_services::surface_backing::onboarding::{Choice as Chosen, Onboarding, Step as Onboard};
 use pm_shell::welcome::{
-    Button, Choice, Frame, Progress, Row, Severity, SignInStage, StepRow,
+    Build, Button, Choice, Frame, Page, Progress, Row, Scene, Severity, SignInStage, StepRow,
 };
+use crate::first_run_request::{self as request, Ask, Standing};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
@@ -165,13 +166,15 @@ pub enum Finished {
 #[derive(Debug)]
 pub enum Message {
     Event(Event),
-    /// A provider's sign-in changed: its line on the agent step, `None`
+    /// A provider's sign-in changed: its line in the prompt box's menu, `None`
     /// for not connected.
     Account(pm_agents::Provider, Option<String>),
+    /// The models a provider lists, for the prompt box's menu.
+    Models(pm_agents::Provider, Vec<pm_agents::account::Model>),
     /// Who is signed in to Powermove changed (name or email), `None` for
     /// nobody: the account step shows it.
     Powermove(Option<String>),
-    /// The account's billing changed: Aero's plan on the agent step.
+    /// The account's billing changed: Aerolite, or what Free is offered.
     AeroPlan(AeroPlan),
     /// The account step's code went out, or why it didn't (the registry's
     /// error code: `network`, `api:rate_limited` …).
@@ -189,6 +192,10 @@ pub enum Message {
     Extensions(Update),
     /// The requested bring-in of recent work ended.
     Recent(RecentEnd),
+    /// The agent's thread on the interface asked for, as it stands.
+    Interface(pm_builtins::InterfaceFeed),
+    /// The editor working behind setup, as its window draws now.
+    Live(pm_shell::welcome::LiveImage),
 }
 /// How a requested bring-in of recent work ended.
 #[derive(Clone, Debug)]
@@ -247,6 +254,8 @@ pub enum Effect {
     Connect(pm_agents::Provider),
     /// Take the code that sign-in's page showed.
     EnterCode,
+    /// The page of a sign-in that waits on the browser, opened again.
+    SignInPage(pm_agents::Provider),
     /// Checkout for Aero's plan (this id), in the browser.
     Subscribe(String),
     /// The account step: email a code to this address (the sign-in sheet's
@@ -268,13 +277,13 @@ pub enum Effect {
     /// Back from the browser: a late return link finds nothing waiting
     /// (`cloud::cancel_google`).
     CancelGoogle,
-    /// One of the last step's invitations: the link in the browser (the
-    /// app's opener), and the click in `onboarding_step`.
-    Invite {
-        url: &'static str,
-        action: pm_telemetry::events::StepAction,
-        ms_on_step: u64,
-    },
+    /// The prompt box's request: the app's first window opens unseen behind
+    /// setup and its Agent starts on it at once.
+    Interface(pm_builtins::InterfaceRequest),
+    /// Edit Request: the run on this request stops where it is.
+    StopInterface(u64),
+    /// Undo: the interface made is turned off.
+    UndoInterface,
     /// Bring in the recent work the person asked for, before the library opens.
     BringIn,
     /// Open without it: the request is withdrawn.
@@ -294,33 +303,22 @@ impl From<crate::sign_in::Effect> for Effect {
 #[derive(Debug)]
 pub(crate) struct Choices {
     pub timeline: String,
-    /// The agent's provider: `aero` is Powermove's own harness.
-    pub agent: String,
-    /// The person chose an agent on its step (else it follows the sign-ins).
-    pub agent_picked: bool,
-    /// The Powermove account's plan: what Aero's row offers on Free.
+    /// The Powermove account's plan: Aerolite, or what Free is offered.
     pub aero: AeroPlan,
-    /// Maybe Later on Aero's plan card.
-    pub offer_later: bool,
-    /// The speech models to download once the library is open, one after
-    /// another in the order asked for; none unless the person asks.
-    pub speech: Vec<String>,
+    /// The local model that downloads once the library is open: the
+    /// recommended one until another is picked.
+    pub speech: String,
     /// Cloud | Local on the speech step, once the person picks (`cloud` or
     /// `local`); until then it follows the plan (Cloud on Aerolite).
     pub speech_source: Option<String>,
-    /// Star Powermove on GitHub was clicked: kept as the `communityStarred`
-    /// setting, so the app never asks for a star again.
-    pub starred: bool,
+    /// Speech to text was passed with Not Now: nothing downloads, and
+    /// Settings › Transcription sets it up later.
+    pub speech_later: bool,
     /// Speech models another app on this Mac has (id: the app), once a look
     /// on a worker has finished: the speech step offers those copies.
     pub found:
         std::sync::Arc<std::sync::OnceLock<std::collections::BTreeMap<String, &'static str>>>,
 }
-/// Powermove's community, offered on onboarding's last step.
-pub(crate) const DISCORD_URL: &str = "https://discord.gg/5N7Pum4bEN";
-pub(crate) const GITHUB_URL: &str = "https://github.com/iterative-computer/powermove";
-/// The setting a GitHub star click leaves (a later star ask reads it).
-pub(crate) const COMMUNITY_STARRED: &str = "communityStarred";
 /// Aero's plan as the account's billing has it: not read yet (or signed
 /// out), Free with the plan the backend offers (its id, name and price), or
 /// on a plan.
@@ -364,8 +362,6 @@ impl AeroPlan {
         }
     }
 }
-/// The speech step's Powermove Cloud row.
-pub(crate) const SPEECH_CLOUD_ROW: &str = "powermove-cloud";
 impl Choices {
     /// Cloud | Local as the speech step shows it: the person's pick; else
     /// Cloud on Aerolite (inference included) and Local on Free.
@@ -376,34 +372,19 @@ impl Choices {
             (None, _) => "local",
         }
     }
-    /// The agent the step shows chosen: the person's pick; else Codex or
-    /// Claude Code when a sign-in to it already exists; else Aero.
-    pub(crate) fn agent_for(
-        &self,
-        accounts: &std::collections::BTreeMap<String, String>,
-    ) -> String {
-        if self.agent_picked {
-            return self.agent.clone();
-        }
-        ["chatgpt", "claude"]
-            .into_iter()
-            .find(|p| accounts.contains_key(*p))
-            .unwrap_or("aero")
-            .to_owned()
-    }
 }
 impl Default for Choices {
     fn default() -> Self {
         Self {
             timeline: "layers".into(),
-            agent: "aero".into(),
-            agent_picked: false,
             aero: AeroPlan::default(),
-            offer_later: false,
-            // Nothing downloads unless the person asks.
-            speech: vec![],
+            speech: pm_transcribe::store::catalog()
+                .into_iter()
+                .find(|m| m.recommended)
+                .map(|m| m.id)
+                .unwrap_or_default(),
             speech_source: None,
-            starred: false,
+            speech_later: false,
             found: Default::default(),
         }
     }
@@ -413,6 +394,10 @@ pub struct Flow {
     plan: Plan,
     onboarding: Option<Onboarding>,
     choices: Choices,
+    /// The prompt box, and the editor it asked for.
+    ask: Ask,
+    /// Where setup stood when a change was asked for from "It's Yours Now".
+    resume: Option<Onboard>,
     details: Option<String>,
     low_disk: Option<(String, String)>,
     report_unread: bool,
@@ -425,9 +410,11 @@ pub struct Flow {
     extensions: Option<Extensions>,
     /// Recent work the person asked to bring in, before the library opens.
     recent: Option<Recent>,
-    /// The agent step's sign-ins, by provider: what each row says in place
-    /// of its Connect button.
+    /// The prompt box's sign-ins, by provider: what each row of its menu
+    /// says.
     accounts: std::collections::BTreeMap<String, String>,
+    /// The models each of them lists.
+    models: std::collections::BTreeMap<String, Vec<pm_agents::account::Model>>,
     /// A development review shows one frame and does nothing else
     /// (`PM_NATIVE_REVIEW_FRAME`).
     review: bool,
@@ -468,7 +455,10 @@ impl Flow {
             model,
             onboarding: None,
             choices,
+            ask: Ask::default(),
+            resume: None,
             accounts: Default::default(),
+            models: Default::default(),
             review: false,
             // Development builds: the account step as if signed in, for
             // review (`PM_NATIVE_REVIEW_ACCOUNT=<name or email>`).
@@ -628,21 +618,42 @@ impl Flow {
                 if !(cfg!(debug_assertions) && std::env::var_os("PM_NATIVE_REVIEW_ACCOUNT").is_some()) {
                     self.powermove = identity;
                 }
-                vec![]
+                self.connected()
             }
             Message::AeroPlan(plan) => {
+                if matches!(plan, AeroPlan::On(_)) {
+                    self.ask.buying = false;
+                }
                 self.choices.aero = plan;
+                self.connected()
+            }
+            Message::Interface(feed) => {
+                // Ready beside the page that waits for it: shown at once.
+                // On another step the window's top says so.
+                if self.ask.feed(feed)
+                    && self.onboarding.as_ref().map(|o| o.step) == Some(Onboard::Building)
+                {
+                    self.ask.viewing = true;
+                }
+                vec![]
+            }
+            Message::Live(live) => {
+                self.ask.live = Some(live);
                 vec![]
             }
             Message::CodeSent(result) => self.code_sent(result),
             Message::Verified(result) => self.verified(result),
             Message::Google(result) => self.google_returned(result),
+            Message::Models(provider, models) => {
+                self.models.insert(provider.name().into(), models);
+                vec![]
+            }
             Message::Account(provider, line) => {
                 match line {
                     Some(line) => self.accounts.insert(provider.name().into(), line),
                     None => self.accounts.remove(provider.name()),
                 };
-                vec![]
+                self.connected()
             }
             Message::Event(event) => {
                 if let Some(Recent::Running { step, progress }) = &mut self.recent {
@@ -844,11 +855,11 @@ impl Flow {
             }
         }
     }
-    /// An agent's button: its sign-in, or, with that out in the browser, the
-    /// code its page showed.
-    fn connect_or_enter_code(&self, provider: pm_agents::Provider) -> Effect {
+    /// An agent's row: its sign-in, or, with that out in the browser, its page
+    /// again (closed, or never seen).
+    fn connect_or_reopen(&self, provider: pm_agents::Provider) -> Effect {
         match self.accounts.get(provider.name()) {
-            Some(line) if line == IN_BROWSER => Effect::EnterCode,
+            Some(line) if line == REOPEN => Effect::SignInPage(provider),
             _ => Effect::Connect(provider),
         }
     }
@@ -892,6 +903,8 @@ impl Flow {
                 }
                 s.stage = SignInStage::Browser;
                 s.error = None;
+                // The answer is this step's, not the prompt box's.
+                self.ask.google = false;
                 return Some(vec![Effect::Google]);
             }
             // Back from the browser: the email again, as it was typed.
@@ -929,9 +942,194 @@ impl Flow {
         }
         effects.into_iter().map(Effect::from).collect()
     }
+    fn standing(&self) -> Standing<'_> {
+        Standing {
+            accounts: &self.accounts,
+            models: &self.models,
+            powermove: self.powermove.as_deref(),
+            aero: &self.choices.aero,
+        }
+    }
+    /// A sign-in changed: a request that waited for one goes now.
+    fn connected(&mut self) -> Vec<Effect> {
+        if !self.ask.waiting || self.ask.agent(&self.standing()).is_none() {
+            return vec![];
+        }
+        self.send_request()
+    }
+    /// Send in the prompt box, on either of its pages.
+    fn send_request(&mut self) -> Vec<Effect> {
+        if self.ask.text.trim().is_empty() {
+            return vec![];
+        }
+        let Some(agent) = self.ask.agent(&self.standing()) else {
+            self.ask.waiting = true;
+            self.ask.menu += 1;
+            return vec![];
+        };
+        let Some(onboarding) = self.onboarding.as_mut() else {
+            return vec![];
+        };
+        // From "It's Yours Now": the same thread, then back where setup was.
+        let follow = self.ask.viewing;
+        if follow && onboarding.step != Onboard::Building {
+            self.resume = Some(onboarding.step);
+        }
+        onboarding.ask();
+        let runs = self.ask.runs(agent, &self.standing());
+        vec![Effect::Interface(self.ask.send(agent, runs, follow))]
+    }
+    /// The prompt box, its menus, and what it asked for; `None` for the
+    /// steps' own actions.
+    fn request_action(&mut self, id: &str) -> Option<Vec<Effect>> {
+        let step = self.onboarding.as_ref()?.step;
+        let boxed = self.ask.viewing || matches!(step, Onboard::Animation | Onboard::Welcome);
+        if boxed {
+            if let Some(text) = id.strip_prefix("field:request:") {
+                self.ask.text = text.into();
+                self.ask.waiting = false;
+                return Some(vec![]);
+            }
+            if let Some(idea) = id.strip_prefix("idea:") {
+                self.ask.write(idea);
+                return Some(vec![]);
+            }
+            if let Some(effort) = id.strip_prefix("effort:") {
+                self.ask.effort = effort.into();
+                return Some(vec![]);
+            }
+            if let Some(access) = id.strip_prefix("access:") {
+                self.ask.access = access.into();
+                return Some(vec![]);
+            }
+            if let Some(picked) = id.strip_prefix("model:") {
+                let (provider, model) = picked.split_once(':').unwrap_or((picked, ""));
+                self.ask.provider = Some(provider.into());
+                if !model.is_empty() {
+                    self.ask.models.insert(provider.into(), model.into());
+                }
+                return Some(vec![]);
+            }
+            if let Some(provider) = id.strip_prefix("connect:") {
+                return Some(self.connect_agent(provider));
+            }
+            if id == "code:claude" {
+                return Some(vec![Effect::EnterCode]);
+            }
+            if id == "send" {
+                return Some(self.send_request());
+            }
+        }
+        match id {
+            // The window's top, on a later step: the editor is ready.
+            "view" if self.ask.build == Build::Ready => {
+                self.ask.viewing = true;
+                Some(vec![])
+            }
+            "undo" if self.ask.viewing => {
+                self.ask.edit();
+                self.leave_request();
+                Some(vec![Effect::UndoInterface])
+            }
+            "edit" if step == Onboard::Building => {
+                let stop = self.ask.build == Build::Working;
+                self.ask.edit();
+                self.leave_request();
+                Some(if stop { vec![Effect::StopInterface(self.ask.sent)] } else { vec![] })
+            }
+            "continue" if self.ask.viewing => {
+                self.ask.viewing = false;
+                self.after_request();
+                Some(vec![])
+            }
+            "continue" if step == Onboard::Building => {
+                self.after_request();
+                Some(vec![])
+            }
+            "keep" if boxed => {
+                // Nor does a sign-in still out in the browser send it later.
+                self.ask.waiting = false;
+                self.ask.google = false;
+                self.onboarding.as_mut()?.asked = false;
+                self.advance_from_prompt();
+                Some(vec![])
+            }
+            // Nothing else passes "It's Yours Now", which covers its step.
+            _ if self.ask.viewing => Some(vec![]),
+            _ => None,
+        }
+    }
+    /// Back to the prompt box, nothing asked for.
+    fn leave_request(&mut self) {
+        self.resume = None;
+        if let Some(onboarding) = self.onboarding.as_mut() {
+            onboarding.asked = false;
+            onboarding.step = Onboard::Welcome;
+        }
+    }
+    /// On from the request: where setup stood, else the step after it.
+    fn after_request(&mut self) {
+        let Some(onboarding) = self.onboarding.as_mut() else {
+            return;
+        };
+        if onboarding.step != Onboard::Building {
+            return;
+        }
+        match self.resume.take() {
+            Some(step) => onboarding.step = step,
+            None => self.advance_from_prompt(),
+        }
+    }
+    fn advance_from_prompt(&mut self) {
+        // Signed in to Powermove from the box's menu: the account step has
+        // nothing left to ask.
+        let signed_in = self.powermove.is_some();
+        if let Some(onboarding) = self.onboarding.as_mut() {
+            onboarding.skip_account = signed_in;
+            let _ = onboarding.advance();
+        }
+    }
+    /// A row of the agents' menu that is not connected yet.
+    fn connect_agent(&mut self, provider: &str) -> Vec<Effect> {
+        self.ask.trouble = None;
+        match provider {
+            "claude" => vec![self.connect_or_reopen(pm_agents::Provider::Claude)],
+            "chatgpt" => vec![self.connect_or_reopen(pm_agents::Provider::Chatgpt)],
+            // Powermove's own runs on the account, on a plan.
+            _ if self.powermove.is_none() => {
+                self.ask.google = true;
+                vec![Effect::Google]
+            }
+            _ => self.buy(),
+        }
+    }
+    /// Checkout for the plan offered, in the browser: it comes back here, on
+    /// that plan (`Message::AeroPlan`).
+    fn buy(&mut self) -> Vec<Effect> {
+        match &self.choices.aero {
+            AeroPlan::Offer { id, .. } => {
+                self.ask.buying = true;
+                vec![Effect::Subscribe(id.clone())]
+            }
+            AeroPlan::On(_) => vec![],
+            AeroPlan::Unknown => {
+                self.error = Some("Couldn’t read your account’s plan. Try again in a moment.".into());
+                self.ask.trouble = self.error.clone();
+                vec![]
+            }
+        }
+    }
     /// Google's return link, as a checked code arrives: "You’re in", then
     /// the agent step; or the email again with the sheet's sentence.
     fn google_returned(&mut self, result: Result<String, String>) -> Vec<Effect> {
+        // From the prompt box's Powermove row: signed in where they are.
+        if std::mem::take(&mut self.ask.google) {
+            match result {
+                Ok(email) => self.powermove = Some(email),
+                Err(message) => self.ask.trouble = Some(message),
+            }
+            return self.connected();
+        }
         // Back from the browser meanwhile: not wanted.
         if self.sign_in.stage != SignInStage::Browser {
             return vec![];
@@ -950,6 +1148,9 @@ impl Flow {
         }
     }
     fn onboarding_action(&mut self, id: &str) -> Vec<Effect> {
+        if let Some(effects) = self.request_action(id) {
+            return effects;
+        }
         if self.onboarding.as_ref().map(|o| o.step) == Some(Onboard::Account)
             && let Some(effects) = self.sign_in_action(id)
         {
@@ -958,177 +1159,91 @@ impl Flow {
         let Some(onboarding) = self.onboarding.as_mut() else {
             return vec![];
         };
-        // The last step's tiles: each opens its link, never a step forward.
-        if onboarding.step == Onboard::Workspace
-            && let Some(invite) = id.strip_prefix("choose:")
-        {
-            use pm_telemetry::events::StepAction;
-            let (url, action) = match invite {
-                "discord" => (DISCORD_URL, StepAction::Discord),
-                "github_star" => {
-                    self.choices.starred = true;
-                    (GITHUB_URL, StepAction::GithubStar)
-                }
-                _ => return vec![],
-            };
-            let ms_on_step = self
-                .step_since
-                .filter(|(step, _)| *step == onboarding.step)
-                .map_or(0, |(_, since)| since.elapsed().as_millis() as u64);
-            return vec![Effect::Invite {
-                url,
-                action,
-                ms_on_step,
-            }];
-        }
-        if let Some(choice) = id.strip_prefix("choose:") {
-            match onboarding.step {
-                Onboard::Agent => {
-                    self.choices.agent = choice.into();
-                    self.choices.agent_picked = true;
-                }
-                // Powermove Cloud's row picks Cloud; a queued model's row:
-                // a press takes the download back (its Download pill asks
-                // for it).
-                Onboard::Transcription if choice == SPEECH_CLOUD_ROW => {
-                    self.choices.speech_source = Some("cloud".into());
-                }
-                Onboard::Transcription => self.choices.speech.retain(|id| id != choice),
-                _ => {}
+        if onboarding.step == Onboard::Transcription {
+            // Cloud | Local, and the local model.
+            if let Some(source @ ("cloud" | "local")) = id.strip_prefix("segment:") {
+                self.choices.speech_source = Some(source.into());
+                return vec![];
             }
-            return vec![];
-        }
-        // Aero's plan card: Checkout for its plan, or Maybe Later.
-        if onboarding.step == Onboard::Agent {
-            match id {
-                "offer:get" => {
-                    if let AeroPlan::Offer { id, .. } = &self.choices.aero {
-                        self.choices.agent = "aero".into();
-                        self.choices.agent_picked = true;
-                        return vec![Effect::Subscribe(id.clone())];
-                    }
-                    return vec![];
-                }
-                "offer:later" => {
-                    self.choices.offer_later = true;
-                    return vec![];
-                }
-                _ => {}
+            if let Some(model) = id.strip_prefix("choose:") {
+                self.choices.speech = model.into();
+                return vec![];
             }
-        }
-        // Cloud | Local on the speech step.
-        if let Some(segment) = id.strip_prefix("segment:") {
-            if onboarding.step == Onboard::Transcription && matches!(segment, "cloud" | "local") {
-                self.choices.speech_source = Some(segment.into());
+            // Cloud runs on Aerolite: Checkout; signed out, the account
+            // first (it leads back here, Cloud still chosen).
+            if id == "offer:get" {
+                if self.powermove.is_some() {
+                    return self.buy();
+                }
+                onboarding.skip_account = false;
+                let _ = onboarding.back();
+                return vec![];
             }
-            return vec![];
-        }
-        // A row's button: Connect on an agent, Download on the model.
-        if let Some(row) = id.strip_prefix("pill:") {
-            match onboarding.step {
-                Onboard::Agent => {
-                    let provider = match row {
-                        "claude" => pm_agents::Provider::Claude,
-                        "chatgpt" => pm_agents::Provider::Chatgpt,
-                        // Aero on Free: Checkout for the plan offered, in the
-                        // browser; it comes back here, on that plan.
-                        _ if let AeroPlan::Offer { id, .. } = &self.choices.aero => {
-                            self.choices.agent = "aero".into();
-                            self.choices.agent_picked = true;
-                            return vec![Effect::Subscribe(id.clone())];
-                        }
-                        // Aero's Connect is the Powermove account's sign-in.
-                        _ => {
-                            let _ = onboarding.back();
-                            return vec![];
-                        }
-                    };
-                    return vec![self.connect_or_enter_code(provider)];
-                }
-                // Buy Aerolite beside Powermove Cloud: Checkout for the plan
-                // offered (it comes back here, on that plan, Cloud chosen);
-                // signed out, the account step first.
-                Onboard::Transcription if row == SPEECH_CLOUD_ROW => {
-                    if let AeroPlan::Offer { id, .. } = &self.choices.aero {
-                        self.choices.speech_source = Some("cloud".into());
-                        return vec![Effect::Subscribe(id.clone())];
-                    }
-                    let _ = onboarding.back();
-                    let _ = onboarding.back();
-                    return vec![];
-                }
-                // Queued behind any asked for before it.
-                Onboard::Transcription => {
-                    if !self.choices.speech.iter().any(|id| id == row) {
-                        self.choices.speech.push(row.into());
-                    }
-                }
-                _ => {}
-            }
-            return vec![];
         }
         match id {
-            "begin" => {
-                onboarding.welcome();
-                let _ = onboarding.advance();
-            }
             "not_now" if onboarding.step == Onboard::Account => {
                 let _ = onboarding.advance();
             }
-            // The last step's Open Powermove finishes onboarding; the
-            // invitations above it are optional.
-            "continue" if onboarding.step == Onboard::Workspace => {
-                return self.onboarding_action("fresh");
+            "not_now" if onboarding.step == Onboard::Transcription => {
+                self.choices.speech_later = true;
+                let _ = onboarding.advance();
             }
+            // Open Powermove finishes onboarding.
+            "continue" if onboarding.step == Onboard::Workspace => {
+                return self.finish_onboarding();
+            }
+            "continue" if speech_waits(onboarding.step, &self.choices) => {}
             "continue" => {
+                if onboarding.step == Onboard::Transcription {
+                    self.choices.speech_later = false;
+                }
                 let _ = onboarding.advance();
             }
             "back" => {
                 let _ = onboarding.back();
-                if onboarding.step == Onboard::Welcome {
-                    onboarding.step = Onboard::Animation;
-                }
             }
-            "import" | "fresh" => {
-                let mut raw = serde_json::json!({
-                    "timelineMode": self.choices.timeline,
-                    "workspaceImport": serde_json::Value::Null,
-                });
-                let agent = self.choices.agent_for(&self.accounts);
-                raw["agent"] = serde_json::json!({
-                    "provider": agent,
-                    "model": match agent.as_str() {
-                        "claude" => "claude-opus",
-                        "compatible" => "compatible",
-                        "aero" => "auto",
-                        _ => "gpt-5",
-                    },
-                });
-                if !self.choices.speech.is_empty() {
-                    raw["speechModels"] = self.choices.speech.clone().into();
-                }
-                // Only a pick is kept: untouched, it follows the plan.
-                if let Some(source) = &self.choices.speech_source {
-                    raw["speechSource"] = source.clone().into();
-                }
-                if self.choices.starred {
-                    raw[COMMUNITY_STARRED] = true.into();
-                }
-                match Chosen::parse(raw.clone()).and_then(|choice| onboarding.begin(choice)) {
-                    Ok(_) => {
-                        self.chosen = Some(raw);
-                        return self.enter();
-                    }
-                    Err(_) => {
-                        self.error =
-                            Some("Couldn’t open your workspace. Try again, or start fresh.".into())
-                    }
-                }
-            }
+            "import" | "fresh" => return self.finish_onboarding(),
             "quit" => return vec![Effect::Quit],
             _ => {}
         }
         vec![]
+    }
+    fn finish_onboarding(&mut self) -> Vec<Effect> {
+        let agent = self.ask.agent(&self.standing()).unwrap_or("aero");
+        let mut raw = serde_json::json!({
+            "timelineMode": self.choices.timeline,
+            "workspaceImport": serde_json::Value::Null,
+            "agent": {
+                "provider": agent,
+                "model": match agent {
+                    "claude" => "claude-opus",
+                    "aero" => "auto",
+                    _ => "gpt-5",
+                },
+            },
+        });
+        if !self.choices.speech_later {
+            if self.choices.speech_segment() == "local" && !self.choices.speech.is_empty() {
+                raw["speechModels"] = serde_json::json!([self.choices.speech]);
+            }
+            // Only a pick is kept: untouched, it follows the plan.
+            if let Some(source) = &self.choices.speech_source {
+                raw["speechSource"] = source.clone().into();
+            }
+        }
+        let Some(onboarding) = self.onboarding.as_mut() else {
+            return vec![];
+        };
+        match Chosen::parse(raw.clone()).and_then(|choice| onboarding.begin(choice)) {
+            Ok(_) => {
+                self.chosen = Some(raw);
+                self.enter()
+            }
+            Err(_) => {
+                self.error = Some("Couldn’t open your workspace. Try again.".into());
+                vec![]
+            }
+        }
     }
     pub fn action(&mut self, id: &str) -> Vec<Effect> {
         // A reviewed frame only quits: its buttons never copy, ask macOS or
@@ -1201,6 +1316,12 @@ impl Flow {
             "open_native" => self.after_migration(),
             _ => vec![],
         }
+    }
+    /// The editor's own picture is in sight, and it has what was asked for.
+    fn shows_live(&self) -> bool {
+        self.ask.build == Build::Ready
+            && (self.ask.viewing
+                || self.onboarding.as_ref().is_some_and(|o| o.step == Onboard::Workspace))
     }
     fn migration_frame(&self) -> Frame {
         let view = match (&self.low_disk, self.model.gate) {
@@ -1287,11 +1408,11 @@ impl Flow {
         let mut frame = step_frame(
             onboarding.step,
             &self.choices,
-            &self.accounts,
-            self.powermove.as_deref(),
+            &self.ask,
+            &self.standing(),
             self.error.clone(),
         );
-        if onboarding.step == Onboard::Account {
+        if onboarding.step == Onboard::Account && !self.ask.viewing {
             sign_in_frame(&self.sign_in, self.powermove.as_deref(), &mut frame);
         }
         frame
@@ -1305,37 +1426,35 @@ fn sign_in_frame(s: &SignInFlow, powermove: Option<&str>, frame: &mut Frame) {
         if s.stage == SignInStage::Email
             && let Some(identity) = signed_in
         {
-            frame.title = "Your Powermove account".into();
+            frame.title = "Your Powermove Account".into();
             frame.line = format!("Signed in as {identity}.");
             frame.buttons = vec![
                 Button::new("continue", "Continue"),
-                Button::new("use_other", "Use a different account"),
+                Button::new("use_other", "Use a Different Account"),
             ];
             frame.default = Some("continue".into());
             return;
         }
         // The onboarding's own words; the sheet's are its own.
         let (title, line) = match s.stage {
-            SignInStage::Email => ("Create your account".to_owned(), frame.line.clone()),
+            SignInStage::Email => ("Create Your Account".to_owned(), frame.line.clone()),
             SignInStage::Code => (
-                "Check your email".to_owned(),
+                "Check Your Email".to_owned(),
                 format!("We sent a 6-digit code to {}.", s.email.trim()),
             ),
             // The sign-in sheet's words.
             SignInStage::Browser => (
-                "Continue in your browser".to_owned(),
+                "Continue in Your Browser".to_owned(),
                 "Finish with Google, then come back here.".to_owned(),
             ),
             SignInStage::Done | SignInStage::Handle => (
-                "You’re in".to_owned(),
+                "You’re In".to_owned(),
                 format!("Signed in as {}.", s.email),
             ),
         };
         let ready = s.ready();
         frame.title = title;
         frame.line = line;
-        frame.note = (s.stage == SignInStage::Email)
-            .then(|| "Already have an account? Use the same email.".into());
         frame.fine = (s.stage == SignInStage::Email).then(|| crate::sign_in::NEWS.into());
         frame.error = s.error.as_ref().map(|(message, _)| message.clone());
         frame.busy = s.busy;
@@ -1347,9 +1466,9 @@ fn sign_in_frame(s: &SignInFlow, powermove: Option<&str>, frame: &mut Frame) {
                 enabled: (ready || s.busy) && !browser,
                 ..Button::new("continue", "Continue")
             },
-            Button::new("not_now", "Not now"),
+            Button::new("not_now", "Not Now"),
         ];
-        // The sheet's other way in, under the email (`welcome_view`).
+        // The other way in, under the email.
         if s.stage == SignInStage::Email {
             frame.buttons.push(Button {
                 enabled: !s.busy,
@@ -1384,153 +1503,108 @@ impl Flow {
     }
 }
 
-/// An onboarding step's frame, with the person's choices so far.
+/// Cloud on the speech step runs on Aerolite: nothing on until there is a plan.
+fn speech_waits(step: Onboard, choices: &Choices) -> bool {
+    step == Onboard::Transcription
+        && choices.speech_segment() == "cloud"
+        && !matches!(choices.aero, AeroPlan::On(_))
+}
+
+/// An onboarding step's frame, with the person's choices so far. Every step is
+/// one surface: the pages move over one window (`welcome_view::scene`).
 pub(crate) fn step_frame(
     step: Onboard,
     choices: &Choices,
-    accounts: &std::collections::BTreeMap<String, String>,
-    powermove: Option<&str>,
+    ask: &Ask,
+    standing: &Standing,
     error: Option<String>,
 ) -> Frame {
-    let row = |id: &str, label: &str, detail: &str| Choice {
-        id: id.into(),
-        label: label.into(),
-        detail: Some(detail.into()),
-        ..Choice::default()
+    let scene = |page: Page| Scene {
+        page,
+        build: ask.build,
+        sent: ask.sent,
+        request: ask.request.clone(),
+        live: ask.live.clone(),
+        ..Scene::default()
     };
-    // An agent's row: Connect, or what its sign-in says.
-    let agent = |id: &str, label: &str, detail: &str, mark: &str, account: &str| {
-        let status = accounts.get(account).cloned();
-        // Out in the browser, its line under the name leaves the row's end
-        // to the button that takes the code its page may show.
-        if status.as_deref() == Some(IN_BROWSER) {
-            return Choice {
-                mark: Some(mark.into()),
-                pill: Some("Enter Code…".into()),
-                ..row(id, label, IN_BROWSER)
-            };
-        }
-        Choice {
-            mark: Some(mark.into()),
-            pill: status.is_none().then(|| "Connect".into()),
-            status,
-            ..row(id, label, detail)
-        }
+    let base = Frame {
+        surface: "S107".into(),
+        error,
+        ..Frame::default()
     };
-    let continuing = |frame: Frame| Frame {
-        buttons: vec![Button::new("continue", "Continue")],
-        default: Some("continue".into()),
-        ..frame
-    };
+    let primary = |label: &str| vec![Button::new("continue", label)];
+    if ask.viewing {
+        return Frame {
+            title: "It’s Yours Now".into(),
+            line: "Keep going, or change it later from Agent.".into(),
+            buttons: vec![Button::new("undo", "Undo"), Button::new("continue", "Continue")],
+            scene: Some(Scene {
+                composer: Some(ask.composer(standing, true)),
+                ..scene(Page::Yours)
+            }),
+            ..base
+        };
+    }
     match step {
-        Onboard::Animation | Onboard::Welcome => welcome_frame(),
-        // The Powermove account, before the agents' own sign-ins: create one
-        // or log in (the app's one sign-in, as Home and Settings open it), or
-        // carry on without one (no network, or later from Settings).
-        // The Powermove account, before the agents' own sign-ins: an email,
-        // then the code sent to it, in the window (`sign_in_frame`); or
-        // carry on without one (no network, or later from Settings).
+        Onboard::Animation | Onboard::Welcome => Frame {
+            // The film before the first page.
+            animate: step == Onboard::Animation,
+            title: "Make the interface you want".into(),
+            buttons: vec![Button::new("keep", "Keep It As It Is")],
+            scene: Some(Scene {
+                intro: step == Onboard::Animation,
+                composer: Some(ask.composer(standing, false)),
+                ..scene(Page::Ask)
+            }),
+            ..base
+        },
+        Onboard::Building => {
+            let (title, line) = match ask.build {
+                Build::Failed => (
+                    "Couldn’t Start Building",
+                    "Your request is saved in Agent. Keep setting up, or edit it and try again.",
+                ),
+                _ => (
+                    "Building Your Editor",
+                    "This can take a few minutes. Finish setting up while it works.",
+                ),
+            };
+            Frame {
+                title: title.into(),
+                line: line.into(),
+                buttons: [primary("Continue"), vec![Button::new("edit", "Edit Request")]].concat(),
+                default: Some("continue".into()),
+                scene: Some(scene(Page::Building)),
+                ..base
+            }
+        }
+        // An email, then the code sent to it, in the window
+        // (`sign_in_frame`); or carry on without one (no network, or later
+        // from Settings).
         Onboard::Account => {
             let mut frame = Frame {
-                surface: "S109".into(),
-                back: Some("Back to Welcome".into()),
-                outline: Some(steps_outline(Some(0))),
-                line: "Your account remembers the extensions you install on each Mac, and lets you publish your own on the Store.".into(),
-                preview: Some("home".into()),
-                ..Frame::default()
+                back: Some("Back".into()),
+                line: "Use your extensions on every Mac, and publish your own."
+                    .into(),
+                scene: Some(scene(Page::Account)),
+                ..base
             };
-            sign_in_frame(&SignInFlow::default(), powermove, &mut frame);
+            sign_in_frame(&SignInFlow::default(), standing.powermove, &mut frame);
             frame
         }
-        Onboard::Agent => continuing(Frame {
-            surface: "S109".into(),
-            back: Some("Back to Account".into()),
-            title: "Choose your agent".into(),
-            outline: Some(steps_outline(Some(1))),
-            line: "It builds what you ask for, in the editor.".into(),
-            choices: vec![
-                // The tag stands in for the detail: one short line under the
-                // name, clear of the row's Connect.
-                // Aero runs on the Powermove account: signed in, its name;
-                // signed out, Connect leads back to the account step.
-                // Signed in on Free: its plan to buy, right here; on a plan,
-                // the plan's name.
-                match (&choices.aero, powermove) {
-                    (AeroPlan::Offer { .. }, Some(_)) => Choice {
-                        badge: Some("Recommended".into()),
-                        detail: Some("Runs on Powermove's inference.".into()),
-                        pill: None,
-                        status: None,
-                        ..agent("aero", "Aero", "", "powermove", "chatgpt")
-                    },
-                    (AeroPlan::On(plan), Some(_)) => Choice {
-                        badge: Some("Recommended".into()),
-                        detail: Some("Runs on Powermove's inference.".into()),
-                        pill: None,
-                        status: Some(plan.clone()),
-                        ..agent("aero", "Aero", "", "powermove", "chatgpt")
-                    },
-                    _ => Choice {
-                        badge: Some("Recommended".into()),
-                        detail: None,
-                        pill: powermove.is_none().then(|| "Connect".into()),
-                        status: powermove.map(str::to_owned),
-                        ..agent("aero", "Aero", "", "powermove", "chatgpt")
-                    },
-                },
-                agent(
-                    "claude",
-                    "Claude Code",
-                    "With your Claude account.",
-                    "provider.claude",
-                    "claude",
-                ),
-                agent("chatgpt", "Codex", "With your ChatGPT account.", "provider.chatgpt", "chatgpt"),
-            ],
-            chosen: Some(choices.agent_for(accounts)),
-            // Aero chosen on Free: its plan's card, to buy here.
-            offer: match (&choices.aero, powermove) {
-                (
-                    AeroPlan::Offer {
-                        name,
-                        price,
-                        credits,
-                        ..
-                    },
-                    Some(_),
-                ) if !choices.offer_later && choices.agent_for(accounts) == "aero" => {
-                    Some(pm_shell::welcome::Offer {
-                        name: name.clone(),
-                        price: price.clone(),
-                        period: "per month".into(),
-                        note: "Your editing agent, with inference included.".into(),
-                        features: vec![(
-                            format!("{credits} credits a month"),
-                            "Inference for Aero, run by Powermove".into(),
-                        )],
-                        action: format!("Get {name}"),
-                    })
-                }
-                _ => None,
-            },
-            preview: Some("agent".into()),
-            ..Frame::default()
-        }),
         Onboard::Transcription => {
-            // Every model in the catalogue, the recommended one first
-            // (Cohere Transcribe 2 Nano, the default for editing), then the
-            // catalogue's order; each line
-            // as Settings › Speech words it (size, languages, captions). None
-            // is preselected: nothing downloads unless asked. The word-timing
-            // aligner follows the first model that lands, and the note says so.
+            let cloud = choices.speech_segment() == "cloud";
+            let plan = match &choices.aero {
+                AeroPlan::On(plan) => Some(plan),
+                _ => None,
+            };
+            // Every model in the catalogue, the recommended one first, each
+            // line as Settings › Speech words it. A model Handy or Hex
+            // already has is cloned from there when Powermove opens.
             let mut catalog = pm_transcribe::store::catalog();
             catalog.sort_by_key(|m| !m.recommended);
-            // A model Handy or Hex already has offers that copy instead of
-            // its download (cloned and checked when Powermove opens).
             let found = |id: &str| choices.found.get().and_then(|f| f.get(id)).copied();
-            let cloud = choices.speech_segment() == "cloud";
             let models = catalog.into_iter().map(|model| {
-                let queued = choices.speech.contains(&model.id);
                 let mut facts = pm_builtins::speech::facts(&serde_json::json!({
                     "size": model.size(),
                     "languages": model.languages,
@@ -1538,115 +1612,111 @@ pub(crate) fn step_frame(
                     "wordTimestamps": model.word_timestamps,
                     "timing": model.timing,
                 }));
-                let app = found(&model.id);
-                if let Some(app) = app {
+                if let Some(app) = found(&model.id) {
                     facts = format!("{facts} · Already in {app}");
                 }
                 Choice {
-                    // Under Cloud the models are Local's: shown, not in use.
-                    badge: (model.recommended && !cloud).then(|| "Recommended".into()),
-                    pill: (!queued).then(|| match app {
-                        Some(app) => format!("Use {app}’s Copy"),
-                        None => "Download".into(),
-                    }),
-                    // Short, so the model's name keeps its line.
-                    status: queued.then(|| match app {
-                        Some(app) => format!("From {app}"),
-                        None => "Queued".into(),
-                    }),
-                    disabled: cloud,
-                    ..row(&model.id, &model.name, &facts)
+                    id: model.id.clone(),
+                    label: model.name.clone(),
+                    detail: Some(facts),
+                    badge: model.recommended.then(|| "Recommended".into()),
+                    ..Choice::default()
                 }
             });
-            // Powermove Cloud first: Recommended, its line, and on Free its
-            // plan to buy beside it (Aerolite: the plan's name).
-            let powermove = Choice {
-                badge: Some("Recommended".into()),
-                pill: match &choices.aero {
-                    AeroPlan::On(_) => None,
-                    _ => Some("Buy Aerolite".into()),
-                },
-                status: match &choices.aero {
-                    AeroPlan::On(plan) => Some(plan.clone()),
-                    _ => None,
-                },
-                ..row(
-                    SPEECH_CLOUD_ROW,
-                    pm_transcribe::cloud::POWERMOVE_NAME,
-                    pm_builtins::speech::CLOUD_LINE,
-                )
-            };
-            let rows: Vec<Choice> = std::iter::once(powermove).chain(models).collect();
             let aligner =
                 pm_transcribe::store::format_bytes(pm_transcribe::store::aligner().size());
-            let note = (!cloud && !choices.speech.is_empty()).then(|| {
-                if choices.speech.iter().all(|id| found(id).is_some()) {
-                    format!("Ready when Powermove opens. The Word Timing Aligner ({aligner}) downloads after it.")
-                } else {
-                    format!("Downloads start when Powermove opens, one at a time, then the Word Timing Aligner ({aligner}).")
-                }
-            });
-            continuing(Frame {
-                surface: "S109".into(),
-                back: Some("Back to Agent".into()),
-                title: "Speech to text".into(),
-                outline: Some(steps_outline(Some(2))),
+            let note = match found(&choices.speech) {
+                Some(_) => format!("Ready after setup. The Word Timing Aligner ({aligner}) downloads then."),
+                None => format!("Downloads after setup, with the Word Timing Aligner ({aligner})."),
+            };
+            let source = |id: &str, label: &str, detail: &str, mark: &str| Choice {
+                id: id.into(),
+                label: label.into(),
+                detail: Some(detail.into()),
+                mark: Some(mark.into()),
+                ..Choice::default()
+            };
+            Frame {
+                back: Some("Back".into()),
+                title: "Speech to Text".into(),
                 line: "Transcribe speech for captions and editing.".into(),
                 segments: Some(pm_shell::welcome::Segments {
                     label: "Transcribe with".into(),
                     options: vec![("cloud".into(), "Cloud".into()), ("local".into(), "Local".into())],
                     chosen: choices.speech_segment().into(),
                 }),
-                choices: rows,
-                note,
-                // The model row shows its download, not a selection.
-                chosen: None,
-                preview: Some("speech".into()),
-                ..Frame::default()
-            })
+                choices: models.collect(),
+                chosen: Some(choices.speech.clone()),
+                note: (!cloud).then_some(note),
+                offer: cloud.then(|| aerolite(&choices.aero)),
+                status: match (cloud, plan) {
+                    (true, Some(_)) => Some("Subscribed. Cloud speech to text is ready.".into()),
+                    (true, None) if ask.buying => Some(IN_BROWSER.into()),
+                    _ => None,
+                },
+                busy: cloud && plan.is_none() && ask.buying,
+                // Optional: Not Now sets nothing up.
+                buttons: vec![
+                    if cloud && plan.is_none() {
+                        Button::new("offer:get", "Subscribe to Aerolite")
+                    } else {
+                        Button::new("continue", "Continue")
+                    },
+                    Button::new("not_now", "Not Now"),
+                ],
+                default: Some(if cloud && plan.is_none() { "offer:get" } else { "continue" }.into()),
+                scene: Some(Scene {
+                    sources: vec![
+                        source("cloud", "Cloud", pm_builtins::speech::CLOUD_LINE, "cloud.fill"),
+                        source("local", "Local", "On this Mac. Your audio is never uploaded.", "laptopcomputer"),
+                    ],
+                    ..scene(Page::Speech)
+                }),
+                ..base
+            }
         }
-        // The last step (where the After Effects workspace import was, now
-        // scrapped): done, Powermove's community on offer, then the app.
-        // Open Powermove is the skip: both tiles are optional.
-        Onboard::Workspace => Frame {
-            surface: "S110".into(),
-            back: Some("Back to Speech to Text".into()),
-            title: "You’re all set".into(),
-            outline: Some(steps_outline(Some(3))),
-            line: "Powermove is free and open source.".into(),
-            // Two tiles, the whole tile the button: the mark and one label.
-            choices: [
-                ("discord", "Join the Discord", "brand.discord"),
-                ("github_star", "Star on GitHub", "brand.github"),
-            ]
-            .map(|(id, label, mark)| Choice {
-                id: id.into(),
-                label: label.into(),
-                mark: Some(mark.into()),
-                ..Choice::default()
-            })
-            .to_vec(),
-            chosen: None,
-            tiles: true,
-            preview: Some("welcome".into()),
-            buttons: vec![Button::new("continue", "Open Powermove")],
-            default: Some("continue".into()),
-            error,
-            ..Frame::default()
-        },
-        Onboard::Starting | Onboard::Complete => Frame {
-            surface: "S110".into(),
-            title: "Opening Powermove".into(),
-            outline: Some(steps_outline(Some(3))),
-            status: Some("Opening Powermove…".into()),
-            spinner: true,
-            ..Frame::default()
-        },
+        Onboard::Workspace | Onboard::Starting | Onboard::Complete => {
+            let opening = step != Onboard::Workspace;
+            Frame {
+                back: (!opening).then(|| "Back".into()),
+                title: "Welcome to Powermove".into(),
+                line: if ask.build == Build::Working {
+                    "Your new editor is still being built. It’ll switch over when it’s ready.".into()
+                } else {
+                    String::new()
+                },
+                busy: opening,
+                buttons: primary("Open Powermove"),
+                default: Some("continue".into()),
+                scene: Some(scene(Page::Done)),
+                ..base
+            }
+        }
+    }
+}
+/// The plan Cloud speech to text runs on, as the backend offers it (its
+/// published price until the account's billing is read).
+fn aerolite(plan: &AeroPlan) -> pm_shell::welcome::Offer {
+    let (price, credits) = match plan {
+        AeroPlan::Offer { price, credits, .. } => (price.as_str(), credits.as_str()),
+        _ => ("$9.99", "1,000"),
+    };
+    pm_shell::welcome::Offer {
+        name: "Powermove Aerolite".into(),
+        price: price.into(),
+        period: "per month".into(),
+        note: format!(
+            "{credits} AI credits a month, used for Cloud speech to text and Powermove’s own agent."
+        ),
+        features: vec![],
+        action: "Subscribe to Aerolite".into(),
     }
 }
 
-/// A sign-in out in the browser that takes the code its page may show.
-pub(crate) const IN_BROWSER: &str = "Finish in your browser.";
+/// Checkout out in the browser.
+const IN_BROWSER: &str = "Finish in your browser";
+/// A sign-in out in the browser: its row opens the page again.
+pub(crate) const REOPEN: &str = "Finish in browser · Click to reopen";
 /// What an agent's row says in place of its Connect button, as Settings ›
 /// Providers says it: `None` while it is not connected.
 fn account_line(status: &pm_agents::account::Status) -> Option<String> {
@@ -1671,14 +1741,16 @@ fn account_line(status: &pm_agents::account::Status) -> Option<String> {
                 Download::Failed(_) => status.detail.clone(),
             }
         }
-        State::Connecting if status.code.is_some() => Some(IN_BROWSER.into()),
+        State::Connecting if status.code.is_some() || status.sign_in_url.is_some() => {
+            Some(REOPEN.into())
+        }
         State::Connecting => Some("Signing in…".into()),
         State::Checking => Some("Checking…".into()),
         State::Disconnected | State::Unavailable => None,
     }
 }
 
-/// Account lines for only the providers whose sign-in the agent step started.
+/// Account lines for only the providers whose sign-in the prompt box started.
 fn account_updates(
     accounts: &pm_agents::account::Accounts,
     requested: &[pm_agents::Provider],
@@ -1690,41 +1762,21 @@ fn account_updates(
         .collect()
 }
 
-/// The first run's three steps, the one under way (`None`: the Welcome).
-fn steps_outline(current: Option<usize>) -> pm_shell::welcome::Outline {
-    pm_shell::welcome::Outline {
-        steps: ["Account", "Agent", "Speech Model"]
-            .map(str::to_owned)
-            .to_vec(),
-        // Each step's own line, shortened.
-        notes: [
-            "Your Powermove account.",
-            "It builds what you ask for, in the editor.",
-            "Captions and transcripts, on this Mac.",
-        ]
-        .map(str::to_owned)
-        .to_vec(),
-        current,
-    }
-}
-
-/// The first run's Welcome: the title card, a line on what comes next and the
-/// steps ahead.
+/// The first page: Powermove's editor, then the prompt box.
 pub(crate) fn welcome_frame() -> Frame {
-    Frame {
-        surface: "S107".into(),
-        animate: true,
-        title: "Welcome to Powermove".into(),
-        line: "A few quick steps, then your editor.\nYou can change any of them later.".into(),
-        outline: Some(steps_outline(None)),
-        centred: true,
-        preview: Some("welcome".into()),
-        buttons: vec![Button::new("begin", "Begin")],
-        default: Some("begin".into()),
-        ..Frame::default()
-    }
+    step_frame(
+        Onboard::Animation,
+        &Choices::default(),
+        &Ask::default(),
+        &Standing {
+            accounts: &Default::default(),
+            models: &Default::default(),
+            powermove: None,
+            aero: &AeroPlan::Unknown,
+        },
+        None,
+    )
 }
-
 
 fn library_failed_frame(details: &str) -> Frame {
     Frame {
@@ -1998,12 +2050,14 @@ pub fn gate(
     Box::new(move |finish, cx| {
         let (tx, rx) = async_channel::unbounded();
         let driver = Driver {
+            started: Default::default(),
             library: Library {
                 plan: plan.clone(),
                 kernel,
                 tools,
                 server,
                 attached: Default::default(),
+                opening: Default::default(),
             },
             finish,
             pause: Default::default(),
@@ -2027,6 +2081,9 @@ struct Library {
     server: Server,
     /// A retry after a later step failed must not attach a second time.
     attached: Arc<AtomicBool>,
+    /// One opening at a time: setup may end while the interface asked for is
+    /// still opening the library.
+    opening: Arc<std::sync::Mutex<()>>,
 }
 struct Opened {
     /// A pending capture still has media to bring in.
@@ -2039,6 +2096,9 @@ struct Opened {
 const LATER_FAILED: &str = "Recent changes from the original app couldn’t be brought in. Powermove will try again next launch.";
 #[derive(Clone)]
 struct Driver {
+    /// The app's first window opened early, for the interface asked for
+    /// (`start_interface`): the end of setup opens no other.
+    started: Rc<std::cell::Cell<bool>>,
     library: Library,
     finish: pm_shell::Finish,
     pause: Arc<AtomicBool>,
@@ -2048,10 +2108,10 @@ struct Driver {
     flow: Rc<RefCell<Flow>>,
     window: Rc<RefCell<Option<GateWindow>>>,
     tx: async_channel::Sender<Message>,
-    /// The agent step's sign-ins, made when a person first presses Connect
+    /// The prompt box's sign-ins, made when a person first presses Connect
     /// (nothing reads an account before that).
     accounts: Rc<RefCell<Option<Arc<pm_agents::account::Accounts>>>>,
-    /// Providers the person asked to connect on the agent step. `Accounts::new`
+    /// Providers the person asked to connect in the prompt box. `Accounts::new`
     /// starts every slot in `State::Checking`, so only requested providers are
     /// published back to the step.
     connecting: Arc<std::sync::Mutex<Vec<pm_agents::Provider>>>,
@@ -2081,7 +2141,7 @@ pub fn play_sound(id: &str, _: &mut gpui::App) {
     }
 }
 impl Driver {
-    /// Settings › Providers' sign-in for `provider`, from the agent step.
+    /// Settings › Providers' sign-in for `provider`, from the prompt box.
     fn connect(&self, provider: pm_agents::Provider) {
         {
             let mut connecting = self.connecting.lock().unwrap();
@@ -2110,6 +2170,8 @@ impl Driver {
                     };
                     let active = connecting.lock().unwrap().clone();
                     for (provider, line) in account_updates(&accounts, &active) {
+                        // First: a request that waited goes with its model.
+                        let _ = tx.try_send(Message::Models(provider, accounts.models(provider)));
                         let _ = tx.try_send(Message::Account(provider, line));
                     }
                 }),
@@ -2118,6 +2180,13 @@ impl Driver {
             made
         });
         accounts.connect(provider);
+    }
+    fn open_sign_in(&self, provider: pm_agents::Provider) {
+        if let Some(accounts) = self.accounts.borrow().clone()
+            && let Err(error) = accounts.open_sign_in(provider)
+        {
+            eprintln!("The sign-in page could not be opened: {error}");
+        }
     }
     /// The code Claude's page showed, over the steps.
     fn enter_code(&self, cx: &mut gpui::App) {
@@ -2254,8 +2323,9 @@ impl Driver {
                             let ids: Vec<String> = steps
                                 .split(',')
                                 .filter(|s| {
-                                    matches!(*s, "begin" | "continue" | "back")
+                                    matches!(*s, "keep" | "continue" | "not_now" | "back")
                                         || s.starts_with("choose:")
+                                        || s.starts_with("segment:")
                                 })
                                 .map(str::to_owned)
                                 .collect();
@@ -2291,6 +2361,7 @@ impl Driver {
             match effect {
                 Effect::Connect(provider) => self.connect(provider),
                 Effect::EnterCode => self.enter_code(cx),
+                Effect::SignInPage(provider) => self.open_sign_in(provider),
                 Effect::Subscribe(plan) => crate::cloud::subscribe(plan, cx),
                 Effect::SendCode(email) => {
                     let tx = self.tx.clone();
@@ -2387,11 +2458,16 @@ impl Driver {
                 Effect::DeclineExtensions => {
                     crate::extension_transfer::decline(&self.library.plan.profile)
                 }
-                Effect::Invite {
-                    url,
-                    action,
-                    ms_on_step,
-                } => open_invite(url, action, ms_on_step),
+                Effect::Interface(request) => self.start_interface(request, cx),
+                Effect::StopInterface(number) => {
+                    // Not taken by an editor yet: there is nothing to stop.
+                    if request::take_request().is_none() {
+                        request::with_editor(cx, |c, _, cx| c.stop_interface_request(number, cx));
+                    }
+                }
+                Effect::UndoInterface => {
+                    request::with_editor(cx, |c, _, cx| c.use_standard_interface(cx));
+                }
                 Effect::BringIn => {
                     if let Some(config) = self.library.plan.config.clone() {
                         spawn_bring_in(config, self.tx.clone());
@@ -2453,6 +2529,115 @@ impl Driver {
         })
         .detach();
     }
+    /// The interface asked for: the library opens and the app's first window
+    /// with it, unseen behind setup, whose Agent takes the request at once
+    /// (`firstRunInterface`). Setup keeps the keys and shows how it goes
+    /// until it ends (`opened`). A later request goes straight there.
+    fn start_interface(&self, asked: pm_builtins::InterfaceRequest, cx: &mut gpui::App) {
+        if self.started.get() {
+            let sent = asked.clone();
+            if !request::with_editor(cx, |c, window, cx| c.send_interface_request(sent, window, cx)) {
+                request::note_request(asked);
+            }
+            return;
+        }
+        // Sent again before the library had opened: that open takes it.
+        let opening = request::request_waits();
+        request::note_request(asked);
+        if opening {
+            return;
+        }
+        let library = self.library.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { library.open(None) });
+        // Making the editor's window takes the main thread for a moment: it
+        // waits until the words sent have become the editor in dots.
+        let shown = cx
+            .background_executor()
+            .timer(std::time::Duration::from_secs_f64(pm_shell::welcome_view::SENT_SECONDS));
+        let driver = self.clone();
+        cx.spawn(async move |cx| {
+            let result = work.await;
+            shown.await;
+            cx.update(|cx| match result {
+                Ok(_) if driver.started.replace(true) => {}
+                Ok(_) => {
+                    request::set_onboarding_up(true);
+                    // The app's windows open unseen: off every display,
+                    // drawing, never taking the keys, until setup ends.
+                    gpui_macos::hold_windows();
+                    (driver.finish)(cx);
+                    driver.watch_interface(cx);
+                }
+                Err(error) => {
+                    crate::error_log::shared(cx)
+                        .borrow_mut()
+                        .push("Library", &format!("{error:#}"));
+                    // Setup goes on; its end tries the library again.
+                    if let Some(asked) = request::take_request() {
+                        driver.failed_interface(asked.number, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+    fn failed_interface(&self, number: u64, cx: &mut gpui::App) {
+        let feed = pm_builtins::InterfaceFeed {
+            number,
+            state: pm_builtins::InterfaceState::Failed,
+        };
+        self.step(|flow| flow.message(Message::Interface(feed)), cx);
+    }
+    /// How the agent's thread stands, read into the steps until setup ends;
+    /// and, once the editor is made and in sight, its window as it draws.
+    fn watch_interface(&self, cx: &mut gpui::App) {
+        let driver = self.clone();
+        cx.spawn(async move |cx| {
+            let mut last = None;
+            let mut shown: Option<Arc<gpui::RenderImage>> = None;
+            while request::onboarding_up() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let feed = cx
+                    .background_executor()
+                    .spawn(async { pm_builtins::interface_feed() })
+                    .await;
+                if feed.is_some() && feed != last {
+                    last = feed;
+                    if let Some(feed) = feed {
+                        cx.update(|cx| {
+                            driver.step(|flow| flow.message(Message::Interface(feed)), cx)
+                        });
+                    }
+                }
+                let window = cx.update(|cx| {
+                    let shows = driver.flow.borrow().shows_live();
+                    shows.then(|| request::editor_window(cx)).flatten()
+                });
+                let Some((number, scale)) = window else {
+                    continue;
+                };
+                let before = shown.clone();
+                let image = cx
+                    .background_executor()
+                    .spawn(async move {
+                        // The same picture again changes nothing.
+                        live_picture(number)
+                            .filter(|now| before.is_none_or(|b| b.as_bytes(0) != now.as_bytes(0)))
+                    })
+                    .await;
+                if let Some(image) = image {
+                    shown = Some(image.clone());
+                    let live = pm_shell::welcome::LiveImage(image, scale);
+                    cx.update(|cx| driver.step(|flow| flow.message(Message::Live(live)), cx));
+                }
+            }
+        })
+        .detach();
+    }
     /// Library first, then the MCP server, then windows. Off main until the last.
     fn enter(&self, choices: Option<serde_json::Value>, cx: &mut gpui::App) {
         let library = self.library.clone();
@@ -2486,7 +2671,14 @@ impl Driver {
         // window again (the stage came back on a billing change).
         self.flow.borrow_mut().entered();
         crate::telemetry::welcome_finished();
-        (self.finish)(cx);
+        request::set_onboarding_up(false);
+        if self.started.replace(true) {
+            // The app's first window, at work behind the steps: it comes
+            // forward as they leave.
+            gpui_macos::release_held_windows();
+        } else {
+            (self.finish)(cx);
+        }
         match self.window.borrow_mut().take() {
             Some(GateWindow::Welcome(handle)) => {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -2508,6 +2700,7 @@ impl Driver {
 }
 impl Library {
     fn open(&self, choices: Option<serde_json::Value>) -> Result<Opened> {
+        let _one = self.opening.lock().unwrap_or_else(|p| p.into_inner());
         if !self.attached.load(Ordering::Acquire) {
             if let Err(error) = pm_mcp::transport::request_headless_handoff(
                 &self.plan.profile,
@@ -2549,19 +2742,6 @@ impl Library {
                             value: Some(provider.into()),
                         }],
                         ..Default::default()
-                    });
-            }
-            // Starred on the last step: the setting is written once the
-            // library is open (it has no store before).
-            if choices[COMMUNITY_STARRED] == true {
-                let _pending = self
-                    .kernel
-                    .state_transaction(pm_kernel::state::StateTransaction {
-                        expected_revision: None,
-                        ops: vec![pm_kernel::state::StateOp::Setting {
-                            key: COMMUNITY_STARRED.into(),
-                            value: Some(pm_model::Value::Bool(true)),
-                        }],
                     });
             }
             write_marker(&self.plan.profile, &choices)?;
@@ -2624,6 +2804,15 @@ impl Library {
         .detach();
     }
 }
+/// The window `number` as it shows, for the steps (BGRA, as GPUI's sprites
+/// are). Off the main thread.
+fn live_picture(number: u32) -> Option<Arc<gpui::RenderImage>> {
+    let mut rgba = pm_shell::window_capture::capture(number, None, true)?;
+    for p in rgba.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    Some(Arc::new(gpui::RenderImage::new([image::Frame::new(rgba)])))
+}
 /// Attach the app's native library, requesting a clean handoff if a headless
 /// `--powermove-mcp` host currently holds `library.lock` (including a startup
 /// race where a headless MCP host acquires the lock right before attach, or a
@@ -2678,19 +2867,6 @@ fn attach_with_handoff(kernel: &pm_kernel::KernelHandle, profile: &Path) -> Resu
             }
         }
     }
-}
-/// One of the last step's invitations: its link through the app's opener
-/// (a development or lane build logs it to `PM_FAKE_URL_LOG` instead), and
-/// the click as that step's `onboarding_step`.
-pub(crate) fn open_invite(url: &str, action: pm_telemetry::events::StepAction, ms_on_step: u64) {
-    crate::platform::open_url(url);
-    pm_telemetry::capture(pm_telemetry::Event::OnboardingStep(
-        pm_telemetry::events::OnboardingStep {
-            step: "all_set",
-            action,
-            ms_on_step,
-        },
-    ));
 }
 /// The choices ask to bring the After Effects workspace (v1's
 /// `workspaceImport`).
@@ -2757,55 +2933,14 @@ mod tests;
 mod step_frame_tests {
     use super::*;
 
-    /// The agent rows (Aero, Claude Code, Codex) offer Connect until a
-    /// sign-in answers; Aero's row follows the Powermove account.
-    #[test]
-    fn agent_rows_connect_and_show_a_sign_in() {
-        let choices = Choices::default();
-        let none = Default::default();
-        let frame = step_frame(Onboard::Agent, &choices, &none, None, None);
-        let ids: Vec<_> = frame.choices.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["aero", "claude", "chatgpt"]);
-        assert_eq!(frame.choices[0].label, "Aero");
-        assert_eq!(frame.chosen.as_deref(), Some("aero"));
-        assert!(frame.choices.iter().all(|c| c.pill.as_deref() == Some("Connect") && c.status.is_none()));
-        // A ChatGPT sign-in is Codex's only; the Powermove account is Aero's.
-        let signed = std::collections::BTreeMap::from([("chatgpt".to_owned(), "Connected · a@b.c".to_owned())]);
-        let frame = step_frame(Onboard::Agent, &choices, &signed, Some("ana@example.com"), None);
-        for (choice, connected) in frame.choices.iter().zip([true, false, true]) {
-            assert_eq!(choice.pill.is_none(), connected, "{}", choice.id);
-            assert_eq!(choice.status.is_some(), connected, "{}", choice.id);
-        }
-        assert_eq!(frame.choices[0].status.as_deref(), Some("ana@example.com"));
-    }
-
-    /// A sign-in out in the browser takes the code its page may show, from
-    /// the same button.
-    #[test]
-    fn a_sign_in_in_the_browser_offers_to_enter_its_code() {
-        let waiting = std::collections::BTreeMap::from([("claude".to_owned(), IN_BROWSER.to_owned())]);
-        let frame = step_frame(Onboard::Agent, &Choices::default(), &waiting, None, None);
-        let claude = frame.choices.iter().find(|c| c.id == "claude").unwrap();
-        assert_eq!(claude.pill.as_deref(), Some("Enter Code…"));
-        assert_eq!(claude.detail.as_deref(), Some(IN_BROWSER));
-        assert_eq!(claude.status, None);
-
-        let mut flow = Flow::new(Plan {
-            config: None,
-            original: None,
-            profile: PathBuf::from("/tmp/pm-unused"),
-            launch: Launch::Fresh,
-            onboard: true,
-            speech_places: None,
-        });
-        flow.start();
-        for action in ["begin", "continue", "not_now"] {
-            flow.action(action);
-        }
-        let press = |flow: &mut Flow| flow.action("pill:claude");
-        assert!(matches!(press(&mut flow)[..], [Effect::Connect(pm_agents::Provider::Claude)]));
-        flow.message(Message::Account(pm_agents::Provider::Claude, Some(IN_BROWSER.into())));
-        assert!(matches!(press(&mut flow)[..], [Effect::EnterCode]));
+    fn shown(step: Onboard, choices: &Choices, powermove: Option<&str>) -> Frame {
+        let standing = Standing {
+            accounts: &Default::default(),
+            models: &Default::default(),
+            powermove,
+            aero: &choices.aero,
+        };
+        step_frame(step, choices, &Ask::default(), &standing, None)
     }
 
     /// Pressing Connect on one provider must not publish the other untouched
@@ -2841,136 +2976,34 @@ mod step_frame_tests {
             speech_places: None,
         });
         flow.start();
-        for action in ["begin", "continue", "not_now"] {
-            flow.action(action);
-        }
         for (provider, line) in account_updates(&accounts, &[pm_agents::Provider::Chatgpt]) {
             flow.message(Message::Account(provider, line));
         }
-        let frame = flow.frame();
-        let claude = frame.choices.iter().find(|c| c.id == "claude").unwrap();
-        let chatgpt = frame.choices.iter().find(|c| c.id == "chatgpt").unwrap();
-        assert_eq!(chatgpt.status.as_deref(), Some("Checking…"));
-        assert_eq!(chatgpt.pill, None);
-        assert_eq!(claude.status, None);
-        assert_eq!(claude.pill.as_deref(), Some("Connect"));
+        let rows = flow.frame().scene.unwrap().composer.unwrap().agents;
+        let claude = rows.iter().find(|r| r.label == "Claude").unwrap();
+        let chatgpt = rows.iter().find(|r| r.label == "ChatGPT").unwrap();
+        assert_eq!(chatgpt.detail.as_deref(), Some("Checking…"));
+        assert!(chatgpt.busy);
+        assert_eq!(claude.detail.as_deref(), Some("Use your Claude subscription"));
+        assert!(!claude.busy);
     }
 
-    fn frame_offer(choices: &Choices) -> Option<pm_shell::welcome::Offer> {
-        step_frame(
-            Onboard::Agent,
-            choices,
-            &Default::default(),
-            Some("ana@example.com"),
-            None,
-        )
-        .offer
-    }
-    /// Aero leads; it is chosen unless a Codex or Claude Code sign-in
-    /// already exists (then that one), and the person's own pick wins. On
-    /// Free its row offers the plan the backend lists, with its price; on a
-    /// plan it names the plan.
-    #[test]
-    fn aero_leads_offers_its_plan_on_free_and_follows_existing_sign_ins() {
-        let mut choices = Choices::default();
-        let codex =
-            std::collections::BTreeMap::from([("chatgpt".to_owned(), "Connected".to_owned())]);
-        let frame = step_frame(
-            Onboard::Agent,
-            &choices,
-            &codex,
-            Some("ana@example.com"),
-            None,
-        );
-        assert_eq!(frame.choices[0].id, "aero");
-        assert_eq!(frame.chosen.as_deref(), Some("chatgpt"));
-        choices.agent_picked = true;
-        assert_eq!(choices.agent_for(&codex), "aero");
-        choices.aero = AeroPlan::from_fact(&serde_json::json!({"state":"ready","subscribed":false,
-            "plans":[{"id":"aerolite","name":"Aerolite","priceCents":999,"credits":1000}]}));
-        let frame = step_frame(
-            Onboard::Agent,
-            &choices,
-            &Default::default(),
-            Some("ana@example.com"),
-            None,
-        );
-        // Aero chosen (no other sign-in): its plan's card, to buy here.
-        choices.agent_picked = false;
-        let offer = frame_offer(&choices);
-        assert_eq!(
-            offer
-                .as_ref()
-                .map(|o| (o.name.as_str(), o.price.as_str(), o.action.as_str())),
-            Some(("Aerolite", "$9.99", "Get Aerolite"))
-        );
-        assert_eq!(offer.unwrap().features[0].0, "1,000 credits a month");
-        assert_eq!(frame.choices[0].pill, None);
-        // Maybe Later, or another agent chosen: no card.
-        choices.offer_later = true;
-        assert_eq!(frame_offer(&choices), None);
-        choices.offer_later = false;
-        let codex =
-            std::collections::BTreeMap::from([("chatgpt".to_owned(), "Connected".to_owned())]);
-        assert_eq!(
-            step_frame(
-                Onboard::Agent,
-                &choices,
-                &codex,
-                Some("ana@example.com"),
-                None
-            )
-            .offer,
-            None
-        );
-        // Signed out: Connect, whatever the plans.
-        let frame = step_frame(Onboard::Agent, &choices, &Default::default(), None, None);
-        assert_eq!(frame.choices[0].pill.as_deref(), Some("Connect"));
-        choices.aero = AeroPlan::from_fact(&serde_json::json!({"state":"ready","subscribed":true,
-            "plan":{"id":"aerolite","name":"Aerolite"}}));
-        let frame = step_frame(
-            Onboard::Agent,
-            &choices,
-            &Default::default(),
-            Some("ana@example.com"),
-            None,
-        );
-        assert_eq!(frame.choices[0].pill, None);
-        assert_eq!(frame.choices[0].status.as_deref(), Some("Aerolite"));
-        // Buying here moves nothing: the row keeps its detail line.
-        assert_eq!(
-            frame.choices[0].detail.as_deref(),
-            Some("Runs on Powermove's inference.")
-        );
-    }
-
-    /// The speech step lists every model in the catalogue, in its order,
-    /// with the catalogue's Recommended tag and the line Settings › Speech
-    /// shows; nothing downloads unless asked.
+    /// Local lists every model in the catalogue, the recommended one first
+    /// and picked, with the line Settings › Speech shows; it says what
+    /// downloads and when.
     #[test]
     fn the_speech_step_lists_every_catalogue_model() {
         let mut catalog = pm_transcribe::store::catalog();
         assert!(catalog.len() >= 7, "{}", catalog.len());
-        // The recommended ones lead, in the catalogue's order.
         catalog.sort_by_key(|m| !m.recommended);
-        let frame = step_frame(
-            Onboard::Transcription,
-            &Choices::default(),
-            &Default::default(),
-            None,
-            None,
-        );
-        // Powermove Cloud's row leads; the models follow.
-        assert_eq!(frame.choices[0].id, SPEECH_CLOUD_ROW);
-        let models = &frame.choices[1..];
-        let ids: Vec<_> = models.iter().map(|c| c.id.as_str()).collect();
+        let frame = shown(Onboard::Transcription, &Choices::default(), None);
+        let ids: Vec<_> = frame.choices.iter().map(|c| c.id.as_str()).collect();
         let want: Vec<_> = catalog.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, want);
-        for (row, model) in models.iter().zip(&catalog) {
+        assert_eq!(frame.chosen.as_deref(), Some(ids[0]));
+        for (row, model) in frame.choices.iter().zip(&catalog) {
             assert_eq!(row.label, model.name);
             assert_eq!(row.badge.is_some(), model.recommended, "{}", model.id);
-            assert_eq!(row.pill.as_deref(), Some("Download"));
-            assert!(row.status.is_none());
             let detail = row.detail.as_deref().unwrap();
             assert!(
                 detail.contains(&pm_transcribe::store::format_bytes(model.size())),
@@ -2982,138 +3015,78 @@ mod step_frame_tests {
                 "{detail}"
             );
         }
-        // Cohere Transcribe 2 Nano (the default) first and the only model
-        // tagged; Cohere Transcribe 2 and Parakeet Ultra (the default
-        // before) follow untagged.
         assert_eq!(ids[..3], ["cohere-transcribe-2.0-nano", "cohere-transcribe-2.0", "parakeet-ultra"]);
-        let tagged: Vec<_> = models
-            .iter()
-            .filter(|c| c.badge.is_some())
-            .map(|c| c.label.as_str())
-            .collect();
-        assert_eq!(tagged, ["Cohere Transcribe 2 Nano"]);
-        assert_eq!(frame.note, None);
+        assert_eq!(
+            frame.note.as_deref(),
+            Some("Downloads after setup, with the Word Timing Aligner (378 MB).")
+        );
+        assert_eq!(frame.offer, None);
     }
-    /// Cloud | Local: Free starts on Local with the list in use and Cloud
-    /// Recommended with Buy Aerolite beside it; Aerolite starts on Cloud with
-    /// the list greyed out. A pick is kept, and only a pick is saved.
+    /// Cloud | Local: Free starts on Local, Aerolite on Cloud; a pick wins
+    /// over the plan. Cloud without the plan offers it, with the backend's
+    /// price, and its one button subscribes.
     #[test]
     fn the_speech_step_switches_cloud_and_local_by_plan() {
-        let none = Default::default();
         let offer = AeroPlan::Offer {
             id: "aerolite".into(),
             name: "Aerolite".into(),
-            price: "$9.99".into(),
-            credits: "1,000".into(),
+            price: "$8.99".into(),
+            credits: "900".into(),
         };
-        let free = Choices { aero: offer.clone(), ..Choices::default() };
-        let frame = step_frame(Onboard::Transcription, &free, &none, Some("jude@example.com"), None);
-        let segments = frame.segments.as_ref().unwrap();
-        assert_eq!(segments.chosen, "local");
-        assert_eq!(segments.options, [("cloud".to_owned(), "Cloud".to_owned()), ("local".to_owned(), "Local".to_owned())]);
-        let cloud = &frame.choices[0];
-        assert_eq!((cloud.label.as_str(), cloud.badge.as_deref()), ("Powermove Cloud", Some("Recommended")));
-        assert_eq!(cloud.detail.as_deref(), Some("Most accurate. Uses your Aerolite credits."));
-        assert_eq!(cloud.pill.as_deref(), Some("Buy Aerolite"));
-        assert!(frame.choices[1..].iter().all(|c| !c.disabled));
+        let chosen = |frame: &Frame| frame.segments.as_ref().unwrap().chosen.clone();
+        let free = Choices { aero: offer, ..Choices::default() };
+        let frame = shown(Onboard::Transcription, &free, Some("ana@example.com"));
+        assert_eq!(chosen(&frame), "local");
+        assert_eq!(frame.default_action(), Some("continue"));
+        let cloud = Choices { speech_source: Some("cloud".into()), ..free };
+        let frame = shown(Onboard::Transcription, &cloud, Some("ana@example.com"));
+        assert_eq!(chosen(&frame), "cloud");
+        let plan = frame.offer.as_ref().unwrap();
+        assert_eq!((plan.name.as_str(), plan.price.as_str()), ("Powermove Aerolite", "$8.99"));
+        assert!(plan.note.starts_with("900 AI credits"), "{}", plan.note);
+        assert_eq!(frame.default_action(), Some("offer:get"));
         let aerolite = Choices { aero: AeroPlan::On("Aerolite".into()), ..Choices::default() };
-        let frame = step_frame(Onboard::Transcription, &aerolite, &none, Some("jude@example.com"), None);
-        assert_eq!(frame.segments.as_ref().unwrap().chosen, "cloud");
-        assert_eq!(frame.choices[0].pill, None);
-        assert_eq!(frame.choices[0].status.as_deref(), Some("Aerolite"));
-        assert!(frame.choices[1..].iter().all(|c| c.disabled && c.badge.is_none()));
-        // The person's pick wins over the plan.
+        let frame = shown(Onboard::Transcription, &aerolite, Some("ana@example.com"));
+        assert_eq!(chosen(&frame), "cloud");
+        assert_eq!(frame.default_action(), Some("continue"));
+        assert_eq!(frame.status.as_deref(), Some("Subscribed. Cloud speech to text is ready."));
         let picked = Choices { speech_source: Some("local".into()), ..aerolite };
-        let frame = step_frame(Onboard::Transcription, &picked, &none, None, None);
-        assert_eq!(frame.segments.as_ref().unwrap().chosen, "local");
-        assert!(frame.choices[1..].iter().all(|c| !c.disabled));
-    }
-    /// Download queues a model behind any asked for before it; its row then
-    /// says so, the others keep Download, and a press on a queued row takes
-    /// it back.
-    #[test]
-    fn speech_downloads_queue_in_order() {
-        let mut choices = Choices::default();
-        let none = Default::default();
-        let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        let (first, second) = (frame.choices[1].id.clone(), frame.choices[7].id.clone());
-        choices.speech = vec![second.clone(), first.clone()];
-        let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        for row in &frame.choices {
-            let queued = choices.speech.contains(&row.id);
-            assert_eq!(
-                row.status.as_deref(),
-                queued.then_some("Queued"),
-                "{}",
-                row.id
-            );
-            assert_eq!(row.pill.is_some(), !queued, "{}", row.id);
-        }
-        assert_eq!(
-            frame.note.as_deref(),
-            Some(
-                "Downloads start when Powermove opens, one at a time, then the Word Timing Aligner (378 MB)."
-            )
-        );
+        assert_eq!(chosen(&shown(Onboard::Transcription, &picked, None)), "local");
     }
 
-    /// A model Handy already has offers its copy in place of the download:
-    /// the pill says so, a press queues it like a download (the store clones
-    /// and checks it when Powermove opens), and nothing waits on the network.
+    /// A model Handy already has says so, and picked it needs no download.
     #[test]
     fn the_speech_step_offers_another_apps_copy() {
+        const PARAKEET: &str = "parakeet-unified-en-0.6b";
         let mut choices = Choices::default();
-        let found =
-            std::collections::BTreeMap::from([("parakeet-unified-en-0.6b".to_owned(), "Handy")]);
+        let found = std::collections::BTreeMap::from([(PARAKEET.to_owned(), "Handy")]);
         choices.found = std::sync::Arc::new(std::sync::OnceLock::from(found));
-        let none = Default::default();
-        let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        let parakeet = frame.choices.iter().find(|c| c.id == "parakeet-unified-en-0.6b").unwrap();
-        assert_eq!(parakeet.pill.as_deref(), Some("Use Handy’s Copy"));
-        let detail = parakeet.detail.as_deref().unwrap();
-        assert!(detail.ends_with(" · Already in Handy"), "{detail}");
-        let pills: Vec<_> = frame
-            .choices
-            .iter()
-            .filter(|c| c.id != parakeet.id && c.id != SPEECH_CLOUD_ROW)
-            .map(|c| c.pill.as_deref())
-            .collect();
-        assert!(pills.iter().all(|p| *p == Some("Download")), "{pills:?}");
-        choices.speech = vec!["parakeet-unified-en-0.6b".into()];
-        let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        let parakeet = frame.choices.iter().find(|c| c.id == "parakeet-unified-en-0.6b").unwrap();
-        assert_eq!(parakeet.status.as_deref(), Some("From Handy"));
+        let frame = shown(Onboard::Transcription, &choices, None);
+        for row in &frame.choices {
+            let here = row.detail.as_ref().unwrap().ends_with(" · Already in Handy");
+            assert_eq!(here, row.id == PARAKEET, "{}", row.id);
+        }
+        choices.speech = PARAKEET.into();
         assert_eq!(
-            frame.note.as_deref(),
-            Some(
-                "Ready when Powermove opens. The Word Timing Aligner (378 MB) downloads after it."
-            )
-        );
-        choices.speech.push("cohere-transcribe-2.0".into());
-        let frame = step_frame(Onboard::Transcription, &choices, &none, None, None);
-        let cohere = frame.choices.iter().find(|c| c.id == "cohere-transcribe-2.0").unwrap();
-        assert_eq!(cohere.status.as_deref(), Some("Queued"));
-        assert_eq!(
-            frame.note.as_deref(),
-            Some(
-                "Downloads start when Powermove opens, one at a time, then the Word Timing Aligner (378 MB)."
-            )
+            shown(Onboard::Transcription, &choices, None).note.as_deref(),
+            Some("Ready after setup. The Word Timing Aligner (378 MB) downloads then.")
         );
     }
 
-    /// Every step's title is sentence case without a full stop.
+    /// Every page after the prompt box has a title in title case, without a
+    /// full stop, and one main action that Return presses.
     #[test]
-    fn step_titles_are_sentence_case() {
+    fn step_titles_are_title_case_and_return_moves_on() {
         let choices = Choices::default();
-        let none = Default::default();
-        for step in [Onboard::Welcome, Onboard::Account, Onboard::Agent, Onboard::Transcription, Onboard::Workspace] {
-            let title = step_frame(step, &choices, &none, None, None).title;
-            assert!(!title.ends_with('.'), "{title}");
-            let words: Vec<_> = title.split(' ').skip(1).collect();
+        for step in [Onboard::Building, Onboard::Account, Onboard::Transcription, Onboard::Workspace] {
+            let frame = shown(step, &choices, None);
+            assert!(!frame.title.ends_with('.'), "{}", frame.title);
             assert!(
-                words.iter().all(|w| w.chars().next().is_some_and(char::is_lowercase) || *w == "Powermove"),
-                "{title}"
+                frame.title.split(' ').all(|w| w == "to" || w.chars().next().is_some_and(char::is_uppercase)),
+                "{}",
+                frame.title
             );
+            assert_eq!(frame.default.as_deref(), Some("continue"), "{}", frame.title);
         }
     }
 }
