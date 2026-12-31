@@ -6,6 +6,7 @@
 //! that can only look at and change this project ([`fix`]), and to nothing
 //! else.
 #![allow(dead_code)]
+pub mod files;
 pub mod fix;
 pub mod flip;
 pub mod links;
