@@ -231,3 +231,49 @@ fn character_settings_keep_the_destinations_words() {
     p.apply(json!({"type":"paste-settings","property":"content.text"}));
     assert_eq!(p.row("content.text")["control"]["value"], "Hello");
 }
+
+#[test]
+fn group_control_reset_restores_only_the_published_axis_after_reordering() {
+    let mut p = Panel::new();
+    p.set("position.x", json!(73));
+    p.set("position.y", json!(91));
+    let publish = |members, controls| pm_kernel::GroupCommand::Smart {
+        group_id: "g".into(),
+        members,
+        name: None,
+        controls: data::model(&controls).unwrap(),
+    };
+    let x = json!({"layer":"a","path":"position.x","label":"Left"});
+    let y = json!({"layer":"a","path":"position.y","label":"Top"});
+    let create = publish(Some(vec!["a".into()]), json!([x, y]));
+    p.run(
+        p.model
+            .commands(Caller::native(), vec![create.into()])
+            .unwrap(),
+    );
+    p.select("g");
+    let id = |p: &mut Panel, i: usize| {
+        p.sync()["sections"][0]["rows"][i]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let left = id(&mut p, 0);
+    let top = id(&mut p, 1);
+    assert_eq!(p.number(&left), 73.);
+    p.set(&left, json!(213));
+    p.set(&top, json!(44));
+    let reorder = publish(None, json!([y, x]));
+    p.run(
+        p.model
+            .commands(Caller::native(), vec![reorder.into()])
+            .unwrap(),
+    );
+    p.apply(json!({"type":"row-action","row":left,"action":"reset"}));
+    assert_eq!(p.number(&left), 73.);
+    assert_eq!(p.number(&top), 44.);
+    assert_eq!(p.model.primary(), Some("g"));
+    p.run(Request::new(Caller::native(), pm_kernel::HistoryCall::Undo));
+    assert_eq!(p.number(&left), 213.);
+    assert_eq!(p.number(&top), 44.);
+}

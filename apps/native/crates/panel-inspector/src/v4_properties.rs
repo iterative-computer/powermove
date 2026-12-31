@@ -118,21 +118,28 @@ impl V4Adapter {
             return Err(InspectorError::InvalidInput);
         }
         if entry.published_control {
-            let group = model.primary().ok_or(InspectorError::InvalidInput)?;
-            let property = entry.bindings[0]
-                .property_id()
-                .ok_or(InspectorError::InvalidInput)?;
-            let items = crate::view::node_array(model.layer_node(group)?.get("smartControls"));
-            if !model.inside_group(&property.layer, group)
-                || !items.iter().any(|c| {
-                    crate::view::node_text(c, "layer") == property.layer
-                        && crate::view::node_text(c, "path") == property.path
-                })
-            {
-                return Err(InspectorError::InvalidInput);
-            }
+            Self::control(model, entry)?;
         }
         Ok(entry)
+    }
+    fn control<'a>(
+        model: &'a Inspector,
+        entry: &Entry,
+    ) -> Result<&'a pm_model::Node, InspectorError> {
+        let group = model.primary().ok_or(InspectorError::InvalidInput)?;
+        let property = entry.bindings[0]
+            .property_id()
+            .ok_or(InspectorError::InvalidInput)?;
+        if !model.inside_group(&property.layer, group) {
+            return Err(InspectorError::InvalidInput);
+        }
+        crate::view::node_array(model.layer_node(group)?.get("smartControls"))
+            .iter()
+            .find(|c| {
+                crate::view::node_text(c, "layer") == property.layer
+                    && crate::view::node_text(c, "path") == property.path
+            })
+            .ok_or(InspectorError::InvalidInput)
     }
     /// Every property a row action on `handle` reaches: its own channels,
     /// on each selected layer that has them and can be edited.
@@ -175,9 +182,40 @@ impl V4Adapter {
         values: &[Value],
         time: f64,
     ) -> Result<Request, InspectorError> {
-        let bindings = self.entry(model, handle)?.bindings.clone();
-        model.set_many(caller, &bindings, values, time)
+        let entry = self.entry(model, handle)?;
+        let request = model.set_many(caller, &entry.bindings, values, time)?;
+        Self::control_edit(model, entry, request)
     }
+
+    // A scrub replaces each preview from its starting document. Check for a
+    // missing default there, not on the previous preview shown by the panel.
+    fn control_edit(
+        model: &Inspector,
+        entry: &Entry,
+        mut request: Request,
+    ) -> Result<Request, InspectorError> {
+        if entry.published_control
+            && let pm_kernel::Call::Transact {
+                body: pm_kernel::WriteBody::Commands(commands),
+                ..
+            } = &mut request.call
+        {
+            let id = entry.bindings[0]
+                .property_id()
+                .ok_or(InspectorError::InvalidInput)?;
+            commands.insert(
+                0,
+                pm_kernel::GroupCommand::RememberControlDefault {
+                    group_id: model.primary().ok_or(InspectorError::InvalidInput)?.into(),
+                    layer_id: id.layer,
+                    path: id.path,
+                }
+                .into(),
+            );
+        }
+        Ok(request)
+    }
+
     /// Each layer's own next value (see [`Inspector::set_each`]).
     pub fn set_each(
         &self,
@@ -187,10 +225,12 @@ impl V4Adapter {
         next: impl Fn(&Value) -> Value,
         time: f64,
     ) -> Result<Request, InspectorError> {
-        let [binding] = self.entry(model, handle)?.bindings.as_slice() else {
+        let entry = self.entry(model, handle)?;
+        let [binding] = entry.bindings.as_slice() else {
             return Err(InspectorError::InvalidInput);
         };
-        model.set_each(caller, &binding.clone(), next, time)
+        let request = model.set_each(caller, binding, next, time)?;
+        Self::control_edit(model, entry, request)
     }
     /// Native gesture steps replace the previous preview. Reuse the original
     /// values even after the panel has published a preview back to the model.
@@ -260,7 +300,8 @@ impl V4Adapter {
         action: V4Action,
         time: f64,
     ) -> Result<V4Plan, InspectorError> {
-        let bindings = self.entry(model, handle)?.bindings.clone();
+        let entry = self.entry(model, handle)?;
+        let bindings = entry.bindings.clone();
         let mut ids = bindings
             .iter()
             .filter_map(|binding| model.bound_property(binding))
@@ -353,6 +394,12 @@ impl V4Adapter {
             }
             V4Action::Ease(preset) => PropertyAction::Ease(preset),
             V4Action::Expression(value) => PropertyAction::Expression(value),
+            V4Action::Reset(value) if entry.published_control => {
+                let default = Self::control(model, entry)?
+                    .get("default")
+                    .map(|n| n.to_value());
+                PropertyAction::Reset(default.or(value))
+            }
             V4Action::Reset(value) => PropertyAction::Reset(value),
             V4Action::ShowGraph | V4Action::LinkScale | V4Action::SeparateDimensions => {
                 unreachable!()
