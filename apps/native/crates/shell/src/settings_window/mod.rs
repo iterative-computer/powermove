@@ -73,6 +73,7 @@ const MARGIN_UNITS: f64 = 3.;
 fn tile_margin(side: f64) -> f64 {
     MARGIN_UNITS * side / TILE_UNITS
 }
+#[cfg(target_os = "macos")]
 fn tile_top_margin(side: f64) -> f64 {
     tile_margin(side)
 }
@@ -81,6 +82,7 @@ fn tile_size(side: f64) -> (f64, f64) {
     (s, s)
 }
 /// The image is centred on the tile, so its centre is the tile's.
+#[cfg(target_os = "macos")]
 fn tile_centre_offset(_side: f64) -> f64 {
     0.
 }
@@ -102,6 +104,7 @@ macro_rules! drawn {
 fn glyph(id: &str) -> Option<&'static str> {
     Some(match id {
         "general" => pierre!("GearFill"),
+        "playback" => drawn!("play"),
         "project" => drawn!("film"),
         "media" => drawn!("photo"),
         "shortcuts" => drawn!("keyboard"),
@@ -316,4 +319,64 @@ pub fn tile_png(id: &str, dark: bool, side: f64, scale: f64) -> Option<Vec<u8>> 
 /// The room a tile's image keeps around the tile, in points.
 pub fn tile_image_size(side: f64) -> (f64, f64) {
     tile_size(side)
+}
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+
+    const IDS: &[&str] = &[
+        "general",
+        "playback",
+        "workspaces",
+        "project",
+        "media",
+        "shortcuts",
+        "storage",
+        "providers",
+        "agents",
+        "transcription",
+        "interface",
+        "extensions",
+        "privacy",
+        "about",
+        "terminal",
+        "window",
+        "powermove",
+    ];
+
+    #[test]
+    fn every_tile_renders_in_both_appearances() {
+        for id in IDS {
+            for dark in [true, false] {
+                let png = tile_png(id, dark, 22., 2.).unwrap_or_else(|| panic!("{id} {dark}"));
+                assert!(png.len() > 200, "{id} {dark}");
+            }
+        }
+    }
+
+    /// Every section's tile is the one grey material: no tinted body.
+    #[test]
+    fn section_tiles_are_monochrome() {
+        use resvg::{tiny_skia, usvg};
+        for id in &IDS[..14] {
+            for dark in [true, false] {
+                let svg = tile_svg(id, dark).unwrap();
+                let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+                let mut pixmap = tiny_skia::Pixmap::new(48, 48).unwrap();
+                let view = tree.size();
+                resvg::render(
+                    &tree,
+                    tiny_skia::Transform::from_scale(48. / view.width(), 48. / view.height()),
+                    &mut pixmap.as_mut(),
+                );
+                for px in pixmap.pixels() {
+                    let c = px.demultiply();
+                    let (r, g, b) = (c.red() as i32, c.green() as i32, c.blue() as i32);
+                    let spread = r.max(g).max(b) - r.min(g).min(b);
+                    assert!(c.alpha() < 255 || spread <= 12, "{id} {dark}: {r} {g} {b}");
+                }
+            }
+        }
+    }
 }
