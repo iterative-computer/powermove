@@ -25,7 +25,7 @@ use std::{
 
 macro_rules! faces {
     ($($name:literal),* $(,)?) => {
-        const FACES: &[(&str, &str)] = &[$(($name, include_str!(concat!("../assets/avatars/", $name, ".svg")))),*];
+        const FACES: &[(&str, &str)] = &[$(($name, include_str!(concat!("../../assets/avatars/", $name, ".svg")))),*];
     };
 }
 faces!(
