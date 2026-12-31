@@ -3,7 +3,9 @@ use gpui::Context;
 use pm_builtins::Publication;
 use pm_design::Tokens;
 
-pub(crate) struct Form;
+pub(crate) struct Form {
+    pub(super) publication: Option<Publication>,
+}
 
 impl Form {
     pub(crate) fn reset(&mut self) {}
