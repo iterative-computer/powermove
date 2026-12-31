@@ -516,6 +516,8 @@ pub struct Controller {
     pub(crate) shortcut_asked: Option<String>,
     /// First run's Bring My Workspace waits for the project being created.
     pub(crate) workspace_after_open: bool,
+    /// So does the interface asked for in first run.
+    pub(crate) interface_after_open: bool,
     pub(crate) keymap_revision: Option<u64>,
     pub(crate) keymap_seen: Option<pm_model::Value>,
     pub(crate) shortcuts_page: serde_json::Value,
@@ -2076,6 +2078,7 @@ impl Controller {
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
+            interface_after_open: false,
             keymap_revision: None,
             keymap_seen: None,
             shortcuts_page: serde_json::Value::Null,
@@ -4771,6 +4774,7 @@ impl Controller {
             let _ = cx.update(|cx| {
                 let Some(c) = this.upgrade() else { return };
                 let Some(shell) = c.read(cx).shell.as_ref().and_then(|shell| shell.upgrade()) else { return };
+                shell.update(cx, |e, _| e.quiet_ink_for_open());
                 if let Err(error) = crate::panel_bridge::enter_project_interface(&c, &shell, &project, cx) {
                     c.update(cx, |v, cx| {
                         v.message = format!("Couldn't show this project's interface: {error}");
@@ -6680,13 +6684,25 @@ impl Controller {
                 };
                 self.run_layer_plan(plan, cx);
             }
-            // First run's Bring My Workspace (onboarding's handoff): it needs a
-            // project, so with none open a blank one comes first.
-            "firstRunWorkspace" => {
+            // First run's Bring My Workspace, and the interface asked for in
+            // its prompt box (onboarding's handoffs): both need a project, so
+            // with none open a blank one comes first.
+            "firstRunWorkspace" | "firstRunInterface" => {
+                let interface = cmd.name == "firstRunInterface";
                 if self.session.is_some() {
-                    self.bring_workspace(window, cx);
+                    if !interface {
+                        self.bring_workspace(window, cx);
+                    } else if let Some(request) = crate::first_run_request::take_request() {
+                        self.send_interface_request(request, window, cx);
+                    }
+                } else if self.interface_after_open && interface {
+                    // The project it waits for is on its way.
                 } else if let Some(library) = self.library(cx) {
-                    self.workspace_after_open = true;
+                    if interface {
+                        self.interface_after_open = true;
+                    } else {
+                        self.workspace_after_open = true;
+                    }
                     library.update(cx, |v, cx| {
                         let _ = v.controller.refresh();
                         let _ = v.controller.begin_new(

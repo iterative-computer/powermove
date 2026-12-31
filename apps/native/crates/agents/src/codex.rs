@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub const CONTEXT_EXHAUSTED: &str = "This conversation is too long for the model, even after compacting it. Start a new thread to continue.";
 /// How long a live turn may hear nothing from ChatGPT before the panel says
 /// so (and offers Keep Waiting or Restart Turn), and before the turn is
-/// interrupted and continued once on its own.
-pub const STALL_NOTICE_MS: u64 = 20_000;
+/// interrupted and continued once on its own. Thinking, or writing a long
+/// file, is quiet for half a minute and more: that is not worth an alert.
+pub const STALL_NOTICE_MS: u64 = 90_000;
 pub const STALL_RESTART_MS: u64 = 180_000;
 pub const STILL_WAITING: &str = "Still waiting on ChatGPT…";
 pub const STALL_RESTARTING: &str =
@@ -2474,7 +2475,7 @@ mod stall_tests {
     }
 
     #[test]
-    fn twenty_seconds_of_silence_says_so_once_and_the_next_event_clears_it() {
+    fn ninety_seconds_of_silence_says_so_once_and_the_next_event_clears_it() {
         let mut c = live(None);
         assert!(quiet(&c.tick(LIVE + STALL_NOTICE_MS - 1)));
         let e = c.tick(LIVE + STALL_NOTICE_MS);

@@ -5,7 +5,7 @@ description: The calls that change Powermove's interface: controls, chrome, layo
 
 # Change the editor
 
-Build custom interfaces directly with targeted layout, theme and control edits, and preserve what wasn't asked about. For a setting read `types ["chrome"]` (or "layout", "theme", "controls"); for a panel or a whole interface, a 1:1 copy of another editor included, go straight to build-extensions; to put a saved interface back on, `pm.chrome.interfaces.use(name)` is the whole job. Look at a panel's tree (`pm.panels.inspectTree(panelId)`) only to match or change it.
+Build custom interfaces directly with targeted layout, theme and control edits, and preserve what wasn't asked about. For a setting read `types ["chrome"]` (or "layout", "theme", "controls"); for a panel or a whole interface, one like another editor included, go straight to build-extensions; to put a saved interface back on, `pm.chrome.interfaces.use(name)` is the whole job. Look at a panel's tree (`pm.panels.inspectTree(panelId)`) only to match or change it.
 
 Make new panels adaptive by default. Use native controls and live theme tokens for colors, spacing and typography. Preserve artwork and user-selected colors. When changing the interface, inspect the workspace and installed extensions first. Keep open user panels accessible and reuse their existing IDs. If a whole-window interface replaces the docks, provide access to those panels within the new interface.
 
@@ -33,7 +33,7 @@ Make related changes in one script (one Undo step). The work is done when a whol
 ## Facts
 - Name what you made: `pm.chrome.name.set("Edit Desk")`; Settings > Mods & Extensions lists it so.
 - What you change belongs to the open project. Switched on there, or with Use in All Projects, it is every project's: say so when they want it everywhere, never claim it is.
-- Powermove's own look is the default for anything you make: tokens, type, controls, spacing, light and dark. Asked for a 1:1 copy, the other editor's look wins, everywhere.
+- Powermove's own look is the default for anything you make: tokens, type, controls, spacing, light and dark. Named another editor ("like Premiere"), its look wins, everywhere.
 - The top bar is for getting around: Home and the project's name with its menu, the main pages, one main action.
 - The person's view, playhead, zoom and selection change through `pm.ui.present(cmd, { ask })`.
 - `toolbar.settings`, `settings.*` and `system.*` can't be changed.

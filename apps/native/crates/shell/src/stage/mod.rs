@@ -285,7 +285,7 @@ impl Stage {
             .relative()
             .size_full()
             .overflow_hidden()
-            .child(crate::welcome_view::stage_ground());
+            .children(self.ground(cx));
         ground = match &self.pending {
             Some(card) => ground.child(div().absolute().inset_0().child(card.clone())),
             None => self.contents(ground),
@@ -398,7 +398,7 @@ impl Stage {
     }
     /// The window: its ground and the current step's content, with a
     /// leaving step's content fading over it.
-    fn window(&self, rect: Bounds<Pixels>, shadow: f32) -> Stateful<Div> {
+    fn window(&self, rect: Bounds<Pixels>, shadow: f32, cx: &App) -> Stateful<Div> {
         let t = &self.tokens;
         let mut ground = div()
             .id("stage-window")
@@ -410,12 +410,19 @@ impl Stage {
             .border_1()
             .border_color(rgba((t.colors.text << 8) | 0x16))
             .overflow_hidden()
-            .child(crate::welcome_view::stage_ground());
+            .children(self.ground(cx));
         if shadow > 0. {
             // The shadow arrives with the window, not with its picture.
             ground = faded_shadow(ground.elevated(t, Elevation::Raised), shadow);
         }
         self.contents(ground)
+    }
+    /// The Welcome's ground. Onboarding's own pages are dark all over and
+    /// paint it themselves; another step has the field of our colour.
+    fn ground(&self, cx: &App) -> Option<Div> {
+        let card = self.pending.as_ref().or(self.card.as_ref());
+        let plain = card.is_some_and(|c| c.read(cx).frame.scene.is_some());
+        (!plain).then(crate::welcome_view::stage_ground)
     }
     /// The step on the window's ground, with a leaving step fading over it.
     fn contents(&self, mut ground: Stateful<Div>) -> Stateful<Div> {
@@ -444,6 +451,7 @@ impl Stage {
         area: Size<Pixels>,
         scale: f32,
         out: f64,
+        cx: &App,
     ) -> AnyElement {
         let room = div()
             .relative()
@@ -456,7 +464,7 @@ impl Stage {
         let rect = self.window_rect(area);
         // Out: the window eases away, settling a few points as it goes.
         let w = self
-            .window(rect, 1.)
+            .window(rect, 1., cx)
             .top(px(8. * out as f32))
             .opacity(1. - out as f32);
         room.child(
@@ -585,7 +593,7 @@ impl Stage {
                         .absolute()
                         .inset_0()
                         .opacity(dot_resolve)
-                        .child(crate::welcome_view::stage_ground()),
+                        .children(self.ground(cx)),
                 );
             }
 
@@ -759,7 +767,7 @@ impl Render for Stage {
                 div().into_any_element()
             } else {
                 self.set_snapshots(true, cx);
-                self.window_scene(t, area, scale, out)
+                self.window_scene(t, area, scale, out, cx)
             }
         } else if phase == Phase::Window {
             // Live: the owner moves the Welcome into a real window (an app
@@ -780,7 +788,7 @@ impl Render for Stage {
             {
                 fade = smooth((t - at) / SKIP_FADE);
             }
-            let scene = self.window_scene(t, area, scale, 0.);
+            let scene = self.window_scene(t, area, scale, 0., cx);
             div()
                 .size_full()
                 .child(div().size_full().opacity(fade as f32).child(scene))

@@ -631,6 +631,12 @@ fn rounded(n: f32) -> Value {
         json!(n)
     }
 }
+/// Whether two layouts are one arrangement: the same record is written for
+/// both. A dragged edge is 491.707 pt in the window and 491.7 in the record,
+/// so a layout never equals itself read back.
+pub fn same_arrangement(a: &Layout, b: &Layout) -> bool {
+    a.workspace == b.workspace && write(a, &Value::Null) == write(b, &Value::Null)
+}
 /// `record` with its docks replaced by `layout`. Each panel and dock keeps its
 /// own extra fields (a title, a `min`, extension metadata); only placement
 /// fields are rewritten. A panel that is shown again leaves `hiddenPanels`.
@@ -1150,6 +1156,24 @@ mod tests {
         let back: Value = serde_json::from_str(&text.replace(".0,", ",").replace(".0}", "}")).unwrap();
         assert_eq!(back, w, "{text}");
         assert_eq!(layout(&w).closed, custom.closed);
+    }
+
+    #[test]
+    fn a_layout_read_back_from_its_record_is_the_same_arrangement() {
+        let record = preset("edit").unwrap();
+        let mut dragged = layout(&record);
+        dragged.docks[0].size = Some(312.7203);
+        let id = dragged.docks[0].groups[0].tabs[0].clone();
+        dragged.flex_bases.insert(id, 491.70703);
+        let kept = layout(&write(&dragged, &record));
+        assert_ne!(kept, dragged);
+        assert!(same_arrangement(&kept, &dragged));
+        let mut moved = kept.clone();
+        moved.docks[0].size = Some(320.);
+        assert!(!same_arrangement(&kept, &moved));
+        let mut other = kept.clone();
+        other.workspace = "mine".into();
+        assert!(!same_arrangement(&kept, &other));
     }
 
     #[test]

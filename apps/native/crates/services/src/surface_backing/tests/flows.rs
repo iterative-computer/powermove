@@ -8,8 +8,8 @@ fn choice() -> Choice {
 fn welcome() -> Onboarding {
     let mut o = Onboarding::new(true);
     o.welcome();
-    // Account, Agent, Transcription, Workspace.
-    for _ in 0..4 {
+    // Account, Transcription, Workspace.
+    for _ in 0..3 {
         o.advance().unwrap();
     }
     o
@@ -33,6 +33,28 @@ fn onboarding_back_and_advance_step_to_transcription_and_workspace() {
     assert_eq!(o.step, Step::Transcription);
     o.advance().unwrap();
     assert_eq!(o.step, Step::Workspace);
+}
+#[test]
+fn onboarding_stands_by_the_editor_being_built_and_skips_a_made_account() {
+    let mut o = Onboarding::new(true);
+    o.welcome();
+    o.ask();
+    assert_eq!(o.step, Step::Building);
+    o.skip_account = true;
+    o.advance().unwrap();
+    assert_eq!(o.step, Step::Transcription);
+    // Back passes the account too, to the request it left.
+    o.back().unwrap();
+    assert_eq!(o.step, Step::Building);
+    o.back().unwrap();
+    assert_eq!(o.step, Step::Welcome);
+    assert!(o.back().is_err());
+    // Nothing asked for: the account is next, and Back leads to the prompt.
+    let mut o = Onboarding::new(true);
+    o.advance().unwrap();
+    assert_eq!(o.step, Step::Account);
+    o.back().unwrap();
+    assert_eq!(o.step, Step::Welcome);
 }
 fn release(v: &str) -> Release {
     Release {
