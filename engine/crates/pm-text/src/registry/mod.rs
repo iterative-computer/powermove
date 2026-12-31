@@ -7,6 +7,8 @@
 //!   It enumerates installed families, holds project fonts, produces
 //!   metrics-and-shaping subsets, and builds the fallback manifest level 2
 //!   layout uses.
+//! - `LinuxRegistry` resolves project and bundled families and uses
+//!   Fontique for installed families and script fallback.
 //! - Platform-independent parts live here: blob keys, project font
 //!   selection (Blink's `FontSelectionAlgorithm`), and the manifest types.
 //!
@@ -15,6 +17,10 @@
 
 #[cfg(all(target_os = "macos", feature = "system"))]
 mod coretext;
+#[cfg(all(target_os = "linux", feature = "system"))]
+pub(crate) mod linux;
+#[cfg(all(target_os = "linux", feature = "system"))]
+pub use linux::{BUNDLED_FONTS, LinuxRegistry, installed_family_axes};
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub(crate) use coretext::accepts;
 #[cfg(all(target_os = "macos", feature = "system"))]
