@@ -1765,7 +1765,7 @@ impl Controller {
             }
             let hash = runs_as(&surface);
             if let Some(panel) = crate::extension_authoring::replaced_panel(&surface["manifest"]) {
-                if self.extensions.panel_replacements.contains_key(panel) {
+                if self.extensions.panel_replacements.contains_key(panel) || !may_replace(&surface, panel) {
                     continue;
                 }
                 if let Some((other, _)) =
@@ -4494,6 +4494,13 @@ pub(crate) fn runs_as(surface: &Value) -> String {
     format!("{} {}", graph["hash"].as_str().unwrap_or_default(), graph["confined"])
 }
 
+/// Home, Recents, Trash and the Store are the app's, not a project's: only an
+/// extension with full access replaces one unasked, as at launch
+/// (`application_screens`).
+fn may_replace(surface: &Value, panel: &str) -> bool {
+    !pm_builtins::SCREENS.contains(&panel) || surface["graph"]["confined"] != true
+}
+
 /// How long a panel whose extension left the registry keeps its place before
 /// it is parked (an extension restarting for a project open comes back sooner).
 const PARK_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
@@ -4505,6 +4512,15 @@ mod recovered_runtime_tests {
         let surface = |confined: bool| serde_json::json!({"id": "glow", "graph": {"hash": "a1", "confined": confined}});
         assert_eq!(super::runs_as(&surface(true)), super::runs_as(&surface(true)));
         assert_ne!(super::runs_as(&surface(true)), super::runs_as(&surface(false)));
+    }
+    #[test]
+    fn a_whole_screen_is_replaced_only_with_full_access() {
+        let surface = |confined: bool| serde_json::json!({"graph": {"hash": "a1", "confined": confined}});
+        for screen in pm_builtins::SCREENS {
+            assert!(super::may_replace(&surface(false), screen));
+            assert!(!super::may_replace(&surface(true), screen));
+        }
+        assert!(super::may_replace(&surface(true), "timeline"));
     }
     #[test]
     fn effect_realms_stay_loaded_without_dock_or_result_panels() {
