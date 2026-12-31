@@ -327,7 +327,12 @@ too_many_arguments = "allow"
 large_enum_variant = "allow"
 nonminimal_bool = "allow"
 
+[profile.dev]
+debug = 0
+incremental = false
+
 # The app's own copies, so that this workspace's tests run what the app runs.
 [patch.crates-io]
 wgpu = { path = "../../../../engine/third_party/wgpu" }
+naga = { path = "../../../../engine/third_party/naga" }
 taffy = { path = "../taffy" }

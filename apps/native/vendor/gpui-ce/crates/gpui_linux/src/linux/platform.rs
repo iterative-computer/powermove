@@ -135,10 +135,9 @@ impl LinuxCommon {
         let text_system: Arc<dyn PlatformTextSystem> = Arc::new(
             gpui_parley::ParleyTextSystem::new_with_system_font(
                 gpui_parley::SystemFonts::Load,
-                "IBM Plex Sans",
+                "Inter",
             )
             .with_fallback_families([
-                "Lilex",
                 "Ubuntu",
                 "Cantarell",
                 "Noto Sans",
