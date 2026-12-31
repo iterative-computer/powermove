@@ -48,6 +48,11 @@ export const PersonAction = z.enum([
   /** { projectId, renderId, commit, drive }: `drive` is the SHA-256, in hex, of the accepted files' hashes, sorted and
       joined by newlines */
   'accept_render_request',
+  /** { renderId, maximum, offCloud }: a render in Powermove Cloud, for at most so many credits, with these files that are
+      normally kept off the cloud, hashed as `drive` is above */
+  'start_cloud_render',
+  /** { workspaceId }: its people may let originals go up for one render, in a workspace that takes only proxies */
+  'allow_cloud_originals',
   /** { workspaceId, readers }: on again, and who a change reaches (`Library.Start`) */
   'sync_library',
   /** { workspaceId } */
