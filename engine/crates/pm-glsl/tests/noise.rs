@@ -74,6 +74,8 @@ fn grain_and_waves_do_not() {
         "void main(){ vec4 c = texture(u_tex, v_st); o = mix(c, c + speckle(v_px), u_amount); }",
         // Colors chosen by a dithered place in a ramp.
         "void main(){ float t = v_uv.x + speckle(v_px) * .004; vec4 a = t > .5 ? vec4(1.) : vec4(0.); vec4 b = t > .5 ? vec4(.5) : vec4(.2); o = mix(a, b, t); }",
+        // Clouds too faint to see.
+        "void main(){ o = mix(vec4(0.), vec4(1.), v_uv.y) + (cloud(v_uv * 600.) - .5) * .012; }",
         // Which letter it draws.
         "const int font[4] = int[](1, 7, 9, 12);
          void main(){ int n = int(speckle(floor(v_px / 8.)) * 4.); o = texture(u_tex, v_st) + vec4(float((font[n] >> int(v_px.x)) & 1)); }",
