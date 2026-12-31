@@ -398,6 +398,10 @@ fn failed(note: &Uuid, says: String, cx: &mut App) {
 /// Shows the edit with it, or as it is.
 pub fn show(controller: &mut Controller, note: &Uuid, after: bool, cx: &mut Context<Controller>) {
     let (Some(made), false) = (made(note, cx), controller.fix_preview.of(note) == after) else { return };
+    // It is made in the editor's own edit, and looked at there.
+    if after {
+        super::flip::leave(controller, cx);
+    }
     controller.end_before_preview();
     // Its views follow which of the two is shown.
     cx.global_mut::<Fixes>();
@@ -425,6 +429,8 @@ fn look(at: Place, note: &Uuid, made: Arc<Made>, cx: &mut App) {
 pub fn keep(controller: &mut Controller, note: &Uuid, cx: &mut Context<Controller>) {
     let Some(document) = controller.published.as_deref().and_then(document_id) else { return };
     let (Some(made), Some(at)) = (made(note, cx), Place::of(controller)) else { return };
+    // The project takes nothing while what the client saw is looked at.
+    super::flip::leave(controller, cx);
     let was = at.preview.end(&at.kernel);
     controller.end_before_preview();
     let this = cx.weak_entity();
