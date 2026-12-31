@@ -1,0 +1,95 @@
+//! `noise::of`: noise that decides a place is told from noise that is only
+//! drawn, whatever it is called.
+
+use pm_glsl::noise::{Noise, of};
+
+fn noise(body: &str) -> Noise {
+    let source = format!(
+        "#version 300 es
+precision highp float;
+in vec2 v_uv; in vec2 v_st; in vec2 v_px;
+uniform sampler2D u_tex; uniform sampler2D u_map;
+uniform float u_time; uniform float u_amount;
+out vec4 o;
+float speckle(vec2 p){{ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }}
+float cloud(vec2 p){{
+  vec2 i = floor(p), f = fract(p);
+  float a = mix(speckle(i), speckle(i + vec2(1., 0.)), f.x);
+  float b = mix(speckle(i + vec2(0., 1.)), speckle(i + 1.), f.x);
+  return mix(a, b, f.y);
+}}
+{body}"
+    );
+    let prepared = pm_glsl::pipeline::prepare_trusted_in_process(&source, 0).unwrap();
+    of(&prepared.finish_trusted_in_process().unwrap().fragment.module)
+}
+
+fn bends(body: &str) -> bool {
+    noise(body).bends
+}
+
+#[test]
+fn noise_that_moves_the_picture_bends_it() {
+    for body in [
+        "void main(){ o = texture(u_tex, v_st + (speckle(v_px) - .5) * .02); }",
+        "void main(){ o = texture(u_tex, v_st + vec2(cloud(v_uv * 8.), 0.) * u_amount); }",
+        // Over a variable, a loop, and a branch.
+        "void main(){ vec2 p = v_st; for(int i = 0; i < 4; i++){ p.x += cloud(p * 4.) * .01; } o = texture(u_tex, p); }",
+        "void main(){ vec2 p = v_st; if(speckle(floor(v_uv * 9.)) > .7) p.x += .1; o = texture(u_tex, p); }",
+        "void main(){ vec2 p = speckle(v_uv) > .5 ? v_st : v_uv; o = texture(u_tex, p); }",
+        // Handed back through an argument.
+        "void push(inout vec2 p){ p += speckle(p); }
+         void main(){ vec2 p = v_st; push(p); o = texture(u_tex, p); }",
+        // Through a variable of the program's own.
+        "vec2 at; void push(){ at.y += speckle(at); }
+         void main(){ at = v_st; push(); o = texture(u_tex, at); }",
+        // The fraction written out, and by `mod`.
+        "void main(){ float n = sin(v_uv.x * 91.) * 47453.; n = n - floor(n); o = texture(u_tex, v_st + n); }",
+        "void main(){ float n = mod(sin(v_uv.x) * 9999., 1.); o = texture(u_tex, v_st + n); }",
+        // How far it blurs.
+        "void main(){ o = textureLod(u_tex, v_st, speckle(v_uv) * 4.); }",
+        // The size nobody says.
+        "void main(){ float n = fract(sin(v_uv.x) * u_amount); o = texture(u_tex, v_st + n); }",
+    ] {
+        assert!(bends(body), "{body}");
+    }
+}
+
+#[test]
+fn grain_and_waves_do_not() {
+    for body in [
+        "void main(){ vec4 c = texture(u_tex, v_st); c.rgb += (speckle(v_px) - .5) * .1; o = c; }",
+        "void main(){ o = texture(u_tex, v_st) * cloud(v_uv * 8.); }",
+        // The variable is used for something else afterwards.
+        "void main(){ vec2 p = v_st; o = texture(u_tex, p); p = vec2(speckle(p)); o += p.x; }",
+        // One helper, called for both.
+        "float half_of(float x){ return x * .5; }
+         void main(){ o = texture(u_tex, v_st * half_of(2.)); o += half_of(speckle(v_uv)); }",
+        // A wave, also one that wraps around.
+        "void main(){ o = texture(u_tex, v_st + sin(v_uv.y * 40. + u_time) * .02); }",
+        "void main(){ o = texture(u_tex, fract(v_st + sin(v_uv.y * 40.) * .1)); }",
+    ] {
+        assert!(!bends(body), "{body}");
+    }
+}
+
+#[test]
+fn it_says_what_is_drawn_and_what_follows_a_picture() {
+    let grain = noise("void main(){ o = texture(u_tex, v_st) + speckle(v_px); }");
+    assert_eq!((grain.draws, grain.follows), (true, false));
+    let moved = noise("void main(){ o = texture(u_tex, v_st + texture(u_map, v_st).xy); }");
+    assert_eq!((moved.bends, moved.draws, moved.follows), (false, false, true));
+}
+
+/// Functions that each call the next one twice would take longer than anyone
+/// waits.
+#[test]
+fn a_program_without_an_end_in_sight_counts_as_bending() {
+    let mut body = String::from("float f0(float x){ return x; }\n");
+    for i in 1..60 {
+        let last = i - 1;
+        body += &format!("float f{i}(float x){{ return f{last}(x) + f{last}(x + 1.); }}\n");
+    }
+    body += "void main(){ o = vec4(f59(v_uv.x)); }";
+    assert!(bends(&body));
+}

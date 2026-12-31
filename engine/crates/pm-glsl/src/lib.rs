@@ -23,6 +23,7 @@ pub mod const_tables;
 pub mod errors;
 pub mod fuzz;
 pub mod limits;
+pub mod noise;
 pub mod normalize;
 pub mod pipeline;
 pub mod reflect;
