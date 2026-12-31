@@ -15,7 +15,7 @@
      puts back what is on its way out.
    What goes is held for two more days (`sweep.ts` deletes it after), and paying in that time puts it back. */
 import { and, desc, eq, gte, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
-import { forgetPast, keepPaid, lockStorage, renews, settleStorage, storageDisputed, untilEmpty } from './billing/storage';
+import { forgetPast, keepPaid, lockStorage, pastOfNow, renews, settleStorage, storageDisputed, untilEmpty } from './billing/storage';
 import { currentSubscription } from './billing/ledger';
 import { askStripe } from './billing/webhook';
 import { canLink, storageLimit, workspacePlan } from './billing/workspace-plan';
@@ -274,7 +274,19 @@ export async function keepLonger(data: Data, env: CloudflareBindings, workspaceI
 }
 
 /** What a workspace is about to lose, for its members to see; null when nothing. */
-export async function endingOf(db: Db, workspaceId: string): Promise<{ at: string; why: Lapse['part'] } | null> {
+export async function endingOf(db: Db, workspaceId: string): Promise<{ at: string; why: Lapse['part']; onlyReviews: boolean } | null> {
   const [next] = await db.select().from(storageLapses).where(eq(storageLapses.workspaceId, workspaceId)).orderBy(storageLapses.dueAt).limit(1);
-  return next ? { at: next.dueAt.toISOString(), why: next.part } : null;
+  return next ? { at: next.dueAt.toISOString(), why: next.part, onlyReviews: next.part === 'plan' && await onlyReviews(db, workspaceId) } : null;
+}
+/** Whether a plan without links loses only their videos, as `look` counts it: the rest fits, or none of it is footage. The
+    pictures beside them count, and never go. */
+async function onlyReviews(db: Db, workspaceId: string): Promise<boolean> {
+  if (canLink(await workspacePlan(db, workspaceId))) return false;
+  const [row] = rowsOf<{ videos: string; footage: boolean }>(await db.execute(sql`select
+    (select coalesce(sum(f.size), 0) from review_files f join reviews r on r.id = f.review_id where r.workspace_id = ${workspaceId}::uuid and f.kind = 'video') as videos,
+    exists (select 1 from workspace_media where workspace_id = ${workspaceId}::uuid) as footage`));
+  const videos = Number(row!.videos);
+  if (!videos || !row!.footage) return videos > 0;
+  const { used: all, uploading } = await usage(db, workspaceId), used = all - uploading;
+  return used - videos <= await storageLimit(db, workspaceId) + await pastOfNow(db, workspaceId, used);
 }

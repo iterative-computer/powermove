@@ -246,7 +246,9 @@ test('a plan that ends and nobody pays: the bytes of the videos go, and nothing 
   removing(t);
   const link = await sent(t, data, 20);
   await t.s.stripe.end(t.subscription);
-  await t.pass(40);
+  await t.pass(1);
+  expect((await t.storage()).ending).toMatchObject({ onlyReviews: true });
+  await t.pass(39);
   expect(await link.state()).toEqual(['lapsed', 'removed', 1]);
   expect(await link.there()).toEqual([false, true, true]);
   // The notice and the log call them what they are.
@@ -259,6 +261,16 @@ test('a plan that ends with footage beside the videos of links: the notice says 
   await t.s.stripe.end(t.subscription);
   await t.pass(1);
   expect(await said(data)).toEqual({ footage_ending: ['too'] });
+  expect((await t.storage()).ending).toMatchObject({ why: 'plan', onlyReviews: false });
+}));
+
+test('down to Aerolite with footage that only just doesn’t fit beside the pictures of links: footage goes too, and the page says so', on(async (t, data) => {
+  removing(t);
+  await t.footage(10); await sent(t, data, 1);
+  await t.s.stripe.switchPlan(t.subscription, 'powermove_aerolite_monthly');
+  await t.pass(1);
+  expect(await said(data)).toEqual({ footage_ending: ['too'] });
+  expect((await t.storage()).ending).toMatchObject({ onlyReviews: false });
 }));
 
 test('down to Aerolite: the videos of links go in 30 days whatever room there is, footage that fits stays', on(async (t, data) => {
@@ -268,6 +280,7 @@ test('down to Aerolite: the videos of links go in 30 days whatever room there is
   const each = async () => { if (t.s.stripe.state.subscriptions.get(t.subscription)!.items.data[0].current_period_end * 1000 <= Date.now()) await t.s.stripe.renew(t.subscription); };
   await t.pass(29, { each });
   expect(await link.state()).toEqual(['lapsed', 'ready', 1]);
+  expect((await t.storage()).ending).toMatchObject({ why: 'plan', onlyReviews: true });
   await t.pass(12, { each });
   expect(await link.state()).toEqual(['lapsed', 'removed', 1]);
   expect(await link.there()).toEqual([false, true, true]);

@@ -457,9 +457,13 @@ pub struct Storage {
     pub ending: Option<Ending>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Ending {
     pub at: Time,
     pub why: EndingWhy,
+    /// The plan has no review links, and nothing but their videos goes.
+    #[serde(default)]
+    pub only_reviews: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
