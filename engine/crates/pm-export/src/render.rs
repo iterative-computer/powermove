@@ -1748,31 +1748,29 @@ fn planned_chroma(
 /// Lays out the text of the export `plan`, without drawing it, for a machine
 /// that has no fonts (`docs/engine/text-lines.md`): a renderer there, given
 /// `pm_render::text::lines::SentFonts` over these bytes, exports the same
-/// frames. `renderer` is left with `fonts`, still recording.
+/// frames. `renderer` draws with fonts that record on `tape`, and so does the
+/// 3D it was given; both have drawn nothing with them yet.
 pub fn lay_out_text(
     renderer: &mut Renderer,
-    fonts: Box<dyn pm_render::text::TextFonts>,
+    tape: &pm_render::text::lines::Tape,
     job: &ExportJob,
     plan: &ExportPlan,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, JobError> {
-    let (recording, tape) = pm_render::text::lines::RecordingFonts::new(fonts);
-    renderer.set_text_fonts(Some(Box::new(recording)));
     let (document, request, timeline) = (&*plan.document, &plan.request, &plan.timeline);
     let postprocessed = plan.frame_post.is_some();
     let mut policy = chroma_policy(&plan.spec, timeline, request, document, job, postprocessed);
-    let look = |renderer: &mut Renderer, time| {
+    for n in 0..plan.spec.frames {
         if cancel.load(Ordering::Relaxed) {
             return Err(JobError::Cancelled);
         }
-        Ok(renderer.planned(document, &job.composition, time, request, &*job.media)?)
-    };
-    for n in 0..plan.spec.frames {
-        let (footage, mut failures) = look(renderer, timeline.tick(n))?;
+        let time = timeline.tick(n);
+        let (footage, mut failures) =
+            renderer.laid_out(document, &job.composition, time, request, &*job.media)?;
         check_frame_failures(&mut failures, &plan.offline, document, timeline, n)?;
         planned_chroma(renderer, &mut policy, n, footage, &|renderer, m| {
-            let (footage, _) = look(renderer, timeline.tick_at(m)).ok()?;
-            Some(footage)
+            let time = timeline.tick_at(m);
+            renderer.footage(document, &job.composition, time, request, &*job.media).ok()
         })?;
     }
     Ok(tape.to_bytes())

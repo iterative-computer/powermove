@@ -135,7 +135,7 @@ fn compare_range(
         &scene,
         Preview::Live,
         None::<studio::FreeView>.into(),
-        Some(fonts),
+        Some(fonts.into()),
     )
     .unwrap();
     let mut request = RenderRequest::sized(SIZE, Precision::Float16);
@@ -185,7 +185,7 @@ fn compare_range(
         comp,
         None,
         1.,
-        Some(fonts),
+        Some(fonts.into()),
         false,
     )
     .unwrap();

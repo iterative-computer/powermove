@@ -155,4 +155,33 @@ impl Renderer {
         let (w, h) = (request.output_size.width, request.output_size.height);
         Ok((self.footage_of(&plan, w, h), failures))
     }
+
+    /// [`Self::planned`], and all that the frame's 3D scenes are drawn from is
+    /// asked for too: their text is laid out nowhere else.
+    pub fn laid_out(
+        &mut self,
+        document: &Document,
+        composition: &str,
+        time: Ticks,
+        request: &RenderRequest,
+        assets: &dyn AssetResolver,
+    ) -> Result<(FrameFootage, Vec<LayerFailure>), RenderError> {
+        request.validate()?;
+        let (plan, mut failures) = self.plan(document, composition, time, request, assets)?;
+        let (w, h) = (request.output_size.width, request.output_size.height);
+        if let Some(studio) = &mut self.scene3d.provider {
+            for (scene, settings) in super::media_prepare::studio_scenes(&plan) {
+                let of = scene.composition.clone();
+                match studio.lay_out(&self.device, &self.queue, &scene, settings) {
+                    Ok(failed) => failures.extend(failed),
+                    Err(message) => failures.push(LayerFailure {
+                        composition: of,
+                        layer: String::new(),
+                        message,
+                    }),
+                }
+            }
+        }
+        Ok((self.footage_of(&plan, w, h), failures))
+    }
 }

@@ -609,14 +609,7 @@ impl DocumentSource {
         renderer: &mut pm_render::Renderer,
     ) -> Result<(), String> {
         if renderer.material_capture_binding() != Some(self.capture_id) {
-            if let Some(fonts) = &self.capture_fonts {
-                renderer.set_text_fonts(Some(Box::new(pm_render::text::host::EngineFonts::new(
-                    &fonts.broker,
-                    &fonts.health,
-                ))));
-            } else {
-                renderer.set_text_fonts(None);
-            }
+            renderer.set_text_fonts(self.fonts.as_ref().map(super::super::Fonts::make));
             renderer.set_document_effects(
                 &self.snapshot.document,
                 &self.capture_definitions.definitions,

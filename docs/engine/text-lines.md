@@ -47,7 +47,7 @@ Then `plan_export_for` and `run_export` as usual, with the same document, job an
 size, scale or motion-blur setting asks other questions.
 
 To record something other than an export, give the renderer
-`RecordingFonts::new(fonts)` before its first frame and read the `Tape`.
+`Tape::record(fonts)` before its first frame and read the tape.
 
 ## A question without an answer
 

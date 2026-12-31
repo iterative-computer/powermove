@@ -94,10 +94,38 @@ fn buffer(data: &FontBytes) -> FaceRef<'_> {
     }
 }
 
-/// What [`RecordingFonts`] kept so far.
+/// What [`RecordingFonts`] keep.
+#[derive(Clone, Default)]
 pub struct Tape(Arc<Mutex<TextLines>>);
 
 impl Tape {
+    /// `fonts`, with every answer kept here from the first question: give it
+    /// to a renderer that has drawn nothing with them yet. A second renderer
+    /// of the same export records on the same tape.
+    pub fn record(&self, fonts: Box<dyn TextFonts>) -> RecordingFonts {
+        RecordingFonts {
+            fonts,
+            tape: self.0.clone(),
+            failures: Vec::new(),
+        }
+    }
+
+    /// Keeps the answer to a question no renderer asks, for
+    /// [`SentFonts::answer`]: JSON, made when it isn't kept yet.
+    pub fn keep(
+        &self,
+        kind: &str,
+        asked: &str,
+        make: impl FnOnce() -> Result<String, String>,
+    ) -> Result<(), String> {
+        let question = Ask::new(kind).str(asked).done();
+        if locked(&self.0).layout(&question).is_none() {
+            let json = make()?;
+            locked(&self.0).keep_layout(question, json);
+        }
+        Ok(())
+    }
+
     /// The file a machine without fonts opens ([`SentFonts::open`]).
     pub fn to_bytes(&self) -> Vec<u8> {
         locked(&self.0).to_bytes()
@@ -117,18 +145,6 @@ pub struct RecordingFonts {
 }
 
 impl RecordingFonts {
-    /// Records what a renderer asks of `fonts`, from its first question: give
-    /// it to one that has drawn nothing with them yet.
-    pub fn new(fonts: Box<dyn TextFonts>) -> (Self, Tape) {
-        let tape = Arc::new(Mutex::new(TextLines::new()));
-        let recording = RecordingFonts {
-            fonts,
-            tape: tape.clone(),
-            failures: Vec::new(),
-        };
-        (recording, Tape(tape))
-    }
-
     fn keep<T: Answer>(&mut self, question: Question, answer: &T, text: &str) {
         let json = serde_json::to_string(answer).expect("layout answers are JSON");
         let mut tape = locked(&self.tape);
@@ -282,6 +298,7 @@ impl TextFonts for RecordingFonts {
 /// The text of a machine without fonts: a Mac's answers, and a failure
 /// naming the text for anything it was not asked. A failure stays: nothing
 /// drawn after one can be trusted to be the Mac's.
+#[derive(Clone)]
 pub struct SentFonts {
     lines: Arc<TextLines>,
     /// The numbered faces. Their bytes are empty.
@@ -317,6 +334,13 @@ impl SentFonts {
             lines: Arc::new(lines),
             faces,
         })
+    }
+
+    /// What [`Tape::keep`] kept. `text` is what to call it when it isn't there.
+    pub fn answer(&self, kind: &str, asked: &str, text: &str) -> Result<&str, String> {
+        let question = Ask::new(kind).str(asked).done();
+        let why = || format!("text the Mac did not lay out: {}", quoted(text));
+        self.lines.layout(&question).ok_or_else(why)
     }
 
     fn read<T: Answer>(&self, question: Question, text: &str) -> Option<T> {

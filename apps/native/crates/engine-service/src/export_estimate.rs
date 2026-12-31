@@ -461,7 +461,7 @@ impl Calibration {
         let factory_busy = INITIALIZING.with(Arc::clone);
         Ok(Self {
             source: studio::DocumentSource::new(scene.doc.clone(), scene.media.as_ref().clone())
-                .with_native_fonts(fonts)
+                .with_native_fonts(fonts.map(Into::into))
                 .with_capture_definitions(definitions),
             capture: None,
             service: None, initializing:None, initialization:Some((device,queue,wake)),factory_busy,initialized,

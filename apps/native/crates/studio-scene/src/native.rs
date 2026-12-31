@@ -193,7 +193,7 @@ pub struct DocumentSource {
     shared_resources: Option<StudioResourceCache>,
     text: Mutex<pm_render::text::TextContext>,
     capture_id: u64,
-    capture_fonts: Option<pm_render::text::host::RenderFonts>,
+    fonts: Option<super::Fonts>,
     capture_definitions: pm_protocol::definitions::DefinitionSetSnapshot,
     capture_bindings: Mutex<Option<material_capture::Bindings>>,
     capture_plans: Mutex<HashMap<(String, String), Arc<material_capture::Plan>>>,
@@ -368,6 +368,14 @@ fn behind_everything() {
     }
 }
 
+pub(super) fn check_export_render_scale(scale: f32) -> Result<(), String> {
+    if scale > 0. && scale <= 1. {
+        Ok(())
+    } else {
+        Err("Studio render scale must be greater than zero and at most one".into())
+    }
+}
+
 impl DocumentSource {
     pub fn revision(&self) -> u64 {
         self.snapshot.revision
@@ -383,7 +391,7 @@ impl DocumentSource {
             viewer_frame: None,
             shared_resources: None,
             capture_id: NEXT_CAPTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            capture_fonts: None,
+            fonts: None,
             capture_definitions: Default::default(),
             capture_bindings: Mutex::default(),
             capture_plans: Mutex::default(),
@@ -419,7 +427,7 @@ impl DocumentSource {
         }
     }
     pub fn with_export_render_scale(mut self, scale:f32)->Result<Self,String> {
-        if !scale.is_finite() || scale<=0. || scale>1. {return Err("Studio render scale must be greater than zero and at most one".into());}
+        check_export_render_scale(scale)?;
         self.export_render_scale = Some(scale);
         Ok(self)
     }
@@ -536,15 +544,12 @@ impl DocumentSource {
             .set_fonts(Some(fonts));
         self
     }
-    pub fn with_native_fonts(mut self, fonts: Option<&pm_render::text::host::RenderFonts>) -> Self {
-        self.capture_fonts = fonts.cloned();
-        if let Some(fonts) = fonts {
-            self.with_text_fonts(Box::new(pm_render::text::host::EngineFonts::new(
-                &fonts.broker,
-                &fonts.health,
-            )))
-        } else {
-            self
+    pub fn with_native_fonts(mut self, fonts: Option<super::Fonts>) -> Self {
+        let made = fonts.as_ref().map(super::Fonts::make);
+        self.fonts = fonts;
+        match made {
+            Some(fonts) => self.with_text_fonts(fonts),
+            None => self,
         }
     }
     pub fn with_capture_definitions(
@@ -1892,6 +1897,7 @@ impl DocumentSource {
             &request.composition,
             &mut failures,
             held.is_some(),
+            self.fonts.as_ref(),
         )?;
         let left: Vec<_> = gone.iter().map(|left| left.object()).collect();
         scatter::apply(

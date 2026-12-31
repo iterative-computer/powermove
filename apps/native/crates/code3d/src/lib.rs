@@ -181,6 +181,8 @@ pub struct Scene {
     pub knobs: Vec<(String, Knob)>,
     /// The layers the code asked for.
     pub wants: Vec<String>,
+    /// The words it made solid.
+    pub letters: Vec<Letters>,
     pub log: Vec<String>,
 }
 

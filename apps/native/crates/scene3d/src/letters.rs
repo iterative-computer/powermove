@@ -1,6 +1,8 @@
 //! Solid letters for models written as code: the Mac's own fonts, shaped by
-//! CoreText and given depth by the editor's own extrusion.
+//! CoreText and given depth by the editor's own extrusion. A machine without
+//! them is given their outlines ([`outlines_from`]).
 use pm_code3d::{Geo, Letters};
+pub use pm_geom3d::extrusion::Outline;
 use std::sync::{Arc, Mutex};
 
 type Made = std::result::Result<Arc<Geo>, String>;
@@ -24,25 +26,44 @@ fn make(ask: &Letters) -> Made {
     Ok(made)
 }
 
-#[cfg(not(target_vendor = "apple"))]
-fn solid(_: &Letters) -> std::result::Result<Geo, String> {
-    Err("Text needs a Mac".into())
+/// Each letter's outlines.
+pub type Outlines = Vec<Vec<Outline>>;
+type Source = Arc<dyn Fn(&Letters) -> std::result::Result<Outlines, String> + Send + Sync>;
+static GIVEN: Mutex<Option<Source>> = Mutex::new(None);
+
+/// From now on every letter's outlines come from `source`, not from the fonts
+/// here.
+pub fn outlines_from(source: Source) {
+    *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(source);
+}
+
+/// Outlines are drawn large, so curves split finely and the builder's
+/// smallest step is far below a pixel.
+const HIGH: f64 = 100.;
+
+/// The outlines of `ask`, with capitals [`HIGH`] units high. Its size, depth
+/// and bevel don't matter here.
+pub fn outlines(ask: &Letters) -> std::result::Result<Outlines, String> {
+    let given = GIVEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match given {
+        Some(source) => source(ask),
+        #[cfg(target_vendor = "apple")]
+        None => fonts::of(ask, HIGH),
+        #[cfg(not(target_vendor = "apple"))]
+        None => Err("Text needs a Mac".into()),
+    }
 }
 /// Capitals are `size` high, the last line stands on y 0, and the middle of
 /// the widest line and of the depth is the origin.
-#[cfg(target_vendor = "apple")]
 fn solid(ask: &Letters) -> std::result::Result<Geo, String> {
     use pm_geom3d::extrusion::{Bevel, Options, build};
-    // Outlines are drawn large, so curves split finely and the builder's
-    // smallest step is far below a pixel.
-    const HIGH: f64 = 100.;
     let k = f64::from(ask.size) / HIGH;
     if !(k > 0. && k.is_finite()) {
         return Err("text needs a size above 0".into());
     }
     let depth = (f64::from(ask.depth) / k).clamp(0., 10_000.);
     let bevel = (f64::from(ask.bevel) / k).clamp(0., 40.);
-    let glyphs = outlines::of(ask, HIGH)?;
+    let glyphs = outlines(ask)?;
     let mut out = Geo::default();
     for (index, glyph) in glyphs.iter().enumerate() {
         let made = build(glyph, Options {
@@ -77,7 +98,7 @@ fn solid(ask: &Letters) -> std::result::Result<Geo, String> {
 }
 
 #[cfg(target_vendor = "apple")]
-mod outlines {
+mod fonts {
     use objc2_core_foundation::{CFArray, CFAttributedString, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGAffineTransform};
     use objc2_core_graphics::{CGPath, CGPathElement, CGPathElementType};
     use objc2_core_text::{

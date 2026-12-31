@@ -22,7 +22,7 @@ mod mac {
     use pm_protocol::{color::Precision, common::Size, frame::MotionBlurKind};
     use pm_render::motion::MotionBlur;
     use pm_render::text::TextFonts;
-    use pm_render::text::lines::{RecordingFonts, SentFonts};
+    use pm_render::text::lines::{SentFonts, Tape};
     use pm_render::{MapResolver, RenderRequest, Renderer};
     use pm_text::compat::{GlyphLayout, GlyphRun, LineRuns, TextContent};
     use pm_text::font::{FaceId, FaceInfo, FontBytes};
@@ -351,7 +351,8 @@ mod mac {
         seen: &Seen,
     ) -> (Vec<u8>, String) {
         let watched = Box::new(Watched(fonts(), seen.clone()));
-        let (recording, tape) = RecordingFonts::new(watched);
+        let tape = Tape::default();
+        let recording = tape.record(watched);
         renderer.set_text_fonts(Some(Box::new(recording)));
         let none = MapResolver::default();
         for at in &case.times {
@@ -545,7 +546,8 @@ mod mac {
                         (ticks(s.time), request)
                     })
                     .collect();
-                let (recording, tape) = RecordingFonts::new(fonts());
+                let tape = Tape::default();
+                let recording = tape.record(fonts());
                 with.set_text_fonts(Some(Box::new(recording)));
                 for (at, request) in &frames {
                     // What the engine cannot draw at all fails here and below.

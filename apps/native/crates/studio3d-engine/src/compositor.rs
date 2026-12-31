@@ -791,12 +791,12 @@ impl Pass {
             .map(|l| l.texture.clone())
             .ok_or_else(|| format!("Studio did not produce layer {layer}"))
     }
-    #[cfg(not(all(feature = "oidn", target_os = "macos")))]
+    #[cfg(not(feature = "oidn"))]
     fn render_exposed_texture(&mut self, _: &[&str], _: &[SceneRequest], _: Tier) -> Result<Option<wgpu::Texture>, String> {
         Ok(None)
     }
     /// Every moment of a motion-blurred frame in one picture.
-    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    #[cfg(feature = "oidn")]
     fn render_exposed_texture(
         &mut self,
         layers: &[&str],
@@ -976,6 +976,12 @@ impl Backend for Pass {
     }
     fn counters(&self) -> Counters {
         Pass::counters(self)
+    }
+    fn lay_out(&mut self, request: &SceneRequest, tier: Tier) -> Result<Vec<pm_render::LayerFailure>, String> {
+        let request = &self.traced(request, tier)?;
+        self.prepare(request, tier)?;
+        self.source.scene(request)?;
+        self.source.layer_failures(request)
     }
     fn render(
         &mut self,

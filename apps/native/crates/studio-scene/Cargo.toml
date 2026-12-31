@@ -23,7 +23,8 @@ pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-scene3d = { path = "../scene3d", optional = true }
 pm-studio3d-engine = { path = "../studio3d-engine" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Outlines come back to the bit.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = "0.2"

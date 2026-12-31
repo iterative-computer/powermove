@@ -201,7 +201,11 @@ pub fn probe_environment(path: &std::path::Path) -> Result<[u32; 2], String> {
 }
 
 #[cfg(feature = "kernel")]
+mod fonts;
+#[cfg(feature = "kernel")]
 mod native;
+#[cfg(feature = "kernel")]
+pub use fonts::Fonts;
 #[cfg(feature = "kernel")]
 pub use native::{DocumentSource, StudioResourceCache};
 
@@ -259,7 +263,7 @@ pub fn attach_with_camera_fonts(
     request: &SceneRequest,
     preview: Preview,
     camera: ViewCamera,
-    fonts: Option<&pm_render::text::host::RenderFonts>,
+    fonts: Option<Fonts>,
 ) -> Result<(), String> {
     attach_with_camera_fonts_progress(
         renderer, doc, media, request, preview, camera, fonts, None, None,
@@ -273,7 +277,7 @@ pub fn attach_with_camera_fonts_progress(
     request: &SceneRequest,
     preview: Preview,
     camera: ViewCamera,
-    fonts: Option<&pm_render::text::host::RenderFonts>,
+    fonts: Option<Fonts>,
     observer: Option<RefineObserver>,
     resource_cache: Option<StudioResourceCache>,
 ) -> Result<(), String> {
@@ -353,7 +357,7 @@ impl ViewerSource {
         request: &SceneRequest,
         preview: Preview,
         camera: ViewCamera,
-        fonts: Option<&pm_render::text::host::RenderFonts>,
+        fonts: Option<Fonts>,
         observer: Option<RefineObserver>,
         viewer_frame: Option<ViewerFrameProbe>,
         cache: StudioResourceCache,
@@ -556,6 +560,23 @@ pub fn attach_with_quality(
 ) -> Result<(), String> {
     attach_with_export_options(renderer, doc, media, composition, Some(quality), 1., None, false)
 }
+/// Whether an export draws one frame after another, each from the last.
+pub fn is_sequence(settings: &pm_protocol::priority::ExportSettings) -> bool {
+    let (rate, range) = (settings.frame_rate, settings.range);
+    let frame = i128::from(pm_protocol::common::TICKS_PER_SECOND) * i128::from(rate.den)
+        / i128::from(rate.num.max(1));
+    i128::from(range.end.get().saturating_sub(range.start.get())) > frame
+        && !matches!(settings.format, pm_protocol::priority::ExportFormat::PngStill { .. })
+}
+/// Whether [`attach_with_export_options`] can take these for any project.
+#[cfg(feature = "kernel")]
+pub fn check_export_options(quality: Option<&serde_json::Value>, scale: f32) -> Result<(), String> {
+    native::check_export_render_scale(scale)?;
+    let project = pm_scene3d::quality::saved(None).map_err(|e| e.to_string())?;
+    quality.map_or(Ok(()), |q| {
+        pm_scene3d::quality::resolve(&project, q).map(drop).map_err(|e| e.to_string())
+    })
+}
 /// Frozen export options; neither quality nor scale writes the document.
 /// `video_sequence` draws the first frame with the same pipeline as the rest.
 #[cfg(feature="kernel")]
@@ -564,7 +585,7 @@ pub fn attach_with_export_options(
     renderer:&mut pm_render::Renderer, doc:std::sync::Arc<pm_model::Document>,
     media:&pm_export::render::MediaPaths, composition:&str,
     quality:Option<serde_json::Value>, scale:f32,
-    fonts:Option<&pm_render::text::host::RenderFonts>,
+    fonts:Option<Fonts>,
     video_sequence: bool,
 )->Result<(),String>{
     if keep_electron_renderer(renderer, &doc) { return Ok(()); }
