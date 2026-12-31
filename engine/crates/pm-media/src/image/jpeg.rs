@@ -155,6 +155,7 @@ fn header(h: &Handle, bytes: &[u8]) -> Result<JpegInfo> {
 /// The sample precision and the number of components of the JPEG at `path`,
 /// from its frame header.
 pub fn samples(path: &Path) -> Result<(u8, u8)> {
+    crate::elsewhere::here()?;
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut at = 2u64;
@@ -262,6 +263,7 @@ fn profile(h: &Handle) -> Option<Vec<u8>> {
 }
 
 pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
+    crate::elsewhere::here()?;
     let bytes = std::fs::read(path)?;
     let h = Handle::new()?;
     let info = header(&h, &bytes)?;

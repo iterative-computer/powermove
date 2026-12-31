@@ -49,7 +49,7 @@ impl PlaneFormat {
 }
 
 /// How samples are arranged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Layout {
     /// Y′ plane plus interleaved CbCr (VideoToolbox `420v`, `420f`, `x420`,
     /// `xf20`, `x422`, `xf22`).
@@ -69,7 +69,7 @@ pub enum Layout {
     Rgba,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PlaneDesc {
     pub format: PlaneFormat,
     /// Texels.
@@ -78,7 +78,7 @@ pub struct PlaneDesc {
 }
 
 /// Everything an importer needs to sample a decoded frame correctly.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PixelFormat {
     pub layout: Layout,
     /// Code bits per sample.

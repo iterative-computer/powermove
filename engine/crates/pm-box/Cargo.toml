@@ -1,0 +1,18 @@
+[package]
+name = "pm-box"
+description = "The machine that renders in the cloud: its walls, and what runs behind them (Linux)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Nothing else: this is what holds when everything inside is taken over.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[features]
+# For trying it out in a container: the boxes' words go to the standard error
+# (they name files and layers), and a job that is too slow is ended at once.
+# Never shipped.
+trial = []

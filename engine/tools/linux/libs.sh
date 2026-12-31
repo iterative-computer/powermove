@@ -6,8 +6,9 @@
 #
 # What the footage reader opens comes from strangers, so FFmpeg is built with
 # the containers and decoders Powermove supports (required-components.tsv) and
-# the `file` protocol, and nothing else. H.264 and HEVC are encoded by an
-# NVIDIA card (NVENC), whose driver is opened when a movie is made.
+# the `file` protocol, and nothing else: of the parsers those that go with them.
+# H.264 and HEVC are encoded by an NVIDIA card (NVENC), whose driver is opened
+# when a movie is made.
 #
 #   libs.sh <out> <work>     out/ffmpeg and out/media, for PM_FFMPEG_DIR and
 #                            PM_MEDIA_NATIVE_DIR; <work> keeps the downloads
@@ -108,10 +109,12 @@ build_ffmpeg() {
     [[ "$expect" == present ]] || continue
     case "$kind" in demuxer | decoder) kinds+=("--enable-$kind=${name//-/_}") ;; esac
   done < <(sed 's/libvpx\t/libvpx_vp8\t/; s/msmpeg4\t/msmpeg4v3\t/' "$COMPONENTS")
+  # Every kind of picture and sound above, by the name of its parser.
+  local parsers=aac,ac3,av1,bmp,dnxhd,dvaudio,flac,gif,h263,h264,hevc,mjpeg,mpeg4video,mpegaudio,mpegvideo,opus,png,vc1,vorbis,vp8,vp9,webp
   ./configure --prefix="$OUT/ffmpeg" --cc=clang --cxx=clang++ --enable-shared --disable-static \
     --disable-autodetect --enable-pthreads --disable-programs --disable-doc --disable-debug \
     --disable-everything --disable-network --disable-avdevice --disable-avfilter \
-    --enable-protocol=file --enable-parsers --enable-bsfs --enable-decoder='pcm_*,hap' "${kinds[@]}" \
+    --enable-protocol=file --enable-parser="$parsers" --enable-bsfs --enable-decoder='pcm_*,hap' "${kinds[@]}" \
     --enable-muxer=webm,mov,mp4 --enable-encoder=libvpx_vp8,libvpx_vp9,libopus,aac \
     --enable-ffnvcodec --enable-nvenc --enable-encoder=h264_nvenc,hevc_nvenc \
     --enable-zlib --enable-libvpx --enable-libopus --enable-libdav1d \

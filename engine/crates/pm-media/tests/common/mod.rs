@@ -206,7 +206,7 @@ fn session(
         )));
     }
     let reader = PacketReader::new(src.path(), src.stream)?;
-    let mut s = Session::new(src.index.clone(), reader, dec, Some(src.color));
+    let mut s = Session::new(src.index.clone(), Some(reader), dec, Some(src.color));
     s.set_window(0);
     Ok(s)
 }

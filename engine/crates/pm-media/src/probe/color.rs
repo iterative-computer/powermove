@@ -9,10 +9,10 @@ use pm_protocol::color::{
     AlphaMode, ChromaSiting, ColorDescription, MatrixCoefficients, Primaries, Range, Subsampling,
     Transfer,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// What the file says, before interpretation (H.273 code points).
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaggedColor {
     pub primaries: Option<u8>,
@@ -128,7 +128,7 @@ pub fn electron_frame_reading(color: &ColorInfo, codec: &str, sequence: bool) ->
 }
 
 /// SMPTE ST 2086 mastering display, chromaticities as (x, y).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MasteringDisplay {
     pub red: Option<(f64, f64)>,
@@ -140,14 +140,14 @@ pub struct MasteringDisplay {
 }
 
 /// CTA-861.3 content light level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContentLight {
     pub max_cll: u32,
     pub max_fall: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum HdrFormat {
     Hdr10,
@@ -182,7 +182,7 @@ impl HdrFormat {
 }
 
 /// The color section of a probe.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColorInfo {
     pub tagged: TaggedColor,
@@ -210,7 +210,7 @@ pub struct ColorInfo {
 /// so it is drawn as they are drawn. A movie has one colour reading; frames
 /// that need more than [`SequenceFrames::Codes`] are converted to BT.2020
 /// light in PQ (a "carrier").
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SequenceFrames {
     /// The frames' own code values: every interpretation of the frames
@@ -270,7 +270,7 @@ impl SequenceFrames {
 }
 
 /// The origin of each value of [`ColorInfo::interpreted`].
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ColorOrigins {
     pub primaries: Origin,
@@ -281,7 +281,7 @@ pub struct ColorOrigins {
     pub alpha: Origin,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IccProfile {
     pub bytes: usize,

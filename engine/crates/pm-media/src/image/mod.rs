@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ImageBackend {
     LibjpegTurbo,
@@ -55,7 +55,7 @@ pub enum ImageBackend {
 }
 
 /// Formats recognized from the first bytes of a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ImageFormat {
     Png,
@@ -256,7 +256,7 @@ pub struct StillImage {
 }
 
 /// Animation facts.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Animation {
     pub frames: usize,
@@ -289,6 +289,9 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
 /// structure a gain map needs (a JPEG's MPF segment, an AVIF's `tmap`), so
 /// others keep their own decoders.
 pub fn read_with(path: &Path, pool: &FramePool, rendition: Rendition) -> Result<StillImage> {
+    if let Some(opener) = crate::elsewhere::opener() {
+        return opener.still(path, pool, rendition);
+    }
     let mut head = [0u8; 4096];
     let n = {
         use std::io::Read;
@@ -308,6 +311,9 @@ pub fn read_with(path: &Path, pool: &FramePool, rendition: Rendition) -> Result<
 /// Whether the still at `path` carries a gain map (Interpret Footage offers
 /// its SDR base then).
 pub fn has_gain_map(path: &Path) -> Result<bool> {
+    if let Some(opener) = crate::elsewhere::opener() {
+        return opener.has_gain_map(path);
+    }
     let mut head = [0u8; 512];
     let n = {
         use std::io::Read;
@@ -383,7 +389,10 @@ fn read_native(
 /// Animation frame count and delays (GIF, APNG, animated WebP and AVIF,
 /// HEIF sequences), through ImageIO. None for stills.
 pub fn animation(path: &Path) -> Result<Option<Animation>> {
-    imageio::animation(path)
+    match crate::elsewhere::opener() {
+        Some(opener) => opener.animation(path),
+        None => imageio::animation(path),
+    }
 }
 
 /// Packed RGBA samples ready to place in pool memory.

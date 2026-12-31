@@ -14,8 +14,10 @@ lossless = ["pm-export/lossless"]
 [dependencies]
 flate2 = "1.1"
 libc = "0.2"
+pm-audio = { path = "../pm-audio" }
 pm-eval = { path = "../pm-eval" }
 pm-export = { path = "../pm-export" }
+pm-glsl = { path = "../pm-glsl" }
 pm-gpu = { path = "../pm-gpu" }
 pm-media = { path = "../pm-media" }
 pm-model = { path = "../pm-model" }
@@ -29,12 +31,12 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = { workspace = true, features = ["std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-pm-glsl = { path = "../pm-glsl" }
 pm-text = { path = "../pm-text", features = ["system"] }
 pm-vector = { path = "../pm-vector", features = ["render"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+pm-text = { path = "../pm-text" }
 
 [[test]]
 # Runs on the main thread (the CoreText font registry).
