@@ -71,6 +71,9 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
     copy(HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg",
          root / f"share/icons/hicolor/scalable/apps/{APP}.svg")
     shutil.copytree(oidn / "share/doc/oidn", root / "share/doc/oidn")
+    fonts = HERE.parents[3] / "engine/crates/pm-text/fonts"
+    for license_path in fonts.glob("*/OFL.txt"):
+        copy(license_path, root / "share/doc/powermove/fonts" / license_path.parent.name / "OFL.txt")
 
 
 def main():
