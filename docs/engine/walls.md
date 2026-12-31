@@ -138,7 +138,7 @@ is never opened as a video there.
 | the video failed its check (60) | `broken` |
 | a box used up its memory | `memory` |
 | too much time, a signal, or anything else | `crashed` |
-| a file isn't what the list says | `lost` |
+| a file isn't what the list says, or the server's name leads nowhere | `lost` |
 | a wall isn't there, or doesn't hold | `walls` |
 
 ## The machine's folder

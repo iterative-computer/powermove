@@ -77,7 +77,7 @@ fn job(server: &Arc<Server>, machine: &OwnedFd, lines: OwnedFd) -> Result<(), St
     }
     let made = (|| {
         ask(machine, &format!("room {} {}", order.bytes, order.room))?;
-        ask(machine, &["try".into(), server.addresses().join(" ")].join(" "))?;
+        ask(machine, &["try".into(), server.addresses()?.join(" ")].join(" "))?;
         files::bring(server, &order, Path::new(control::INPUT))?;
         ask(machine, &format!("draw {} {}", order.engine, order.seconds))?;
         stage.store(DRAWING, Ordering::Relaxed);

@@ -154,17 +154,18 @@ impl Server {
         })
     }
 
-    /// Where the server is, for the walls to be tried against.
-    pub fn addresses(&self) -> Vec<String> {
+    /// Where the server is, for the walls to be tried against. Never nowhere.
+    pub fn addresses(&self) -> Result<Vec<String>, No> {
         use std::net::ToSocketAddrs;
-        let Some((kind, rest)) = self.origin.split_once("://") else { return vec![] };
+        let (kind, rest) = self.origin.split_once("://").ok_or(No::Refused(0))?;
         let host = rest.split('/').next().unwrap_or(rest);
         let found = if host.contains(':') {
             host.to_socket_addrs()
         } else {
             (host, if kind == "http" { 80 } else { 443 }).to_socket_addrs()
         };
-        found.map_or(vec![], |all| all.take(4).map(|at| at.to_string()).collect())
+        let found: Vec<_> = found.into_iter().flatten().take(4).map(|at| at.to_string()).collect();
+        if found.is_empty() { Err(No::Refused(0)) } else { Ok(found) }
     }
 }
 
@@ -185,5 +186,18 @@ fn again<T>(mut attempt: impl FnMut() -> Result<T, Option<No>>) -> Result<T, No>
             Err(None) => sleep(wait),
         }
         wait = (wait * 2).min(Duration::from_secs(15));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_that_is_nowhere_is_no_address() {
+        let addresses = |origin: &str| Server::new(origin.into(), "t".repeat(43)).unwrap().addresses();
+        assert_eq!(addresses("https://no such name"), Err(No::Refused(0)));
+        assert_eq!(addresses("http://127.0.0.1:81/"), Ok(vec!["127.0.0.1:81".into()]));
+        assert_eq!(addresses("https://127.0.0.1"), Ok(vec!["127.0.0.1:443".into()]));
     }
 }
