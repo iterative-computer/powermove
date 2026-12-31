@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
 import { rowsOf } from '../src/db/list';
 import { projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { sweepStorage } from '../src/sweep';
 import { runGc } from '../src/gc';
 import type { Data } from '../src/db/client';
 import { withData } from './db';
@@ -399,4 +400,28 @@ test('restoring a project picks up library changes made while it was deleted', (
     expect((await refs(who, s.film)).extensions).toMatchObject([{ commit: next.commit, waiting: false }]);
     expect(await reads(who, s.film, next.tree)).toBe(true);
   }
+}));
+
+test('a clip uploaded before a move and pushed after it survives cleanup of an older copy', () => withData(async (data) => {
+  const s = await studio(data), clip = bytesOf('clip'), sha256 = await sha256Hex(clip);
+  const [team] = await data.db.insert(workspaces).values({ name: 'Second studio' }).returning();
+  await data.db.insert(workspaceMembers).values({ workspaceId: team!.id, userId: s.owner.id, role: 'owner' });
+  await data.db.insert(subscriptions).values({ id: 'second', userId: s.owner.id, workspaceId: team!.id, stripeCustomerId: 'second', stripePriceId: 'price', plan: 'aero', status: 'active', currentPeriodStart: new Date(), currentPeriodEnd: new Date(Date.now() + 86400000), stripeUpdatedAt: new Date() });
+  const move = async (workspaceId: string) => expect((await s.owner.ask('POST', `/v2/projects/${s.film}/move`, { workspaceId })).status).toBe(200);
+  const send = async (project: string) => expect((await s.owner.ask('POST', `/v2/projects/${project}/media`, await mediaForm([clip]))).body.stored).toEqual([sha256]);
+  await move(team!.id);
+  const film = await commitOf({ 'assets/a.json': JSON.stringify({ kind: 'asset', id: 'a', sha256 }) });
+  await send(s.other);
+  expect((await pushed(s.owner, s.other, null, film)).status).toBe(200);
+  expect((await s.owner.ask('POST', `/v2/projects/${s.other}/finish`)).body.removed).toEqual([sha256]);
+  await send(s.film);
+  await move(s.workspace);
+  expect((await pushed(s.owner, s.film, null, film)).status).toBe(200);
+  await data.db.execute(sql`update workspace_media set removed_at = removed_at - interval '31 days', leased_until = leased_until - interval '31 days'`);
+  await data.db.execute(sql`update media_blobs set last_seen_at = last_seen_at - interval '31 days'`);
+  await sweepStorage(data, s.env.MEDIA);
+  const [file] = (await s.member.ask('POST', `/v2/projects/${s.film}/downloads`, { media: [sha256] })).body.media;
+  const response = await s.member.request('GET', file.url);
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe('clip');
 }));
