@@ -28,6 +28,8 @@ mod svg_float;
 pub use svg_float::{
     FloatDraw, FloatFilter, FloatGradient, FloatGroup, FloatNode, FloatPaint, FloatStop,
 };
+#[path = "svg_text.rs"]
+mod svg_text;
 pub use usvg::NonZeroRect as SvgRect;
 pub use usvg::filter as usvg_filter;
 pub use usvg::{BlendMode, SpreadMethod};
@@ -159,6 +161,12 @@ impl SvgDocument {
             let text_nodes = doc
                 .descendants()
                 .any(|n| n.is_element() && n.tag_name().name() == "text");
+            if text_nodes && !cfg!(target_os = "macos") {
+                // Another machine's fonts are other letters.
+                return Err(SvgError(
+                    "its text was not turned into shapes on a Mac".into(),
+                ));
+            }
             let tree = usvg::Tree::from_xmltree(&doc, &options(text_nodes))
                 .map_err(|e| SvgError(e.to_string()))?;
             let unsupported = edge_mode.or_else(|| unpaintable_group(tree.root()));
