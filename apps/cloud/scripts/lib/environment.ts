@@ -95,8 +95,8 @@ export async function stagingStripe(): Promise<Stripe> {
 }
 
 /** Staging's addresses on the account's workers.dev host, which its folder names (`something.workers.dev`). */
-export function origins(): { app: string; admin: string } {
+export function origins(): { app: string; admin: string; review: string } {
   const host = key('host');
   if (!/^[a-z0-9-]+\.workers\.dev$/.test(host)) throw new Error('The file "host" holds the account\'s workers.dev host, like name.workers.dev.');
-  return { app: `https://powermove-cloud-staging.${host}`, admin: `https://powermove-admin-staging.${host}` };
+  return { app: `https://powermove-cloud-staging.${host}`, admin: `https://powermove-admin-staging.${host}`, review: `https://powermove-review-staging.${host}` };
 }

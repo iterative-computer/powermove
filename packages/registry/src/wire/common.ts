@@ -50,5 +50,12 @@ const BELONGS = new RegExp([
 /** What a person calls something, as they type it: one line that shows all it says. Only for what comes in: a name from
     before this is still one. */
 export const typedName = (longest: number) => z.string().trim().min(1).max(longest).refine((name) => !HIDDEN.test(name.replace(BELONGS, '')));
+/** What someone wrote in more than a line, without the characters a name may not have. Its line breaks stay. */
+export const shownText = (text: string): string => text.replace(/\r\n?|[\u0085\u2028\u2029]/g, '\n').split('\n').map((typed) => {
+  const line = typed.replaceAll('\t', ' '), hidden = new RegExp(HIDDEN, 'gu');
+  let shown = '', at = 0;
+  for (const { 0: kept, index } of line.matchAll(BELONGS)) { shown += line.slice(at, index).replace(hidden, '') + kept; at = index + kept.length; }
+  return shown + line.slice(at).replace(hidden, '');
+}).join('\n').trim();
 /** Two names that look the same have the same one of these, whatever their case and their spaces. A flag keeps what tells it from others. */
 export const alike = (name: string): string => name.normalize('NFC').replace(/(?![\u{e0020}-\u{e007f}])\p{Default_Ignorable_Code_Point}/gu, '').replace(/\s+/g, ' ').toLowerCase();

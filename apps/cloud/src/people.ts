@@ -75,7 +75,7 @@ export const guestsIn = async (db: Db, workspaceId: string) =>
 
 export type NoticeKind = 'guest_joined' | 'member_joined' | 'guest_left' | 'member_left' | 'removed_from_workspace' | 'removed_from_project' | 'role_changed'
   | 'project_deleted' | 'project_restored' | 'project_moved' | 'workspace_deleted' | 'workspace_restored' | 'owner_closed_account' | 'suspended' | 'unsuspended'
-  | 'guest_change_accepted' | 'extension_blocked' | 'render_asked' | 'render_accepted' | 'render_declined' | 'render_cancelled' | 'render_failed' | 'render_finished' | 'mac_asking' | 'mac_approved' | 'mac_recovering' | 'mac_removed' | 'signed_in' | 'footage_ending' | 'footage_removed' | 'footage_back' | 'project_finished';
+  | 'guest_change_accepted' | 'extension_blocked' | 'render_asked' | 'render_accepted' | 'render_declined' | 'render_cancelled' | 'render_failed' | 'render_finished' | 'mac_asking' | 'mac_approved' | 'mac_recovering' | 'mac_removed' | 'signed_in' | 'footage_ending' | 'footage_removed' | 'footage_back' | 'project_finished' | 'review_round';
 export type ActivityAction = 'workspace_created' | 'workspace_renamed' | 'workspace_deleted' | 'workspace_restored' | 'member_invited' | 'member_joined' | 'member_left'
   | 'member_removed' | 'role_changed' | 'invite_cancelled' | 'invite_declined' | 'project_created' | 'project_renamed' | 'project_deleted' | 'project_restored' | 'project_moved'
   | 'guest_invited' | 'guest_joined' | 'guest_left' | 'guest_removed' | 'guest_change_accepted' | 'guests_may_read'

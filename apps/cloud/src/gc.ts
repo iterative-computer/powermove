@@ -13,6 +13,7 @@ import { sweepStorage } from './sweep';
 import { reconcileAll } from './billing/webhook';
 import { refusal } from './mark';
 import { keepNews } from './newsletter';
+import { endLateRounds } from './reviews/round';
 
 const SWEEP_MS = 5 * 60_000;
 const noLease = (sha: ReturnType<typeof sql>) => sql`not exists (
@@ -86,7 +87,7 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
   await data.db.delete(personKeys).where(sql`${personKeys.usableAt} is null and ${personKeys.createdAt} < now() - interval '7 days'`);
   await data.db.delete(notices).where(sql`${notices.createdAt} < now() - interval '90 days'`);
   // Before the objects: what workspaces let go of here is nobody's from then on.
-  await sweepStorage(data, env.MEDIA);
+  await sweepStorage(data, env);
   // A deleted project can leave thousands behind, so it goes on while there is time: a cron run may take fifteen minutes.
   for (const until = Date.now() + SWEEP_MS; Date.now() < until;) {
     // Resume rows left claimed by an interrupted cron before claiming new work.
@@ -95,6 +96,7 @@ export async function runGc(data: Data, env: CloudflareBindings): Promise<void> 
     await sweepClaimed(data,env,claimed);
     if (claimed.length < 500) break;
   }
+  await endLateRounds(data);
   await keepNews(data.db, env);
 }
 
