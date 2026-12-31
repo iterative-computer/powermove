@@ -189,6 +189,23 @@ fn a_file_is_what_its_name_says() {
     }
 }
 
+/// A list of numbered frames names a folder of its own, anywhere.
+#[test]
+fn no_file_leads_to_others() {
+    let dir = Dir::new("leads");
+    let list = pm_media::image::sequence::Manifest {
+        powermove_image_sequence: 1,
+        dir: "/etc".into(),
+        prefix: "frame".into(),
+        suffix: ".png".into(),
+        padding: 0,
+        first: 1,
+        last: 2,
+        rate: [30, 1],
+    };
+    dir.refuses(&dir.manifest(&[&list.to_bytes()]).to_bytes(), "leads to other files");
+}
+
 /// The Mac's facts of a file have to be this machine's.
 #[test]
 fn a_file_that_reads_differently_stops_by_name() {

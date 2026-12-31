@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use pm_media::image::sequence;
 use pm_protocol::priority::ExportSettings;
 use pm_protocol::snapshot::CompatSource;
 use pm_protocol::validate::Validate;
@@ -344,8 +345,15 @@ pub(crate) fn part(files: &Path) -> PathBuf {
     files.join(format!(".{}-{n}", std::process::id()))
 }
 
+/// Whether the engine would open other files by what is written in the one at
+/// `path`: a list of numbered frames. Nothing else it reads does that
+/// (`docs/engine/sent-folder.md`).
+pub(crate) fn leads_away(path: &Path) -> bool {
+    !matches!(sequence::Manifest::read(path), Ok(None))
+}
+
 /// The file at `path` is a file of its own, as long as it should be, with the
-/// bytes its name says.
+/// bytes its name says, and leads to no other.
 fn check_file(path: &Path, hash: &Hash, length: u64, cancel: &AtomicBool) -> Result<(), Stop> {
     let stop = |why: &str| Stop::Folder(format!("{hash} {why}"));
     let meta = std::fs::symlink_metadata(path).map_err(|_| stop("isn't there"))?;
@@ -367,6 +375,9 @@ fn check_file(path: &Path, hash: &Hash, length: u64, cancel: &AtomicBool) -> Res
     }
     if hasher.finish() != *hash {
         return Err(stop("holds something else than its name says"));
+    }
+    if leads_away(path) {
+        return Err(stop("leads to other files"));
     }
     Ok(())
 }
