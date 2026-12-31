@@ -16,15 +16,16 @@ fn strips_use_the_outline_badge_hue_for_each_layer_kind() {
         for (kind, definition, label) in [
             ("group", None, Label::Violet),
             ("precomp", None, Label::Violet),
-            ("video", None, Label::Violet),
-            ("shape", None, Label::Violet),
-            ("extension", Some("powermove.3d.object"), Label::Violet),
-            ("extension", Some("powermove.3d.light"), Label::Red),
-            ("extension", Some("powermove.3d.camera"), Label::Red),
-            ("camera", None, Label::Red),
-            ("null", None, Label::Red),
+            ("video", None, Label::Teal),
+            ("shape", None, Label::Orange),
+            ("extension", Some("powermove.3d.object"), Label::Orange),
+            ("extension", Some("powermove.3d.light"), Label::Gray),
+            ("extension", Some("powermove.3d.camera"), Label::Gray),
+            ("camera", None, Label::Gray),
+            ("null", None, Label::Gray),
+            ("adjustment", None, Label::Gray),
             ("text", None, Label::Blue),
-            ("image", None, Label::Orange),
+            ("image", None, Label::Yellow),
             ("audio", None, Label::Green),
         ] {
             let mut c = clip("layer");
@@ -142,7 +143,7 @@ fn a_beat_grid_draws_beats_and_stronger_bar_lines_through_the_tracks() {
 }
 
 #[test]
-fn compact_ruler_keeps_work_area_edits_without_a_visible_rail() {
+fn the_ruler_keeps_work_area_edits_without_a_visible_rail() {
     let t = Tokens::editor(Scheme::Dark, Accessibility::default());
     let mut s = scene(&t);
     let mut v = viewport(&t);
@@ -158,12 +159,28 @@ fn compact_ruler_keeps_work_area_edits_without_a_visible_rail() {
         let label = f.ops.iter().find(|op| op.id == "time:0").unwrap();
         let tick = f.ops.iter().find(|op| op.id == "major:0").unwrap();
         assert!(label.bounds.y + label.bounds.height <= tick.bounds.y);
-        assert_eq!(tick.bounds.y + tick.bounds.height, f64::from(t.metrics.ruler));
+        assert!(tick.bounds.y + tick.bounds.height <= f64::from(t.metrics.ruler));
         if range != (0., s.duration) {
             let area = f.hit_op("work-area", v.layer_column + 4. * v.pps, 3., 0.).unwrap();
             assert_eq!(area.id, "work-area");
-            assert_eq!(area.opacity, 0.);
+            assert!(area.opacity < 0.1, "a wash, not a rail");
         }
+    }
+}
+
+#[test]
+fn every_ruler_height_an_interface_may_ask_for_shows_its_times_whole() {
+    for height in 16..=64 {
+        let mut t = Tokens::editor(Scheme::Dark, Accessibility::default());
+        t.metrics.ruler = height as f32;
+        let f = scene(&t).prepare(viewport(&t), &t).unwrap();
+        for label in f.ops.iter().filter(|op| op.id.starts_with("time:")) {
+            let dot = f.ops.iter().find(|op| op.id == label.id.replace("time", "major")).unwrap();
+            assert!(label.bounds.y >= 0., "{height}: {}", label.bounds.y);
+            assert!(label.bounds.y + label.bounds.height <= dot.bounds.y, "{height}");
+            assert!(dot.bounds.y + dot.bounds.height <= f64::from(height), "{height}");
+        }
+        assert!(f.ops.iter().any(|op| op.id.starts_with("time:")));
     }
 }
 
@@ -1393,13 +1410,15 @@ fn editor_distinguishes_audio_and_respects_explicit_colors() {
     let selected = t.strip(t.colors.labels.teal, pm_design::StripState::Selected);
     let rest = t.strip(t.colors.labels.teal, pm_design::StripState::Rest);
     assert_eq!(op("clip:selected").detail["top"], selected.top);
-    assert_eq!(op("clip:selected").detail["ringWidth"], 2.);
+    assert_eq!(op("clip:selected").detail["ringWidth"], selected.ring_width);
     assert_eq!(op("clip:locked").detail["bottom"], rest.bottom);
-    assert_eq!(op("clip:audio").detail["top"], 0x08a06b);
-    assert_eq!(op("clip-content:audio").detail["wave"], 0x6ae3b9);
+    let audio = t.strip(t.colors.labels.green, pm_design::StripState::Rest);
+    assert_eq!(op("clip:audio").detail["top"], audio.top);
+    assert_eq!(op("clip-content:audio").detail["wave"], audio.wave.0);
     assert_eq!(op("clip-content:selected").color, selected.foreground);
-    assert_eq!(op("clip-audio-name:audio").color, 0x021f16);
-    assert_ne!(op("time-band").color, op("gutter").color);
+    assert_eq!(op("clip-audio-name:audio").color, audio.foreground);
+    // The ruler stands on the panel: no band of its own behind the times.
+    assert!(!frame.ops.iter().any(|op| op.id == "time-band"));
 
     let styles = read_clip_styles(&json!({"locked":{"fill":"#123456","fillMode":"exact"}}));
     scene.set_clip_appearance(styles.into(), false);
@@ -1479,10 +1498,10 @@ fn kind_colors_are_independent_even_when_the_default_hue_is_shared() {
         let scene = Scene::from_model(&model, &Presenter, &t, 0.).unwrap();
         let frame = scene.prepare(viewport(&t), &t).unwrap();
         let fill = |id: &str| frame.ops.iter().find(|op| op.id == id).unwrap().color;
-        let violet = t.colors.labels.violet;
-        assert_eq!(fill("clip:s"), if by_label { violet } else { 0xff0000 });
-        assert_eq!(fill("clip:v"), if by_label { violet } else { 0x0000ff });
-        assert_eq!(fill("clip:u"), violet);
+        let labels = t.colors.labels;
+        assert_eq!(fill("clip:s"), if by_label { labels.orange } else { 0xff0000 });
+        assert_eq!(fill("clip:v"), if by_label { labels.teal } else { 0x0000ff });
+        assert_eq!(fill("clip:u"), labels.orange);
     }
 }
 

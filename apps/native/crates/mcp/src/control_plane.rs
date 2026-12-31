@@ -118,7 +118,7 @@ pub struct TimelineChromeState {
     pub show_footer: bool,
     #[serde(default = "default_true_bool")]
     pub show_graph_toggle: bool,
-    #[serde(default)]
+    #[serde(default = "default_true_bool")]
     pub show_mode_switch: bool,
     #[serde(default = "default_true_bool")]
     pub show_comp_tabs: bool,
@@ -225,7 +225,7 @@ impl Default for TimelineChromeState {
             show_zoom_slider: true,
             show_footer: false,
             show_graph_toggle: true,
-            show_mode_switch: false,
+            show_mode_switch: true,
             show_comp_tabs: true,
             show_empty_prompt: true,
             columns: None,

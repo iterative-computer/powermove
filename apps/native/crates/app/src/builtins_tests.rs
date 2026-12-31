@@ -189,8 +189,8 @@ fn timeline_chrome_follows_the_workspace_and_the_theme_surface() {
         crate::builtins::timeline_chrome(editor.clone(), &pm_model::json::parse(&ws).unwrap()).metrics.ruler
     };
     let own = editor.metrics.ruler;
-    assert!(editor.compact_timeline_ruler());
-    assert_eq!((ruler(own), ruler(42.)), (own + 20., own + 20.));
+    assert_eq!([24., own, 42.].map(ruler), [own + 20.; 3]);
+    assert_eq!(ruler(30.), 50., "a lower one is kept");
     // v1's written default gives way to the native column; another width is kept.
     let gutter = |w: f64| {
         let ws = pm_model::json::parse(&format!(

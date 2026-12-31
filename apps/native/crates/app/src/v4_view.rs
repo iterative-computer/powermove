@@ -5690,7 +5690,7 @@ impl SurfaceView {
                     .h(px(t.metrics.field))
                     .rounded(px(t.metrics.inner_radius))
                     .when(!node.segment, |d| {
-                        d.bg(pm_shell::kit::well_fill(t)).shadow(pm_shell::kit::well_edge(t))
+                        d.bg(pm_shell::kit::value_fill(t)).shadow(pm_shell::kit::value_edge(t))
                     })
                     .overflow_hidden()
             } else if node.segment && node.component == Some(Component::Checkbox) {
@@ -5702,7 +5702,8 @@ impl SurfaceView {
                     .flex()
                     .items_center()
             } else if control.read(cx).stretches() {
-                // A segmented control its panel lets grow fills its row.
+                // A segmented control or a slider its panel lets grow fills
+                // its row, and its knob's shadow falls past it.
                 div().w_full()
             } else if control.read(cx).is_search() {
                 // A search field takes the room its row has. The editor's is
@@ -8100,7 +8101,9 @@ impl SurfaceView {
                     pm_shell::pill::turn_degrees(amount)
                 }
             });
-            let weight = if self.prepared.panel.status_bar {
+            // A menu's arrows as AppKit draws them in the pop-ups beside it.
+            let menu = symbol == "chevron.up.chevron.down";
+            let weight = if self.prepared.panel.status_bar || menu {
                 pm_shell::symbol::Weight::Medium
             } else {
                 pm_shell::symbol::Weight::Regular
@@ -8195,17 +8198,12 @@ impl SurfaceView {
         }
         if let Some(number) = node.number.filter(|_| self.draws_number(node)) {
             let shown = self.scrub_readout(node.id).unwrap_or(number.value);
-            if t.aqua() {
-                element = element
-                    .font_family(pm_design::VALUE_FONT)
-                    .font_weight(FontWeight::NORMAL);
-            }
-            element = element.child(number.text(shown));
+            element = element.font_features(pm_shell::text::figures()).child(number.text(shown));
             if let Some(unit) = &node.unit {
                 element = element.child(
                     div()
                         .ml(px(pm_shell::text::unit_gap(unit, t.space.hair)))
-                        .when(!t.aqua(), |d| d.text_color(rgb(t.colors.muted)))
+                        .text_color(rgb(t.colors.muted))
                         .child(unit.clone()),
                 );
             }
@@ -9503,10 +9501,11 @@ mod tests {
         assert_eq!(read("", "3"), None);
     }
 
-    /// Opacity is a bar: a pull sets the value where the pointer stands in its
-    /// well, at every step, and is one undo; Escape takes it back.
+    /// Opacity's slider sets the value at every step of a pull, which is one
+    /// undo; Escape takes it back. Asked for as a bar (`metadata.level`), its
+    /// number does the same where the pointer stands in its well.
     #[gpui::test]
-    fn a_bar_pull_follows_the_pointer_and_is_one_undo(cx: &mut gpui::TestAppContext) {
+    fn a_slider_or_a_bar_pull_follows_the_pointer_and_is_one_undo(cx: &mut gpui::TestAppContext) {
         use crate::v4_view_tests::{PROJECT, project_json, publication, rig_project, settle, window};
         use gpui::{Modifiers, MouseButton, point};
         // Placed in the picture: its opacity stands in Transform.
@@ -9521,7 +9520,18 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
-        let (view, mut vcx) = window(cx, &rig, publication(&rig), Default::default());
+        let (view, mut vcx) = window(cx, &rig, {
+            let mut first = publication(&rig);
+            let surface = std::sync::Arc::make_mut(&mut first.surface);
+            let id = *surface.nodes().iter()
+                .find(|(_, n)| n.props.get("id") == Some(&json!("value:opacity:0"))).unwrap().0;
+            let patch = [("metadata".to_owned(), json!({"level": true}))].into_iter().collect();
+            surface.apply(pm_surface::Commit {
+                base_revision: surface.revision(),
+                ops: vec![pm_surface::Op::SetProps { id, patch }],
+            }).unwrap();
+            first
+        }, Default::default());
         vcx.run_until_parked();
         let id = view.read_with(&vcx, |v, _| v.prepared.semantics["value:opacity:0"]);
         assert_eq!(view.read_with(&vcx, |v, _| v.prepared.node(id).unwrap().level), Some((0., 100.)));
@@ -9536,6 +9546,17 @@ mod tests {
                 serde_json::from_str(&pm_model::json::to_canonical_string(&layer)).unwrap();
             (layer["p"]["opacity"]["v"].as_f64().unwrap(), published.history.entries)
         };
+        let slider = view.read_with(&vcx, |v, _| v.prepared.semantics["slide:opacity"]);
+        let start = opacity();
+        let mut slide = |step: serde_json::Value| {
+            view.update(&mut vcx, |v, cx| v.slide(slider, &step, cx));
+            settle(&mut vcx, |cx| view.read_with(cx, |v, _| !v.scrub_busy && v.scrub_ops.is_empty()));
+            opacity()
+        };
+        assert_eq!(slide(json!({"drag":60.})), (60., start.1), "one open edit");
+        assert_eq!(slide(json!({"drag":null,"end":true})), start, "taken back");
+        assert_eq!(slide(json!({"drag":45.})), (45., start.1));
+        assert_eq!(slide(json!({"drag":40.,"end":true})), (40., start.1 + 1));
         let before = opacity();
         let pull = |to: f32, vcx: &mut gpui::VisualTestContext| {
             vcx.simulate_mouse_move(along(to), MouseButton::Left, Modifiers::none());

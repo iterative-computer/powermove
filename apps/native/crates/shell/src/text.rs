@@ -53,6 +53,10 @@ pub struct TextField {
 impl EventEmitter<TextEvent> for TextField {}
 /// Whether `window` can host a native field (an AppKit window, not a
 /// headless test window).
+/// Figures of one width: a value keeps its place as it is dragged or typed in.
+pub fn figures() -> gpui::FontFeatures {
+    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
 /// The room between a value and its unit: a hairline (`34 px`), none for a
 /// sign that belongs to the number (`3:1`, `100%`, `45°`).
 pub fn unit_gap(unit: &str, hair: f32) -> f32 {
@@ -89,7 +93,7 @@ impl FieldPrefix {
                 .font_family(pm_design::TEXT_FONT)
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_size(px(t.typography.minimum))
-                .text_color(rgb(t.colors.secondary))
+                .text_color(rgb(t.colors.faint))
                 .child(text.clone()),
             Self::Text(text) => square
                 .text_size(px(t.typography.label))
@@ -99,7 +103,7 @@ impl FieldPrefix {
                 name,
                 t.metrics.symbol_inline,
                 crate::symbol::Weight::Regular,
-                t.colors.muted,
+                if t.aqua() { t.colors.faint } else { t.colors.muted },
                 window,
             )),
         }
@@ -798,9 +802,7 @@ impl Render for TextField {
             .text_color(rgb(self.ink.unwrap_or(self.tokens.colors.text)))
             .text_size(px(self.tokens.typography.body))
             .font_family(pm_design::TEXT_FONT)
-            .when(self.kind == TextKind::DenseNumber && t.aqua() && !editing, |d| {
-                d.font_family(pm_design::VALUE_FONT).font_weight(gpui::FontWeight::NORMAL)
-            })
+            .when(self.kind == TextKind::DenseNumber, |d| d.font_features(figures()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
@@ -867,9 +869,7 @@ impl Render for TextField {
                         div()
                             .flex_none()
                             .ml(px(unit_gap(&unit, self.tokens.space.hair)))
-                            .when(!self.tokens.aqua(), |d| {
-                                d.text_color(rgb(self.tokens.colors.muted))
-                            })
+                            .text_color(rgb(self.tokens.colors.muted))
                             .child(unit)
                     }))
             })

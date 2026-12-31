@@ -174,3 +174,28 @@ test('objects reads have a per-address budget; the cache headers stay', () =>
     expect(over.headers.get('Retry-After')).not.toBeNull();
     expect((await read('203.0.113.8')).status).toBe(200);
   }));
+test('a removed release asked for again signed out never reaches the database', () =>
+  withData(async (data) => {
+    const { env, release, app, alice } = await published(data);
+    await data.db.update(repos).set({ moderation: 'removed' }).where(eq(repos.id, release.repoId));
+    const kept = new Map<string, Response>(), before = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+    Object.defineProperty(globalThis, 'caches', { configurable: true, value: { default: {
+      match: async (key: string) => kept.get(key)?.clone(), put: async (key: string, value: Response) => void kept.set(key, value) } } });
+    try {
+      const path = `/v1/store/releases/${release.id}?api=4`, gone = { error: 'gone', reason: 'removed' };
+      expect(await json(await app.request(path, {}, env))).toEqual(gone);
+      expect([...kept.values()].map((answer) => answer.headers.get('Cache-Control'))).toEqual(['public, max-age=21600']);
+      const asleep = createApp({ data: () => ({ ...data, get db(): never { throw new Error('the database was woken'); } }) });
+      const again = await asleep.request(path, {}, env);
+      expect([again.status, again.headers.get('Cache-Control'), await json(again)]).toEqual([410, 'no-cache', gone]);
+      // Signed in, the answer is always the database's own; a release still there is never remembered.
+      await data.db.update(repos).set({ moderation: 'none' }).where(eq(repos.id, release.repoId));
+      expect((await app.request(path, { headers: alice.headers }, env)).status).toBe(200);
+      kept.clear();
+      expect((await app.request(path, {}, env)).status).toBe(200);
+      expect(kept.size).toBe(0);
+    } finally {
+      if (before) Object.defineProperty(globalThis, 'caches', before);
+      else delete (globalThis as { caches?: unknown }).caches;
+    }
+  }));

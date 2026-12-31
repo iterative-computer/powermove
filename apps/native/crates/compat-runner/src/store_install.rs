@@ -1399,7 +1399,7 @@ fn read(response: pm_runtime_v8::FetchResponse) -> Result<serde_json::Value> {
     match response.status {
         200 => serde_json::from_slice(&response.body)
             .map_err(|_| Error::Invalid("Store release record")),
-        404 => Err(Error::Host(
+        404 | 410 => Err(Error::Host(
             "This release isn't on the Store any more.".into(),
         )),
         _ => Err(Error::Host(

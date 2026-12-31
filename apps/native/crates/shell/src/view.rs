@@ -4299,9 +4299,9 @@ fn timeline_menu_marks_the_active_mode_and_only_switches_to_the_other() {
 }
 
 /// Space between neighbouring tab pills.
-const TAB_SPACING: f32 = pm_design::tab::PANEL_GAP;
+const TAB_SPACING: f32 = pm_design::tab::GAP;
 const TAB_EDGE_FADE: f32 = 16.;
-const TAB_PADDING: f32 = pm_design::tab::PANEL_PAD;
+const TAB_PADDING: f32 = pm_design::tab::PAD;
 
 /// The tabs any part of which shows at `offset`: the first index and how many.
 fn visible_tabs(widths: &[f32], offset: f32, viewport: f32) -> (usize, usize) {
@@ -6310,15 +6310,12 @@ impl Editor {
             // The strip stands as far in from the panel's edge as its tabs
             // stand from the header's top: the first pill is concentric with
             // the panel's corner.
-            let tab_inset = ((m.header - m.hit) / 2.).max(0.);
+            let tab_inset = ((m.header - m.control) / 2.).max(0.);
             let tab_radius = t.radius.nested(m.panel_radius, tab_inset);
             let tab_style = tab_style.with_stock_radius(tab_radius);
-            // Preserve a lone panel's heading. Stacks use compact labels.
-            let label_size = tab_style.font_size.unwrap_or(if multi {
-                t.typography.body
-            } else {
-                t.typography.title
-            });
+            // A stack's tabs are the window's tabs (`pm_design::tab`): a
+            // regular title. A lone panel's title is its header's.
+            let label_size = tab_style.font_size.unwrap_or(t.typography.title);
             let label_weight = tab_style.font_weight.map_or(
                 if multi {
                     FontWeight::NORMAL
@@ -6329,19 +6326,12 @@ impl Editor {
                 },
                 FontWeight,
             );
-            // The editor's active tab is named as a lone panel's heading is.
-            let active_weight = if t.aqua() && tab_style.font_weight.is_none() {
-                FontWeight(t.typography.semibold_weight)
-            } else {
-                label_weight
-            };
             let faces: Vec<TabFace> = tabs
                 .iter()
                 .enumerate()
                 .map(|(ti, tab)| {
                     let title = tab_title(tab);
                     let (icon, badge) = tab_decoration(tab);
-                    let label_weight = if ti == active { active_weight } else { label_weight };
                     let icon_width = icon.map_or(0., |_| m.symbol_inline + t.space.xs);
                     let badge_width = badge.map_or(0., |text| {
                         measure_tab_text(text, t.typography.minimum, label_weight, w)
@@ -6437,16 +6427,7 @@ impl Editor {
                 // A panel is a borderless surface: its edge is the elevation's
                 // hairline, its corner continuous.
                 .corner(&t, m.panel_radius)
-                // The composition is a native layer behind this transparent
-                // GPUI surface. Outset shadows also fill their caster, so
-                // they would multiply both the image and its surround.
-                // The editor's hairline is drawn over the body instead (`rim`).
-                .when(!(is_viewer && native), |p| {
-                    p.shadow(crate::kit::shadows(&t, pm_design::Elevation::Panel)
-                        .into_iter()
-                        .filter(|shadow| !t.aqua() || !shadow.inset)
-                        .collect())
-                })
+                .elevated(&t, pm_design::Elevation::Panel)
                 // During push-off a header can extend into the dock gap.
                 // Its body clips separately; the dock still clips both.
                 .when(header_offset <= (shown.h - m.header).max(0.), |p| {
@@ -6670,9 +6651,11 @@ impl Editor {
                 let mut span_x = p.rect.x + if multi { tab_inset - offset } else { m.inset };
                 let mut spans = vec![];
                 for (ti, tab) in tabs.iter().enumerate() {
+                    let closable = layout::closable(tab) && multi;
                     let hover_key = crate::kit::key(&format!("tab-{tab}"));
-                    // 0 at rest, 1 under the pointer, on the wash springs.
+                    // 0 at rest, 1 under the pointer, on the tab springs.
                     let hovered = if dragging { 0. } else { kit.hovered(hover_key) };
+                    let reveal = if closable && !dragging { hovered } else { 0. };
                     let face = &faces[ti];
                     let drawn = if multi {
                         track.widths[ti]
@@ -6710,14 +6693,14 @@ impl Editor {
                     let keyboard_id = tab.clone();
                     let menu_id = tab.clone();
                     let selected = ti == active;
+                    let close_id = tab.clone();
                     let title = tab_title(tab);
                     // Under the pointer a fainter pill than the showing tab's,
                     // so only one tab ever reads as selected.
-                    // The editor's names have no pill: they light up instead.
-                    let fill = if !multi || t.aqua() {
+                    let fill = if !multi {
                         0.
                     } else if selected {
-                        t.panel_tab_fill()
+                        pm_design::tab::FILL
                     } else {
                         pm_design::tab::FILL_HOVER * hovered
                     };
@@ -6743,7 +6726,7 @@ impl Editor {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .h(px(m.hit))
+                        .h(px(if multi { m.control } else { m.hit }))
                         .when(multi, |s| {
                             s.rounded(px(tab_style.radius)).when(fill > 0.004, |s| {
                                 s.bg(tint(pm_design::tab::ink(t.scheme), fill))
@@ -6769,17 +6752,13 @@ impl Editor {
                         if multi { cell.border(width) } else { cell }
                     });
                     if multi {
-                        cell = kit.track_hover(cell, hover_key);
+                        cell = kit.track_tab(cell, hover_key);
                     }
                     cell = cell
                         .w(px(drawn))
                         .when(truncated && !dragging, |s| s.tooltip(tooltip(&t, &title)))
                         .child(if multi {
-                            let mut face = face.clone();
-                            if t.aqua() && !selected && tab_style.text_color.is_none() {
-                                face.ink = tint(pm_design::color::mix(c.secondary, c.text, hovered), 1.);
-                            }
-                            face.inside(drawn, &t, w)
+                            face.inside(drawn, reveal, &t, w)
                         } else {
                             div()
                                 .size_full()
@@ -6791,8 +6770,51 @@ impl Editor {
                                 })
                                 .child(face.content(&t, w))
                         });
-                    // Closing lives in the panel menu. Keep the whole title
-                    // readable and draggable, including under the pointer.
+                    // Always there for the keyboard (Tab reaches it, and it
+                    // shows while focused); seen only with the hover.
+                    if closable && !dragging {
+                        cell = cell.child(
+                            div()
+                                .id(format!("close-{tab}"))
+                                .aria_label(format!("Close {title}"))
+                                .role(Role::Button)
+                                .tab_index(0)
+                                .absolute()
+                                .top(px((m.control - pm_design::tab::CLOSE) / 2.))
+                                .right(px(pm_design::tab::CLOSE_PAD))
+                                .size(px(pm_design::tab::CLOSE))
+                                .rounded(px(t
+                                    .radius
+                                    .nested(tab_radius, (m.control - pm_design::tab::CLOSE) / 2.)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(reveal)
+                                .focus_style(|s| s.opacity(1.))
+                                .hover_style(|s| {
+                                    s.bg(tint(pm_design::tab::ink(t.scheme), pm_design::tab::FILL))
+                                })
+                                .child(crate::symbol::symbol(
+                                    "xmark",
+                                    (m.symbol_inline - 5.).max(8.),
+                                    crate::symbol::Weight::Semibold,
+                                    c.secondary,
+                                    w,
+                                ))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    if reveal >= 0.5 {
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                    if reveal < 0.5 && !event.is_keyboard() {
+                                        return;
+                                    }
+                                    cx.stop_propagation();
+                                    this.shell_command(&format!("panel:close:{close_id}"), cx);
+                                })),
+                        );
+                    }
                     row = row.child(
                         cell.on_mouse_down(
                             MouseButton::Left,
@@ -6850,12 +6872,12 @@ impl Editor {
                         .min_w(px(0.))
                         .flex_shrink(1.)
                         .overflow_hidden()
-                        .h(px(m.hit))
+                        .h(px(m.control))
                         .child(
                             div()
                                 .relative()
                                 .w(px(strip_width))
-                                .h(px(m.hit))
+                                .h(px(m.control))
                                 .overflow_hidden()
                                 .overflow_fade(fade_sides(
                                     offset.clamp(0., TAB_EDGE_FADE),
@@ -7228,31 +7250,7 @@ impl Editor {
                 panel = panel.child(header);
                 None
             };
-            // Every panel has one hairline all round. Rows, a picture and a
-            // panel's own ground reach its sides, so it is drawn over them.
-            let rim = || {
-                (t.aqua() && panel_style.shadow != Some(false)).then(|| {
-                    let edge = crate::kit::shadows(&t, pm_design::Elevation::Panel)
-                        .into_iter()
-                        .filter(|shadow| shadow.inset)
-                        .collect();
-                    let side = || {
-                        let side = div().absolute().inset_0().corner(&t, m.panel_radius);
-                        if panel_style.explicit_radius { side.rounded(px(panel_style.radius)) } else { side }
-                    };
-                    // The native composition stops a border short of the panel's
-                    // sides: that strip is the viewer's own ground.
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .when(is_viewer && native, |d| {
-                            d.child(side().border(px(m.border)).border_color(rgb(c.viewer)))
-                        })
-                        .child(side().shadow(edge))
-                })
-            };
             if collapsed {
-                panel = panel.children(rim());
                 if let Some(bounds) = self.geometry.side_docks.get(&p.dock) {
                     let mut local = shown;
                     local.x -= bounds.x;
@@ -7455,7 +7453,6 @@ impl Editor {
             if let Some(header) = stuck_header {
                 panel = panel.child(header);
             }
-            panel = panel.children(rim());
             if let Some(bounds) = self.geometry.side_docks.get(&p.dock) {
                 let mut local = shown;
                 local.x -= bounds.x;

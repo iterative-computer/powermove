@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) fn apply(
     r: &pm_scene3d::service::ResolvedScene,
+    departed: &[&Value],
     instances: &mut [MeshInstance],
     scene: &mut Scene,
     materials: &mut Vec<GpuMaterial>,
@@ -12,6 +13,7 @@ pub(super) fn apply(
         .ok_or("Missing Studio objects")?;
     let by: HashMap<_, _> = objects
         .iter()
+        .chain(departed.iter().copied())
         .filter_map(|o| o["id"].as_str().map(|id| (id, o)))
         .collect();
     let original_len = materials.len();

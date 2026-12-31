@@ -2106,6 +2106,8 @@ impl dispatch::QueueInterface for CoreQueue {
             .map(|cmdbuf| cmdbuf.as_core().id)
             .collect::<SmallVec<[_; 4]>>();
 
+        // Powermove: queue gate.
+        let _gate = crate::pm_queue_gate::submitting();
         let index = match self.context.0.queue_submit(self.id, &command_buffer_ids) {
             Ok(index) => index,
             Err((index, err)) => {
@@ -2131,6 +2133,8 @@ impl dispatch::QueueInterface for CoreQueue {
     }
 
     fn compact_blas(&self, blas: &dispatch::DispatchBlas) -> (Option<u64>, dispatch::DispatchBlas) {
+        // Powermove: queue gate.
+        let _gate = crate::pm_queue_gate::compacting();
         let (id, handle, error) =
             self.context
                 .0
@@ -2153,6 +2157,8 @@ impl dispatch::QueueInterface for CoreQueue {
 
     fn present(&self, detail: &dispatch::DispatchSurfaceOutputDetail) {
         let detail = detail.as_core();
+        // Powermove: queue gate.
+        let _gate = crate::pm_queue_gate::submitting();
         match self.context.0.surface_present(detail.surface_id) {
             Ok(_status) => (),
             Err(err) => {
@@ -2243,6 +2249,8 @@ impl dispatch::BufferInterface for CoreBuffer {
             })),
         };
 
+        // Powermove: queue gate.
+        let _gate = crate::pm_queue_gate::submitting();
         match self.context.0.buffer_map_async(
             self.id,
             range.start,

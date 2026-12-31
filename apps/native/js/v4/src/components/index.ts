@@ -199,7 +199,8 @@ export function PropertyFields({
       },
       fields.map((field, i) =>
         h(Cell, {
-          key: i,
+          // A field with a key keeps its editor when one before it comes or goes.
+          key: (isValidElement(field) ? field.key : null) ?? i,
           plain: isValidElement(field) && field.type === Slider,
           style: { flexBasis: token("metrics.hit"), flexGrow: 1 },
         }, field),
@@ -218,6 +219,32 @@ export function Cell({ plain, ...props }: SurfaceProps & { plain?: boolean }) {
     ...(plain ? { metadata: { ...props.metadata, plain } } : {}),
     style: { flexGrow: 1, ...props.style },
   });
+}
+/** The glyph of a kind of layer, wherever a layer is named. */
+export function kindSymbol(kind: string): string | null {
+  return (
+    (
+      {
+        text: "textformat",
+        shape: "square.on.circle",
+        video: "film",
+        image: "photo",
+        audio: "speaker.wave.2",
+        adjustment: "slider.horizontal.3",
+        null: "xmark.square",
+        camera: "camera",
+        group: "square.stack",
+        precomp: "rectangle.stack",
+        captions: "captions.bubble",
+        solid: "square.fill",
+        shader: "wand.and.rays",
+        extension: "wand.and.rays",
+        model3d: "cube",
+        light3d: "lightbulb",
+        camera3d: "camera",
+      } as Record<string, string>
+    )[kind] ?? null
+  );
 }
 /** What stands in a value's leading square: an axis letter or a glyph. */
 export type Mark = { text: string } | { symbol: string };
@@ -833,7 +860,7 @@ export function DisclosureGroup(
   const title = {
     color: token("colors.text"),
     fontSize: token("typography.label"),
-    fontWeight: token("typography.semibold_weight"),
+    fontWeight: token(`typography.${ruled ? "medium" : "semibold"}_weight`),
   };
   const button = inert
     ? h(
