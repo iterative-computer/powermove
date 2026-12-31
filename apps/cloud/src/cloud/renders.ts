@@ -7,12 +7,13 @@
 
    The clock is the database's. No figure of the app or of a machine decides what is paid or how long one may draw. */
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
-import type { CloudFailure, CloudRender, CloudRenders, CloudPrice } from '@powermove/registry/wire';
+import { ApiError, type CloudFailure, type CloudRender, type CloudRenders, type CloudPrice } from '@powermove/registry/wire';
 import type { z } from 'zod';
 import { memberOf, notFound, ownerOf, projectAccess, type Caller } from '../access';
 import { creditUnit } from '../aero/pricing';
 import { lockStorage } from '../billing/storage';
 import { workspacePlan } from '../billing/workspace-plan';
+import { user } from '../db/auth-schema';
 import type { Data, Db } from '../db/client';
 import { rowsOf } from '../db/list';
 import { cloudAttempts, cloudFiles, cloudRenderFiles, cloudRenders, moderationLog, uploads, workspaces, type CloudOutcome } from '../db/schema';
@@ -192,14 +193,27 @@ async function giveBack(tx: Db, { id, workspaceId }: Row): Promise<void> {
   await tx.update(cloudFiles).set({ leasedUntil: sql`now()` }).where(and(eq(cloudFiles.renderId, id), sql`${cloudFiles.attempt} is not null`));
   await tx.update(cloudRenders).set({ broken: 'paid_back', brokenAt: sql`clock_timestamp()`, videoId: null }).where(eq(cloudRenders.id, id));
 }
-/** What a person of ours decided about a claim. */
-export const decide = (data: Data, id: string, pay: boolean): Promise<void> => data.tx(async (tx) => {
+/** What waits for one of us: the workspaces Cloud pauses for, and the claims. */
+export async function waitingForUs(data: Data, env: CloudflareBindings) {
+  const { db } = data, unit = creditUnit(env);
+  const paused = rowsOf<{ id: string; name: string; at: string; reason: string }>(await db.execute(sql`select w.id, w.name, l.created_at as at, l.reason from (select distinct on (workspace_id) * from moderation_log where action in ('cloud_paused', 'cloud_looked') and workspace_id is not null order by workspace_id, created_at desc) l
+    join workspaces w on w.id = l.workspace_id where l.action = 'cloud_paused' order by l.created_at limit 100`));
+  const claims = await db.select({ id: cloudRenders.id, workspace: { id: workspaces.id, name: workspaces.name }, by: { id: user.id, email: user.email, name: user.name }, at: cloudRenders.brokenAt, nano: cloudRenders.costNano }).from(cloudRenders)
+    .innerJoin(workspaces, eq(workspaces.id, cloudRenders.workspaceId)).leftJoin(user, eq(user.id, cloudRenders.by)).where(eq(cloudRenders.broken, 'looking')).orderBy(cloudRenders.brokenAt).limit(100);
+  return {
+    paused: paused.map(({ id, name, at, reason }) => ({ workspace: { id, name }, at: new Date(at).toISOString(), reason })),
+    claims: claims.map(({ nano, at, ...claim }) => ({ ...claim, at: at!.toISOString(), cost: unit ? (nano ?? 0) / unit : 0 })),
+  };
+}
+/** What one of us decided about a claim. */
+export const decide = (data: Data, admin: string, id: string, pay: boolean, reason: string): Promise<void> => data.tx(async (tx) => {
   const render = await lockRender(tx, id);
-  if (!render) throw notFound();
+  if (!render) throw new ApiError({ error: 'not_found' });
   if (render.broken === (pay ? 'paid_back' : 'refused')) return;
-  if (render.broken !== 'looking') throw new V2Error(409, 'changed');
+  if (render.broken !== 'looking') throw new ApiError({ error: 'bad_request', detail: 'This render waits for no answer.' });
   if (pay) await giveBack(tx, render);
   else await tx.update(cloudRenders).set({ broken: 'refused' }).where(eq(cloudRenders.id, id));
+  await tx.insert(moderationLog).values({ workspaceId: render.workspaceId, action: pay ? 'cloud_paid_back' : 'cloud_refused', reason, actor: admin });
   if (render.by) changed({ you: render.by });
 });
 

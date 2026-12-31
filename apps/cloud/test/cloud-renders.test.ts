@@ -232,6 +232,17 @@ test('paying back is once, deletes the video, and after a few waits for one of u
   expect((await member.request('GET', s.at(ids[2]!, '/video'))).status).toBe(200);
   await s.go();
   expect(await data.db.$count(cloudFiles, sql`attempt is not null`)).toBe(1);
+  // One of us says no to that one, and yes to the next; each once.
+  const us = await s.us(), claim = (id: string, pay: boolean) => us('POST', `/cloud-renders/${id}/claim`, { pay, reason: '' });
+  expect((await us('GET', '/cloud-renders')).body).toMatchObject({ paused: [], claims: [{ id: ids[2], cost: 5, workspace: { id: s.workspace }, by: { id: member.id } }] });
+  expect((await claim(ids[2]!, false)).status).toBe(204);
+  expect((await claim(ids[2]!, true)).status).toBe(400);
+  expect((await member.ask('POST', s.at(ids[2]!, '/broken'))).body.broken).toBe('refused');
+  const next = await done(); await member.ask('POST', s.at(next, '/broken'));
+  expect(await s.credits()).toMatchObject({ used: 10 });
+  for (const _ of [1, 2]) expect((await claim(next, true)).status).toBe(204);
+  expect([await s.credits(), (await s.row(next)).broken]).toMatchObject([{ used: 5 }, 'paid_back']);
+  expect((await us('GET', '/cloud-renders')).body.claims).toEqual([]);
   // One that never cost anything, or isn't done, has nothing to give back.
   const open = await s.waiting(member);
   expect(said(await member.ask('POST', s.at(open, '/broken')))).toEqual([409, 'changed']);

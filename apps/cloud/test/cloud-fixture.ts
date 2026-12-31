@@ -8,6 +8,7 @@ import { driveSubject } from '../src/sync/renders';
 import { usage } from '../src/storage';
 import { periodBalance, extraBalance } from '../src/billing/ledger';
 import { setClock } from './db';
+import { seedAdmin } from './helpers';
 import { FakeDoor, film, machine } from './machines';
 import { CREDIT_NANO_USD } from './pricing';
 import { bytesOf, mediaForm, settings, studio as team, type Studio as Team } from './sync-fixture';
@@ -81,8 +82,13 @@ export async function studio(data: Data) {
     const plan = await periodBalance(db, workspaceId, period, CREDIT_NANO_USD), extra = await extraBalance(db, workspaceId, CREDIT_NANO_USD);
     return { used: whole(plan.usedNano), held: whole(plan.heldNano), extraUsed: whole(extra.usedNano), extraHeld: whole(extra.heldNano) };
   };
+  /** One of us, on the panel. */
+  const us = async () => {
+    const { headers } = await seedAdmin(data, env, `admin-${crypto.randomUUID()}@example.com`);
+    return async (method: string, path: string, body?: unknown) => { const answer = await s.app.request(`/v1/admin${path}`, { method, headers: { ...headers, 'content-type': 'application/json' }, body: body && JSON.stringify(body) } as RequestInit, env); return { status: answer.status, body: answer.status === 204 ? null : await answer.json() as any }; };
+  };
   const kept = () => db.select().from(cloudFiles);
-  return { ...s, door, prices, priced, paid, period, asking, press, at, naming, send, waiting, go, row, attempts, later, boot, draw, credits, kept, stored: () => usage(db, workspace) };
+  return { ...s, door, prices, priced, paid, period, asking, press, at, naming, send, waiting, go, row, attempts, later, boot, draw, credits, us, kept, stored: () => usage(db, workspace) };
 }
 export type Studio = Awaited<ReturnType<typeof studio>>;
 /** An answer's status and its error's code. */

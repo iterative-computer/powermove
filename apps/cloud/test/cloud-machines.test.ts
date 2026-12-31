@@ -264,7 +264,10 @@ test('Cloud pauses for a workspace whose renders come to nothing, until one of u
   expect(said(await s.press(member))).toEqual([403, 'cloud_paused']);
   expect((await db.select().from(moderationLog)).map(({ action, workspaceId }) => [action, workspaceId])).toEqual([['cloud_paused', s.workspace]]);
   await s.later(1);
-  await db.insert(moderationLog).values({ workspaceId: s.workspace, action: 'cloud_looked', reason: '', actor: 'us' });
+  const us = await s.us();
+  expect((await us('GET', '/cloud-renders')).body).toMatchObject({ paused: [{ workspace: { id: s.workspace } }], claims: [] });
+  expect((await us('POST', `/workspaces/${s.workspace}/cloud-looked`, { reason: 'a shader of theirs' })).status).toBe(204);
+  expect((await us('GET', '/cloud-renders')).body.paused).toEqual([]);
   expect((await member.ask('POST', '/v2/cloud-renders/price', s.asking())).status).toBe(200);
   // As many workspaces as it takes to be our fault.
   await s.later(7200);
