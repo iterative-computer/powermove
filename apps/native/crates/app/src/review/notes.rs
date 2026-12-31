@@ -4,7 +4,7 @@
 //! timeline ([`super::pins`]). The one that is open is a sheet of glass over
 //! the picture ([`NoteCard`]), which comes along to the editor's own edit and
 //! says nothing there about where in it the comment would be.
-use super::{fix::{self, Agent, Fix}, flip::{self, Flip, Picture}, links, sending, stand_in, veil::veil};
+use super::{fix::{self, Agent, Fix}, flip::{self, Flip, Picture}, links, sending::{self, Sending, Stage}, stand_in, veil::veil};
 use crate::{collab, comments::CommentsSurface, session::Controller, takes_panel::document_id};
 use gpui::{prelude::*, *};
 use pm_cloud_client::wire::{Uuid, reviews::{May, NoteState, Review, ReviewNote, ReviewVideo, Visitor}};
@@ -13,7 +13,7 @@ use pm_design::{Tokens, motion::{Animated, Clock, POINT_PRECISION, Spring}};
 use pm_shell::avatar::{Avatar, Person};
 use pm_shell::note_card::{Act, Button, Card, Foot, Lead, Mark, NoteCard, PEN, Seen};
 use pm_shell::note_switch::{NoteSwitch, Row, Turned};
-use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+use std::{cell::Cell, collections::BTreeSet, rc::Rc, time::{Duration, Instant}};
 
 /// What somebody drew shows while the video is this near it (seconds).
 const NEAR: f64 = 0.5;
@@ -41,6 +41,8 @@ enum Do {
     See,
     Reopen,
     Send,
+    /// The new video, which stopped on its way.
+    Again,
 }
 /// What there is to look at, as it is now.
 pub struct Now {
@@ -103,6 +105,8 @@ pub struct ClientNotes {
     stood: Option<f64>,
     /// The one whose fix is being kept.
     keeps: Option<Uuid>,
+    /// Those of an earlier video that were unticked here, to be ticked again.
+    unticked: BTreeSet<Uuid>,
     /// The video that was fetched before it is looked at.
     ahead: Option<Uuid>,
 }
@@ -155,10 +159,11 @@ impl ClientNotes {
         }).detach();
         cx.observe_global::<collab::Collab>(|s, cx| s.hear(cx)).detach();
         cx.observe_global::<fix::Fixes>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<sending::Going>(|s, cx| if s.ending { cx.notify() }).detach();
         Self {
             editor, host, own, tokens, review: None, video: None, newest: None, open: None, ending: false, card: None, does: vec![], others: vec![],
             bounds: Default::default(), place: Animated::new([0.; 2], Spring::SNAP, POINT_PRECISION), corner: 0, placed: None, held: false,
-            clock: Clock::default(), draws: None, shown: None, stood: None, keeps: None, ahead: None,
+            clock: Clock::default(), draws: None, shown: None, stood: None, keeps: None, unticked: BTreeSet::new(), ahead: None,
         }
     }
     pub fn tokens(&self) -> &Tokens {
@@ -178,16 +183,12 @@ impl ClientNotes {
         let looked_at = flip.as_ref().map(|flip| (&flip.review, &flip.video)).or_else(last);
         let all = || links.iter().flat_map(|review| links::seen(review).into_iter().map(move |video| (review, video)));
         // One where a comment waits, before one where none does.
-        let waits = |(review, video): &(&Review, &ReviewVideo)| links::notes(&review.id, cx).iter().any(|note| note.video_id == video.id && note.state == NoteState::Open);
+        let waits = |(review, video): &(&Review, &ReviewVideo)| fix::notes(&review.id, cx).iter().any(|note| note.video_id == video.id && note.state == NoteState::Open);
         let (review, video) = all().find(|(review, video)| looked_at == Some((&review.id, &video.id))).or_else(|| all().find(waits)).or_else(|| all().next())?;
         let (review, video) = (review.clone(), video.clone());
-        let mut notes = links::notes(&review.id, cx);
+        let mut notes = fix::notes(&review.id, cx);
         notes.retain(|note| note.video_id == video.id);
         notes.sort_by_key(|note| (note.frame, note.at.0));
-        // With the fix that did it undone, one is there to be done again.
-        for note in notes.iter_mut().filter(|note| note.state == NoteState::Done && !fix::still_there(&note.id, cx)) {
-            note.state = NoteState::Open;
-        }
         Some(Now { review, video, notes, flip, links })
     }
     /// Whether the frame of `note` is what the viewer shows, or is about to:
@@ -269,26 +270,32 @@ impl ClientNotes {
         if let Some((review, video)) = of {
             now.review = links::review(review, cx)?;
             now.video = links::seen(&now.review).into_iter().find(|one| one.id == *video)?.clone();
-            now.notes = links::notes(review, cx);
+            now.notes = fix::notes(review, cx);
             now.notes.retain(|note| note.video_id == *video);
             now.notes.sort_by_key(|note| (note.frame, note.at.0));
         }
         Some(now)
     }
-    /// Back to the editor's own edit, just as it was left.
-    pub fn back(&mut self, cx: &mut Context<Self>) {
+    /// Back to the editor's own edit, just as it was left, or to a moment of it.
+    fn back(&mut self, to: Option<f64>, cx: &mut Context<Self>) {
         if self.now(cx).is_none_or(|now| now.flip.is_none()) {
             return;
         }
         self.ending = false;
         self.stood = None;
         self.settle_down();
-        let _ = self.editor.update(cx, |v, cx| flip::leave(v, cx));
+        let _ = self.editor.update(cx, |v, cx| flip::leave_to(v, to, cx));
         cx.notify();
+    }
+    /// The same, to where `note` is, or was.
+    fn back_to(&mut self, now: &Now, note: &Uuid, cx: &mut Context<Self>) {
+        let frame = now.notes.iter().find(|one| one.id == *note).and_then(|note| note.frame);
+        self.back(frame.map(|frame| flip::moment(&now.video, frame)), cx);
+        self.open_note(note, cx);
     }
     pub fn turn(&mut self, cx: &mut Context<Self>) {
         match self.now(cx) {
-            Some(now) if now.flip.is_some() => self.back(cx),
+            Some(now) if now.flip.is_some() => self.back(None, cx),
             Some(_) => self.look(None, cx),
             None => {}
         }
@@ -382,11 +389,25 @@ impl ClientNotes {
     fn fix(&mut self, agent: usize, cx: &mut Context<Self>) {
         let (Some(now), Some(open)) = (self.now(cx), self.open.clone()) else { return };
         let Some(agent) = stand_in::agents(cx).into_iter().nth(agent) else { return };
-        self.back(cx);
-        self.open_note(&open, cx);
+        self.back_to(&now, &open, cx);
         self.shown = None;
         let _ = self.editor.update(cx, |v, cx| stand_in::start(v, &now.review.id, &open, &agent, cx));
         cx.notify();
+    }
+    /// What the client will be shown as done with the next video, and what of
+    /// it they won't: these, and any of an earlier video they weren't told yet.
+    fn ends(&self, now: &Now, cx: &App) -> Vec<ReviewNote> {
+        let told = links::told(&now.review);
+        let mut all = fix::notes(&now.review.id, cx);
+        all.retain(|note| !told.contains(&note.id) && (note.state == NoteState::Done || note.video_id == now.video.id || self.unticked.contains(&note.id)));
+        let number = |of: &Uuid| now.review.videos.iter().find(|video| video.id == *of).map(|video| video.number);
+        all.sort_by_key(|note| (number(&note.video_id), note.frame, note.at.0));
+        all
+    }
+    /// The next video for this client, on its way from this Mac.
+    fn new_one(&self, now: &Now, cx: &App) -> Option<Sending> {
+        let document = document_id(self.editor.upgrade()?.read(cx).published.as_deref()?)?;
+        sending::under_way(&document, cx).into_iter().rfind(|sending| sending.review == now.review.id)
     }
     /// What stands on the card, and what its buttons do.
     fn says(&self, now: &Now, cx: &mut Context<Self>) -> Option<(Card, Vec<Do>)> {
@@ -403,6 +424,7 @@ impl ClientNotes {
             Do::See => "See in Mine".into(),
             Do::Reopen => "Reopen".into(),
             Do::Send => format!("Send V{}…", now.next_number()),
+            Do::Again => "Try Again".into(),
         };
         let buttons = |all: &[(Do, bool)]| all.iter().map(|(what, leads)| Button {
             title: name(*what),
@@ -412,14 +434,18 @@ impl ClientNotes {
         }).collect::<Vec<_>>();
         let does = |all: &[(Do, bool)]| all.iter().map(|(what, _)| *what).collect::<Vec<_>>();
         if self.ending {
-            let all = [(Do::Send, true)];
+            let (all, detail) = match self.new_one(now, cx) {
+                None => (vec![(Do::Send, true)], format!("{} sees these with V{}", now.review.client, now.next_number())),
+                Some(Sending { number, stage: Stage::Stopped(_), .. }) => (vec![(Do::Again, true)], format!("V{number} wasn’t sent")),
+                Some(sending) => (vec![], format!("V{} is on its way", sending.number)),
+            };
             let foot = Foot { buttons: buttons(&all), ..Foot::default() };
             return Some((Card {
                 lead: Lead::Check,
                 title: "All done".into(),
-                detail: format!("{} sees these with V{}", now.review.client, now.next_number()),
+                detail,
                 closes: true,
-                ticks: now.notes.iter().map(|note| (note.text.clone(), note.state == NoteState::Done)).collect(),
+                ticks: self.ends(now, cx).into_iter().map(|note| (if note.text.is_empty() { "A drawing".into() } else { note.text }, note.state == NoteState::Done)).collect(),
                 foot,
                 ..Card::default()
             }, does(&all)));
@@ -504,7 +530,8 @@ impl ClientNotes {
             }
             Act::Tick(n) => {
                 let Some(now) = self.now(cx) else { return };
-                if let Some(note) = now.notes.get(n) {
+                if let Some(note) = self.ends(&now, cx).get(n) {
+                    self.unticked.insert(note.id.clone());
                     self.say(&now, &note.id, if note.state == NoteState::Done { NoteState::Dismissed } else { NoteState::Done }, cx);
                 }
             }
@@ -534,15 +561,18 @@ impl ClientNotes {
             let _ = self.editor.update(cx, |v, cx| sending::open(v, Some(now.review.id), window, cx));
             return;
         }
+        if what == Do::Again {
+            if let Some(sending) = self.new_one(&now, cx) {
+                sending::again(&sending.video, cx);
+            }
+            return;
+        }
         let Some(open) = open else { return };
         match what {
             Do::Dismiss => self.settle(NoteState::Dismissed, cx),
             Do::Done => self.settle(NoteState::Done, cx),
             Do::Reopen => self.say(&now, &open, NoteState::Open, cx),
-            Do::Fix => {
-                self.back(cx);
-                self.open_note(&open, cx);
-            }
+            Do::Fix => self.back_to(&now, &open, cx),
             Do::Agent => self.fix(0, cx),
             Do::Stop => fix::stop(&open, cx),
             Do::Refuse => drop(self.editor.update(cx, |v, cx| fix::refuse(v, &open, cx))),
@@ -551,10 +581,14 @@ impl ClientNotes {
                 let _ = self.editor.update(cx, |v, cx| fix::keep(v, &open, cx));
             }
             Do::See => {
-                self.back(cx);
+                let at = match fix::state(&open, cx) {
+                    Some(Fix::Ready { at, .. }) => at,
+                    _ => None,
+                };
+                self.back(at, cx);
                 self.show_result(&open, cx);
             }
-            Do::Send => {}
+            Do::Send | Do::Again => {}
         }
         cx.notify();
     }
@@ -856,7 +890,7 @@ impl Switch {
             Turned::Theirs(_) => None,
         };
         self.notes.update(cx, |notes, cx| match to {
-            Turned::Theirs(false) => notes.back(cx),
+            Turned::Theirs(false) => notes.back(None, cx),
             _ => notes.look(of.as_ref().map(|(review, video)| (review, video)), cx),
         });
     }
@@ -880,7 +914,7 @@ impl Render for Switch {
                 rows.push(Row::Client(link.client.clone()));
                 of.push(None);
             }
-            let notes = links::notes(&link.id, cx);
+            let notes = fix::notes(&link.id, cx);
             for video in links::seen(link) {
                 let open = notes.iter().filter(|note| note.video_id == video.id && note.state == NoteState::Open).count() as u32;
                 rows.push(Row::Video { title: format!("V{} · {}", video.number, collab::day(video.at)), open, looked_at: video.id == now.video.id });

@@ -17,7 +17,7 @@ use crate::{agent_changes::{Held, hold, release_before}, collab, session::Contro
 use apart::{CLOSED, Made, OVERTAKEN};
 use gpui::{App, AppContext as _, Context, Global};
 use kept::Mark;
-use pm_cloud_client::wire::{Sha1, Uuid, reviews::NoteState};
+use pm_cloud_client::wire::{Sha1, Uuid, reviews::{NoteState, ReviewNote}};
 use pm_kernel::{Call, Caller, KernelHandle, Published, Reply, Request, WriteBody};
 use pm_model::Node;
 use run::{End, Job, Starts};
@@ -272,6 +272,15 @@ pub fn state(note: &Uuid, cx: &App) -> Option<Fix> {
 /// project isn't open.
 pub fn still_there(note: &Uuid, cx: &App) -> bool {
     cx.try_global::<Fixes>().is_none_or(|fixes| fixes.stands(note))
+}
+/// The notes of a link as the edit has them: with the fix that did it undone,
+/// one is there to be done again.
+pub fn notes(review: &Uuid, cx: &App) -> Vec<ReviewNote> {
+    let mut notes = links::notes(review, cx);
+    for note in notes.iter_mut().filter(|note| note.state == NoteState::Done && !still_there(&note.id, cx)) {
+        note.state = NoteState::Open;
+    }
+    notes
 }
 /// The editor calls it done, whatever became of the fix.
 pub fn by_hand(note: &Uuid, cx: &mut App) {

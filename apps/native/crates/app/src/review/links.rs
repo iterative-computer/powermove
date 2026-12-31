@@ -146,6 +146,10 @@ pub fn seen(review: &Review) -> Vec<&ReviewVideo> {
     seen.sort_by_key(|video| std::cmp::Reverse(video.number));
     seen
 }
+/// The notes the client was shown as done, with a video that came after them.
+pub fn told(review: &Review) -> BTreeSet<&Uuid> {
+    review.videos.iter().filter(|video| video.state != VideoState::Withdrawn).flat_map(|video| &video.done).collect()
+}
 /// Every note of a link, by when it was written.
 pub fn notes(review: &Uuid, cx: &App) -> Vec<ReviewNote> {
     let Some(links) = cx.try_global::<Links>() else { return vec![] };

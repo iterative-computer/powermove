@@ -72,8 +72,9 @@ pub(crate) struct Side {
     on: Option<On>,
     screen: Option<Screen>,
     edit: Option<edit::Edit>,
-    /// Turned back, with the film seen until the editor's own picture is new.
-    back: Option<Instant>,
+    /// Turned back, with the film seen until the editor's own picture is new,
+    /// and is of the moment that is gone to.
+    back: Option<Option<f64>>,
     /// The video whose edit is being read.
     reads: Option<Uuid>,
     stills: stills::Made,
@@ -228,6 +229,10 @@ fn follow(v: &Controller, cx: &mut Context<Controller>) {
 }
 /// Back to the editor's own edit, just as it was left.
 pub fn leave(v: &mut Controller, cx: &mut Context<Controller>) {
+    leave_to(v, None, cx);
+}
+/// The same, to the moment `to` of it: nobody sees where it stood before.
+pub fn leave_to(v: &mut Controller, to: Option<f64>, cx: &mut Context<Controller>) {
     let Some(mut on) = v.flip.on.take() else { return };
     pause_film(v, &mut on);
     v.flip.turn += 1;
@@ -244,11 +249,13 @@ pub fn leave(v: &mut Controller, cx: &mut Context<Controller>) {
     }
     v.follow_shown(cx);
     look::take_away(v, cx);
+    if let Some(to) = to {
+        v.seek(to);
+    }
     // Unless somebody edited meanwhile, its picture is there as it was.
-    let now = v.published.as_ref().map(|p| p.snapshot.revision);
-    let drawn = v.viewer.as_ref().and_then(|viewer| viewer.status().frame).map(|frame| frame.stamp.revision);
-    if on.seen && v.viewer.is_some() && now != drawn {
-        v.flip.back = Some(Instant::now());
+    let drawn = v.viewer.as_ref().and_then(|viewer| viewer.status().frame);
+    if on.seen && v.viewer.is_some() && !drawn.is_some_and(|frame| is_new(v, &frame, to)) {
+        v.flip.back = Some(to);
         wait_for(v, BACK, cx);
     } else {
         uncover(v);
@@ -690,14 +697,16 @@ pub(crate) fn tick(v: &mut Controller, sample: &PlaybackTick, clock: Option<Cloc
         None => return None,
     })
 }
+/// Whether the editor's own picture is of the edit as it is now, and `to`.
+fn is_new(v: &Controller, frame: &pm_engine_service::FrameReport, to: Option<f64>) -> bool {
+    let now = v.published.as_ref().map(|p| p.snapshot.revision);
+    Some(frame.stamp.revision) == now && to.is_none_or(|to| (seconds(frame.time) - to).abs() < 1. / v.rate.to_f64())
+}
 /// The editor's own viewer drew something: whether that is what is waited for
 /// before it is seen again.
 pub(crate) fn own_drew(v: &mut Controller, sample: &PlaybackTick) {
-    if v.flip.back.is_none() {
-        return;
-    }
-    let now = v.published.as_ref().map(|p| p.snapshot.revision);
-    if sample.status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && Some(frame.stamp.revision) == now) {
+    let Some(to) = v.flip.back else { return };
+    if sample.status.frame.as_ref().is_some_and(|frame| frame.gpu_ok && is_new(v, frame, to)) {
         uncover(v);
     }
 }
