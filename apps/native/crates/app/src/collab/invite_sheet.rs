@@ -1,7 +1,7 @@
 //! An invite, as the person invited reads it: who sent it, by the address
 //! the cloud checked, and what joining lets happen on this Mac.
 use super::{
-    form::Form,
+    form::{Form, blank},
     notices::verified,
     person::{At, agreed},
     told::Told,
@@ -12,7 +12,6 @@ use crate::{
     library_surface::places::Place,
 };
 use gpui::App;
-use objc2::MainThreadMarker;
 use pm_cloud_client::{
     person::Action,
     wire::people::{About, Accepted, ReceivedInvite, WorkspaceRole},
@@ -62,9 +61,8 @@ pub fn words(invite: &ReceivedInvite, until: String) -> Words {
     }
 }
 fn sheet(words: &Words, tokens: &Tokens) -> Sheet {
-    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (body, c) = (tokens.typography.body.into(), &tokens.colors);
-    let mut sheet = Sheet::new(&words.title, tokens, false, mtm);
+    let mut sheet = blank(&words.title, tokens);
     sheet.line(&words.gives, body, c.secondary);
     for (label, value, note) in &words.rows {
         sheet.fact(label, value);
@@ -112,7 +110,7 @@ pub fn show(
         "apply" => {
             form.wait("apply");
             let (joined, id, form, told) = (joined.clone(), invite.id.clone(), form.clone(), told.clone());
-            let here = At { window: form.open.sheet.window.clone(), tokens: at.tokens.clone() };
+            let here = At { window: form.window(), tokens: at.tokens.clone() };
             let action = Action::AcceptInvite { invite: id.clone() };
             let reason = format!("join {}", words.title.trim_start_matches("Join "));
             let call = move |cloud: &pm_cloud_client::Cloud, yes| cloud.accept_invite(&id, yes);

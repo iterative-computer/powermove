@@ -20,6 +20,7 @@ const COVER_STACK: usize = 8 * 1024 * 1024;
 /// Shared system font database across cover captures: scanning macOS system
 /// fonts takes hundreds of milliseconds, so build it once per process instead
 /// of once per panel card.
+#[cfg(target_os = "macos")]
 fn cover_text_system() -> Arc<gpui_parley::ParleyTextSystem> {
     static TEXT: OnceLock<Arc<gpui_parley::ParleyTextSystem>> = OnceLock::new();
     TEXT.get_or_init(|| {
@@ -80,6 +81,7 @@ pub(super) fn capture_streaming(
         .and_then(|thread| thread.join().ok());
 }
 
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn capture_covers(
     kernel: pm_kernel::KernelHandle,
@@ -266,6 +268,18 @@ fn capture_covers(
         }
         runtime.close();
     });
+}
+#[cfg(not(target_os = "macos"))]
+fn capture_covers(
+    _: pm_kernel::KernelHandle,
+    _: Option<String>,
+    _: Vec<PanelCard>,
+    _: HashMap<String, Publication>,
+    _: pm_design::Tokens,
+    _: PathBuf,
+    _: Arc<std::sync::atomic::AtomicBool>,
+    _: impl FnMut(String, Vec<u8>),
+) {
 }
 
 struct Frame {

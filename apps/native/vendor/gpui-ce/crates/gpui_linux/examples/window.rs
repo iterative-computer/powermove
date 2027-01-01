@@ -5,6 +5,7 @@
 //!
 //! `cargo run -p gpui_ce_linux --example window`, in a Wayland or X11 session.
 use std::{
+    borrow::Cow,
     sync::{
         Arc, Mutex,
         mpsc::{Sender, channel},
@@ -465,6 +466,12 @@ fn photo() -> Arc<RenderImage> {
 
 fn main() {
     gpui::Application::with_platform(gpui_ce_linux::current_platform(false)).run(|cx: &mut App| {
+        // The font the app ships, as the app adds it.
+        cx.text_system()
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../../../../../../engine/crates/pm-text/fonts/inter/Inter.ttf"
+            ))])
+            .expect("Inter");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 Point::default(),

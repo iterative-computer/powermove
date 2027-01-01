@@ -16,6 +16,7 @@ pub(crate) mod panel_build;
 
 use crate::session::Controller;
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSAccessibility;
 use pm_kernel::{Call, Caller, HistoryCall, Request, WriteBody};
 use pm_shell::{
@@ -1060,6 +1061,23 @@ impl Controller {
                 Button::new("Cancel", false).cancel(),
             ],
         );
+        #[cfg(not(target_os = "macos"))]
+        let ask = crate::collab::form::ask_line(&label, &alert.informative, &current, &self.host.borrow().window, &self.host.borrow().tokens, cx);
+        #[cfg(not(target_os = "macos"))]
+        cx.spawn(async move |this, cx| {
+            let Ok(text) = ask.recv().await else { return };
+            let next = match numeric {
+                true => text.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| json!(n)),
+                false => Some(json!(text)),
+            };
+            let _ = this.update(cx, |v, cx| match next {
+                Some(next) => v.generated_set_on(&panel, index, next, bound, cx),
+                None => v.note(format!("{label} needs a number."), cx),
+            });
+        })
+        .detach();
+        #[cfg(target_os = "macos")]
+        {
         let mtm = objc2::MainThreadMarker::new().expect("main thread");
         let field = objc2_app_kit::NSTextField::textFieldWithString(
             &objc2_foundation::NSString::from_str(&current),
@@ -1099,6 +1117,7 @@ impl Controller {
             });
         })
         .detach();
+        }
     }
 }
 
@@ -2372,7 +2391,10 @@ pub(crate) fn agent_slot(
     let build = v.agent_panel_builds.get(id)?.clone();
     let mut content = None;
     let mut native_tree = false;
+    #[cfg(target_os = "macos")]
     let mut web_capture = None;
+    #[cfg(not(target_os = "macos"))]
+    let mut web_capture = None::<(pm_shell::layout::Rect, std::sync::Arc<RenderImage>)>;
     if let Some(target) = &build.target {
         content = v.extension_panel(target, rect, cx);
         if content.is_none() {
@@ -2403,13 +2425,20 @@ pub(crate) fn agent_slot(
                 if resolve >= 1. {
                     page.borrow_mut().finish_panel_build(target);
                 } else {
+                    #[cfg(not(target_os = "macos"))]
+                    let done = page.borrow().panel_capture_ready(target, Default::default());
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = (revision, live, &mut web_capture);
+                    #[cfg(target_os = "macos")]
                     let (done, image) = page
                         .borrow_mut()
                         .panel_build_snapshot(target, revision, live);
                     capture_done = done;
+                    #[cfg(target_os = "macos")]
                     if done && image.is_none() {
                         v.agent_panel_builds.get_mut(id).unwrap().snapshot = None;
                     }
+                    #[cfg(target_os = "macos")]
                     if let Some((source, image)) = image {
                         let key = (&*image as *const objc2_app_kit::NSImage) as usize;
                         let cached = v.agent_panel_builds.get_mut(id).unwrap();

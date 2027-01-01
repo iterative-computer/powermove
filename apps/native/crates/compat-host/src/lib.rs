@@ -16,6 +16,10 @@ mod mac;
 pub use mac::{
     MacDomHost, PanelSnapshotCache, SheetCall, SheetGate, StoreDataStores, set_sheet_gate,
 };
+#[cfg(not(target_os = "macos"))]
+mod absent;
+#[cfg(not(target_os = "macos"))]
+pub use absent::{MacDomHost, PanelSnapshotCache, StoreDataStores};
 #[cfg(target_os = "macos")]
 mod panel_cache;
 #[cfg(target_os = "macos")]

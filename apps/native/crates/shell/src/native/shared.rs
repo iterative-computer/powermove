@@ -391,8 +391,10 @@ pub(super) fn tool_segments(mods: &[ExtensionToolbarMod]) -> Vec<isize> {
     out
 }
 pub(super) fn toolbar_hidden(mods: &[ExtensionToolbarMod], target: &str) -> bool {
-    mods.iter()
-        .any(|patch| patch.target == target && patch.hidden == Some(true))
+    !crate::menu::is_here(target)
+        || mods
+            .iter()
+            .any(|patch| patch.target == target && patch.hidden == Some(true))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ToolbarSpacerKind {

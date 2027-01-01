@@ -30,6 +30,7 @@ mod asking;
 pub mod avatars;
 mod branches;
 mod changes_panel;
+#[cfg(target_os = "macos")]
 mod choices;
 mod clashes;
 pub(crate) mod compared;
@@ -46,7 +47,7 @@ mod fake_renders;
 #[cfg(debug_assertions)]
 pub mod fake_reviews;
 mod finds;
-mod form;
+pub(crate) mod form;
 mod held;
 pub(crate) mod history;
 mod history_panel;
@@ -58,7 +59,9 @@ pub mod payer;
 mod paying;
 pub mod person;
 pub(crate) mod picture;
+#[cfg(target_os = "macos")]
 pub mod picture_sheet;
+#[cfg_attr(not(target_os = "macos"), path = "playing_absent.rs")]
 mod playing;
 pub mod render_sheet;
 pub mod renders;
