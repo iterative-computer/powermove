@@ -114,7 +114,7 @@ fn colour([r, g, b, a]: [f32; 4]) -> Hsla {
             1.055 * c.powf(1. / 2.4) - 0.055
         }
     });
-    rgb_to_hsla(Rgba::new(r, g, b, a))
+    gpui::rgb_to_hsla(Rgba::new(r, g, b, a))
 }
 fn shade(opacity: f32) -> Hsla {
     gpui::hsla(0., 0., 0., opacity)
