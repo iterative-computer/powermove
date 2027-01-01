@@ -103,7 +103,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
     "cancelling",
   ].includes(s.run.phase);
   const jobs = model.activeQueueJobs;
-  const rendering = jobs.find((job) => job.status === "Rendering");
+  const { rendering, elsewhere } = model;
   const running = active || !!rendering;
   const fraction =
     s.run.phase === "rendering" || s.run.phase === "checking"
@@ -286,8 +286,8 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 disabled={s.run.phase === "cancelling"}
                 onClick={() =>
                   watch(
-                    !active && rendering
-                      ? model.queueAction(rendering.id, "cancel")
+                    elsewhere
+                      ? model.queueAction(elsewhere.id, "cancel")
                       : model.cancel(),
                   )
                 }
