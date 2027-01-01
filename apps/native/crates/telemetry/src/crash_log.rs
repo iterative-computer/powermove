@@ -320,7 +320,7 @@ fn libraries(out: &mut Out, program: &[u8]) {
                     let code = name.get().ends_with(b".so")
                         || name.get().windows(4).any(|w| w == b".so.")
                         || name.get() == program;
-                    if named && code && name.get() == library.get() && start >= to {
+                    if named && code && offset > 0 && name.get() == library.get() && start >= to {
                         to = end;
                     } else if named && code && offset == 0 {
                         library.line(out, from, to);

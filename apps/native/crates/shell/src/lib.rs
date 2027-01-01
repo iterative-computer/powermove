@@ -59,6 +59,7 @@ pub mod slot_stage;
 mod native;
 pub mod native_control;
 pub mod glass_bar;
+mod note_says;
 mod rolling;
 pub mod scopes;
 pub mod session;
@@ -102,7 +103,7 @@ pub use native::{
 pub use native::chooser_rows::Spec as ChooserSpec;
 #[cfg(not(target_os = "macos"))]
 pub use native::{
-    PopupAt, ViewerPlace, menu_open, menu_overlay, over_window, popout_key_down, popout_key_up, popup,
+    PopupAt, ViewerPlace, menu_open, menu_overlay, note_card, note_switch, over_window, popout_key_down, popout_key_up, popup,
     show_popup, show_popup_with_icons, window_tabs,
 };
 #[cfg(target_os = "macos")]

@@ -87,6 +87,15 @@ fn child() {
                 eprintln!("the engine's own fault is over");
                 std::arch::asm!("ud2");
             }
+            "read" => {
+                // As whoever looks up names does: the program's file once more.
+                let file = std::fs::File::open("/proc/self/exe").unwrap();
+                let length = file.metadata().unwrap().len() as usize;
+                let descriptor = std::os::fd::AsRawFd::as_raw_fd(&file);
+                let at = libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_PRIVATE, descriptor, 0);
+                assert_ne!(at, libc::MAP_FAILED);
+                write_to(8);
+            }
             "two" => {
                 std::thread::spawn(|| write_to(8));
                 write_to(8);
@@ -142,6 +151,15 @@ fn a_crash_in_our_code_names_the_place_and_ends_as_it_would_have() {
             assert!(log.contains("thread=\"drawing\""));
         }
     }
+}
+#[test]
+fn the_program_read_as_a_file_is_not_part_of_the_program() {
+    let (_, log) = crash("read");
+    let (_, libraries) = log.split_once("\nlibraries:\n").unwrap();
+    let (range, _) = libraries.lines().find_map(|l| l.split_once(" crash_log-")).unwrap();
+    let (from, to) = range.split_once('-').unwrap();
+    let size = hex(&to[2..]) - hex(&from[2..]);
+    assert!(size < 1 << 32, "{size:#x}\n{log}");
 }
 #[test]
 fn a_crash_in_a_library_is_followed_back_into_our_code() {
