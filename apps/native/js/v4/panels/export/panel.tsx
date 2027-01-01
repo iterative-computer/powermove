@@ -163,7 +163,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
     "cancelling",
   ].includes(s.run.phase);
   const jobs = model.activeQueueJobs;
-  const rendering = jobs.find((job) => job.status === "Rendering" && !job.link);
+  const { rendering, elsewhere } = model;
   // A link's video goes on by itself and leaves the sheet free.
   const sending = jobs.find((job) => job.link && (job.status === "Rendering" || job.status === "Sending"));
   const running = active || !!rendering || !!sending;
@@ -348,8 +348,8 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 disabled={s.run.phase === "cancelling"}
                 onClick={() =>
                   watch(
-                    !active && rendering
-                      ? model.queueAction(rendering.id, "cancel")
+                    elsewhere
+                      ? model.queueAction(elsewhere.id, "cancel")
                       : model.cancel(),
                   )
                 }
