@@ -12,6 +12,16 @@ use std::{
 pub const VERSION: &str = "0.6.0";
 pub const HEADER_HASH: &str = "bbf5386cbd965136";
 pub const SAMPLE_RATE: usize = 16_000;
+
+/// Per-model worker count. Recognition and alignment run concurrently,
+/// so letting either pool use every core can slow both down.
+pub fn cpu_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .saturating_sub(2)
+        .clamp(1, 6)
+}
+
 const ERR_ABORTED: c_int = 13;
 const ERR_OUTPUT_TRUNCATED: c_int = 18;
 const ERR_OUTPUT_REPETITION: c_int = 19;

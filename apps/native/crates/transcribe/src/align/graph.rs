@@ -318,11 +318,7 @@ impl Network {
             let set = (a.backend_reg_get_proc_address)(reg, c"ggml_backend_set_n_threads".as_ptr());
             if !set.is_null() {
                 let set: unsafe extern "C" fn(Handle, i32) = std::mem::transmute(set);
-                let n = std::thread::available_parallelism()
-                    .map_or(4, |n| n.get())
-                    .saturating_sub(2)
-                    .clamp(1, 8);
-                set(net.cpu, n as i32);
+                set(net.cpu, crate::runtime::cpu_threads() as i32);
             }
             if !cpu_only {
                 net.gpu = (a.init_device)(1, std::ptr::null());

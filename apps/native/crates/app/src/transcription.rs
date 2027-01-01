@@ -286,7 +286,7 @@ fn threads() -> usize {
     if cfg!(target_os = "macos") {
         return 1;
     }
-    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 6)
+    pm_transcribe::runtime::cpu_threads()
 }
 /// Backend discovery must finish once before any thread loads a model.
 /// The idle probe and a real request never share a model or session.
