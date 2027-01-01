@@ -91,6 +91,16 @@ pub fn read(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<StillI
     crate::elsewhere::here()?;
     let err = |e: image::ImageError| MediaError::Image(e.to_string());
     let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    // Targa has no magic number. The header was checked by sniff(), and a
+    // stored attachment or project object need not have a .tga suffix.
+    #[cfg(target_os = "linux")]
+    let reader = if format == ImageFormat::Tga {
+        let mut reader = reader;
+        reader.set_format(image::ImageFormat::Tga);
+        reader
+    } else {
+        reader
+    };
     let mut decoder = reader.into_decoder().map_err(err)?;
     let profile = decoder.icc_profile().map_err(err)?;
     let profile = if format == ImageFormat::Tiff && profile.is_none() {

@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       clang libclang-dev lld cmake ninja-build nasm make perl pkg-config python3 xz-utils curl git ca-certificates \
       libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
       libxcb1-dev libfontconfig-dev libfreetype-dev libasound2-dev libtbb-dev \
-      libvulkan1 vulkan-tools libegl1 libgl1 libgbm1 mesa-vulkan-drivers \
+      libvulkan-dev glslc spirv-headers vulkan-tools libegl1 libgl1 libgbm1 mesa-vulkan-drivers \
       dbus sway swaybg grim wtype wlrctl wayland-utils xvfb xdotool imagemagick \
       fontconfig fonts-dejavu-core adwaita-icon-theme \
     && rustup component add clippy rustfmt \

@@ -332,6 +332,13 @@ mod linux {
             let more = thread::Builder::new().spawn(|| ()).map(drop);
             assert!(more.is_err(), "a thread more");
             say(format!("a thread once it runs: {}", word(&more)));
+            // Newer kernels let the calls of their own probes past every list.
+            // Made from anywhere but a probe they do nothing: the first ends who
+            // makes it, unless it listens, and the second has an error of its own.
+            const PROBES: [i64; 2] = [335, 336];
+            extern "C" fn listen(_: i32) {}
+            // SAFETY: a handler that does nothing.
+            unsafe { libc::signal(libc::SIGILL, listen as extern "C" fn(i32) as usize) };
             for number in (0..1024).filter(|number| !PASSES.contains(number)) {
                 // SAFETY: refused, or the number of nothing.
                 let result = done(unsafe {
@@ -343,11 +350,11 @@ mod linux {
                     libc::SYS_sched_getscheduler | libc::SYS_sched_getparam => None,
                     _ => Some(libc::EPERM),
                 };
-                assert_eq!(
-                    result.err().and_then(|e| e.raw_os_error()),
-                    expected,
-                    "call {number}"
-                );
+                let got = result.err().and_then(|e| e.raw_os_error());
+                if PROBES.contains(&number) && got == Some(libc::EPROTO) {
+                    continue;
+                }
+                assert_eq!(got, expected, "call {number}");
             }
             say(format!(
                 "of 1024 system calls, {} pass, and no other",
@@ -673,14 +680,18 @@ mod linux {
             .collect::<Vec<_>>()[..]
         {
             ["attack", root, port] => {
+                let own = std::process::id();
                 // SAFETY: the other process only waits, and ends with this one.
+                // It has to look: Landlock keeps the signal of this one's end in.
                 let other = unsafe { libc::fork() };
                 if other == 0 {
                     unsafe {
-                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                        loop {
-                            libc::pause();
+                        // Or the test would wait for its words too.
+                        libc::close(2);
+                        while libc::getppid() as u32 == own {
+                            libc::usleep(50_000);
                         }
+                        libc::_exit(0);
                     }
                 }
                 let place = Place {

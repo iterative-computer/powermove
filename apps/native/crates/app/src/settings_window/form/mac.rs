@@ -2678,22 +2678,6 @@ struct DisclosureRow {
     expanded: Option<bool>,
 }
 
-/// The lit tile standing for a kind of extension, by the symbol the page
-/// names it with.
-fn kind_tile(symbol: &str) -> &'static str {
-    match symbol {
-        "rectangle.split.2x1" => "window",
-        "wand.and.stars" => "effects",
-        "paintpalette" => "appearance",
-        "square.3.layers.3d" => "layers",
-        "film" => "media",
-        "hammer" => "tools",
-        "arrow.triangle.branch" => "forks",
-        "slider.horizontal.3" => "mods",
-        _ => "extensions",
-    }
-}
-
 impl DisclosureRow {
     fn new(mtm: objc2::MainThreadMarker, control: FormControl) -> Self {
         let container = NSView::new(mtm);
