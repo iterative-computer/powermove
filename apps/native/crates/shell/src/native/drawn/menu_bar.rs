@@ -220,11 +220,19 @@ pub(super) fn send(sender: &async_channel::Sender<Command>, key: &str, window: &
         "minimize" => window.minimize_window(),
         "zoomWindow" => window.zoom_window(),
         _ => {
-            let _ = sender.try_send(Command {
-                name: name.into(),
-                args,
-                token: None,
-            });
+            let command = Command { name: name.into(), args, token: None };
+            if name == "panelLibrary" {
+                // Covers use the last painted frame. Paint once with the menu
+                // or command palette closed before taking them.
+                let sender = sender.clone();
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |_, _| {
+                        let _ = sender.try_send(command);
+                    });
+                });
+            } else {
+                let _ = sender.try_send(command);
+            }
         }
     }
 }
