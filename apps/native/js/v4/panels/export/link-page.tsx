@@ -1,7 +1,8 @@
 import { useState } from "preact/hooks";
 import * as UI from "../../src/components";
-import { Group } from "./group";
-import { ends, type ClientLink } from "./link";
+import { clockDate } from "../../src/clock";
+import { More, Row } from "./group";
+import { ends, type ReviewLink } from "./link";
 import type { ExportModel } from "./model";
 const { token } = UI;
 const row = {
@@ -18,281 +19,176 @@ const detail = {
   color: token("colors.muted"),
   fontSize: token("typography.minimum"),
 };
-const oneLine = {
-  whiteSpace: "nowrap",
-  overflow: "hidden",
-  textOverflow: "ellipsis",
-} as const;
 type Watch = (job: Promise<unknown>) => void;
 
-/** A link there is already. One press sends the next video to it. */
-function Client(props: {
-  key?: string;
-  link: ClientLink;
-  chosen: boolean;
-  disabled: boolean;
-  onChoose: () => void;
-}) {
-  const { link, chosen } = props;
-  return (
-    <UI.ListItem
-      id={`export.link.${link.id}`}
-      label={link.client}
-      title={link.client}
-      selected={chosen}
-      disabled={props.disabled}
-      onSelect={props.onChoose}
-      style={{
-        ...row,
-        height: token("metrics.form_row"),
-      }}
-    >
-      <text style={{ ...text, ...oneLine, flexGrow: 1, flexShrink: 1 }}>
-        {link.client}
-      </text>
-      <text style={{ ...detail, flexShrink: 0 }}>{`V${link.next}`}</text>
-    </UI.ListItem>
-  );
-}
-/** What a new link is made with, which hardly anybody changes. */
-function Options({ model, busy }: { model: ExportModel; busy: boolean }) {
+/** "Launch Film · V3", with its day where two have the name. */
+const called = (link: ReviewLink, all: ReviewLink[]) => {
+  const twice = all.filter((one) => one.name === link.name).length > 1;
+  const day = twice
+    ? ` · ${clockDate(Date.parse(link.made), { month: "short", day: "numeric" })}`
+    : "";
+  return `${link.name}${day} · V${link.next}`;
+};
+/** Which link the video goes to, and how a new one is made: the rows under
+ * Send To. */
+export function LinkRows({ model, busy }: { model: ExportModel; busy: boolean }) {
   const [open, setOpen] = useState(false);
   const { link } = model;
-  const { bindings } = model.state;
-  const field = (
-    id: "title" | "password",
-    label: string,
-    value: string,
-    placeholder: string,
-    set: (value: string) => void,
-  ) => (
-    <UI.FormRow
-      label={label}
-      control={
-        <UI.TextField
-          id={`export.link.${id}`}
-          label={label}
-          binding={id === "title" ? bindings.linkTitle : bindings.linkPassword}
-          value={value}
-          disabled={busy}
-          style={{ width: token("metrics.value_column") }}
-          metadata={{ placeholder }}
-          onInput={(e) => model.draft(() => set(String(e.value ?? "")))}
-        />
-      }
-    />
-  );
-  return (
-    <UI.DisclosureGroup
-      id="export.link.options"
-      label="Options"
-      open={open}
-      onChange={setOpen}
-      alwaysShowChevron
-    >
-      <Group name="Options">
-        {field(
-          "title",
-          "Title on the Page",
-          link.title ?? model.state.send!.title,
-          model.state.send!.title,
-          (title) => (link.title = title),
-        )}
-        {field(
-          "password",
-          "Password",
-          link.password,
-          "None",
-          (password) => (link.password = password),
-        )}
-        <UI.FormRow
-          label="Link Ends"
-          control={
-            <UI.PopUpButton
-              id="export.link.ends"
-              binding={bindings.linkEnds}
-              label="Link Ends"
-              value={link.ends}
-              options={ends}
-              disabled={busy}
-              onChange={(e) => model.draft(() => (link.ends = Number(e.value)))}
-            />
-          }
-        />
-        <UI.FormRow
-          label="Allow Download"
-          control={
-            <UI.Checkbox
-              id="export.link.download"
-              binding={bindings.linkDownload}
-              label="Allow Download"
-              value={link.download}
-              disabled={busy}
-              style={{
-                ...row,
-                width: token("metrics.hit"),
-                height: token("metrics.row"),
-                justifyContent: "end",
-              }}
-              onChange={(e) => model.draft(() => (link.download = !!e.value))}
-            />
-          }
-        />
-      </Group>
-    </UI.DisclosureGroup>
-  );
-}
-/** The sheet when the video goes to a client. */
-export function LinkOptions({
-  model,
-  busy,
-}: {
-  model: ExportModel;
-  busy: boolean;
-}) {
-  const { link } = model;
   const { bindings, send } = model.state;
-  const facts = send!;
+  const { links, title } = send!;
   const { to } = link;
+  const told = to?.done.filter((note) => link.tells(note.id)).length ?? 0;
   return (
     <>
-      <Group label={facts.links.length ? "For" : undefined} name="For">
-        {facts.links.length ? (
-          <UI.List
-            id="export.link.clients"
-            label="Clients"
-            metadata={{ scrollOwner: "parent" }}
-            style={{
-              paddingTop: token("metrics.gap"),
-              paddingBottom: token("metrics.gap"),
-            }}
-          >
-            {facts.links.map((one) => (
-              <Client
-                key={one.id}
-                link={one}
-                chosen={to?.id === one.id}
-                disabled={busy}
-                onChoose={() => model.draft(() => link.choose(one.id))}
-              />
-            ))}
-          </UI.List>
-        ) : null}
-        <UI.FormRow
-          id="export.row.client"
-          label={facts.links.length ? "Someone Else" : "For"}
-          detail="Only you see this name."
-          control={
+      {links.length ? (
+        <Row id="export.row.link" label="Link">
+          <UI.PopUpButton
+            id="export.link"
+            binding={bindings.link}
+            label="Link"
+            value={to?.id ?? (link.makes ? "" : "choose")}
+            disabled={busy}
+            options={[
+              ...(to || link.makes
+                ? []
+                : [{ v: "choose", label: "Choose a Link", disabled: true }]),
+              ...links.map((one) => ({ v: one.id, label: called(one, links) })),
+              { separator: true as const },
+              { v: "", label: "New Link" },
+            ]}
+            onChange={(e) => model.draft(() => link.choose(String(e.value)))}
+          />
+        </Row>
+      ) : null}
+      {link.makes ? (
+        <>
+          <Row id="export.row.linkTitle" label="Name">
             <UI.TextField
-              id="export.link.client"
-              binding={bindings.linkClient}
-              label="Client"
-              value={link.client}
+              id="export.link.title"
+              label="Name"
+              title="What the page calls the video."
+              binding={bindings.linkTitle}
+              value={link.title ?? title}
               disabled={busy}
-              style={{ width: token("metrics.value_column") }}
-              metadata={{ placeholder: "Client name" }}
+              metadata={{ placeholder: title }}
               onInput={(e) =>
                 model.draft(
-                  () => (link.client = String(e.value ?? "").slice(0, 60)),
+                  () => (link.title = String(e.value ?? "").slice(0, 120)),
                 )
               }
             />
-          }
-        />
-      </Group>
-      {to?.done.length ? (
-        <Group label={`Done in V${to.next}`}>
-          {to.done.map((note) => (
-            <div
-              key={note.id}
-              style={{
-                ...row,
-                paddingLeft: token("metrics.inset"),
-                paddingRight: token("metrics.inset"),
-                minHeight: token("metrics.form_row"),
-              }}
-            >
-              <UI.Checkbox
-                id={`export.done.${note.id}`}
-                binding={bindings.linkDone}
-                label={note.text}
-                title={note.text}
-                value={link.tells(note.id)}
-                disabled={busy}
-                onChange={(e) =>
-                  model.draft(() => link.tell(note.id, !!e.value))
-                }
-              />
-              <text style={{ ...text, ...oneLine, flexGrow: 1, flexShrink: 1 }}>
-                {note.text}
-              </text>
-              <text style={{ ...detail, flexShrink: 0 }}>{note.by}</text>
-            </div>
-          ))}
-        </Group>
-      ) : null}
-      {facts.most || facts.part ? (
-        <Group label="Video">
-          {facts.most ? (
-            <UI.FormRow
-              label="Resolution"
-              control={
-                <UI.SegmentedControl
-                  id="export.link.size"
-                  label="Resolution"
-                  value={link.size}
+          </Row>
+          <More
+            id="export.link.options"
+            label="Link Options"
+            value={
+              open
+                ? undefined
+                : [
+                    link.download ? "Can be downloaded" : null,
+                    link.password ? "Password" : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ") || undefined
+            }
+            open={open}
+            onChange={setOpen}
+          />
+          {open ? (
+            <>
+              <Row label="Allow Download">
+                <UI.Switch
+                  id="export.link.download"
+                  binding={bindings.linkDownload}
+                  label="Allow Download"
+                  value={link.download}
                   disabled={busy}
-                  options={[
-                    { id: "hd", label: "1080p" },
-                    { id: "most", label: facts.most },
-                  ]}
-                  onChange={(size) =>
-                    model.draft(() => (link.size = size as "hd" | "most"))
+                  onChange={(e) =>
+                    model.draft(() => (link.download = !!e.value))
                   }
                 />
-              }
-            />
-          ) : null}
-          {facts.part ? (
-            <UI.FormRow
-              label="Range"
-              control={
-                <UI.PopUpButton
-                  id="export.link.part"
-                  binding={bindings.linkPart}
-                  label="Range"
-                  value={link.part}
+              </Row>
+              <Row label="Password">
+                <UI.TextField
+                  id="export.link.password"
+                  label="Password"
+                  binding={bindings.linkPassword}
+                  value={link.password}
                   disabled={busy}
-                  options={[
-                    { v: false, label: "Whole composition" },
-                    { v: true, label: `Work area · ${facts.part}` },
-                  ]}
-                  onChange={(e) => model.draft(() => (link.part = !!e.value))}
+                  metadata={{ placeholder: "None" }}
+                  onInput={(e) =>
+                    model.draft(() => (link.password = String(e.value ?? "")))
+                  }
                 />
-              }
-            />
+              </Row>
+              <Row label="Link Ends">
+                <UI.PopUpButton
+                  id="export.link.ends"
+                  binding={bindings.linkEnds}
+                  label="Link Ends"
+                  value={link.ends}
+                  options={ends}
+                  disabled={busy}
+                  onChange={(e) =>
+                    model.draft(() => (link.ends = Number(e.value)))
+                  }
+                />
+              </Row>
+            </>
           ) : null}
-        </Group>
+        </>
+      ) : to?.done.length ? (
+        <>
+          <More
+            id="export.link.done"
+            label={`Say What’s Done in V${to.next}`}
+            value={`${told} of ${to.done.length}`}
+            open={open}
+            onChange={setOpen}
+          />
+          {open
+            ? to.done.map((note) => (
+                <Row key={note.id} label={note.text} detail={note.by} wraps>
+                  <UI.Switch
+                    id={`export.done.${note.id}`}
+                    binding={bindings.linkDone}
+                    label={note.text}
+                    value={link.tells(note.id)}
+                    disabled={busy}
+                    onChange={(e) =>
+                      model.draft(() => link.tell(note.id, !!e.value))
+                    }
+                  />
+                </Row>
+              ))
+            : null}
+        </>
       ) : null}
-      {to ? null : <Options model={model} busy={busy} />}
     </>
   );
 }
-/** What stands in the way and the ways out, or what Send does. */
+/** What stands in the way and the ways out, or what will be sent. */
 export function LinkLine({
   model,
+  summary,
+  warns,
   watch,
 }: {
   model: ExportModel;
+  /** The video, or why it can't be made. */
+  summary: string;
+  warns: boolean;
   watch: Watch;
 }) {
   const facts = model.state.send!;
-  const problem = model.link.problem;
-  const said = facts.refused ?? problem?.title;
+  const problem = model.linkProblem;
+  const said = facts.refused ?? problem?.title ?? summary;
   const note = facts.refused
     ? undefined
     : (problem?.note ??
-      `The link is copied when you send. The video follows once it’s made.${facts.hdr ? " HDR is sent as standard color." : ""}`);
+      (warns
+        ? undefined
+        : "The link is copied right away. The video plays there once it’s sent."));
   return (
     <div
       id="export.link.line"
@@ -303,6 +199,8 @@ export function LinkLine({
         justifyContent: "space-between",
         gap: token("space.md"),
         flexShrink: 0,
+        // With the words in the cards.
+        paddingLeft: token("space.lg"),
       }}
     >
       <div
@@ -314,16 +212,17 @@ export function LinkLine({
           overflow: "hidden",
         }}
       >
-        {said ? (
-          <text
-            style={{
-              ...text,
-              color: token(facts.refused ? "colors.warning" : "colors.text"),
-            }}
-          >
-            {said}
-          </text>
-        ) : null}
+        <text
+          style={
+            facts.refused || (warns && !problem)
+              ? { ...detail, color: token("colors.warning") }
+              : problem
+                ? text
+                : { ...detail, color: token("colors.secondary") }
+          }
+        >
+          {said}
+        </text>
         {note ? (
           <text style={{ ...detail, color: token("colors.secondary") }}>
             {note}

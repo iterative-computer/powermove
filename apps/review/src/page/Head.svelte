@@ -1,5 +1,5 @@
 <script lang="ts">
-  /* What is watched, whose it is and which one; and what the client says to it in the end. */
+  /* What is watched, whose it is and which one; and what they say to it in the end. */
   import Face from './Face.svelte';
   import Grow from './Grow.svelte';
   import Icon from './Icon.svelte';

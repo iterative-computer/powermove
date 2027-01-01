@@ -11,7 +11,7 @@
 //!   [`verify`] and an [`atomic`] move into place.
 //! * `movie` (engine integration off macOS): H.264 and HEVC through NVENC, AAC and PCM,
 //!   muxed by FFmpeg, verified by decoding the whole file.
-//! * `webm` (macOS engine integration): VP9 and VP8 (with alpha) through libvpx and Opus through libopus,
+//! * `webm` (engine integration): VP9 and VP8 (with alpha) through libvpx and Opus through libopus,
 //!   muxed by FFmpeg, verified by demuxing and decoding.
 //! * [`png`]: PNG sequences and stills, 8 or 16-bit, verified losslessly.
 //! * [`export`]: platform delivery for every format ([`OutputSink`]).
@@ -48,7 +48,7 @@ pub mod schedule;
 pub mod settings;
 pub mod timescale;
 pub mod verify;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(feature = "engine")]
 pub mod webm;
 
 #[cfg(all(feature = "engine", target_os = "macos"))]
@@ -75,7 +75,7 @@ pub enum OutputSink {
     VideoToolbox(Box<mac::VideoToolboxSink>),
     /// libvpx encodes on the calling thread, so it runs one frame behind
     /// the conversion.
-    #[cfg(all(feature = "engine", target_os = "macos"))]
+    #[cfg(feature = "engine")]
     Webm(Box<pipeline::Overlapped<webm::WebmSink>>),
     #[cfg(all(feature = "engine", not(target_os = "macos")))]
     Movie(Box<movie::MovieSink>),
@@ -107,15 +107,17 @@ impl OutputSink {
                 }
             }
             Container::Webm => {
-                #[cfg(all(feature = "engine", target_os = "macos"))]
+                #[cfg(feature = "engine")]
                 {
                     Ok(OutputSink::Webm(Box::new(pipeline::Overlapped::new(
                         webm::WebmSink::new(spec)?,
                     )?)))
                 }
-                #[cfg(not(all(feature = "engine", target_os = "macos")))]
+                #[cfg(not(feature = "engine"))]
                 {
-                    Err(Error::MacOnly("WebM"))
+                    Err(Error::Encode(
+                        "video export requires the engine feature".into(),
+                    ))
                 }
             }
             Container::PngSequence | Container::PngStill => {
@@ -132,7 +134,7 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.video(index, input),
-            #[cfg(all(feature = "engine", target_os = "macos"))]
+            #[cfg(feature = "engine")]
             OutputSink::Webm(s) => s.video(index, input),
             #[cfg(all(feature = "engine", not(target_os = "macos")))]
             OutputSink::Movie(s) => s.video(index, input),
@@ -144,7 +146,7 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.video(index, &input),
-            #[cfg(all(feature = "engine", target_os = "macos"))]
+            #[cfg(feature = "engine")]
             OutputSink::Webm(s) => s.video_owned(index, input),
             #[cfg(all(feature = "engine", not(target_os = "macos")))]
             OutputSink::Movie(s) => s.video(index, &input),
@@ -179,7 +181,7 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.audio(interleaved),
-            #[cfg(all(feature = "engine", target_os = "macos"))]
+            #[cfg(feature = "engine")]
             OutputSink::Webm(s) => s.audio(interleaved),
             #[cfg(all(feature = "engine", not(target_os = "macos")))]
             OutputSink::Movie(s) => s.audio(interleaved),
@@ -199,7 +201,7 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.finish(),
-            #[cfg(all(feature = "engine", target_os = "macos"))]
+            #[cfg(feature = "engine")]
             OutputSink::Webm(s) => s.finish(),
             #[cfg(all(feature = "engine", not(target_os = "macos")))]
             OutputSink::Movie(s) => s.finish(),
@@ -226,7 +228,7 @@ impl Sink for OutputSink {
         match self {
             #[cfg(all(feature = "engine", target_os = "macos"))]
             OutputSink::VideoToolbox(s) => s.finish_with_cancel(cancel),
-            #[cfg(all(feature = "engine", target_os = "macos"))]
+            #[cfg(feature = "engine")]
             OutputSink::Webm(s) => s.finish_with_cancel(cancel),
             #[cfg(all(feature = "engine", not(target_os = "macos")))]
             OutputSink::Movie(s) => s.finish_with_cancel(cancel),
@@ -268,8 +270,16 @@ pub enum Error {
     #[error("muxer: {0}")]
     Mux(String),
     /// Off the Mac: the graphics card cannot make this file.
-    #[error("graphics card: {0}")]
+    #[error("{0}")]
     Card(CardLacks),
+    /// Off the Mac: opening the encoder would take memory this computer needs.
+    #[error(
+        "Not enough free memory for a video this size: it takes about {} GB and {} GB is free. \
+         Close other apps or export it smaller",
+        gigabytes(*.needed),
+        gigabytes(*.available)
+    )]
+    Memory { needed: u64, available: u64 },
     #[error("the disk is full")]
     DiskFull,
     /// The written file failed its check (section 17): what was found,
@@ -284,17 +294,21 @@ pub enum Error {
     GpuCanary(String),
 }
 
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1e9)
+}
+
 /// What a graphics card lacks for an export (`movie`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CardLacks {
     /// There is no card with an encoder, or its driver is too old.
-    #[error("no video encoder answers")]
+    #[error("This computer’s graphics card has no video encoder Powermove can use")]
     Encoder,
-    #[error("it does not encode HEVC")]
+    #[error("This computer’s graphics card doesn’t encode HEVC")]
     Hevc,
-    #[error("it does not encode 10-bit HEVC")]
+    #[error("This computer’s graphics card doesn’t encode 10-bit HEVC")]
     TenBit,
-    #[error("it does not encode frames of this size")]
+    #[error("This computer’s graphics card doesn’t encode pictures this large in this format")]
     Size,
 }
 

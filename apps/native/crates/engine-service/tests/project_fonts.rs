@@ -365,9 +365,25 @@ fn new_text_looks_as_it_did_and_misses_nothing(broker: FontBroker) {
     // this Mac has no San Francisco either.
     let report = app.fonts.look(before.doc_id, &before.document).unwrap();
     let missing: Vec<_> = report.fonts.iter().map(|f| (&*f.family, &*f.drawn)).collect();
-    let expected = [(PREFERRED, &*family())];
-    assert_eq!(missing, expected[..usize::from(family() != PREFERRED)]);
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(missing, [(PREFERRED, "Inter"), ("Apple Color Emoji", "Noto Color Emoji")]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let expected = [(PREFERRED, &*family())];
+        assert_eq!(missing, expected[..usize::from(family() != PREFERRED)]);
+        another_apple_version_is_said_once(&mut app);
+    }
 
+    // The text tool's default, remembered by name or not, is the same one.
+    let remembered = pm_kernel::state::default_tool_state();
+    let font = pm_kernel::state::tool_defaults_from_value(&remembered).text.font;
+    assert_eq!(font, family());
+}
+
+#[cfg(not(target_os = "linux"))]
+fn another_apple_version_is_said_once(app: &mut App) {
     // Made with a version of Apple's font that draws differently: said once.
     // One that only calls itself another version is not.
     let (_, apples) = app.open("apples", SessionSource::New(document("apples", "Helvetica Neue")));
@@ -387,11 +403,37 @@ fn new_text_looks_as_it_did_and_misses_nothing(broker: FontBroker) {
         assert_eq!(news.len(), said, "{key}: {news:?}");
         assert!(news.iter().all(|f| f.problem == Problem::Different));
     }
+}
 
-    // The text tool's default, remembered by name or not, is the same one.
-    let remembered = pm_kernel::state::default_tool_state();
-    let font = pm_kernel::state::tool_defaults_from_value(&remembered).text.font;
-    assert_eq!(font, family());
+#[cfg(target_os = "linux")]
+fn mac_record_survives_a_linux_save(app: &mut App) {
+    use pm_text::new_text::PREFERRED;
+    use pm_text::project_fonts::{FontsLock, LockedFace, SystemFont};
+    let mut lock = FontsLock::default();
+    lock.insert(PREFERRED, "500", LockedFace::System {
+        system: SystemFont { version: "14.0".into(), fingerprint: "0".repeat(32) },
+        fallback: Vec::new(),
+        postscript_name: String::new(),
+    });
+    let (session, snapshot) = app.open("mac", SessionSource::New(document("mac", PREFERRED)));
+    app.fonts.register(snapshot.doc_id, lock.clone(), &|_| None);
+    let first = app.dir.join("from-mac.pmv");
+    app.save(&session, &first);
+    assert!(app.kernel.close("mac"));
+    let (session, snapshot) = app.open("mac", SessionSource::File(first.clone()));
+    let report = app.fonts.look(snapshot.doc_id, &snapshot.document).unwrap();
+    assert_eq!(report.fonts.len(), 1);
+    assert_eq!(report.fonts[0].family, PREFERRED);
+    assert_eq!(report.fonts[0].drawn, "Inter");
+    let second = app.dir.join("saved-again.pmv");
+    app.save(&session, &second);
+    let saved = carried(&second);
+    assert_eq!(saved, carried(&first));
+    let (member, records) = saved;
+    assert!(records.is_empty());
+    assert_eq!(serde_json::from_str::<FontsLock>(&member.unwrap()).unwrap(), lock);
+    assert!(app.kernel.close("mac"));
+    println!("Mac font record survived open and save with no font files");
 }
 
 fn a_restored_version_is_drawn_in_its_fonts(broker: FontBroker) {
@@ -452,6 +494,9 @@ fn a_projects_fonts_travel_with_it(broker: FontBroker) {
     let (font, other) = two_fonts(dir.path());
     let profile = dir.path().join("profile");
     let mut app = App::start(dir.path(), &broker, None);
+
+    #[cfg(target_os = "linux")]
+    mac_record_survives_a_linux_save(&mut app);
 
     // Apple's fonts are nothing to carry.
     let plain = dir.path().join("plain.pmv");

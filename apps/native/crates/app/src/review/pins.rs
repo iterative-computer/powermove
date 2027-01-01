@@ -1,8 +1,8 @@
-//! A client's comments on the timeline: who wrote each, on the ruler where it
+//! A watcher's comments on the timeline: who wrote each, on the ruler where it
 //! belongs. Those too near each other to be told apart stand as one, which
 //! opens under the pointer. What is seen to steps back, and one the playhead
 //! passes looks up.
-use super::notes::{ClientNotes, Now, moment, paint, person};
+use super::notes::{LinkNotes, Now, moment, paint, person};
 use super::{flip, links, veil::veil};
 use crate::timeline_surface::TimelineSurface;
 use gpui::{prelude::*, *};
@@ -60,7 +60,7 @@ pub(super) fn spread(n: usize, middle: f32, [from, to]: [f32; 2]) -> Vec<f32> {
 }
 
 pub struct Pins {
-    pub(super) notes: Entity<ClientNotes>,
+    pub(super) notes: Entity<LinkNotes>,
     timeline: Entity<TimelineSurface>,
     motion: Motion<u64>,
     /// The stack that is open, by its first comment, and how far each is.
@@ -91,7 +91,7 @@ fn timeline_of(timeline: &Entity<TimelineSurface>, tells: impl FnOnce(&mut Timel
 }
 
 impl Pins {
-    pub fn new(notes: Entity<ClientNotes>, timeline: Entity<TimelineSurface>, cx: &mut Context<Self>) -> Self {
+    pub fn new(notes: Entity<LinkNotes>, timeline: Entity<TimelineSurface>, cx: &mut Context<Self>) -> Self {
         cx.observe(&notes, |_, _, cx| cx.notify()).detach();
         cx.observe(&timeline, |_, _, cx| cx.notify()).detach();
         Self {
@@ -262,7 +262,7 @@ impl Render for Pins {
                 let id = note.id.clone();
                 let pressed = (id.clone(), self.notes.clone());
                 let says = format!("{}, {}: {}", note.by.name, now.seconds(note).map_or("whole video".into(), moment), note.text);
-                pins.push(div().id(SharedString::from(format!("client-pin-{id}"))).absolute()
+                pins.push(div().id(SharedString::from(format!("review-pin-{id}"))).absolute()
                     .left(px(x - APART / 2.)).top_0().w(px(APART)).h(px(ruler)).flex().items_center().justify_center()
                     .role(Role::Button).aria_label(says)
                     .opacity(there)
@@ -294,7 +294,7 @@ impl Render for Pins {
             let shut = [first - FACE / 2. - 3., first - FACE / 2. + wide(all.len()) + 3.];
             let wide_open = [fan[0] - APART / 2. - 2., fan[all.len() - 1] + APART / 2. + 2.];
             let side = |n: usize| shut[n] + (wide_open[n] - shut[n]) * open;
-            let tray = div().id(("client-stack", n)).absolute().left(px(side(0))).w(px(side(1) - side(0))).top_0().h(px(ruler)).flex().items_center()
+            let tray = div().id(("review-stack", n)).absolute().left(px(side(0))).w(px(side(1) - side(0))).top_0().h(px(ruler)).flex().items_center()
                 .occlude()
                 .when(open > 0.01, |d| d.child(div().w_full().h(px(OPEN + 6.)).rounded(px(OPEN * ROUND + 3.)).bg(ink(t.colors.floating, open.clamp(0., 1.)))
                     .when(open > 0.6, |d| d.elevated(&t, Elevation::Raised))))
@@ -304,7 +304,7 @@ impl Render for Pins {
         }
         // Not while they are still on their way to where they stand.
         let settled = self.open.values().all(|open| (open.get() - open.target[0]).abs() < 0.05);
-        let shows = self.motion.presence(key("client-look"), self.over.is_some() && settled, &t);
+        let shows = self.motion.presence(key("review-look"), self.over.is_some() && settled, &t);
         let look = looks.filter(|_| shows > 0.).map(|(note, x)| (note.clone(), x));
         if look.is_none() {
             timeline_of(&self.timeline, |timeline, cx| timeline.no_note(cx), cx);

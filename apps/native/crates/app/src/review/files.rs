@@ -1,4 +1,4 @@
-//! The videos sent to clients, as files on this Mac: each under its hash in
+//! The videos sent to watchers, as files on this Mac: each under its hash in
 //! the profile (`caches/review-videos`), limited in size, and never what is
 //! open. One this Mac made is there from the start; any other is fetched.
 use pm_cloud_client::{Cloud, Error, wire::{Sha256, Uuid, reviews::VideoFile}};

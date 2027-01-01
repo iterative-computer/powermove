@@ -177,9 +177,9 @@ pub(crate) fn install(
         v.builtins.settings_chrome = Some(chrome.clone());
         v.builtins.settings_history = History::default();
         #[cfg(target_os = "macos")]
-        let mut form = form::Form::new(chrome.page());
+        let mut form = form::Form::new(form::Page::Settings, chrome.page());
         #[cfg(not(target_os = "macos"))]
-        let mut form = form::Form::default();
+        let mut form = form::Form::new(form::Page::Settings);
         if let Some(section) = v.builtins.settings_reveal.take() {
             form.reveal(&section);
         }

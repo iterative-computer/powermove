@@ -23,7 +23,7 @@ mod linux {
     use serde_json::{Value, json};
 
     /// Inter, which the app registers from the same files.
-    const INTER: &[u8] = include_bytes!("../../../../../engine/crates/pm-text/fonts/inter/Inter.ttf");
+    const INTER: &[u8] = include_bytes!("../../../../../engine/crates/pm-text/fonts/inter/InterVariable.ttf");
 
     struct Row {
         name: &'static str,

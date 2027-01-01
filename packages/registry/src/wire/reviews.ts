@@ -4,9 +4,9 @@ import { IsoDate, Sha1, Sha256, typedName, Uuid } from './common';
 import { Empty, NoContent, Req } from './req';
 import { Sync } from './sync';
 
-/* Review links: a video sent to a client, who watches it in a browser and writes on it, without an account.
+/* Review links: a video sent by a link: whoever has it watches in a browser and writes on it, without an account.
 
-   A link is made for one client and one composition, and keeps its address. Each time a video is sent to it the count goes
+   A link is made for one composition, and keeps its address. Each time a video is sent to it the count goes
    up, V1, V2, V3; the address opens the newest that is there. A note belongs to the video it was written on, at a frame of
    that video, and stays there: nobody says where it would be in an edit that has changed since.
 
@@ -71,7 +71,7 @@ export const ReviewVideo = Film.extend({
   video: z.object({ sha256: Sha256, size: Count }).nullable(), strip: ReviewStrip.nullable(),
   /** Somebody at the link played it. Not who, and not how often. */
   played: z.boolean(), answers: z.array(ReviewAnswer),
-  /** Notes on earlier videos that the client is shown as done since this one. */
+  /** Notes on earlier videos that its page shows as done since this one. */
   done: z.array(Uuid),
 });
 export type ReviewVideo = z.infer<typeof ReviewVideo>;
@@ -85,7 +85,7 @@ export const Review = z.object({
   /** The shared project it belongs to: everyone in that reads its notes. Null: only whoever made it does. It goes
       along when they share the project and say so (`Projects.Create`). */
   projectId: Uuid.nullable(),
-  comp: z.string(), /** Who it is for, which only this side sees. */ client: z.string(), /** What the page calls the video. */ title: z.string(),
+  comp: z.string(), /** What the video is called, on its page too. */ title: z.string(),
   state: ReviewState,
   /** Null for those who only read it. */
   url: z.string().nullable(),
@@ -105,9 +105,9 @@ export const ReviewNote = Note.extend({
 export type ReviewNote = z.infer<typeof ReviewNote>;
 /** A link as Workspace Settings lists it: an owner sees every one, but of those that aren't theirs or a shared project's, no
     more than this. */
-export const ReviewRow = z.object({ id: Uuid, client: z.string(), title: z.string(), projectName: z.string().nullable(), by: Someone.nullable(), createdAt: IsoDate, sentAt: IsoDate.nullable(), state: ReviewState, videos: Count, bytes: Count, mine: z.boolean() });
+export const ReviewRow = z.object({ id: Uuid, title: z.string(), projectName: z.string().nullable(), by: Someone.nullable(), createdAt: IsoDate, sentAt: IsoDate.nullable(), state: ReviewState, videos: Count, bytes: Count, mine: z.boolean() });
 
-const Client = typedName(60), Title = typedName(120), Password = z.string().min(4).max(200);
+const Title = typedName(120), Password = z.string().min(4).max(200);
 const One = z.object({ reviewId: Uuid }), OneVideo = One.extend({ videoId: Uuid }), OneNote = One.extend({ noteId: Uuid });
 const Comp = z.string().min(1).max(200).regex(/^[^\p{Cc}]*$/u);
 const JPEG = z.instanceof(Uint8Array);
@@ -123,17 +123,17 @@ export const Reviews = {
   /** POST /workspaces/:workspaceId/reviews. `id` is the app's, so that asking again after a lost answer makes no second.
       `projectId`: the shared project, if it is one. The address works at once and says that a video is on its way. */
   Make: { Req: Req(z.object({ workspaceId: Uuid }), Empty, z.strictObject({
-    id: Uuid, documentId: z.string().min(1).max(200), projectId: Uuid.nullable().default(null), comp: Comp, client: Client, title: Title,
+    id: Uuid, documentId: z.string().min(1).max(200), projectId: Uuid.nullable().default(null), comp: Comp, title: Title,
     password: Password.nullable().default(null), endsAt: IsoDate.nullable().default(null), download: z.boolean().default(false),
   })), Res: Review },
   Get: { Req: Req(One), Res: Review },
   /** PATCH /reviews/:reviewId. A new password asks everyone again. */
-  Change: { Req: Req(One, Empty, z.strictObject({ client: Client, title: Title, password: Password.nullable(), endsAt: IsoDate.nullable(), download: z.boolean(), comments: z.boolean(), on: z.boolean() }).partial()), Res: Review },
+  Change: { Req: Req(One, Empty, z.strictObject({ title: Title, password: Password.nullable(), endsAt: IsoDate.nullable(), download: z.boolean(), comments: z.boolean(), on: z.boolean() }).partial()), Res: Review },
   /** DELETE /reviews/:reviewId: the address is gone for good, with its notes. A workspace's owner may end any. */
   End: { Req: Req(One), Res: NoContent },
 
   /** POST /reviews/:reviewId/videos, when Send is pressed: it has its number from here on. `id` is the app's. `done`: notes of
-      this link that the client is shown as done with it; each has to be `done`. */
+      this link that its page shows as done with it; each has to be `done`. */
   Send: { Req: Req(One, Empty, Film.strict().extend({ id: Uuid, commit: Sha1.nullable(), comp: Comp, range: z.strictObject({ start: Ticks, end: Ticks }), done: z.array(Uuid).max(REVIEW_LIMITS.notes) })), Res: Review },
   /** PUT /reviews/:reviewId/videos/:videoId/{poster,strip}: a JPEG, before Ready. GET: the JPEG, for a Mac that
    *  doesn't have the video yet. */
@@ -161,13 +161,13 @@ export const Reviews = {
   Still: { Req: Req(OneNote, Empty, JPEG), Res: NoContent },
 } as const;
 
-/** What a notice of kind `review_round` says (`Detail.review`): a client wrote, and has stopped for now. `answer`: what they
+/** What a notice of kind `review_round` says (`Detail.review`): somebody wrote, and has stopped for now. `answer`: what they
     pressed, if they did. One for a round, not one for each note. */
-export const ReviewRound = z.object({ id: Uuid, documentId: z.string(), client: z.string(), title: z.string(), videoId: Uuid, number: z.number().int(), notes: Count, answer: Answer.nullable() });
+export const ReviewRound = z.object({ id: Uuid, documentId: z.string(), title: z.string(), videoId: Uuid, number: z.number().int(), notes: Count, answer: Answer.nullable() });
 
 // ── The page's side ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** A note as the page shows it. `done`: the client is told so, with the newest video, never sooner. */
+/** A note as the page shows it. `done`: the page says so, with the newest video, never sooner. */
 export const PageNote = Note.extend({ mine: z.boolean(), done: z.boolean(), /** An address, once there is one. */ still: z.string().nullable(), replies: z.array(ReviewReply.extend({ mine: z.boolean() })) });
 export type PageNote = z.infer<typeof PageNote>;
 export const PageVideo = Film.extend({

@@ -4,8 +4,6 @@ use gpui::{prelude::*, *};
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use gpui_macos::native_text::{NumberReader, TextEvent, TextKind};
-#[cfg(target_os = "macos")]
 pub use mac::{TextField, available};
 
 #[cfg(not(target_os = "macos"))]
@@ -13,61 +11,7 @@ mod drawn;
 #[cfg(not(target_os = "macos"))]
 pub use drawn::{TextField, available};
 
-#[cfg(not(target_os = "macos"))]
-mod events {
-    use std::rc::Rc;
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum TextKind {
-        Primary,
-        Multiline,
-        DenseText,
-        DenseNumber,
-        /// A form's text field (Settings): AppKit's own bordered, rounded field,
-        /// shown at all times, as System Settings has it.
-        Form,
-        /// A form's number field: as `Form`, the value right-aligned in tabular
-        /// digits; it may carry a stepper (`NativeTextSlot::set_stepper`).
-        FormNumber,
-        /// On-canvas text: an invisible `NSTextView` owns typing, IME, dictation,
-        /// emoji and spelling while the host draws the text, caret and selection
-        /// from its own layout. Clicks pass through to the host; blurring reports
-        /// `Blurred` instead of committing, so the host decides.
-        Canvas,
-        /// A message composer: a multiline text view where Return submits and
-        /// Shift- or Option-Return starts a new line (IME, spelling, dictation
-        /// and emoji are AppKit's own).
-        Composer,
-    }
-    impl TextKind {
-        pub fn number(self) -> bool {
-            matches!(self, Self::DenseNumber | Self::FormNumber)
-        }
-    }
-    #[derive(Clone, Debug, PartialEq)]
-    pub enum TextEvent {
-        Changed(String),
-        Committed(String),
-        Cancelled,
-        /// Canvas only: the selected UTF-16 range changed.
-        Selection {
-            start: usize,
-            end: usize,
-        },
-        /// Canvas only: an editing chord the host handles (`commit`, `bold`,
-        /// `italic`, `larger`, `smaller`, `larger10`, `smaller10`, `alignLeft`,
-        /// `alignCenter`, `alignRight`, `up`, `down`, `shiftUp`, `shiftDown`).
-        /// A plain multiline field sends `tab` / `backtab`: focus moves on.
-        /// A composer sends `escape`.
-        Key(&'static str),
-        /// Canvas only: the editor lost first responder.
-        Blurred,
-        /// Return in a composer, with the text as typed.
-        Submitted(String),
-    }
-    pub type NumberReader = Rc<dyn Fn(&str, &str) -> Option<String>>;
-}
-#[cfg(not(target_os = "macos"))]
-pub use events::*;
+pub use gpui::text_entry::{NumberReader, TextEvent, TextKind};
 
 pub(crate) const COMPOSER_TEXT_ORIGIN: (f32, f32) = (7., 7.);
 /// Figures of one width: a value keeps its place as it is dragged or typed in.

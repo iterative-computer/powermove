@@ -1,4 +1,4 @@
-//! `packages/registry/src/wire/reviews.ts`: a video sent to a client by a
+//! `packages/registry/src/wire/reviews.ts`: a video sent by a
 //! link, and what they wrote on it. Only the app's side: the page has its own. What is
 //! written again is what the app keeps to read offline.
 use super::{Sha1, Sha256, Time, Uuid, avatar::{Avatar, Who}, shown};
@@ -111,7 +111,7 @@ pub struct ReviewVideo {
     /// Somebody at the link played it.
     pub played: bool,
     pub answers: Vec<Answered>,
-    /// Notes on earlier videos that the client is shown as done since this
+    /// Notes on earlier videos that its page shows as done since this
     /// one.
     pub done: Vec<Uuid>,
 }
@@ -140,7 +140,7 @@ pub struct NoteCount {
     pub open: u32,
     pub all: u32,
 }
-/// A link made for one client and one composition.
+/// A link made for one composition.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Review {
@@ -152,10 +152,7 @@ pub struct Review {
     /// The shared project it belongs to; `None`: only its maker reads it.
     pub project_id: Option<Uuid>,
     pub comp: String,
-    /// Who it is for, which only this side sees.
-    #[serde(deserialize_with = "super::name")]
-    pub client: String,
-    /// What the page calls the video.
+    /// What the video is called, on its page too.
     #[serde(deserialize_with = "super::name")]
     pub title: String,
     pub state: ReviewState,
@@ -231,8 +228,6 @@ pub struct ReviewNote {
 pub struct ReviewRow {
     pub id: Uuid,
     #[serde(deserialize_with = "super::name")]
-    pub client: String,
-    #[serde(deserialize_with = "super::name")]
     pub title: String,
     #[serde(deserialize_with = "super::names")]
     pub project_name: Option<String>,
@@ -244,15 +239,13 @@ pub struct ReviewRow {
     pub bytes: u64,
     pub mine: bool,
 }
-/// What a notice of kind `review_round` says: a client wrote, and has stopped
+/// What a notice of kind `review_round` says: somebody wrote, and has stopped
 /// for now.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Round {
     pub id: Uuid,
     pub document_id: String,
-    #[serde(deserialize_with = "super::name")]
-    pub client: String,
     #[serde(deserialize_with = "super::name")]
     pub title: String,
     pub video_id: Uuid,
@@ -270,7 +263,6 @@ pub struct NewReview {
     pub document_id: String,
     pub project_id: Option<Uuid>,
     pub comp: String,
-    pub client: String,
     pub title: String,
     pub password: Option<String>,
     /// `YYYY-MM-DDTHH:MM:SSZ`.
@@ -282,8 +274,6 @@ pub struct NewReview {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewChange {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -307,7 +297,7 @@ pub struct NewVideo {
     pub commit: Option<Sha1>,
     pub comp: String,
     pub range: Range,
-    /// Notes of the link that the client is shown as done with it.
+    /// Notes of the link that its page shows as done with it.
     pub done: Vec<Uuid>,
 }
 /// Where a video is, for a while. It takes ranges.
