@@ -434,10 +434,15 @@ impl ProjectLibrary {
         if let Some(window) = self.editor.clone() {
             return Some(window);
         }
-        let mtm = objc2::MainThreadMarker::new()?;
-        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-        // Pressed through accessibility while another app is in front.
-        app.keyWindow().or_else(|| app.orderedWindows().iter().find(|w| w.canBecomeMainWindow() && w.isVisible()))
+        #[cfg(target_os = "macos")]
+        {
+            let mtm = objc2::MainThreadMarker::new()?;
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            // Pressed through accessibility while another app is in front.
+            app.keyWindow().or_else(|| app.orderedWindows().iter().find(|w| w.canBecomeMainWindow() && w.isVisible()))
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
     }
     fn effect(&mut self, effect: HostEffect, cx: &mut Context<Self>) {
         match effect {
@@ -2454,8 +2459,8 @@ impl Render for ProjectLibrary {
                 )
                 .on_click(cx.listener(|v, _, _, cx| v.set_section(Section::Deleted, cx))),
             )
-            .child(div().h(px(t.space.lg)))
-            .child(
+            .children(pm_shell::menu::is_here("store").then(|| div().h(px(t.space.lg))))
+            .children(pm_shell::menu::is_here("store").then(|| {
                 self.nav_row(
                     &kit,
                     "home-store",
@@ -2463,8 +2468,8 @@ impl Render for ProjectLibrary {
                     None,
                     false,
                 )
-                .on_click(cx.listener(|v, _, _, cx| (v.sink)(Outbound::Command("store"), cx))),
-            )
+                .on_click(cx.listener(|v, _, _, cx| (v.sink)(Outbound::Command("store"), cx)))
+            }))
             .children(crate::collab::lists(cx).filter(|_| identity.is_some()).map(|lists| {
                 let waiting = lists.waiting();
                 self.nav_row(
@@ -2478,7 +2483,7 @@ impl Render for ProjectLibrary {
             }))
             .child(div().flex_1())
             .children(self.aero_offer(&kit, &account, window, cx))
-            .child(match identity {
+            .children(pm_shell::menu::is_here("cloudSignIn").then(|| match identity {
                 Some(name) => self
                     .nav_row(
                         &kit,
@@ -2504,7 +2509,7 @@ impl Render for ProjectLibrary {
                     .on_click(
                         cx.listener(|v, _, _, cx| (v.sink)(Outbound::Command("cloudSignIn"), cx)),
                     ),
-            });
+            }));
         // The sheet's header, drawn and quiet on one inset. First row: the
         // title, the search pill in the middle of the sheet, two icon
         // actions. Second row: the count, the sort as a text action and the

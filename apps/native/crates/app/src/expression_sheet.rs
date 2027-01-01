@@ -146,6 +146,7 @@ impl Controller {
                         let (text, bad) = status(&typed);
                         open.describe("expression", &text, if bad { danger } else { muted });
                         // The place the parser stopped, underlined in the editor.
+                        #[cfg(target_os = "macos")]
                         open.mark(
                             "expression",
                             bad.then(|| problem_at(&typed)).flatten(),

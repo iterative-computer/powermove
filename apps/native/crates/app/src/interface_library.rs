@@ -204,9 +204,18 @@ impl Controller {
         }));
     }
     fn in_sight(&self) -> bool {
-        self.host.borrow().window.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible)
+        #[cfg(target_os = "macos")]
+        return self.host.borrow().window.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible);
+        #[cfg(not(target_os = "macos"))]
+        true
+    }
+    /// Nothing reads a window's picture back here: the card shows its glyph.
+    #[cfg(not(target_os = "macos"))]
+    fn interface_still(&self, _: &App) -> Option<(pm_shell::window_capture::Picture, Value)> {
+        None
     }
     /// The window as it is on screen, and which interface that shows.
+    #[cfg(target_os = "macos")]
     fn interface_still(&self, cx: &App) -> Option<(pm_shell::window_capture::Picture, Value)> {
         if self.home_shown() || self.session.is_none() {
             return None;

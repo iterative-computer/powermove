@@ -527,7 +527,7 @@ pub(crate) fn read_number(typed: &str, held: &str) -> Option<String> {
     let held = held.trim().parse().unwrap_or(0.);
     pm_surface::controls::numeric_draft(sum, held).map(|n| n.to_string())
 }
-pub(crate) fn number_reader() -> gpui_macos::native_text::NumberReader {
+pub(crate) fn number_reader() -> pm_shell::text::NumberReader {
     Rc::new(read_number)
 }
 /// A number field's value after an arrow key: the typed text (else the
@@ -8409,6 +8409,8 @@ impl SurfaceView {
             wrapper = wrapper.track_focus(focus).tab_index(0);
         }
         if node.number.is_some() {
+            #[cfg(not(target_os = "macos"))]
+            let pressed = field.clone();
             wrapper = wrapper
                 .on_scroll_wheel(
                     cx.listener(move |v, event, window, cx| v.wheel_number(id, event, window, cx)),
@@ -8416,6 +8418,15 @@ impl SurfaceView {
                 .cursor_col_resize()
                 .capture_any_mouse_down(cx.listener(
                     move |v, event: &MouseDownEvent, window, cx| {
+                        // A drawn field has its caret, selection and stepper
+                        // from these presses; the Mac's own take theirs first.
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let field = pressed.read(cx);
+                            if field.has_stepper() || field.is_editing() {
+                                return;
+                            }
+                        }
                         if event.button == MouseButton::Left {
                             v.scrub_press(id, event, window, cx);
                             cx.stop_propagation();

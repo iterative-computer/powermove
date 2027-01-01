@@ -294,6 +294,12 @@ mod mac {
 #[cfg(not(target_os = "macos"))]
 pub struct MacKeychain;
 #[cfg(not(target_os = "macos"))]
+impl MacKeychain {
+    pub fn after_user_consent() -> Self {
+        Self
+    }
+}
+#[cfg(not(target_os = "macos"))]
 impl SecretAccess for MacKeychain {
     fn legacy_password(&mut self) -> Result<Zeroizing<Vec<u8>>> {
         anyhow::bail!("macOS Keychain required")

@@ -1,6 +1,7 @@
 //! Main-thread services for windowless MCP extension realms. The production
 //! applier lays out hidden measurement elements; no editor or window is shown.
 use crate::run_loop_wake::{RunLoopWake, WakeOnDrop};
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 use pm_compat_host::{
     DomPanelHost, HostEvent, MacDomHost, PanelSlot, PanelSpec, Rect, StoreDataStores, SyncHandler,
@@ -123,6 +124,7 @@ struct Page {
     ready: bool,
 }
 impl Page {
+    #[cfg(target_os = "macos")]
     fn new(
         host: &ExtensionHost,
         key: &str,
@@ -237,6 +239,8 @@ impl Owner {
             .retain(|key, page| running.get(key) == Some(&page.view));
         self.fonts
             .retain(|key, _| key.is_empty() || running.contains_key(key));
+        // Without WebKit there is no page to measure in.
+        #[cfg(target_os = "macos")]
         for (key, view) in running {
             if !self.pages.contains_key(&key) {
                 match Page::new(&host, &key, view, &mut self.stores) {
@@ -328,12 +332,15 @@ impl Owner {
 /// host: a helper that only passes calls on to the app needs neither, and
 /// there is one per agent session, for hours.
 fn start_services(
-    mtm: MainThreadMarker,
     broker: &pm_text::host::FontBroker,
 ) -> Result<pm_text::host::FontService, String> {
-    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
-    app.finishLaunching();
+    #[cfg(target_os = "macos")]
+    {
+        let mtm = MainThreadMarker::new().expect("MCP services stay on main");
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
+        app.finishLaunching();
+    }
     let service = pm_text::host::FontService::new()?;
     broker.set_generation(service.generation());
     Ok(service)
@@ -342,8 +349,8 @@ fn start_services(
 pub(crate) fn run(
     work: impl FnOnce(RenderFonts) -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let mtm =
-        MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("MCP services require main"))?;
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(MainThreadMarker::new().is_some(), "MCP services require main");
     let mut service = None;
     let broker = pm_text::host::FontBroker::new();
     let wake = Arc::new(RunLoopWake::for_this_thread()?);
@@ -367,11 +374,11 @@ pub(crate) fn run(
     let mut owners = vec![];
     let mut worked = Instant::now();
     while !finished.load(Ordering::Acquire) {
-        objc2::rc::autoreleasepool(|_| {
+        crate::gpui_system::pool(|| {
             let asks = broker.take_asks();
             owners.extend(HOSTS.lock().unwrap().drain(..).map(Owner::new));
             if service.is_none() && !(asks.is_empty() && owners.is_empty()) {
-                match start_services(mtm, &broker) {
+                match start_services(&broker) {
                     Ok(started) => service = Some(started),
                     Err(error) => eprintln!("MCP font service: {error}"),
                 }
@@ -389,7 +396,7 @@ pub(crate) fn run(
         });
         // A pool of its own: what the turn released (a closed host's web
         // views) goes now, not after a sleep that can last hours.
-        objc2::rc::autoreleasepool(|_| {
+        crate::gpui_system::pool(|| {
             // An idle helper (one per agent session, for hours) sleeps until
             // a font ask, a new host or the worker's end wakes it.
             wake.wait(next_turn(!owners.is_empty(), worked.elapsed()));

@@ -6,6 +6,9 @@ use pm_shell::welcome::Frame;
 use serde_json::json;
 use std::{fs, sync::Arc};
 
+/// Where a home keeps the app's files.
+const APPLICATION_SUPPORT: &str = if cfg!(target_os = "macos") { "Library/Application Support" } else { ".local/share" };
+
 fn write(path: &Path, value: &serde_json::Value) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();

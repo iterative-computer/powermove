@@ -136,7 +136,9 @@ impl Controller {
             .is_ok_and(|options| !matches!(options.format, Format::Png | Format::Still | Format::Json));
         let words = words(&clips, &not_here, video && self.can_ask_someone());
         let At { window, tokens } = self.at();
-        let at = At { window: window.attachedSheet().unwrap_or(window), tokens };
+        #[cfg(target_os = "macos")]
+        let window = window.attachedSheet().unwrap_or(window);
+        let at = At { window, tokens };
         let this = cx.entity().downgrade();
         cx.defer(move |cx: &mut App| {
             ask_sheet::open(words, &at, cx, move |said, cx| {

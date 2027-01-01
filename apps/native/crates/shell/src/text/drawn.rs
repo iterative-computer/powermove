@@ -194,6 +194,9 @@ impl TextField {
     pub fn set_error(&mut self, error: bool) {
         self.error = error;
     }
+    pub fn has_stepper(&self) -> bool {
+        self.stepper
+    }
     pub fn set_stepper(&mut self, stepper: bool) {
         self.stepper = stepper;
     }

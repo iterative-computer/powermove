@@ -178,6 +178,7 @@ pub fn spawn_run(config: Config, tx: async_channel::Sender<Update>) {
 /// Settings › Storage › Bring In Extensions…: the same step in its own window,
 /// which closes (never quits) and leaves the editor as it was. `done` runs
 /// after a transfer finished, to rescan extensions and Storage.
+#[cfg(target_os = "macos")]
 pub fn open_from_settings(
     original: PathBuf,
     profile: PathBuf,
@@ -307,10 +308,20 @@ pub fn open_from_settings(
     })
     .detach();
 }
+#[cfg(not(target_os = "macos"))]
+pub fn open_from_settings(
+    _: PathBuf,
+    _: PathBuf,
+    _: gpui::WeakEntity<crate::session::Controller>,
+    _: impl Fn(&mut gpui::App) + 'static,
+    _: &mut gpui::App,
+) {
+}
 
 /// Development builds only: `--review-welcome wait:4,bring_in`
 /// (`PM_NATIVE_REVIEW_WELCOME`) presses this step's buttons by id, with
 /// `wait:<seconds>` between, so review captures need no input on the screen.
+#[cfg(target_os = "macos")]
 pub fn review(act: Rc<dyn Fn(&str, &mut gpui::App)>, cx: &mut gpui::App) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let Some(steps) = std::env::var("PM_NATIVE_REVIEW_WELCOME")
