@@ -149,13 +149,13 @@ turns is "$stood" "$left"
 redo
 turns is "$moved" "$left"
 step "change a property"
-rotate 12
+rotate 25
 pic property
 step "undo and redo that"
 undo
-gone "^12\\b" "$box"
+gone "^25\\b" "$box"
 redo
-want "^12\\b" "$box"
+want "^25\\b" "$box"
 
 if [[ -z ${QUICK:-} ]]; then
   step "play"
@@ -205,7 +205,7 @@ key -M ctrl q -m ctrl
 quits
 step "open it again"
 start "$file"
-turned 12
+turned 25
 pic again
 
 if [[ -z ${QUICK:-} ]]; then
@@ -246,7 +246,7 @@ fi
 
 step "a crash keeps what wasn't saved"
 saved=$(md5sum <"$file")
-turned 12
+turned 25
 rotate 20
 sleep 3
 killed
