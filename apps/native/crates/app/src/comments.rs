@@ -1009,14 +1009,16 @@ impl CommentsSurface {
         #[cfg(target_os = "macos")]
         let allowed = film::ask_microphone();
         #[cfg(target_os = "linux")]
-        let tokens = self.tokens.clone();
+        let (tokens, profile, shot) = (
+            self.tokens.clone(), crate::cloud::profile(cx), shot_of(&native, self.bounds.get(), self.scope),
+        );
         let draft = self.draft.as_ref().unwrap().attachments.id.clone();
         cx.spawn(async move |this, cx| {
             #[cfg(target_os = "macos")]
             let allowed = allowed.recv().await.unwrap_or_else(|_| Err("The microphone isn’t available.".into())).map(Some);
             #[cfg(target_os = "linux")]
             let allowed = film::linux::prepare(
-                ffmpeg.clone(), &native, &tokens, cx.background_executor().clone(),
+                profile, shot, &native, &tokens, cx.background_executor().clone(),
             ).await;
             let _ = this.update(cx, |s, cx| {
                 s.busy = None;
