@@ -40,7 +40,9 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 // Values match the defaults on GTK.
 // Taken from https://github.com/GNOME/gtk/blob/main/gtk/gtksettings.c#L320
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+/// In milliseconds of the desktop's own clock, which every press carries: a
+/// busy app that takes the second one late still sees a double click.
+pub(crate) const DOUBLE_CLICK_INTERVAL: u32 = 400;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 pub(crate) const KEYRING_LABEL: &str = "gpui-ce";

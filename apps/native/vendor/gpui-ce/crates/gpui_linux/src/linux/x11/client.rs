@@ -171,7 +171,7 @@ pub struct X11ClientState {
     pub(crate) loop_handle: LoopHandle<'static, X11Client>,
     pub(crate) event_loop: Option<calloop::EventLoop<'static, X11Client>>,
 
-    pub(crate) last_click: Instant,
+    pub(crate) last_click: u32,
     pub(crate) last_mouse_button: Option<MouseButton>,
     pub(crate) last_location: Point<Pixels>,
     pub(crate) current_count: usize,
@@ -542,7 +542,7 @@ impl X11Client {
             event_loop: Some(event_loop),
             loop_handle: handle,
             common,
-            last_click: Instant::now(),
+            last_click: 0,
             last_mouse_button: None,
             last_location: Point::new(px(0.0), px(0.0)),
             current_count: 0,
@@ -1196,7 +1196,7 @@ impl X11Client {
                 }
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
-                        let click_elapsed = state.last_click.elapsed();
+                        let click_elapsed = event.time.wrapping_sub(state.last_click);
                         if click_elapsed < DOUBLE_CLICK_INTERVAL
                             && state
                                 .last_mouse_button
@@ -1208,7 +1208,7 @@ impl X11Client {
                             state.current_count = 1;
                         }
 
-                        state.last_click = Instant::now();
+                        state.last_click = event.time;
                         state.last_mouse_button = Some(button);
                         state.last_location = position;
                         let current_count = state.current_count;
