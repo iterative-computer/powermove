@@ -506,6 +506,10 @@ fn main() -> Result<()> {
             std::process::exit(64);
         }
     }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == agent_clients::LEAVE) {
+        return agent_clients::leave().map_err(anyhow::Error::msg);
+    }
     #[cfg(all(debug_assertions, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--capture-settings-form") {
         let inputs = args

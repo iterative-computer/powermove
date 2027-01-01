@@ -23,7 +23,14 @@ const CLIENTS: &[(&str, &str)] = &[
     ),
     ("gemini-cli", ".gemini/settings.json"),
     ("cursor", ".cursor/mcp.json"),
-    ("vscode", "Library/Application Support/Code/User/mcp.json"),
+    (
+        "vscode",
+        if cfg!(target_os = "linux") {
+            ".config/Code/User/mcp.json"
+        } else {
+            "Library/Application Support/Code/User/mcp.json"
+        },
+    ),
     ("windsurf", ".codeium/windsurf/mcp_config.json"),
     ("lm-studio", ".lmstudio/mcp.json"),
     ("opencode", ".config/opencode/opencode.json"),
@@ -416,6 +423,36 @@ fn archives_are_private_and_existing_settings_permissions_survive() {
             & 0o777,
         0o600
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unpacked_folder_connects_and_goes_out_of_every_agent_app() {
+    let mut f = Fixture::new();
+    f.service = Registration::new(
+        f.root.join("home"),
+        f.root.join("profile"),
+        "/opt/My Editor/bin/powermove-native".into(),
+        f.root.join("applications"),
+    )
+    .unwrap();
+    let yes = approved();
+    for (id, _) in CLIENTS {
+        // Claude Code is changed by its own program.
+        if *id == "claude-code" {
+            continue;
+        }
+        let act = |action| {
+            f.service
+                .apply(f.service.prepare(id, action).unwrap(), Some(&yes))
+        };
+        assert!(act(Action::Connect).unwrap().changed, "{id}");
+        let text = fs::read_to_string(f.path(id)).unwrap();
+        assert!(text.contains("/opt/My Editor/bin/powermove-native"), "{id}");
+        assert!(act(Action::Disconnect).unwrap().changed, "{id}");
+        let text = fs::read_to_string(f.path(id)).unwrap();
+        assert!(!text.contains("powermove"), "{id}");
+    }
 }
 
 #[test]

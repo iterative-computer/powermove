@@ -92,11 +92,19 @@ const SPECS: &[Spec] = &[
         id: "vscode",
         name: "VS Code",
         detail: "GitHub Copilot’s agent mode.",
-        config: "Library/Application Support/Code/User/mcp.json",
+        config: if cfg!(target_os = "linux") {
+            ".config/Code/User/mcp.json"
+        } else {
+            "Library/Application Support/Code/User/mcp.json"
+        },
         format: Format::Vscode,
         installed: &[
             "/Applications/Visual Studio Code.app",
-            "Library/Application Support/Code/User",
+            if cfg!(target_os = "linux") {
+                ".config/Code/User"
+            } else {
+                "Library/Application Support/Code/User"
+            },
         ],
         restart: "Reload VS Code to use it.",
     },
@@ -112,7 +120,11 @@ const SPECS: &[Spec] = &[
     Spec {
         id: "lm-studio",
         name: "LM Studio",
-        detail: "Models on this Mac, in LM Studio’s chat.",
+        detail: if cfg!(target_os = "linux") {
+            "Models on this computer, in LM Studio’s chat."
+        } else {
+            "Models on this Mac, in LM Studio’s chat."
+        },
         config: ".lmstudio/mcp.json",
         format: Format::Servers,
         installed: &["/Applications/LM Studio.app", ".lmstudio"],
@@ -415,14 +427,17 @@ fn key(format: Format) -> &'static str {
         _ => "mcpServers",
     }
 }
+/// The app's own program: in its bundle, or on Linux in the unpacked folder,
+/// which can have any name.
+const PROGRAM: &str = if cfg!(target_os = "linux") {
+    r"/(?:Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)|bin/powermove-native(?:\.bin)?)$"
+} else {
+    r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$"
+};
 fn command_owned(value: &Value) -> bool {
-    value.as_str().is_some_and(|s| {
-        regex::Regex::new(
-            r"/Powermove(?: [^/]*)?\.app/Contents/MacOS/(?:Powermove|powermove-native)$",
-        )
-        .unwrap()
-        .is_match(s)
-    })
+    value
+        .as_str()
+        .is_some_and(|s| regex::Regex::new(PROGRAM).unwrap().is_match(s))
 }
 fn own(format: Format, entry: &Value) -> bool {
     let Some(map) = entry.as_object() else {
