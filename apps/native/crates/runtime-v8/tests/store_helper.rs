@@ -163,7 +163,7 @@ fn production_helpers_are_cluster_scoped_confined_and_reaped_without_losing_stor
     assert_eq!(a.status().pid, same.status().pid);
     assert_ne!(a.status().pid, b.status().pid);
     #[cfg(target_os = "linux")]
-    assert_eq!(a.status().confinement["seccomp"], true);
+    assert_eq!(a.status().confinement["walls"], true);
     assert!(a.status().memory["used"].as_u64().unwrap() > 0);
     assert!(a.status().resident_bytes.unwrap_or(1) > 0);
     eprintln!(
@@ -243,6 +243,12 @@ fn helper_stop_and_spawn_failure_complete_tickets() {
 }
 struct FatalSandbox;
 impl StoreSandbox for FatalSandbox {
+    fn prepare(&self) -> Result<()> {
+        PlatformStoreSandbox.prepare()
+    }
+    fn settle(&self) -> Result<()> {
+        PlatformStoreSandbox.settle()
+    }
     fn confine(&self) -> Result<Value> {
         PlatformStoreSandbox.confine()?;
         // Deliberately omit the production near-limit callback. This is an actual
@@ -321,6 +327,12 @@ fn require_denied(result: std::io::Result<impl Sized>, operation: &str) {
     }
 }
 impl StoreSandbox for ProbeSandbox {
+    fn prepare(&self) -> Result<()> {
+        PlatformStoreSandbox.prepare()
+    }
+    fn settle(&self) -> Result<()> {
+        PlatformStoreSandbox.settle()
+    }
     fn confine(&self) -> Result<Value> {
         let confinement = PlatformStoreSandbox.confine()?;
         require_denied(std::fs::read(self.root.join("readable")), "file read");
@@ -445,7 +457,7 @@ fn platform_confinement_denies_files_network_and_spawn_and_preserves_jit() {
     #[cfg(target_os = "macos")]
     assert!(evidence.contains("\"seatbelt\":true"), "{evidence}");
     #[cfg(target_os = "linux")]
-    assert!(evidence.contains("\"seccomp\":true"), "{evidence}");
+    assert!(evidence.contains("\"walls\":true"), "{evidence}");
     assert!(!denied_file_exists, "sandbox allowed file creation");
     eprintln!("{evidence}");
 }

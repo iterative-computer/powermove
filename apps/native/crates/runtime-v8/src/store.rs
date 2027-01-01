@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -132,6 +132,7 @@ struct StoreInner {
     tx: SyncSender<ParentEvent>,
     child: Arc<Mutex<Option<Child>>>,
     closing: Arc<AtomicBool>,
+    refusal: Arc<OnceLock<Error>>,
     pid: Arc<AtomicU32>,
     confinement: Arc<Mutex<Value>>,
     memory: Arc<Mutex<Value>>,
@@ -173,7 +174,7 @@ struct StoreCommand {
 impl StoreHelper {
     pub fn eval(&self, source: impl Into<String>) -> Result<Ticket<Evaluation>> {
         if self.inner.closing.load(Ordering::Acquire) {
-            return Err(Error::Closed);
+            return Err(self.refusal().unwrap_or(Error::Closed));
         }
         let source = source.into();
         if source.len() > self.inner.max_source {
@@ -201,6 +202,11 @@ impl StoreHelper {
                 _ => Error::Closed,
             })?;
         Ok(ticket)
+    }
+    /// Why the helper never ran anything: it could not start, or its walls
+    /// could not be put up.
+    pub fn refusal(&self) -> Option<Error> {
+        self.inner.refusal.get().cloned()
     }
     pub fn status(&self) -> StoreStatus {
         StoreStatus {
@@ -278,6 +284,7 @@ impl StorePool {
             tx,
             child: Default::default(),
             closing: Default::default(),
+            refusal: Default::default(),
             pid: Default::default(),
             confinement: Default::default(),
             memory: Default::default(),
@@ -295,6 +302,7 @@ impl StorePool {
             events_tx: inner.tx.clone(),
             child: inner.child.clone(),
             closing: inner.closing.clone(),
+            refusal: inner.refusal.clone(),
             pid: inner.pid.clone(),
             confinement: inner.confinement.clone(),
             measurement: inner.memory.clone(),
@@ -316,6 +324,7 @@ struct StoreWorker {
     events_tx: SyncSender<ParentEvent>,
     child: Arc<Mutex<Option<Child>>>,
     closing: Arc<AtomicBool>,
+    refusal: Arc<OnceLock<Error>>,
     pid: Arc<AtomicU32>,
     confinement: Arc<Mutex<Value>>,
     measurement: Arc<Mutex<Value>>,
@@ -330,6 +339,7 @@ fn store_worker(rx: mpsc::Receiver<ParentEvent>, worker: StoreWorker) {
         events_tx,
         child,
         closing,
+        refusal,
         pid,
         confinement,
         measurement,
@@ -339,6 +349,7 @@ fn store_worker(rx: mpsc::Receiver<ParentEvent>, worker: StoreWorker) {
     let session = SESSION.fetch_add(1, Ordering::Relaxed);
     let remote_realm = format!("{scope}:{:?}", RealmKind::Store(cluster.clone()));
     let mut leases = HashMap::new();
+    let mut ready = false;
     let run = (|| -> Result<()> {
         let mut process = Command::new(executable)
             .env_clear()
@@ -355,15 +366,26 @@ fn store_worker(rx: mpsc::Receiver<ParentEvent>, worker: StoreWorker) {
         if closing.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
-        write_frame(
+        let sent = write_frame(
             &mut *input.lock().unwrap(),
             &json!({"v":PROTOCOL,"kind":"init","scope":scope,"cluster":cluster,"limits":limits_wire(&config.limits)}),
-        )?;
-        let ready = read_frame(&mut output)?;
-        if ready["kind"] != "ready" {
+        );
+        // One that refuses doesn't wait for this. Its reason is still there.
+        let answer = read_frame(&mut output).map_err(|error| sent.err().unwrap_or(error))?;
+        if answer["kind"] == "refused" {
+            return Err(wire_result(&answer)
+                .err()
+                .unwrap_or(Error::Invalid("Store handshake")));
+        }
+        if answer["kind"] != "ready" {
             return Err(Error::Invalid("Store handshake"));
         }
-        *confinement.lock().unwrap() = ready["confinement"].clone();
+        // Nothing of the extension has been sent yet, nor is it now.
+        if !sandbox::confined(&answer["confinement"]) {
+            return Err(Error::Invalid("Store confinement was not established"));
+        }
+        *confinement.lock().unwrap() = answer["confinement"].clone();
+        ready = true;
         thread::spawn(move || {
             loop {
                 let frame = read_frame(&mut output);
@@ -456,6 +478,11 @@ fn store_worker(rx: mpsc::Receiver<ParentEvent>, worker: StoreWorker) {
         Ok(())
     })();
     cancellation.cancel();
+    if let Err(error) = &run
+        && !ready
+    {
+        let _ = refusal.set(error.clone());
+    }
     closing.store(true, Ordering::Release);
     if let Some(mut process) = child.lock().unwrap().take() {
         let _ = process.kill();
@@ -831,9 +858,15 @@ impl WatchdogHooks for StoreWatch {
     }
 }
 
-/// Entry point for the signed Store executable. The sandbox trait permits an
-/// explicit Linux double without pretending macOS APIs ran in Linux.
+/// Entry point for the signed Store executable. A wall that can't be put up is
+/// told to the app, which shows the person why, and ends the helper.
 pub fn run_store_helper(sandbox: &dyn StoreSandbox) -> Result<()> {
+    let refused = |error: Error| {
+        let reason = json!({"v":PROTOCOL,"kind":"refused","error":error_wire(error.clone())});
+        let _ = write_frame(&mut std::io::stdout(), &reason);
+        error
+    };
+    sandbox.prepare().map_err(refused)?;
     let mut input = std::io::stdin();
     let init = read_frame(&mut input)?;
     if init["kind"] != "init" {
@@ -843,7 +876,7 @@ pub fn run_store_helper(sandbox: &dyn StoreSandbox) -> Result<()> {
     let cluster = string(&init, "cluster")?.to_owned();
     let scope = string(&init, "scope")?.to_owned();
     crate::vm::snapshot(SnapshotKind::Store);
-    let confinement = sandbox.confine()?;
+    let confinement = sandbox.confine().map_err(refused)?;
     let (tx, rx) = mpsc::channel();
     let bridge = Arc::new(Bridge {
         tx: tx.clone(),
@@ -866,6 +899,7 @@ pub fn run_store_helper(sandbox: &dyn StoreSandbox) -> Result<()> {
     };
     let pool = RuntimePool::new(scope, config)?;
     let realm = pool.start_realm(RealmKind::Store(cluster))?;
+    crate::runtime::shared_watchdog();
     thread::spawn(move || {
         loop {
             let frame = read_frame(&mut input);
@@ -875,6 +909,7 @@ pub fn run_store_helper(sandbox: &dyn StoreSandbox) -> Result<()> {
             }
         }
     });
+    sandbox.settle().map_err(refused)?;
     let mut output = std::io::stdout();
     write_frame(
         &mut output,

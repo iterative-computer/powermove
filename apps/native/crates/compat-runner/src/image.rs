@@ -226,8 +226,19 @@ pub(crate) fn jpeg(pixels: &ImageData, quality: f64) -> Result<Vec<u8>> {
     Ok(data.to_vec())
 }
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn jpeg(_: &ImageData, _: f64) -> Result<Vec<u8>> {
-    Err(Error::Host("JPEG snapshots need ImageIO".into()))
+pub(crate) fn jpeg(pixels: &ImageData, quality: f64) -> Result<Vec<u8>> {
+    // JPEG has no alpha: composite over black, as a canvas's toDataURL does.
+    let over = |c: u8, a: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+    let rgb: Vec<u8> = pixels
+        .bytes()
+        .chunks_exact(4)
+        .flat_map(|px| [px[0], px[1], px[2]].map(|c| over(c, px[3])))
+        .collect();
+    let mut out = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, (quality * 100.).round() as u8)
+        .encode(&rgb, pixels.width(), pixels.height(), image::ExtendedColorType::Rgb8)
+        .map_err(|_| Error::Host("The snapshot could not be encoded".into()))?;
+    Ok(out)
 }
 
 fn sniff(bytes: &[u8]) -> Option<&'static str> {
@@ -321,8 +332,8 @@ fn raster_size(bytes: &[u8]) -> Option<(u64, u64)> {
     })
 }
 #[cfg(not(target_os = "macos"))]
-fn raster_size(_: &[u8]) -> Option<(u64, u64)> {
-    None
+fn raster_size(bytes: &[u8]) -> Option<(u64, u64)> {
+    crate::pixels::size(bytes)
 }
 
 #[cfg(target_os = "macos")]
@@ -400,6 +411,8 @@ pub(crate) fn rgba_of(image: &objc2_core_graphics::CGImage) -> Option<ImageData>
 }
 
 #[cfg(not(target_os = "macos"))]
-fn decode_raster(_: &[u8], _: u64, _: u64) -> Option<ImageData> {
-    None
+fn decode_raster(bytes: &[u8], width: u64, height: u64) -> Option<ImageData> {
+    // The header admitted this size; a stream that decodes to another is refused.
+    crate::pixels::picture(bytes)
+        .filter(|pixels| (u64::from(pixels.width()), u64::from(pixels.height())) == (width, height))
 }
