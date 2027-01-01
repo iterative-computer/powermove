@@ -68,6 +68,16 @@ pub(crate) fn fonts_to_carry(
     }
     Some(project_fonts()?.for_kernel())
 }
+/// Check the exact snapshot selected for export, off the UI thread.
+#[cfg(target_os = "linux")]
+pub(crate) fn export_font_notice(snapshot: &pm_kernel::Snapshot) -> Option<String> {
+    let host = project_fonts()?;
+    match host.look(snapshot.doc_id, &snapshot.document) {
+        Ok(report) => missing_fonts_line(&report.fonts),
+        Err(why) => Some(format!("Couldn’t check the fonts for this export. {why}")),
+    }
+}
+
 /// Keep each missing family with its own replacement. A title can need
 /// both a substitute for its primary face and one for its emoji.
 #[cfg(target_os = "linux")]

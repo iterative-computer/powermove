@@ -426,11 +426,22 @@ fn accelerators_map_special_keys_and_render_glyphs() {
         ("+".into(), (1 << 20) | (1 << 17))
     );
     assert_eq!(accelerator("backspace").0, "\u{8}");
-    assert_eq!(glyphs("cmd+shift+k"), "⇧⌘K");
-    assert_eq!(glyphs("Control+Shift+Tab"), "⌃⇧⇥");
-    assert_eq!(glyphs("shift+f3"), "⇧F3");
-    assert_eq!(glyphs("alt+["), "⌥[");
-    assert_eq!(glyphs("pageup"), "⇞");
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(glyphs("cmd+shift+k"), "⇧⌘K");
+        assert_eq!(glyphs("Control+Shift+Tab"), "⌃⇧⇥");
+        assert_eq!(glyphs("shift+f3"), "⇧F3");
+        assert_eq!(glyphs("alt+["), "⌥[");
+        assert_eq!(glyphs("pageup"), "⇞");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(glyphs("cmd+shift+k"), "Ctrl+Shift+K");
+        assert_eq!(glyphs("Control+Shift+Tab"), "Ctrl+Shift+Tab");
+        assert_eq!(glyphs("shift+f3"), "Shift+F3");
+        assert_eq!(glyphs("alt+["), "Alt+[");
+        assert_eq!(glyphs("pageup"), "Page Up");
+    }
     assert_eq!(glyphs("space"), "Space");
     assert_eq!(glyphs(""), "");
 }

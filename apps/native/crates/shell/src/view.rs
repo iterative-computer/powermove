@@ -8857,11 +8857,7 @@ mod keyboard_tests {
                         gpui_parley::SystemFonts::Load,
                     )),
                     Arc::new(()),
-                    || {
-                        Some(Box::new(
-                            gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                        ))
-                    },
+                    crate::headless_renderer,
                 );
                 let w = cx
                     .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -8966,11 +8962,7 @@ mod keyboard_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                crate::headless_renderer,
             );
             let w = cx
                 .open_window(size(px(1440.), px(900.)), |_, cx| {
@@ -11957,7 +11949,7 @@ mod tests {
                 let mut cx = gpui::HeadlessAppContext::with_platform(
                     std::sync::Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
                     std::sync::Arc::new(()),
-                    || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+                    crate::headless_renderer,
                 );
                 let w = cx
                     .open_window(gpui::size(px(1440.), px(900.)), |_, cx| {
@@ -13082,11 +13074,7 @@ mod tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                crate::headless_renderer,
             );
             let window = cx
                 .open_window(gpui::size(px(1000.), px(660.)), |_, cx| {
@@ -13243,7 +13231,7 @@ mod dock_tab_capture_tests {
             let mut cx = HeadlessAppContext::with_platform(
                 Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)),
                 Arc::new(()),
-                || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+                crate::headless_renderer,
             );
             let tokens = Tokens::new(scheme, pm_design::Accessibility {
                 reduce_motion: true,
@@ -13328,11 +13316,7 @@ mod dock_tab_capture_tests {
                     gpui_parley::SystemFonts::Load,
                 )),
                 Arc::new(()),
-                || {
-                    Some(Box::new(
-                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                    ))
-                },
+                crate::headless_renderer,
             );
             let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
             let window = cx
@@ -13405,11 +13389,7 @@ mod library_capture_tests {
                             gpui_parley::SystemFonts::Load,
                         )),
                         Arc::new(()),
-                        || {
-                            Some(Box::new(
-                                gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
-                            ))
-                        },
+                        crate::headless_renderer,
                     );
                     let tokens = Tokens::new(
                         scheme,

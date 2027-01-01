@@ -1,9 +1,6 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 #[cfg(target_os = "macos")]
 mod mac;
@@ -34,7 +31,7 @@ impl Drop for WakeOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     /// Runs `body` on a thread of its own, failing instead of hanging.
     fn within(limit: Duration, body: impl FnOnce() + Send + 'static) {
