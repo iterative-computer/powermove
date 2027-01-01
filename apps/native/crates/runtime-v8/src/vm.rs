@@ -46,6 +46,7 @@ pub(crate) const FLAGS: &str = if cfg!(feature = "macos-sandbox") {
 /// The process's V8 platform: its foreground tasks for an isolate run only
 /// when that isolate's owner pumps them ([`pump_platform`]).
 static PLATFORM: OnceLock<v8::SharedRef<v8::Platform>> = OnceLock::new();
+/// Starts V8 once. Every thread that is to run an isolate calls it first.
 pub(crate) fn initialize() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
@@ -55,6 +56,25 @@ pub(crate) fn initialize() {
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    read_protected();
+}
+/// Where the processor has memory protection keys, V8 keeps its code and the
+/// table of it behind one: only its own guarded writes open it. A thread has
+/// the key's right to read from the one that started it, back to the one that
+/// started V8, which an isolate's owner needn't come from: it would fault on
+/// its first function. This gives the calling thread that right and no more.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn read_protected() {
+    unsafe extern "C" {
+        /// `v8::base::MemoryProtectionKey::SetDefaultPermissionsForAllKeysInSignalHandler`,
+        /// made for a signal's handler, which starts without the right as well.
+        #[link_name = "_ZN2v84base19MemoryProtectionKey46SetDefaultPermissionsForAllKeysInSignalHandlerEb"]
+        fn set_default_permissions(full_access: bool);
+    }
+    // SAFETY: the function of the V8 this crate pins (`=152.2.0`), called with
+    // V8 started. It sets this thread's rights to V8's keys alone.
+    unsafe { set_default_permissions(false) }
 }
 /// Foreground tasks V8 posts for an isolate run at most this many per settle.
 const PLATFORM_TASKS: usize = 64;
