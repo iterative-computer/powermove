@@ -25,6 +25,8 @@ pub(crate) struct Form {
     recorder: Option<Id>,
     status: Option<(String, bool)>,
     appearance: Option<(pm_design::Scheme, pm_design::Accessibility)>,
+    /// The node shown: another one starts at its top.
+    shown: Option<Id>,
 }
 
 impl Form {
@@ -64,6 +66,13 @@ impl Form {
         self.changed = true;
         if self.status.take().is_some() {
             self.controls.remove(&0);
+        }
+        let shown = publication.surface.nodes().values().find(|node| self.of.shows(node));
+        if let Some(id) = shown.map(|node| node.id)
+            && self.shown.replace(id).is_some_and(|before| before != id)
+            && self.of == Page::Export
+        {
+            self.scroll.set_offset(Point::default());
         }
         self.publication = Some(publication);
         // Export is part of the editor. Settings redraws its own window
@@ -225,7 +234,8 @@ impl Draw<'_, '_> {
             .flex()
             .flex_col()
             .flex_none()
-            .min_w_0();
+            .min_w_0()
+            .when_some(self.tip(node), |d, tip| d.tooltip(pm_shell::kit::tooltip(t, tip)));
         if self.form.reveal.is_some() && self.form.reveal.as_deref() == semantic(node) {
             let scroll = self.form.scroll.clone();
             let anchor = ScrollAnchor::for_handle(scroll.clone());
@@ -306,7 +316,14 @@ impl Draw<'_, '_> {
                     .max_w(px(s.column))
                     .self_center(),
                 "group" => view.gap(px(t.space.sm)),
-                "line" | "headingLine" => view
+                // A group's name over its card, and what is done to all of it.
+                "headingLine" => view
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(s.row_inset))
+                    .px(px(s.row_inset)),
+                "line" => view
                     .flex_row()
                     .items_center()
                     .gap(px(t.space.sm))
@@ -318,6 +335,12 @@ impl Draw<'_, '_> {
             }
         }
         view.into_any_element()
+    }
+
+    /// What the sheet says of a part under the pointer.
+    fn tip(&self, node: &Node) -> Option<String> {
+        let tip = node.props.get("title").and_then(Value::as_str)?;
+        (self.form.of == Page::Export && !tip.is_empty()).then(|| tip.to_owned())
     }
 
     // Tab can land on a control beyond the viewport. Move only when focus
@@ -395,12 +418,17 @@ impl Draw<'_, '_> {
         options: Vec<Value>,
     ) -> (Div, FocusHandle) {
         let (of, id, generation, t) = (self.form.of, node.id, self.generation, self.t);
-        let title = if matches!(kind, Kind::Push) {
+        let style = layout(node);
+        // What a row does, as its symbol alone: its tip and its name say it.
+        let bare = style == "rowAction";
+        let title = if bare {
+            String::new()
+        } else if matches!(kind, Kind::Push) {
             button_title(self.surface, node)
         } else {
             label(node).to_owned()
         };
-        let style = layout(node);
+        let tip = self.tip(node);
         if style == "shortcutRecorder" {
             self.form.recorder = Some(id);
         }
@@ -420,7 +448,7 @@ impl Draw<'_, '_> {
                         inline: style == "nameButton",
                         quiet: style == "nameButton",
                         pull: false,
-                        tint: None,
+                        tint: bare.then_some(t.colors.secondary),
                         symbol: metadata(node)["symbol"].as_str(),
                         glass: false,
                         well: false,
@@ -434,8 +462,13 @@ impl Draw<'_, '_> {
                 if style == "nameButton" {
                     control.set_tab_index(-1);
                     control.fill = true;
+                } else if bare {
+                    control.describe(label(node));
                 } else if matches!(kind, Kind::Push) {
                     control.small();
+                }
+                if let Some(tip) = &tip {
+                    control.help(tip);
                 }
                 control
             });

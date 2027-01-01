@@ -8093,14 +8093,7 @@ impl SurfaceView {
             }
             // Track and fill are the look's progress family.
             Kit::Progress(Some(value)) => {
-                let track = div()
-                    .h(px(t.metrics.inner_radius))
-                    .w_full()
-                    .rounded(px(t.metrics.inner_radius / 2.))
-                    .overflow_hidden()
-                    .bg(rgb(t.look_ink(Slot::ProgressTrack, Host::V4).rgb))
-                    .child(div().h_full().w(relative(*value)).bg(rgb(t.look_ink(Slot::ProgressFill, Host::V4).rgb)));
-                element = element.child(track);
+                element = element.child(pm_shell::kit::progress_bar(t, *value));
             }
             Kit::Gizmo {
                 position,
