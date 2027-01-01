@@ -1,6 +1,9 @@
 # Linux folder
 
-Use an x86-64 Ubuntu 22.04 build environment with Python 3, binutils and
+Powermove requires x86-64 Linux with glibc 2.39 or later (Ubuntu 24.04,
+Debian 13, Fedora 40 or newer).
+
+Use an x86-64 Ubuntu 24.04 build environment with Python 3, binutils and
 patchelf. Install libvulkan1, libwayland-client0, libwayland-server0,
 libwayland-egl1, libegl1, libgbm1, libdrm2, libxext6 and xkb-data. Build
 the app, the shader compiler and the media libraries there.
