@@ -2,15 +2,15 @@
 #
 #   PM_APP=<package> PM_PROJECT=<a project> PM_OUT=<folder> run.sh ubuntu kde check.sh
 #
-# PM_PART is the part to do, window, menus, projects or beside, a minute or two
-# each: they don't need each other and can run side by side. Without it, all four.
+# PM_PART is the part to do, window, edges, menus, projects or beside, a minute or
+# two each: they don't need each other and can run side by side. Without it, all.
 # PM_PROJECT has a picture with colours in its first frame.
 source "$here/steps.sh"
 "$PM_APP/install-desktop" >"$OUT/install.log" 2>&1
 cp "${PM_PROJECT:?}" "$HOME/Documents/Promo.pmv"
 # Settings > General > Open Projects In: Tabs.
 mkdir -p "$HOME/profile/store"
-[[ ${PM_PART:-} = beside ]] || echo '"tabs"' >"$HOME/profile/store/openProjectsIn.json"
+[[ ${PM_PART:-} =~ ^(beside|edges)$ ]] || echo '"tabs"' >"$HOME/profile/store/openProjectsIn.json"
 
 part_window() {
   step "move it by its title"
@@ -238,6 +238,96 @@ part_beside() {
   until_so "it is still there" many 1
 }
 
+# So many points outside the window in front: -1 is its left or top side, 1 the
+# other, 0 the middle between them.
+outside() { # <side across> <side down> <points>
+  look
+  PX=$((X + ($1 + 1) * W / 2 + $1 * $3)) PY=$((Y + ($2 + 1) * H / 2 + $2 * $3))
+  go $PX $PY
+  sleep 0.3
+}
+has_keyboard() { look "$1" && [[ $STATE = *focus=true* ]]; }
+part_edges() {
+  rm -f "$HOME/profile/store/openProjectsIn.json"
+  local side across down x y w h by=-40
+  place "$APP" 200 30
+  until_so "it doesn't come to rest" rests
+  for side in "-1 0" "1 0" "0 -1" "0 1" "-1 -1" "1 -1" "-1 1" "1 1"; do
+    step "resize it from just outside, at $side"
+    read -r across down <<<"$side"
+    outside $across $down 7
+    x=$X y=$Y w=$W h=$H
+    drag $((across * by)) $((down * by))
+    until_so "it has another size" sized $((w + by * across * across)) $((h + by * down * down)) 8
+    until_so "another side moved" stands $((x - (across < 0) * by)) $((y - (down < 0) * by))
+    by=$((-by))
+  done
+
+  step "further out a click is for the window behind"
+  # Room beside it for the other.
+  pull -1 -1 -300 0
+  until_so "it doesn't come to rest" rests
+  key Control_L Shift_L n
+  until_so "no second window" look Home
+  until_so "it doesn't come to rest" rests
+  pull -1 -1 -500 -300
+  until_so "it doesn't come to rest" rests
+  for side in "1 0" "0 -1" "0 1" "-1 0"; do
+    look Promo
+    x=$X y=$Y w=$W
+    # A piece of it stays beside the one behind, to get it back by.
+    look Home
+    if [[ $side = "-1 0" ]]; then across=$((x + w + 100 - X - W)); else across=$((x - 100 - X)); fi
+    pull 300 26 $across $((y + 150 - Y))
+    until_so "it doesn't come to rest" rests
+    until_so "Home isn't in front" has_keyboard Home
+    # shellcheck disable=SC2086
+    outside $side 7
+    click
+    sleep 1
+    has_keyboard Home || broken "at $side, the edge isn't the window's"
+    pic "beside"
+    # shellcheck disable=SC2086
+    outside $side 16
+    click
+    until_so "at $side, the one behind doesn't come forward" has_keyboard Promo
+    look Home
+    if [[ $side = "-1 0" ]]; then go $((X + W - 50)) $((Y + H / 2)); else go $((X + 50)) $((Y + H / 2)); fi
+    sleep 0.2
+    click
+    until_so "Home doesn't come back" has_keyboard Home
+  done
+  key Control_L Shift_L w
+  until_so "there is more than the first" many 1
+
+  step "nothing to take it by when it fills the screen"
+  twice 300 26
+  until_so "it doesn't fill the screen" eval 'look && ((W >= wide_points - 90 && H >= high_points - 90))'
+  until_so "it doesn't come to rest" rests
+  w=$W h=$H
+  pull 1 400 80 0
+  sleep 1
+  sized $w $h || broken "it has another size"
+  point 26 26
+  want Playback 0 30 250 400
+  key Escape
+  twice 300 26
+  until_so "it still fills the screen" eval 'look && ((H < high_points - 90))'
+
+  if [[ ! ${PM_WM:-} =~ ^(xfwm4|openbox)$ ]]; then
+    step "half the screen, resized at its free side"
+    look
+    pull 300 26 $((-X - 300)) $((high_points / 2 - Y - 26))
+    until_so "it isn't half the screen" eval 'look && ((X <= 80 && W < wide_points * 6 / 10 && H >= high_points - 90))'
+    until_so "it doesn't come to rest" rests
+    w=$W h=$H
+    outside 1 0 7
+    drag 120 0
+    until_so "it has another size" sized $((w + 120)) $h 12
+    pic half
+  fi
+}
+
 step "start with a project"
 start "$HOME/Documents/Promo.pmv"
 want Promo 60 0 400 50
@@ -245,7 +335,7 @@ painted
 quiet
 pic start
 
-for part in ${PM_PART:-window menus projects beside}; do "part_$part"; done
+for part in ${PM_PART:-window menus projects beside edges}; do "part_$part"; done
 
 step "the × closes it, with no question"
 point -26 26
