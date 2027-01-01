@@ -1,11 +1,8 @@
 //! The two shipped starter extensions, installed into the current profile.
 use crate::dialogs::{DialogId, Field, NativePiece, Surface, WindowId};
 #[cfg(target_os = "macos")]
-use crate::{
-    dialogs::sheet_layout::native::colour,
-    sheets::{OpenSheet, SheetParts},
-};
-#[cfg(target_os = "macos")]
+use crate::dialogs::sheet_layout::native::colour;
+use crate::sheets::{OpenSheet, SheetParts};
 use gpui::App;
 #[cfg(target_os = "macos")]
 use objc2::{AnyThread, runtime::AnyObject};
@@ -14,7 +11,6 @@ use objc2_app_kit::{NSBezelStyle, NSButton, NSColor, NSForegroundColorAttributeN
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSAttributedString, NSDictionary};
 use pm_compat_runner::{ext_write, manifest};
-#[cfg(target_os = "macos")]
 use pm_design::Tokens;
 use serde_json::{Value, json};
 use std::{
@@ -114,9 +110,9 @@ pub(crate) fn surface() -> Surface {
     surface
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn native_sheet(tokens: &Tokens) -> SheetParts {
     let parts = crate::sheets::from_surface(&surface(), tokens);
+    #[cfg(target_os = "macos")]
     parts.0.buttons["apply"].setBezelStyle(NSBezelStyle::Push);
     parts
 }
@@ -163,7 +159,11 @@ fn name_text(sheet: &OpenSheet) -> String {
         .map_or_else(|| sheet.text("name"), |editor| editor.string().to_string())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "macos"))]
+fn name_text(sheet: &OpenSheet) -> String {
+    sheet.text("name")
+}
+
 pub(crate) fn open(
     profile: PathBuf,
     owner: &pm_shell::OsWindowRef,
@@ -171,7 +171,7 @@ pub(crate) fn open(
     cx: &mut App,
     created: impl FnOnce(&mut App) + 'static,
 ) {
-    if owner.attachedSheet().is_some() {
+    if crate::alert::sheet_shown(owner) {
         return;
     }
     let sheet = OpenSheet::present(native_sheet(tokens), owner, Some("name"));
@@ -184,6 +184,9 @@ pub(crate) fn open(
                 "cancel" => break,
                 "changed:name" => {
                     sheet.sheet.set_footer_message("", tokens.colors.warning);
+                    #[cfg(not(target_os = "macos"))]
+                    sheet.enable("apply", !name_text(&sheet).trim().is_empty());
+                    #[cfg(target_os = "macos")]
                     set_create_enabled(
                         &sheet.sheet.buttons["apply"],
                         !name_text(&sheet).trim().is_empty(),
@@ -200,14 +203,18 @@ pub(crate) fn open(
                     } else {
                         Kind::Panel
                     };
-                    let profile = profile.clone();
+                    let destination = profile.clone();
                     match executor
-                        .spawn(async move { create(&profile, &name, kind) })
+                        .spawn(async move { create(&destination, &name, kind) })
                         .await
                     {
-                        Ok(_) => {
+                        Ok(_id) => {
                             sheet.close();
+                            #[cfg(target_os = "macos")]
                             pm_compat_runner::host::rescan_all();
+                            // Only the source files are available without a sandbox.
+                            #[cfg(not(target_os = "macos"))]
+                            crate::platform::reveal(&profile.join("extensions").join(_id));
                             cx.update(created);
                             return;
                         }

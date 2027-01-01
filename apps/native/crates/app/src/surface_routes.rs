@@ -37,7 +37,6 @@ impl Controller {
         }
         match name {
             "newProject" => self.new_project(cx),
-            #[cfg(target_os = "macos")]
             "newExtension" => {
                 let (owner, tokens) = {
                     let host = self.host.borrow();
@@ -51,12 +50,15 @@ impl Controller {
                     cx,
                     move |cx| {
                         let _ = this.update(cx, |v, cx| {
+                            #[cfg(target_os = "macos")]
                             if let Some(store) = v.store.clone() {
                                 store.update(cx, |store, cx| store.set_page(crate::store_window::Page::MadeByYou, cx));
                             }
                             v.note(
-                                "Extension created. Find it in Store Library under Made by You."
-                                    .into(),
+                                #[cfg(target_os = "macos")]
+                                "Extension created. Find it in Store Library under Made by You.".into(),
+                                #[cfg(not(target_os = "macos"))]
+                                "Starter files created. Extensions can’t run on this system yet.".into(),
                                 cx,
                             );
                         });
