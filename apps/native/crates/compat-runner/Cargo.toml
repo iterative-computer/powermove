@@ -39,6 +39,7 @@ libc = "=0.2.186"
 resvg = { version = "=0.48.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 
 [dev-dependencies]
+moxcms = "0.8"
 sha1 = "0.10"
 blake3 = "1.8"
 pm-media = { path = "../../../../engine/crates/pm-media" }
@@ -62,7 +63,6 @@ pm-media = { path = "../../../../engine/crates/pm-media" }
 pm-color = { path = "../../../../engine/crates/pm-color" }
 pm-time = { path = "../../../../engine/crates/pm-time" }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-moxcms = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
