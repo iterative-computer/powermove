@@ -146,23 +146,7 @@ impl Form {
                 let reload = self.controls.entry(0).or_insert_with(|| {
                     let control = cx.new(|cx| {
                         NativeControl::new(
-                            ControlSpec {
-                                kind: Kind::Push,
-                                label: "Reload",
-                                identifier: "reload-settings",
-                                value: &Value::Null,
-                                options: vec![],
-                                disabled: false,
-                                default: false,
-                                destructive: false,
-                                inline: false,
-                                quiet: false,
-                                pull: false,
-                                tint: None,
-                                symbol: None,
-                                glass: false,
-                                well: false,
-                            },
+                            reload_settings(),
                             t,
                             window,
                             cx,

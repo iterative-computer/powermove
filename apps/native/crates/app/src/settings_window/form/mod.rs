@@ -15,6 +15,28 @@ mod drawn;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use drawn::*;
 
+fn reload_settings() -> pm_shell::native_control::ControlSpec<'static> {
+    use pm_shell::native_control::ControlSpec;
+
+    ControlSpec {
+        kind: Kind::Push,
+        label: "Reload",
+        identifier: "reload-settings",
+        value: &Value::Null,
+        options: vec![],
+        disabled: false,
+        default: false,
+        destructive: false,
+        inline: false,
+        quiet: false,
+        pull: false,
+        tint: None,
+        symbol: None,
+        glass: false,
+        well: false,
+    }
+}
+
 /// Whose page a form shows.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum Page {
