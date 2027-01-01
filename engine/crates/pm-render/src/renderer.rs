@@ -2405,6 +2405,8 @@ impl Renderer {
         rows: SnapshotRows,
         copy: Option<&pm_gpu::readback::ReadbackCopy>,
     ) -> Result<Rendered, RenderError> {
+        #[cfg(target_os = "linux")]
+        let _svg_fonts = self.text.svg_scope();
         if let Some(studio) = self.scene3d.provider.as_mut() {
             studio.begin_frame();
         }
@@ -3245,6 +3247,8 @@ impl Renderer {
         request: &RenderRequest,
         assets: &dyn AssetResolver,
     ) -> Result<(CompPlan, Vec<LayerFailure>), RenderError> {
+        #[cfg(target_os = "linux")]
+        let _svg_fonts = self.text.svg_scope();
         let comp = Comp::resolve(document, composition)
             .map_err(|_| RenderError::Composition(composition.to_owned()))?;
         if self.effects.versioned_builtins {
