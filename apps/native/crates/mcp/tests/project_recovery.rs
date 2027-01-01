@@ -1,8 +1,9 @@
 use pm_kernel::{
     KernelActor, KernelConfig,
+    library::LibraryStore,
     locks::OpenDecision,
     persistence::DiskFormat,
-    session::{ShellCall, ShellReply},
+    session::{SessionSource, ShellCall, ShellReply},
 };
 use pm_mcp::{Automation, McpSession, app_host::Host};
 use serde_json::json;
@@ -411,4 +412,96 @@ fn a_connection_lost_mid_script_rolls_back_and_leaves_nothing_to_recover() {
         stop(automation, actor, true);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// The profile as a crash would leave it now: its files, without the locks a
+/// dead process no longer holds.
+fn crashed_copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if entry.file_type().unwrap().is_dir() {
+            crashed_copy(&entry.path(), &to.join(name));
+        } else if !name.to_string_lossy().contains(".lock") {
+            std::fs::copy(entry.path(), to.join(name)).unwrap();
+        }
+    }
+}
+/// Whether Home leaves a project out as a new one never saved; None when the
+/// library has no row for it.
+fn hidden_from_home(root: &Path, id: &str) -> Option<bool> {
+    let store = LibraryStore::open(&root.join("store"));
+    let marked = |v: &pm_model::json::Value| v.get("unsavedNew").and_then(|v| v.as_bool()) == Some(true);
+    let rows = store.read("projects").unwrap()?;
+    let row = rows
+        .as_array()?
+        .iter()
+        .find(|row| row.get("id").and_then(|v| v.as_str()) == Some(id))?;
+    let meta = store.read(&format!("projectMeta.{id}")).unwrap()?;
+    assert_eq!(marked(row), marked(&meta), "the row and its project agree");
+    Some(marked(row))
+}
+
+#[test]
+fn a_created_project_is_kept_as_soon_as_the_reply_arrives() {
+    for attached in [false, true] {
+        let root = std::env::temp_dir().join(pm_kernel::new_id("created-mcp-kept"));
+        let crashed = std::env::temp_dir().join(pm_kernel::new_id("created-mcp-crashed"));
+        let (automation, actor) = host(&root, attached);
+        let mut session = McpSession::new(automation.clone());
+        let id = session
+            .dispatch("create_project", &json!({"name":"Synthetic empty"}))
+            .unwrap()["projectId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(hidden_from_home(&root, &id), Some(false));
+        crashed_copy(&root, &crashed);
+        drop(session);
+        stop(automation, actor, true);
+        // Closed untouched, or lost to a crash right after the reply.
+        for root in [root, crashed] {
+            assert_eq!(hidden_from_home(&root, &id), Some(false));
+            let (automation, actor) = host(&root, attached);
+            let mut session = McpSession::new(automation.clone());
+            let opened = session
+                .dispatch("open_project", &json!({"projectId":id}))
+                .unwrap();
+            assert_eq!(opened["projectId"], id);
+            assert_ne!(opened["recoveryRequired"], true, "{opened}");
+            assert_eq!(layer_count(&mut session), 0);
+            drop(session);
+            stop(automation, actor, true);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_new_project_made_by_hand_stays_out_of_home_until_it_is_saved() {
+    let root = std::env::temp_dir().join(pm_kernel::new_id("new-by-hand"));
+    let (automation, actor) = host(&root, true);
+    let kernel = actor.as_ref().unwrap().handle();
+    let project = pm_model::json::parse(
+        r##"{"id":"P","name":"By hand","compId":"C","compName":"Main","w":640,"h":360,"fps":30,"dur":5,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+    )
+    .unwrap();
+    let ShellReply::Opened { session, .. } = kernel
+        .shell(ShellCall::Open {
+            id: "P".into(),
+            source: SessionSource::New(project),
+            electron_profile: None,
+        })
+        .wait()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("the new project did not open")
+    };
+    assert_eq!(hidden_from_home(&root, "P"), Some(true));
+    kernel.shell(ShellCall::Save(session)).wait().unwrap().unwrap();
+    assert_eq!(hidden_from_home(&root, "P"), Some(false));
+    stop(automation, actor, true);
+    std::fs::remove_dir_all(root).unwrap();
 }
