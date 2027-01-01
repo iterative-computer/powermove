@@ -1153,9 +1153,9 @@ const FILTER_LEAST: f64 = 110.;
 /// Where a line puts its children, from the leading edge at their own widths.
 /// A `fill` child takes the width left over, so the last child ends on the
 /// trailing edge (a filter field runs the card's width, a pop-up beside it
-/// flush with the card). A line too narrow for them all cuts that child, else
-/// its last.
-fn line_frames(sizes: &[NSSize], fill: Option<usize>, bounds: NSSize, spacing: f64) -> Vec<NSRect> {
+/// flush with the card). A line too narrow for them all cuts that child where
+/// it has no least width (`cuts_fill`: a file's name), else its last.
+fn line_frames(sizes: &[NSSize], fill: Option<usize>, cuts_fill: bool, bounds: NSSize, spacing: f64) -> Vec<NSRect> {
     let gaps = spacing * sizes.len().saturating_sub(1) as f64;
     let total: f64 = sizes.iter().map(|s| s.width).sum::<f64>() + gaps;
     let mut widths: Vec<f64> = sizes.iter().map(|s| s.width).collect();
@@ -1165,7 +1165,7 @@ fn line_frames(sizes: &[NSSize], fill: Option<usize>, bounds: NSSize, spacing: f
     {
         *w += slack;
     } else if slack < 0.
-        && let Some(w) = widths.get_mut(fill.unwrap_or(sizes.len().saturating_sub(1)))
+        && let Some(w) = widths.get_mut(fill.filter(|_| cuts_fill).unwrap_or(sizes.len().saturating_sub(1)))
     {
         *w = (*w + slack).max(0.);
     }
@@ -1269,9 +1269,11 @@ define_class!(
                 .iter()
                 .map(|(c, min_w)| measure_leaf(c, *min_w))
                 .collect();
+            let fill = self.ivars().fill.get();
             let frames = line_frames(
                 &sizes,
-                self.ivars().fill.get(),
+                fill,
+                fill.and_then(|i| children.get(i)).is_some_and(|(_, least)| *least == 0.),
                 self.bounds().size,
                 self.ivars().spacing.get(),
             );
@@ -4552,10 +4554,10 @@ mod tests {
     fn a_settings_filter_field_runs_the_card_width() {
         let card = 560.;
         let (field, popup, gap) = (NSSize::new(FILTER_LEAST, 22.), NSSize::new(112., 20.), 8.);
-        let alone = line_frames(&[field], Some(0), NSSize::new(card, 22.), gap);
+        let alone = line_frames(&[field], Some(0), false, NSSize::new(card, 22.), gap);
         assert_eq!((alone[0].origin.x, alone[0].size.width), (0., card));
 
-        let both = line_frames(&[field, popup], Some(0), NSSize::new(card, 22.), gap);
+        let both = line_frames(&[field, popup], Some(0), false, NSSize::new(card, 22.), gap);
         assert_eq!(both[0].origin.x, 0.);
         assert_eq!(both[0].size.width, card - gap - popup.width);
         assert_eq!(both[1].origin.x + both[1].size.width, card);
@@ -4565,9 +4567,16 @@ mod tests {
 
         // Narrower than both at their least: the field keeps its least and
         // the pop-up, last, gives way; it never runs past the card.
-        let narrow = line_frames(&[field, popup], Some(0), NSSize::new(200., 22.), gap);
+        let narrow = line_frames(&[field, popup], Some(0), false, NSSize::new(200., 22.), gap);
         assert_eq!(narrow[0].size.width, FILTER_LEAST);
         assert_eq!(narrow[1].origin.x + narrow[1].size.width, 200.);
+
+        // A file's name beside its button (Export's Save As) has no least
+        // width: a long one is cut and the button stays whole.
+        let name = NSSize::new(400., 16.);
+        let saved = line_frames(&[name, popup], Some(0), true, NSSize::new(300., 22.), gap);
+        assert_eq!(saved[0].size.width, 300. - gap - popup.width);
+        assert_eq!(saved[1].size.width, popup.width);
     }
 
     /// A line without a filter keeps its children at their own widths from
@@ -4575,7 +4584,7 @@ mod tests {
     #[test]
     fn a_settings_line_without_a_filter_keeps_its_widths() {
         let sizes = [NSSize::new(60., 16.), NSSize::new(90., 22.)];
-        let frames = line_frames(&sizes, None, NSSize::new(400., 22.), 8.);
+        let frames = line_frames(&sizes, None, false, NSSize::new(400., 22.), 8.);
         assert_eq!((frames[0].origin.x, frames[0].size.width), (0., 60.));
         assert_eq!((frames[1].origin.x, frames[1].size.width), (68., 90.));
     }
