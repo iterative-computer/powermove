@@ -138,6 +138,7 @@ fn a_stranger_sees_nothing_of_ours() {
         assert!(!seen.contains(word), "{word} in {seen}");
     }
     // Its environment, its handles, and one process.
+    assert!(seen.contains("PM_MEMORY_FREE="), "{seen}");
     assert!(seen.contains("HOME=/tmp") && seen.contains("0 \"/dev/null\""), "{seen}");
 }
 
@@ -192,6 +193,7 @@ fn what_it_does_ends_in_a_code() {
     for (mode, reason) in [
         ("stops", "cannot_draw 19 composition:0123456789abcdef layer:0123456789abcdef"),
         ("no room", "memory"),
+        ("no memory", "memory"),
         ("no video", "crashed"),
         ("link", "crashed"),
         ("link out", "crashed"),

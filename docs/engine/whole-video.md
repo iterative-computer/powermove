@@ -67,6 +67,7 @@ project finds the layer by it. One `stopped` line for every place, at most 64.
 | 43 | the card has no 10-bit HEVC |
 | 44 | the card does not encode this size |
 | 45 | the card has too little memory for the 3D, by what is free before the start or while drawing |
+| 46 | the machine has too little main memory free for the card's encoder, which pins up to 450 bytes for each pixel of a frame |
 | 50 | encoding failed |
 | 51 | the disk is full |
 | 52 | the file could not be written |

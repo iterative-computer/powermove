@@ -47,7 +47,7 @@ pub(super) struct Button {
     pub menu: Vec<MenuEntry>,
 }
 impl Button {
-    fn new(id: &str, glyph: &str, name: &str) -> Self {
+    pub fn new(id: &str, glyph: &str, name: &str) -> Self {
         Self {
             id: format!("shell.toolbar.{id}"),
             glyph: glyph.into(),
@@ -704,31 +704,25 @@ mod tests {
 
     #[test]
     fn the_stock_bar_has_the_tools_in_its_middle() {
-        let bar = Bar { agent: (true, false), ..Default::default() };
+        let bar = Bar::default();
         let zones = bar.zones(&around(false));
         assert_eq!(ids(&zones.leading), ["title"]);
         assert_eq!(ids(&zones.center), ["tools", "add"]);
-        assert_eq!(ids(&zones.trailing), ["agent", "export", " ", "panelLibrary", "settings"]);
+        assert_eq!(ids(&zones.trailing), ["export", " ", "settings"]);
         let zones = bar.zones(&around(true));
         assert_eq!(ids(&zones.center), [""; 0], "Home has no tools");
         assert_eq!(ids(&zones.trailing), ["settings"]);
     }
 
     #[test]
-    fn a_task_and_a_shared_project_stand_apart_from_what_follows() {
+    fn a_task_stands_apart_from_what_follows() {
         let bar = Bar {
             task: Some(TaskStatus { title: "Proxies".into(), ..Default::default() }),
-            sync: Some(SyncStatus {
-                title: "3 behind".into(),
-                tooltip: String::new(),
-                symbol: "sync.done",
-                moving: Some(Some(40)),
-            }),
             ..Default::default()
         };
         let trailing = bar.zones(&around(false)).trailing;
-        assert_eq!(ids(&trailing), ["tasks", " ", "sync", " ", "export", " ", "panelLibrary", "settings"]);
-        assert_eq!(buttons(&trailing, "sync")[0].lead, Lead::Ring(Some(0.4)));
+        assert_eq!(ids(&trailing), ["tasks", " ", "export", " ", "settings"]);
+        assert_eq!(buttons(&trailing, "tasks")[0].lead, Lead::Ring(None));
     }
 
     #[test]
@@ -779,9 +773,9 @@ mod tests {
 
     #[test]
     fn a_narrow_bar_folds_the_least_needed_first() {
-        let items = [("tools", 160.), ("add", 28.), ("export", 80.), ("panelLibrary", 28.), ("settings", 28.)];
-        assert_eq!(folded(&items, 324., 28.), [false; 5]);
-        assert_eq!(folded(&items, 324. - 1., 28.), [false, false, false, true, false]);
+        let items = [("tools", 160.), ("add", 28.), ("export", 80.), ("panelLibrary", 40.), ("settings", 28.)];
+        assert_eq!(folded(&items, 336., 28.), [false; 5]);
+        assert_eq!(folded(&items, 335., 28.), [false, false, false, true, false]);
         assert_eq!(folded(&items, 300., 28.), [false, true, false, true, false]);
         assert_eq!(folded(&items, 0., 28.), [true, true, true, true, false]);
     }
