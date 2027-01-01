@@ -78,7 +78,8 @@ gnome)
   gsettings set org.gnome.desktop.interface enable-hot-corners false
   gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
   monitors=(); for ((i = 0; i < ${PM_SCREENS:-1}; i++)); do monitors+=(--virtual-monitor "${wide}x$high"); done
-  gnome-shell --wayland --headless --unsafe-mode "${monitors[@]}" --wayland-display wayland-0 >"$log/shell.log" 2>&1 &
+  card=(); [[ -z ${PM_CARD:-} ]] || card=(env -u LIBGL_ALWAYS_SOFTWARE)
+  "${card[@]}" gnome-shell --wayland --headless --unsafe-mode "${monitors[@]}" --wayland-display wayland-0 >"$log/shell.log" 2>&1 &
   running+=($!)
   until_there test -S "$XDG_RUNTIME_DIR/wayland-0"
   evaluate() { gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval "$1"; }

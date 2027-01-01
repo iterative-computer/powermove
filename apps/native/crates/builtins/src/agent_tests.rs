@@ -384,19 +384,34 @@ fn a_sign_in_between_selection_and_launch_starts_fresh_with_history() {
     panel.wait(idle);
     assert!(saved().is_some());
     let at_begin = profile.clone();
+    let log = requests.clone();
+    let changed = std::sync::Arc::new(std::sync::OnceLock::new());
+    let boundary = changed.clone();
     panel
         .panels
         .set_agent_completion(std::sync::Arc::new(move |operation, _, _, _| {
             if operation == "begin" {
                 pm_agents::workspace::sign_in_changed(&at_begin, Provider::Chatgpt);
+                boundary.set(std::fs::metadata(&log).unwrap().len() as usize).unwrap();
             }
             Ok(json!({"changed":false,"errors":[]}))
         }));
     panel.send("Follow up");
     panel.wait(idle);
     let records = std::fs::read_to_string(requests).unwrap();
-    assert!(!records.contains("thread/resume"));
-    let last = records.lines().last().unwrap();
+    let sent = &records[*changed.get().expect("begin changed the sign-in")..];
+    let last = sent.lines().last().unwrap();
+    let turn: Value = serde_json::from_str(last).unwrap();
+    assert_eq!(turn["request"]["method"], "turn/start");
+    // Preparation under the previous sign-in may log its resume late.
+    // Only the process that takes this turn must have started fresh.
+    let pid = turn["pid"].as_u64().unwrap();
+    for line in sent.lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        if record["pid"] == pid {
+            assert_ne!(record["request"]["method"], "thread/resume");
+        }
+    }
     assert!(last.contains("Original request") && last.contains("Follow up"));
     assert!(saved().is_none());
     panel.panels.close();

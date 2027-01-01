@@ -1331,7 +1331,7 @@ function Extensions({ model, bindings, section }: SettingsPanelProps & { section
           ) : null}
         </>
       )}
-      <Group title="Store">
+      {model.publication.hasStore === false ? null : <Group title="Store">
         <div
           role="group"
           label="Powermove Store"
@@ -1343,7 +1343,7 @@ function Extensions({ model, bindings, section }: SettingsPanelProps & { section
           />
           <div metadata={{ settingsLayout: "line" }}>{openStore}</div>
         </div>
-      </Group>
+      </Group>}
     </>
   );
 }

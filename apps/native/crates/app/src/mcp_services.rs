@@ -1117,18 +1117,12 @@ impl EngineJobs {
                     .and_then(std::sync::Weak::upgrade)
                     .map(|host| host.extension_exclusions(published.snapshot.doc_id))
                     .unwrap_or_default();
-                let (roots, scope) = crate::extensions::loadable(
-                    &self.profile,
-                    pm_compat_runner::host::ProjectScope {
-                        excluded,
-                        ..Default::default()
-                    },
-                );
+                let scope = pm_compat_runner::host::ProjectScope { excluded, ..Default::default() };
                 let host = Arc::new(pm_compat_runner::host::ExtensionHost::start_scoped(
                     pm_compat_runner::host::HostConfig {
                         kernel: self.kernel.clone(),
                         project: published.project.clone(),
-                        roots,
+                        roots: crate::extensions::roots(&self.profile),
                         cache: self.profile.join("extensions-build"),
                         owner: None,
                         text: Some(crate::extension_fonts::canvas_text(
