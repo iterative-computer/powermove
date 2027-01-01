@@ -29,6 +29,12 @@ pub use viewer_slot::ViewerPlace;
 /// How two versions of a project are shown beside each other.
 pub mod versions {
     pub use crate::native::version_rows::*;
+    /// How wide the stretch both of a clip are shown on is, in points, and one
+    /// frame of a video in it; and the longer side of a frame of the
+    /// composition, in pixels. As in the Mac's panel: none is drawn here yet.
+    pub fn room(_: f64) -> ((f64, f64), u32) {
+        ((312., 31. * 16. / 9.), 680)
+    }
 }
 
 /// An editor's window among the app's open ones.
