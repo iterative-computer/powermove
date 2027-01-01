@@ -1,12 +1,12 @@
-//! The export sheet set to a review link: whom it can go to, what stands in
-//! the way and how out of it, and what Send freezes. The sheet shows what
+//! The export sheet set to a review link: which there are, what stands in the
+//! way and how out of it, and what Send freezes. The sheet shows what
 //! [`Controller::link_facts`] says and sends what is pressed back here.
-use super::{Going, Order, account, film::{self, Comp, Size}, go, here, off, own_id, queue, tell, took};
+use super::{Going, Order, account, film, go, here, off, own_id, queue, tell, took};
 use crate::{
     agent_changes::own_edit,
     collab,
     export_coordinator::Frozen,
-    render_queue::{Left, ToClient},
+    render_queue::{Left, ToLink},
     review::{fix, links},
     session::Controller,
 };
@@ -28,8 +28,7 @@ use std::{sync::Arc, time::Duration};
 
 /// How often the open sheet looks at the edit and the links again.
 const EVERY: Duration = Duration::from_millis(500);
-/// The names of a client and of a video, and a password, as the wire has them.
-const CLIENT: usize = 60;
+/// The name of a video, and a password, as the wire has them.
 const TITLE: usize = 120;
 const PASSWORD: std::ops::RangeInclusive<usize> = 4..=200;
 
@@ -60,15 +59,12 @@ pub struct Sheet {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Pressed {
-    /// The link it goes to; a new one is made for `client` without.
+    /// The link it goes to; without, a new one is made, called `title`.
     to: Option<Uuid>,
     #[serde(default)]
-    client: String,
-    #[serde(default)]
     title: String,
-    size: String,
-    /// The whole composition, not the work area.
-    all: bool,
+    /// What the sheet is set to, as for a file.
+    options: Value,
     #[serde(default)]
     password: String,
     /// In so many days, `None` never.
@@ -93,7 +89,7 @@ fn closed(workspace: &Workspace, full: bool) -> Option<Value> {
         return Some(problem(format!("{name} is suspended."), "Contact support to find out why.", &[]));
     }
     if !workspace.hosts {
-        return Some(problem("Review links need Aero.", of("Your client needs nothing.", "to get it"), &to("See Plans…")));
+        return Some(problem("Review links need Aero.", of("Whoever opens the link needs nothing.", "to get it"), &to("See Plans…")));
     }
     full.then(|| {
         let note = of("Make room, or allow extra storage.", "to make room");
@@ -119,7 +115,7 @@ fn soft(clips: &[OfflineClip]) -> Option<Value> {
     let ways = [("originals", "Get Originals"), ("small", "Use Small Copies")];
     Some(problem(title, "They’re softer than the originals.", &ways))
 }
-/// A link as the sheet offers it, with what the client is told is done.
+/// A link as the sheet offers it, with what its page doesn't say is done yet.
 fn offered(review: &Review, notes: &[ReviewNote]) -> Value {
     let told = links::told(review);
     let fresh = notes.iter().filter(|note| note.state == NoteState::Done && !told.contains(&note.id));
@@ -129,7 +125,7 @@ fn offered(review: &Review, notes: &[ReviewNote]) -> Value {
         "text": if note.text.is_empty() { "A drawing".to_owned() } else { note.text.split_whitespace().collect::<Vec<_>>().join(" ") },
     })).collect();
     let next = review.videos.iter().map(|video| video.number).max().unwrap_or(0) + 1;
-    json!({ "id": review.id, "client": review.client, "next": next, "done": done })
+    json!({ "id": review.id, "name": review.title, "made": review.created_at, "next": next, "done": done })
 }
 /// In `days` days, as the wire says it.
 fn ends_at(days: u32) -> String {
@@ -148,7 +144,7 @@ impl Controller {
         self.builtins.sending.wanted += 1;
         self.builtins.sending.to = to;
     }
-    /// What the client's page calls the video: the composition, or the project
+    /// What a new link is called until somebody names it: the composition, or the project
     /// where that is all there is in it.
     fn film_title(&self, open: &Published) -> String {
         let root = open.snapshot.root();
@@ -161,7 +157,7 @@ impl Controller {
     /// The workspace the open project's links belong to, or why it has none.
     fn link_workspace(&self, cx: &App) -> Result<Option<Workspace>, Value> {
         if collab::cloud(cx).is_none() {
-            let note = "Your client needs no account.";
+            let note = "Whoever opens it needs no account.";
             return Err(problem("Sign in to send a review link.", note, &[("signIn", "Sign In…")]));
         }
         let (link, place) = (self.cloud_link(), Default::default());
@@ -183,7 +179,6 @@ impl Controller {
     }
     fn link_facts(&mut self, cx: &App) -> Value {
         let Some(open) = self.published.clone() else { return Value::Null };
-        let Some(comp) = Comp::of(&open) else { return Value::Null };
         let workspace = self.link_workspace(cx);
         let reads = matches!(workspace, Ok(None));
         let stands = match &workspace {
@@ -199,24 +194,12 @@ impl Controller {
         let stands = stands
             .or_else(|| missing(&missing_clips).filter(|_| !sheet.without))
             .or_else(|| soft(&small_clips).filter(|_| !sheet.small));
-        let mut cant = serde_json::Map::new();
-        for (id, size) in [("hd", Size::Hd), ("most", Size::Most)] {
-            for (part, all) in [("all", true), ("part", false)] {
-                if let Some((title, note)) = comp.problem(size, all) {
-                    cant.insert(format!("{id}.{part}"), problem(title, note, &[]));
-                }
-            }
-        }
-        let seconds = |at: f64| format!("{at:.2}").trim_end_matches('0').trim_end_matches('.').to_owned();
         let links = links_of(own_id(&open), &open.snapshot.render_comp(), cx);
         json!({
             "title": self.film_title(&open),
             "links": links.iter().map(|(review, notes)| offered(review, notes)).collect::<Vec<_>>(),
-            "most": comp.most(),
-            "part": comp.work.map(|(from, to)| format!("{}–{} s", seconds(from), seconds(to))),
-            "hdr": comp.hdr,
+            "most": {"side": film::SIDE, "fps": film::FPS, "seconds": film::SECONDS, "bytes": film::BYTES},
             "problem": stands,
-            "cant": cant,
             "reads": reads,
             "refused": sheet.refused,
             "waits": sheet.waits,
@@ -351,42 +334,38 @@ impl Controller {
     fn freeze_link(&mut self, input: &Value, cx: &mut Context<Self>) -> Result<(), String> {
         let nothing = || "There’s nothing to send.".to_owned();
         let pressed: Pressed = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
-        // A fix that is only looked at isn't in what the client gets.
+        // A fix that is only looked at isn't in what is sent.
         let open = own_edit(self.published.clone().ok_or_else(nothing)?);
-        let comp = Comp::of(&open).ok_or_else(nothing)?;
         let workspace = match self.link_workspace(cx) {
             Ok(Some(workspace)) => workspace,
             Ok(None) => return Err("Powermove is still reading your workspaces. Try again in a moment.".into()),
             Err(why) => return Err(why["title"].as_str().unwrap_or_default().into()),
         };
-        let size = Size::from(&pressed.size);
-        if let Some((title, note)) = comp.problem(size, pressed.all) {
-            return Err(format!("{title} {note}"));
-        }
+        let options = film::playable(pm_builtins::delivery::options(&pressed.options)?);
         let (document, id) = (own_id(&open).to_owned(), open.snapshot.render_comp());
         let new_id = || Uuid::random().map_err(|e| e.to_string());
         let chosen = pressed.to.as_ref().map(|to| {
             links_of(&document, &id, cx).into_iter().map(|(review, _)| review).find(|review| review.id == *to)
                 .ok_or("That link isn’t there any more. Choose another.")
         });
-        let (review, client, make) = match chosen.transpose()? {
-            Some(review) => (review.id, review.client, None),
+        let (review, title, make) = match chosen.transpose()? {
+            Some(review) => (review.id, review.title, None),
             None => {
                 let new = new_link(&pressed, &document, &id, self.cloud_link().project, new_id()?)?;
-                (new.id.clone(), new.client.clone(), Some((workspace.id, new)))
+                (new.id.clone(), new.title.clone(), Some((workspace.id, new)))
             }
         };
-        let send = ToClient {
+        let send = ToLink {
             account: account(cx).ok_or("Sign in first.")?,
             document,
             review: review.clone(),
             video: new_id()?,
             number: 0,
-            client,
+            title,
             stopped: None,
         };
         let (_, small) = self.clips_away(&open);
-        let mut frozen = Frozen::of(self, open.clone(), comp.options(size, pressed.all));
+        let mut frozen = Frozen::of(self, open.clone(), options);
         frozen.without_offline = self.builtins.sending.without;
         frozen.use_small(&small);
         let mut plan = frozen.plan()?;
@@ -426,7 +405,7 @@ impl Controller {
                         });
                         match version {
                             Ok(version) => order.video.commit = Some(Sha1(version)),
-                            Err(error) => eprintln!("a client's video has no version: {error}"),
+                            Err(error) => eprintln!("a sent video has no version: {error}"),
                         }
                     }
                     frozen.fonts = crate::text_host::freeze_fonts(&open.snapshot).map_err(here)?;
@@ -448,7 +427,7 @@ impl Controller {
                 if told.is_err() {
                     let _ = queue.run(move |queue| queue.forget_send(id)).await;
                 }
-                told.map(|(number, url)| (id, ToClient { number, ..send }, url))
+                told.map(|(number, url)| (id, ToLink { number, ..send }, url))
             }
             .await;
             cx.update(|cx| {
@@ -466,12 +445,12 @@ impl Controller {
         .detach();
         Ok(())
     }
-    fn link_sent(&mut self, project: &str, sent: Result<(u64, ToClient, Option<String>), Error>, cx: &mut Context<Self>) {
+    fn link_sent(&mut self, project: &str, sent: Result<(u64, ToLink, Option<String>), Error>, cx: &mut Context<Self>) {
         self.builtins.sending.waits = false;
         match sent {
             Ok((_, send, _)) => {
                 self.close_export_sheet(cx);
-                self.note(format!("Link copied. V{} is on its way to {}.", send.number, send.client), cx);
+                self.note(format!("Link copied. V{} of “{}” is on its way.", send.number, send.title), cx);
             }
             Err(why) if self.builtins.sending.project == project => {
                 self.builtins.sending.refused = Some(refusal(&why));
@@ -505,8 +484,7 @@ fn new_link(pressed: &Pressed, document: &str, comp: &str, project: Option<Uuid>
         document_id: document.into(),
         project_id: project,
         comp: comp.into(),
-        client: within(&pressed.client, CLIENT).ok_or("Say who the link is for.")?,
-        title: within(&pressed.title, TITLE).ok_or("Give the video a name.")?,
+        title: within(&pressed.title, TITLE).ok_or("Give the link a name.")?,
         password: password.map(str::to_owned),
         ends_at: pressed.ends.map(ends_at),
         download: pressed.download,
@@ -520,7 +498,7 @@ mod tests {
     use pm_cloud_client::wire::reviews::VideoState;
 
     #[test]
-    fn a_client_is_told_once_what_is_done() {
+    fn a_page_says_once_what_is_done() {
         let cloud = Fake::studio();
         cloud.reviews("approved", &Scene::default());
         let read = |path: String| cloud.answer("GET", &path, &Value::Null).unwrap()["items"].clone();
@@ -530,7 +508,7 @@ mod tests {
         notes[3].text = String::new();
         let done = |review: &Review, notes: &[ReviewNote]| {
             let shown = offered(review, notes);
-            assert_eq!((&shown["client"], &shown["next"]), (&json!("Alder"), &json!(3)));
+            assert_eq!((&shown["name"], &shown["next"]), (&json!("In the Garden"), &json!(3)));
             shown["done"].as_array().unwrap().iter().map(|note| note["text"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
         let shown = done(&review, &notes);
@@ -544,17 +522,17 @@ mod tests {
     #[test]
     fn a_new_link_is_what_was_typed_and_no_more() {
         let make = |change: Value| {
-            let mut input = json!({"to": null, "client": " Alder ", "title": "Spring  Campaign", "size": "hd", "all": true, "password": "", "ends": null, "download": false, "done": []});
+            let mut input = json!({"to": null, "title": " Spring  Campaign", "options": {}, "password": "", "ends": null, "download": false, "done": []});
             for (key, value) in change.as_object().unwrap() {
                 input[key] = value.clone();
             }
             new_link(&serde_json::from_value(input).unwrap(), "D", "C", None, Uuid::random().unwrap())
         };
         let new = make(json!({})).unwrap();
-        assert_eq!((&*new.client, &*new.title, new.password, new.ends_at), ("Alder", "Spring Campaign", None, None));
+        assert_eq!((&*new.title, new.password, new.ends_at), ("Spring Campaign", None, None));
         let new = make(json!({"password": "tulip", "ends": 7})).unwrap();
         assert!(new.password.as_deref() == Some("tulip") && new.ends_at.unwrap().ends_with('Z'));
-        for (field, value) in [("client", "  "), ("password", "abc"), ("title", "")] {
+        for (field, value) in [("password", "abc"), ("title", "")] {
             assert!(make(json!({ field: value })).is_err(), "{field}");
         }
     }

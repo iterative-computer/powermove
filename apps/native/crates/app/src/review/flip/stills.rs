@@ -1,4 +1,4 @@
-//! Small pictures of a client's video: the poster and the sheet of small
+//! Small pictures of a watcher's video: the poster and the sheet of small
 //! frames that were sent with it, to stand in until the video is on this Mac,
 //! and the pictures of the notes' frames, which this Mac makes from it.
 use super::{Controller, Frames, film, files};

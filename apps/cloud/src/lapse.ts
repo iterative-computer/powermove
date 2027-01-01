@@ -3,7 +3,7 @@
    Then footage goes, only as much as isn't paid for: what is held for deletion first, then files only old versions
    use, then the rest, from the projects changed longest ago. The edit, its history and the extensions are never touched,
    and until a file goes everyone in its project can download it. The videos of review links are files like these. On a plan
-   without links they go first, all of them, whatever room there is; what clients wrote on them stays.
+   without links they go first, all of them, whatever room there is; what was written on them stays.
 
    This takes people's work, so whatever is unclear keeps it:
    - A lapse is counted from when a run first saw it, and starts over if nobody looked for two days.
@@ -46,7 +46,7 @@ interface File { sha256: string; review: boolean; size: number; /** Held for del
 async function filesOf(tx: Db, workspaceId: string, linked: boolean): Promise<File[]> {
   const used = await inUse(tx, workspaceId);
   type Row = Omit<File, 'size' | 'planned'> & { size: string; planned: string | null };
-  // At a link, what its client sees first is what is used.
+  // At a link, what its page shows first is what is used.
   const videos = rowsOf<Row & { newest: boolean }>(await tx.execute(sql`select f.id::text as sha256, f.size, true as review, false as held, f.leased_until is not null as leased, s.planned_at as planned, s.done_at is not null as done,
       exists (select 1 from review_videos v where v.review_id = r.id and v.file_id = f.id and not exists (select 1 from review_videos later where later.review_id = r.id and later.number > v.number and later.state = 'ready')) as newest
     from review_files f join reviews r on r.id = f.review_id left join storage_removals s on s.workspace_id = r.workspace_id and s.sha256 = f.id::text

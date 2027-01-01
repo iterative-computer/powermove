@@ -1279,7 +1279,7 @@ impl Tokens {
                 sheet_inset: 20.,
                 sheet_value_column: 240.,
                 sheet_width_wide: 600.,
-                sheet_body_max: 440.,
+                sheet_body_max: 520.,
                 export_job_row: 44.,
                 export_job_progress_width: 80.,
                 export_job_progress_height: 2.,

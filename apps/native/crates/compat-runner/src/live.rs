@@ -24,7 +24,7 @@ pub enum Heard {
     SignedOut,
     Project(String),
     Workspace(String),
-    /// A link to a client's video: a note on it, or how it stands.
+    /// A link to a watcher's video: a note on it, or how it stands.
     Review(String),
     /// Something of the person's own: their invites, notices, workspaces.
     You,
