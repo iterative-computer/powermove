@@ -2391,7 +2391,10 @@ pub(crate) fn agent_slot(
     let build = v.agent_panel_builds.get(id)?.clone();
     let mut content = None;
     let mut native_tree = false;
+    #[cfg(target_os = "macos")]
     let mut web_capture = None;
+    #[cfg(not(target_os = "macos"))]
+    let mut web_capture = None::<(pm_shell::layout::Rect, std::sync::Arc<RenderImage>)>;
     if let Some(target) = &build.target {
         content = v.extension_panel(target, rect, cx);
         if content.is_none() {

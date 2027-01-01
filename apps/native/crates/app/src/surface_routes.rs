@@ -79,7 +79,7 @@ impl Controller {
             }
             // Development builds: the app's appearance as Settings › General
             // › Appearance sets it (`reviewAppearance:light|dark|system`).
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, target_os = "macos"))]
             command if command.starts_with("reviewAppearance:") => {
                 use crate::appearance::{Mode, apply_later};
                 apply_later(match &command["reviewAppearance:".len()..] {

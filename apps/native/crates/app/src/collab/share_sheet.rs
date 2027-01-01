@@ -187,7 +187,7 @@ fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
         match (action, to) {
             ("changed:to", to) => form.open.enable("apply", to.is_some()),
             ("extensions", _) => {
-                let on = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
+                let on = At { window: form.window(), tokens: form.tokens.clone() };
                 ask_sheet::open(listing(&workspace.name, &extensions), &on, cx, |_: Said<()>, _| {});
             }
             ("apply", Some(to)) => {
@@ -241,7 +241,7 @@ fn invite(
 ) {
     form.wait("apply");
     let (form, told) = (form.clone(), told.clone());
-    let at = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
+    let at = At { window: form.window(), tokens: form.tokens.clone() };
     agreed(at, action, reason, cx, call, move |answer, cx| match answer {
         Ok(it) => {
             crate::notifications::others_wait(cx);
@@ -340,7 +340,7 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fil
                     let Some(guest) = people.people.iter().find(|p| p.person.id == user) else {
                         return;
                     };
-                    let (id, window) = (project.id.clone(), form.open.sheet.window.clone());
+                    let (id, window) = (project.id.clone(), form.window());
                     let form = form.clone();
                     remove_guest(&guest.person.name, &project.name, &window, cx, move |cx| {
                         let call = move |cloud: &Cloud| cloud.remove_guest(&id, &user);
@@ -380,7 +380,7 @@ fn open_to_guests(
     let reason = format!("let guests of “{}” read {}", shown.name, listed(&names.iter().collect::<Vec<_>>()));
     form.wait("apply");
     let (form, exposure, told) = (form.clone(), exposure.clone(), told.clone());
-    let at = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
+    let at = At { window: form.window(), tokens: form.tokens.clone() };
     let call = move |cloud: &Cloud, yes| cloud.expose(&project, &guests, &extensions, yes);
     agreed(at, yes, &reason, cx, call, move |answer, cx| match answer {
         Ok(_) => {

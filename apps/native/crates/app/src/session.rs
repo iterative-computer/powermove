@@ -1374,6 +1374,27 @@ impl Controller {
         {
             on.insert((*command).to_owned());
         }
+        // The Mac's View menu keeps these marks itself (`viewer2`).
+        #[cfg(not(target_os = "macos"))]
+        {
+            use pm_engine_service::MediaMode;
+            on.insert(format!("viewer.output.{}", v.output_mode.name()));
+            on.insert(
+                match v.media_mode {
+                    MediaMode::Automatic => "viewer.media.automatic",
+                    MediaMode::Originals => "viewer.media.originals",
+                    MediaMode::ProxyPreferred => "viewer.media.preferred",
+                    MediaMode::ProxyOnly => "viewer.media.proxy",
+                }
+                .to_owned(),
+            );
+            if v.skimming.on {
+                on.insert("toggleSkimming".to_owned());
+            }
+            if v.skimming.audio {
+                on.insert("toggleAudioSkimming".to_owned());
+            }
+        }
         if let Some(timeline) = &v.builtins.timeline {
             if timeline.read(cx).hides_shy() {
                 on.insert("timeline.toggleShy".to_owned());

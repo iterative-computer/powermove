@@ -37,8 +37,8 @@ pub(crate) fn open(
         let mut options = WindowOptions::new()
             .kind(WindowKind::PopUp)
             .window_bounds(Some(WindowBounds::Windowed(Bounds::new(at, size(px(SIZE.width), px(SIZE.height))))))
-            .titlebar(None)
-            .macos_window_background(MacosWindowBackground::Transparent);
+            .titlebar(None);
+        options = crate::gpui_system::see_through(options);
         options.parent = Some(parent);
         // Space, the arrows and the rest stay the editor's.
         options.focus = false;

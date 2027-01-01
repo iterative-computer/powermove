@@ -488,8 +488,8 @@ impl Controller {
                     origin,
                     size(px(STEER_WIDTH), px(initial_height)),
                 ))))
-                .titlebar(None)
-                .macos_window_background(gpui::MacosWindowBackground::Transparent);
+                .titlebar(None);
+            options = crate::gpui_system::see_through(options);
             options.parent = Some(parent);
             let owner_store = owner.clone();
             let opened = cx.open_window(options, move |window, cx| {

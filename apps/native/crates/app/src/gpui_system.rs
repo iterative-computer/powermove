@@ -21,9 +21,17 @@ pub(crate) fn raise_if_active(window: &pm_shell::OsWindowRef, cx: &mut gpui::App
     if cx.active_window().is_some() {
         let window = window.handle();
         cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, _| window.activate_window());
+            let _ = window.update(cx, |_, window, _| window.activate());
         });
     }
+}
+
+/// `options` for a window with nothing of its own behind what it draws.
+pub(crate) fn see_through(options: gpui::WindowOptions) -> gpui::WindowOptions {
+    #[cfg(target_os = "macos")]
+    return options.macos_window_background(gpui::MacosWindowBackground::Transparent);
+    #[cfg(not(target_os = "macos"))]
+    options.linux_window_background(gpui::LinuxWindowBackground::Transparent)
 }
 
 /// Whether the person works in `window`.
@@ -50,7 +58,7 @@ pub(crate) fn bring_front(window: &pm_shell::OsWindowRef, cx: &mut gpui::App) {
     {
         let window = window.handle();
         cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, _| window.activate_window());
+            let _ = window.update(cx, |_, window, _| window.activate());
         });
     }
 }
@@ -72,6 +80,7 @@ static IN_FRONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn note_front(front: bool) {
     IN_FRONT.store(front, std::sync::atomic::Ordering::Relaxed);
+    pm_engine_service::screen::set_app_in_front(front);
 }
 
 /// Whether any button of the pointer is down.

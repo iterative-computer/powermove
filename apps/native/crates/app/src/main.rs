@@ -1,4 +1,6 @@
 #![cfg_attr(test, recursion_limit = "256")]
+// What the Mac alone has leaves helpers and imports behind elsewhere.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 
 // Rust allocations use the system allocator. The bundle launches with
 // `MallocLargeCache=0` (Info.plist LSEnvironment, `packaging/package.py`), so
@@ -549,10 +551,10 @@ fn main() -> Result<()> {
         return pm_engine_service::jobs::run_child();
     }
     if args.first().is_some_and(|a| a == "--smoke") {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         return pm_shell::smoke();
-        #[cfg(not(debug_assertions))]
-        anyhow::bail!("--smoke needs a development build");
+        #[cfg(not(all(debug_assertions, target_os = "macos")))]
+        anyhow::bail!("--smoke needs a development build on a Mac");
     }
     if args.first().is_some_and(|a| a == "--gate-p1-smoke") {
         let manifest = args
@@ -682,7 +684,7 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&profile)?;
     // A second start on this profile hands what it was given to the first.
     #[cfg(target_os = "linux")]
-    if platform::forward_launch(&profile) {
+    if platform::forward_launch(&profile, launch.take()) {
         return Ok(());
     }
     transcription::install(&profile);

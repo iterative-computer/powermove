@@ -3585,6 +3585,8 @@ impl EngineHook for EngineJobs {
             layer: None,
         })
     }
+    /// Only the Mac finds a subject: elsewhere the tool says it can’t.
+    #[cfg(target_os = "macos")]
     fn cut_out(
         &self,
         request: &MediaRequest,

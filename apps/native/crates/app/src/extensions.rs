@@ -1224,7 +1224,7 @@ impl Controller {
             }
             // A text request can reach Properties when it is already shown.
             Some("focusText") => {
-                let showing = self.host.borrow().window.isKeyWindow()
+                let showing = crate::gpui_system::is_key(&self.host.borrow().window, cx)
                     && self.shell.as_ref().and_then(|shell| shell.upgrade())
                         .is_some_and(|shell| shell.read(cx).panel_rect("inspector").is_some());
                 if !showing {

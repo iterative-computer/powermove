@@ -18,7 +18,9 @@ mod film;
 pub(crate) mod look;
 mod stills;
 
-use crate::{gizmo::ViewPlacement, playback::Placeholder, review::{files, links}, session::Controller};
+#[cfg(target_os = "macos")]
+use crate::playback::Placeholder;
+use crate::{gizmo::ViewPlacement, review::{files, links}, session::Controller};
 use film::{Frames, Screen, seconds};
 use gpui::{Context, Entity};
 use pm_cloud_client::{Error, wire::{Uuid, reviews::{Review, ReviewVideo, VideoState}}};
@@ -26,6 +28,10 @@ use pm_engine_service::{PlaybackTick, Viewer};
 use pm_kernel::Looks;
 use pm_protocol::{clock::{ClockSample, SeekMode, TransportCommand, TransportState}, common::PlaybackRate};
 use std::{cell::Cell, rc::Rc, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+
+/// Only the Mac has layers to stand a picture over the viewer in.
+#[cfg(not(target_os = "macos"))]
+enum Placeholder {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picture {

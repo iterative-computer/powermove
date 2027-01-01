@@ -130,8 +130,8 @@ fn open(
     let mut options = WindowOptions::new()
         .kind(WindowKind::PopUp)
         .window_bounds(Some(WindowBounds::Windowed(bounds)))
-        .titlebar(None)
-        .macos_window_background(MacosWindowBackground::Transparent);
+        .titlebar(None);
+    options = crate::gpui_system::see_through(options);
     options.parent = Some(parent);
     options.focus = false;
     let (controller, comments) = (controller.downgrade(), comments.clone());

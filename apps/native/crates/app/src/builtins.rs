@@ -808,16 +808,24 @@ impl Controller {
                 crate::comments::CommentsSurface::new(kernel, project.clone(), tokens.clone(), host.clone())
             });
             let editor = cx.entity().downgrade();
-            let clients = cx.new(|cx| crate::review::notes::ClientNotes::new(editor, host, comments.clone(), tokens, cx));
-            self.builtins
-                .natives
-                .views
-                .borrow_mut()
-                .insert("viewer.comments".into(), clients.clone().into());
-            let switch = cx.new(|cx| crate::review::notes::Switch::new(clients.clone(), cx));
-            self.builtins.natives.views.borrow_mut().insert(crate::review::notes::SWITCH.into(), switch.clone().into());
-            self.builtins.client_switch = Some(switch);
-            self.builtins.client_notes = Some(clients);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (editor, host, tokens);
+                self.builtins.natives.views.borrow_mut().insert("viewer.comments".into(), comments.clone().into());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let clients = cx.new(|cx| crate::review::notes::ClientNotes::new(editor, host, comments.clone(), tokens, cx));
+                self.builtins
+                    .natives
+                    .views
+                    .borrow_mut()
+                    .insert("viewer.comments".into(), clients.clone().into());
+                let switch = cx.new(|cx| crate::review::notes::Switch::new(clients.clone(), cx));
+                self.builtins.natives.views.borrow_mut().insert(crate::review::notes::SWITCH.into(), switch.clone().into());
+                self.builtins.client_switch = Some(switch);
+                self.builtins.client_notes = Some(clients);
+            }
             comments.update(cx, |c, cx| c.refresh(cx));
             self.builtins.comments = Some(comments);
             let host: Rc<dyn crate::gizmo::Host> =
@@ -4351,7 +4359,7 @@ impl Controller {
                 options.is_movable = false;
                 options.window_min_size = agent_minimum.map(|height| size(px(m.min_panel), px(height)));
                 // Clear GPUI content over the native material (language §12).
-                options = options.macos_window_background(gpui::MacosWindowBackground::Transparent);
+                options = crate::gpui_system::see_through(options);
             }
             if dialog {
                 options.is_resizable = false;
@@ -5153,6 +5161,8 @@ impl Controller {
                 {
                     if let Some(chrome) = &self.builtins.settings_chrome {
                         chrome.focus_search();
+                        #[cfg(not(target_os = "macos"))]
+                        cx.notify();
                     }
                     Ok(Value::Null)
                 }
@@ -5575,6 +5585,8 @@ impl Controller {
                             Some(form) => form.reveal(section),
                             None => self.builtins.settings_reveal = Some(section.into()),
                         }
+                        #[cfg(not(target_os = "macos"))]
+                        cx.notify();
                     }
                     Ok(Value::Null)
                 }

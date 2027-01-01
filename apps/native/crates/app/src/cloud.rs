@@ -363,6 +363,9 @@ pub(crate) mod keychain {
     pub fn write(_: &str, _: &str, _: &[u8]) -> Result<(), String> {
         Err(NONE.into())
     }
+    pub fn delete(_: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 /// `{origin, token, expiresAt}`, as the shipped app sealed it.
 fn stored_token(vault: &dyn Vault, origin: &str) -> Option<Secret> {

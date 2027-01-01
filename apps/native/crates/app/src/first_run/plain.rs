@@ -144,7 +144,7 @@ impl Render for Failed {
             .child(
                 div()
                     .text_role(&t, pm_design::Text::Caption)
-                    .text_color(rgb(t.colors.text_secondary))
+                    .text_color(rgb(t.colors.muted))
                     .child(self.details.clone()),
             );
         let quit = kit

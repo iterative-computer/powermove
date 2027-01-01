@@ -47,7 +47,7 @@ mod fake_renders;
 #[cfg(debug_assertions)]
 pub mod fake_reviews;
 mod finds;
-mod form;
+pub(crate) mod form;
 mod held;
 pub(crate) mod history;
 mod history_panel;

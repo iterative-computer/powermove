@@ -29,9 +29,11 @@ pub trait CloudFiles: Send + Sync {
 /// macOS: a dataless file (`SF_DATALESS`) is a cloud placeholder. Reading it
 /// through to the end makes its File Provider download it.
 struct Platform;
+#[cfg(target_os = "macos")]
 const SF_DATALESS: u32 = 0x4000_0000;
 /// The file `path` resolves to (through any symlinks) and its `st_flags`:
 /// a link to a placeholder is a placeholder, whatever the link's own flags.
+#[cfg(target_os = "macos")]
 fn target_flags(path: &Path) -> Option<(PathBuf, u32)> {
     use std::os::macos::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
@@ -41,6 +43,12 @@ fn target_flags(path: &Path) -> Option<(PathBuf, u32)> {
     })
 }
 impl CloudFiles for Platform {
+    /// Elsewhere a file that is listed is there.
+    #[cfg(not(target_os = "macos"))]
+    fn provider(&self, _: &Path) -> Option<String> {
+        None
+    }
+    #[cfg(target_os = "macos")]
     fn provider(&self, path: &Path) -> Option<String> {
         let (resolved, flags) = target_flags(path)?;
         (flags & SF_DATALESS != 0).then(|| {
@@ -348,9 +356,12 @@ impl Controller {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Cloud, CloudFiles, Fixture, prompt, target_flags};
+    #[cfg(target_os = "macos")]
+    use super::target_flags;
+    use super::{Cloud, CloudFiles, Fixture, prompt};
     use std::path::PathBuf;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_symlinked_original_is_judged_by_the_file_it_points_to() {
         // No test can make a real placeholder (only a File Provider sets
