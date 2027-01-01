@@ -39,7 +39,7 @@ def dependencies(binary, env):
 def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
     lib = root / "lib"
     lib.mkdir(parents=True)
-    binaries = [root / "bin/powermove-native", root / "bin/pm-glsl-compiler"]
+    binaries = [root / "bin/powermove-native.bin", root / "bin/pm-glsl-compiler"]
     copy(app, binaries[0])
     copy(compiler, binaries[1])
     # OIDN loads the selected device at run time, outside DT_NEEDED.
@@ -83,6 +83,9 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
          root / f"share/icons/hicolor/scalable/apps/{APP}.svg")
     shutil.copytree(oidn / "share/doc/oidn", root / "share/doc/oidn")
     fonts = HERE.parents[3] / "engine/crates/pm-text/fonts"
+    copy(HERE / "powermove-native", root / "bin/powermove-native")
+    copy(HERE / "fonts.conf", root / "share/fontconfig/fonts.conf")
+    copy(fonts / "inter/InterVariable.ttf", root / "share/fonts/InterVariable.ttf")
     for license_path in fonts.glob("*/*.txt"):
         copy(license_path, root / "share/doc/powermove/fonts" / license_path.relative_to(fonts))
 
