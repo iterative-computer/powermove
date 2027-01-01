@@ -38,6 +38,114 @@ impl Controller {
     }
 }
 
+#[derive(Default)]
+struct ViewerUpdates {
+    /// The viewer's last status line shown (an error, or what a frame leaves
+    /// out): set when it changes, cleared only while no other message
+    /// replaced it.
+    line: Option<String>,
+    notice: ExtensionNotice,
+    studio: Option<(
+        Option<pm_engine_service::StudioRender>,
+        Option<pm_engine_service::studio::RefineProgress>,
+        pm_engine_service::ExportEstimateState,
+        u64,
+    )>,
+}
+
+impl ViewerUpdates {
+    fn frame(
+        &mut self,
+        status: &pm_engine_service::ViewerStatus,
+        v: &mut Controller,
+        cx: &mut gpui::Context<Controller>,
+    ) {
+        let next_studio_status = (
+            status.studio_render,
+            status.refine_progress,
+            status.export_estimate.clone(),
+            status.effective_quality.to_bits(),
+        );
+        if self.studio.as_ref() != Some(&next_studio_status) {
+            self.studio = Some(next_studio_status);
+            v.update_builtins(cx);
+        }
+        v.tell_presented(status.frame.as_ref());
+        #[cfg(target_os = "macos")]
+        v.settle_gizmos(status.frame.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        v.settle_gizmos(None);
+        v.watch_still(status.frame.as_ref(), cx);
+    }
+
+    fn say(
+        &mut self,
+        sample: &pm_engine_service::PlaybackTick,
+        v: &mut Controller,
+        cx: &mut gpui::Context<Controller>,
+    ) {
+        let status = &sample.status;
+        // One readable line; a longer report goes to Window ▸ Error Log.
+        let line = status.error.as_ref().map(|e| {
+            let (first, rest) = e.split_once('\n').unwrap_or((e, ""));
+            if rest.trim().is_empty() {
+                format!("Viewer: {first}")
+            } else {
+                crate::error_log::shared(cx).borrow_mut().push("Viewer", e);
+                format!("Viewer: {first} Details are in Window ▸ Error Log.")
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
+        let line = {
+            let prepares = pm_engine_service::preparing::is_long();
+            line.or_else(|| prepares.then(|| "Preparing 3D…".into()))
+        };
+        let line = line.or_else(|| self.notice.line(status));
+        #[cfg(not(target_os = "macos"))]
+        let line = line.or_else(|| status.refused_3d().map(|why| format!("{why}.")));
+        let line = line
+            .or_else(|| failures_line(status, v.published.as_deref()))
+            .or_else(|| status.notice());
+        if line != self.line {
+            // Layers newly left out (or back): Properties marks them.
+            v.update_builtins(cx);
+            match &line {
+                Some(text) => {
+                    v.message = text.clone();
+                    cx.notify();
+                }
+                None if self.line.as_ref() == Some(&v.message) => {
+                    v.message.clear();
+                    cx.notify();
+                }
+                None => {}
+            }
+            self.line = line;
+        }
+        let time = status.clock.map_or(0., |clock| {
+            clock.media_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
+        });
+        v.tick_builtins_at(sample.playing, time, cx);
+    }
+}
+
+fn report_layer_failures(status: &pm_engine_service::ViewerStatus, v: &Controller) {
+    if !status.layer_failures.is_empty() {
+        let contributions = v
+            .extensions
+            .host
+            .as_ref()
+            .and_then(|host| host.contributions());
+        record_layer_failures(
+            &mut v.errors.borrow_mut(),
+            &status.layer_failures,
+            |failure| {
+                layer_failure_source(failure, v.published.as_deref(), contributions.as_deref())
+            },
+        );
+    }
+}
+
 /// Gives memory back once nothing has moved for three seconds.
 fn rest_when_idle(
     gen_ref: std::sync::Arc<std::sync::atomic::AtomicU64>,

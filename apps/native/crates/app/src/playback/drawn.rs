@@ -104,17 +104,7 @@ struct Stage {
 #[derive(Default)]
 struct Told {
     easing_skim: Option<Ticks>,
-    /// The viewer's last status line shown (an error, or what a frame leaves
-    /// out): set when it changes, cleared only while no other message
-    /// replaced it.
-    line: Option<String>,
-    notice: ExtensionNotice,
-    studio: Option<(
-        Option<pm_engine_service::StudioRender>,
-        Option<pm_engine_service::studio::RefineProgress>,
-        pm_engine_service::ExportEstimateState,
-        u64,
-    )>,
+    updates: ViewerUpdates,
     playing: Option<bool>,
     /// The playhead as extensions last heard it (`time`), and when.
     time: Option<(f64, Instant)>,
@@ -244,45 +234,14 @@ impl Stage {
         if ours.is_some_and(|f| f.gpu_ok && f.completion_host_seconds.is_some()) {
             v.pro_media.first_frame_ready();
         }
-        let studio = (
-            status.studio_render,
-            status.refine_progress,
-            status.export_estimate.clone(),
-            status.effective_quality.to_bits(),
-        );
-        if self.told.studio.as_ref() != Some(&studio) {
-            self.told.studio = Some(studio);
-            v.update_builtins(cx);
-        }
-        v.tell_presented(frame);
-        v.settle_gizmos(None);
-        v.watch_still(frame, cx);
+        self.told.updates.frame(status, v, cx);
         // The front window's restored project is on screen: the other
         // restored windows open theirs now.
         if ours.is_some() {
             v.release_front();
         }
-        if !status.layer_failures.is_empty() {
-            let contributions = v
-                .extensions
-                .host
-                .as_ref()
-                .and_then(|host| host.contributions());
-            record_layer_failures(
-                &mut v.errors.borrow_mut(),
-                &status.layer_failures,
-                |failure| {
-                    layer_failure_source(failure, v.published.as_deref(), contributions.as_deref())
-                },
-            );
-        }
-        self.say(status, v, cx);
-        let seconds = |ticks: Ticks| ticks.get() as f64 / TICKS_PER_SECOND as f64;
-        v.tick_builtins_at(
-            sample.playing,
-            status.clock.map_or(0., |clock| seconds(clock.media_time)),
-            cx,
-        );
+        report_layer_failures(status, v);
+        self.told.updates.say(sample, v, cx);
         self.clock = status.clock;
         self.wants_display = status.wants_display;
         self.playing = false;
@@ -306,49 +265,6 @@ impl Stage {
             self.playing,
             timeline.read(cx).audio_meter_reset_gen(),
         )
-    }
-
-    /// One readable line of what is wrong; a longer report goes to the error
-    /// log.
-    fn say(
-        &mut self,
-        status: &pm_engine_service::ViewerStatus,
-        v: &mut Controller,
-        cx: &mut Context<Controller>,
-    ) {
-        let error = status.error.as_ref().map(|e| {
-            let (first, rest) = e.split_once('\n').unwrap_or((e, ""));
-            if rest.trim().is_empty() {
-                return format!("Viewer: {first}");
-            }
-            crate::error_log::shared(cx).borrow_mut().push("Viewer", e);
-            format!("Viewer: {first} Details are in Window ▸ Error Log.")
-        });
-        let prepares = pm_engine_service::preparing::is_long();
-        let line = error
-            .or_else(|| prepares.then(|| "Preparing 3D…".into()))
-            .or_else(|| self.told.notice.line(status))
-            // The same for each 3D layer: said at once, not layer by layer.
-            .or_else(|| status.refused_3d().map(|why| format!("{why}.")))
-            .or_else(|| failures_line(status, v.published.as_deref()))
-            .or_else(|| status.notice());
-        if line == self.told.line {
-            return;
-        }
-        // Layers newly left out (or back): Properties marks them.
-        v.update_builtins(cx);
-        match &line {
-            Some(text) => {
-                v.message = text.clone();
-                cx.notify();
-            }
-            None if self.told.line.as_ref() == Some(&v.message) => {
-                v.message.clear();
-                cx.notify();
-            }
-            None => {}
-        }
-        self.told.line = line;
     }
 
     /// Extensions hear of the transport, and caches go once it rests.
