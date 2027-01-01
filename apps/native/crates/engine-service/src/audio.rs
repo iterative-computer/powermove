@@ -15,7 +15,9 @@
 //! auditions its commands on a disposable mix and bypasses that throttle.
 //!
 //! When no output device opens, [`AudioLink::failed`] says so and the
-//! presenter runs its line on the host clock instead.
+//! presenter runs its line on the host clock instead. On Linux a lost or
+//! missing PCM leaves the playback running silently on that clock so the
+//! same project and transport are ready when the output returns.
 //!
 //! J/K/L, play around, and audio scrub (section 15) go to pm-audio's
 //! transport; the mixer's monitor solo follows the renderer's mixer panel,
@@ -1306,6 +1308,15 @@ fn report_playback(status: &Mutex<AudioStatus>, playback: &Playback) {
     let stats = playback.stats();
     let errors = playback.take_errors();
     let mut status = status.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "linux")]
+    if status.device.as_deref() != Some("simulated") {
+        let device = playback.device();
+        if status.device.as_deref() != device.map(|d| d.name.as_str()) {
+            status.device = device.map(|d| d.name.clone());
+        }
+        status.device_rate = device.map(|d| d.sample_rate);
+        status.latency_us = device.map(|d| d.latency_us());
+    }
     status.underruns = stats.underruns;
     status.device_overloads = stats.device_overloads;
     status.device_callbacks = stats.device_callbacks;
@@ -1361,6 +1372,73 @@ mod tests {
         format!(
             r#"{{"id":"{id}","type":"audio","name":"{id}","from":0,"dur":1,"on":true,"solo":false,"group":null,"parent":null,"p":{{}},"fx":[],"masks":[],"d":{{"asset":"{asset}","gain":1,"trim":0,"fadeIn":0,"fadeOut":0}}}}"#
         )
+    }
+
+    /// Run with a monitored ALSA default output. Each strip has a distinct
+    /// frequency so a recording can also verify the mix at the sink.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "plays three tones on the default output"]
+    fn linux_output_plays_three_project_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = std::collections::BTreeMap::new();
+        let mut layers = Vec::new();
+        for (id, hz) in [("low", 330.), ("mid", 550.), ("high", 770.)] {
+            let path = dir.path().join(format!("{id}.wav"));
+            let tone: Vec<_> = (0..48_000)
+                .map(|i| (std::f32::consts::TAU * hz * i as f32 / 48_000.).sin() * 0.1)
+                .collect();
+            write_wav(&path, 48_000, &[tone.clone(), tone]);
+            paths.insert(id.into(), Some(path));
+            layers.push(clip(id, id));
+        }
+        let project = format!(
+            r#"{{"id":"P","compId":"C","w":320,"h":180,"fps":60,"dur":1,"layers":[{}],"comps":{{}},"assets":{{}}}}"#,
+            layers.join(",")
+        );
+        let doc = pm_model::Document::new(Some(parse(&project).unwrap()), 1);
+        let (tx, rx) = channel();
+        let audio = AudioLink::start(
+            doc,
+            "C".into(),
+            MediaMap(Arc::new(paths)),
+            Box::new(move |levels| {
+                let _ = tx.send(levels);
+            }),
+        )
+        .unwrap();
+        audio.send(AudioCtl::Play {
+            from: 0,
+            rate: PlaybackRate::NORMAL,
+            at: 0,
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let levels = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if levels.media_time.get() > pm_time::TICKS_PER_SECOND / 2 {
+                for id in ["low", "mid", "high"] {
+                    assert!(
+                        levels
+                            .strips
+                            .iter()
+                            .any(|s| s.id == id && s.levels.peak[0] > 0.09)
+                    );
+                }
+                assert!(levels.master.rms[0] > 0.1);
+                break;
+            }
+        }
+        let status = audio.status();
+        assert!(status.device_callbacks > 0 && status.device.is_some());
+        assert!(status.problems.is_empty(), "{:?}", status.problems);
+        assert_eq!(status.underruns, 0);
+        assert_eq!(
+            audio.clock().unwrap().latest().unwrap().state,
+            TransportState::Playing
+        );
+        audio.send(AudioCtl::Pause);
     }
 
     /// Drive actual playback PCM without opening an output device.
