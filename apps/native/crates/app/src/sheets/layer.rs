@@ -184,6 +184,8 @@ impl Layer {
         let (focus, tokens) = (card.focus_handle(cx), card.read(cx).tokens().clone());
         let before = window.focused(cx).filter(|_| !self.cards.is_empty());
         focus.focus(window, cx);
+        // Neither a prompt nor the focus asks for a frame.
+        window.refresh();
         let keys = card.clone();
         self.cards.push(Shown {
             id,
@@ -206,7 +208,7 @@ impl Layer {
         } else if top {
             gone.before.as_ref().unwrap_or(&self.focus).focus(window, cx);
         }
-        cx.notify();
+        window.refresh();
     }
     fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(card) = self.cards.last() else { return false };

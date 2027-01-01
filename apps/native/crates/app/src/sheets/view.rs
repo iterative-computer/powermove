@@ -116,7 +116,6 @@ impl SheetView {
         let field = cx.new(|cx| {
             let mut field = TextField::new(kind, &part.label, text, t.clone(), window, cx);
             field.set_disabled(!part.enabled);
-            field.set_fill(true);
             if let Some(placeholder) = &part.placeholder {
                 field.set_placeholder(placeholder);
             }
@@ -128,8 +127,9 @@ impl SheetView {
                     field.set_number_reader(Rc::new(|typed, _| Some(typed.trim().to_owned())))
                 }
                 Control::Editor { code, .. } => {
+                    field.set_fill(true);
                     if *code {
-                        field.code_editor(pm_design::CODE_FONT);
+                        field.set_code(pm_design::CODE_FONT);
                     }
                     field.set_bare(true);
                 }

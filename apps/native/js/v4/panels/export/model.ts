@@ -182,7 +182,7 @@ export interface ExportSnapshot {
   presets: { id: string; name: string; options: Options }[];
   capabilities: Record<
     Format,
-    { available: boolean; reason?: string; detail?: string }
+    { available: boolean; reason?: string; detail?: string; never?: boolean }
   >;
   run: Run;
 }

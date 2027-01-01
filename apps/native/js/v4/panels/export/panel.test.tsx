@@ -1120,6 +1120,18 @@ test("off the Mac the preset and the usual choices come first, and nothing waits
   await f.root.dispose();
   await mac.root.dispose();
 });
+test("a format this kind of computer never makes is left out, unless it is the chosen one", async () => {
+  const seed = initial();
+  seed.capabilities.prores = { available: false, reason: "ProRes is made on a Mac.", never: true };
+  const shown = async (format: "mp4" | "prores") => {
+    const f = await mounted({ ...seed, options: { ...seed.options, format } });
+    const options = named(f.root, "export.format").props.options as { v: string }[];
+    await f.root.dispose();
+    return options.some((option) => option.v === "prores");
+  };
+  expect(await shown("mp4")).toBe(false);
+  expect(await shown("prores")).toBe(true);
+});
 test("Queue pushes inside the same popover; Back and Escape return to settings", async () => {
   const seed = initial();
   seed.queue = queueFixture().map((job) => job.status === "Rendering" ? { ...job, status: "Pending" as const } : job);

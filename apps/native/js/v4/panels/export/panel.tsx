@@ -707,6 +707,8 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 "format",
                 formats
                   .filter((f) => kindOf(f.v) === model.kind)
+                  // One this kind of computer never makes is no choice.
+                  .filter((f) => !s.capabilities[f.v].never || f.v === o.format)
                   .map((f) => ({
                     ...f,
                     disabled: !s.capabilities[f.v].available,
