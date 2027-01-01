@@ -260,6 +260,39 @@ pub fn export_file_name(directory: &std::path::Path, name: &str, extension: &str
     }
 }
 
+/// Takes `file` for one export's own use, told by a file of that name in
+/// `taken`, an empty folder of the export's: whether it was still free. The
+/// disk decides which names are one ("Voice" and "voice", an accent written
+/// two ways).
+pub fn take_name(taken: &std::path::Path, file: &str) -> Result<bool> {
+    match std::fs::File::create_new(taken.join(file.to_lowercase())) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The file name of one track's stem: [`export_file_name`]'s, numbered when
+/// another file of the same export has it.
+pub fn stem_file_name(
+    directory: &std::path::Path,
+    name: &str,
+    extension: &str,
+    replace: bool,
+    taken: &std::path::Path,
+) -> Result<String> {
+    let mut file = export_file_name(directory, name, extension, replace);
+    let mut n = 2;
+    while !take_name(taken, &file)? {
+        // A name is cut to 120 characters: its number has to fit in them.
+        let number = format!(" {n}");
+        let short: String = name.trim().chars().take(120 - number.len()).collect();
+        file = export_file_name(directory, &format!("{short}{number}"), extension, replace);
+        n += 1;
+    }
+    Ok(file)
+}
+
 /// What `replace` allows a file the export writes.
 pub fn overwrite(replace: bool) -> pm_export::Overwrite {
     if replace { pm_export::Overwrite::Replace } else { pm_export::Overwrite::Fail }

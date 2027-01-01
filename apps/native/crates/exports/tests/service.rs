@@ -220,6 +220,34 @@ fn captions_without_words_are_written_empty() {
     assert_eq!(archived(&f.desktop()), ["earlier"]);
 }
 
+/// Every stem of an export is a file of its own, whatever its track is called.
+#[test]
+fn stems_never_share_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let long = "a".repeat(130);
+    for replace in [false, true] {
+        let taken = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir_in(root.path()).unwrap();
+        fs::write(out.path().join("Film - Voice.wav"), "earlier").unwrap();
+        let stem = |name: &str| {
+            let file = pm_exports::stem_file_name(out.path(), name, "wav", replace, taken.path()).unwrap();
+            // Kept apart by the disk the files go to.
+            let path = out.path().join(&file);
+            assert!(replace || !path.exists(), "{file}");
+            fs::write(path, name).unwrap();
+            file
+        };
+        let names = [
+            "Film - Voice", "Film - voice", "Film - Voice", "Film - Caf\u{e9}", "Film - Cafe\u{301}",
+            &long, &long, &long,
+        ];
+        let files: std::collections::HashSet<_> = names.iter().map(|name| stem(name)).collect();
+        assert_eq!(files.len(), names.len(), "{files:?}");
+        let there = fs::read_dir(out.path()).unwrap().count();
+        assert_eq!(there, names.len() + usize::from(!replace));
+    }
+}
+
 /// A project that closed, or another opened in its place, exports nothing.
 #[test]
 fn a_closed_projects_export_never_starts() {

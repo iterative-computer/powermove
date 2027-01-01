@@ -1459,20 +1459,17 @@ impl EngineJobs {
         let cache = pm_audio::SourceCache::new(64 << 20, 0);
         let document = published.snapshot.document.clone();
         let overwrite = pm_mcp::services::overwrite(options.replace);
-        // The sound AAC is made from is written out of sight.
-        let scratch = m4a
-            .then(|| {
-                std::fs::create_dir_all(self.cache.as_path())?;
-                tempfile::tempdir_in(self.cache.as_path())
-            })
-            .transpose()?;
+        // Out of sight: the sound AAC is made from, and the names this export
+        // has given its files.
+        std::fs::create_dir_all(self.cache.as_path())?;
+        let scratch = tempfile::tempdir_in(self.cache.as_path())?;
+        let taken = scratch.path().join("names");
+        std::fs::create_dir(&taken)?;
         // One file from one graph, a wav or a wav made into AAC, beside its
         // place until every file is ready.
         let write = |graph: pm_audio::MixGraph, out: &std::path::Path| -> Result<(AtomicOutput, u64)> {
             let output = AtomicOutput::new(out, overwrite, None).map_err(failed)?;
-            let wav = scratch
-                .as_ref()
-                .map_or_else(|| output.temp_path().to_path_buf(), |folder| folder.path().join("sound.wav"));
+            let wav = if m4a { scratch.path().join("sound.wav") } else { output.temp_path().to_path_buf() };
             let mut mixer = pm_audio::Mixer::new(
                 pm_audio::MixFormat::stereo(RATE),
                 document.clone(),
@@ -1512,7 +1509,9 @@ impl EngineJobs {
                 .iter()
                 .map(|(layer, _, why)| format!("{layer} is silent in the file: {why}"))
                 .collect();
-            let mix = request.directory.join(pm_mcp::services::export_file_name(&request.directory, &name, ext, options.replace));
+            let file = pm_mcp::services::export_file_name(&request.directory, &name, ext, options.replace);
+            pm_mcp::services::take_name(&taken, &file)?;
+            let mix = request.directory.join(file);
             let (output, clipped) = write(graph.clone(), &mix)?;
             let mut outputs = vec![output];
             if clipped > 0 {
@@ -1520,9 +1519,6 @@ impl EngineJobs {
             }
             if options.stems {
                 let mut stems: Vec<PathBuf> = vec![];
-                // Two tracks may share a name, and a disk may not tell
-                // "Voice" from "voice": each stem is a file of its own.
-                let mut taken = std::collections::HashSet::from([mix.to_string_lossy().to_lowercase()]);
                 for strip in &graph.strips {
                     let voices: Vec<_> = graph.voices.iter().filter(|v| &v.strip == strip).cloned().collect();
                     if voices.is_empty() {
@@ -1545,20 +1541,14 @@ impl EngineJobs {
                         _ => track,
                     };
                     let alone = pm_audio::MixGraph { voices, master: 1., limit: None, ..graph.clone() };
-                    let mut nth = 1;
-                    let path = loop {
-                        let stem = if nth == 1 { format!("{name} - {track}") } else { format!("{name} - {track} {nth}") };
-                        let path = request.directory.join(pm_mcp::services::export_file_name(
-                            &request.directory,
-                            &stem,
-                            ext,
-                            options.replace,
-                        ));
-                        if taken.insert(path.to_string_lossy().to_lowercase()) {
-                            break path;
-                        }
-                        nth += 1;
-                    };
+                    let file = pm_mcp::services::stem_file_name(
+                        &request.directory,
+                        &format!("{name} - {track}"),
+                        ext,
+                        options.replace,
+                        &taken,
+                    )?;
+                    let path = request.directory.join(file);
                     outputs.push(write(alone, &path)?.0);
                     stems.push(path);
                 }
@@ -1740,14 +1730,15 @@ impl ExportChild for EngineJobs {
             Some(folder) => folder.path().join(if jpeg { "still.png" } else { "frame" }),
             None => out.clone(),
         };
-        // Caption files beside the video, as a person's export writes them.
+        // Caption files beside the video, as a person's export writes them;
+        // a gif or a jpeg has none.
         let sidecar = match options.captions_sidecar.as_str() {
             "srt" => Some(pm_captions::CaptionFormat::Srt),
             "vtt" => Some(pm_captions::CaptionFormat::Vtt),
             _ => None,
         };
         let sidecars = sidecar
-            .filter(|_| plan.captions > 0)
+            .filter(|_| plan.captions > 0 && scratch.is_none())
             .map(|format| {
                 crate::export_coordinator::sidecar_files(
                     &published,
