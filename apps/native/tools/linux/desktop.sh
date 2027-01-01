@@ -56,7 +56,7 @@ wait_window() {
 # Without a device of each kind the desktop has no pointer and no keyboard, and
 # wtype's own is gone before a window has noticed it.
 "$(dirname "$0")/pointer.py" hold &
-wtype -s 100000000 &
+wtype -k Shift_L -s 100000000 &
 trap 'swaymsg -q exit' EXIT
 # shellcheck disable=SC1090
 source "$1"
