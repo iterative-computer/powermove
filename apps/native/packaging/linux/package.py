@@ -51,7 +51,10 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
     # GPUI and wgpu use dlopen. A bare system may have the GPU driver
     # without the loader, Wayland client or X libraries the driver needs.
     cache = command("ldconfig", "-p")
-    for name in ("libvulkan.so.1", "libwayland-client.so.0", "libXext.so.6", "libEGL.so.1"):
+    for name in (
+        "libvulkan.so.1", "libXext.so.6", "libEGL.so.1", "libgbm.so.1", "libdrm.so.2",
+        "libwayland-client.so.0", "libwayland-server.so.0", "libwayland-egl.so.1",
+    ):
         source = re.search(rf"^\s*{re.escape(name)} \([^)]*x86-64[^)]*\) => (/.+)$", cache, re.M)
         if not source:
             raise SystemExit(f"Missing runtime library: {name}")
@@ -85,6 +88,8 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
     fonts = HERE.parents[3] / "engine/crates/pm-text/fonts"
     copy(HERE / "powermove-native", root / "bin/powermove-native")
     copy(HERE / "fonts.conf", root / "share/fontconfig/fonts.conf")
+    shutil.copytree("/usr/share/X11/xkb", root / "share/X11/xkb")
+    copy(Path("/usr/share/doc/xkb-data/copyright"), root / "share/doc/xkb-data/copyright")
     copy(fonts / "inter/InterVariable.ttf", root / "share/fonts/InterVariable.ttf")
     for license_path in fonts.glob("*/*.txt"):
         copy(license_path, root / "share/doc/powermove/fonts" / license_path.relative_to(fonts))
