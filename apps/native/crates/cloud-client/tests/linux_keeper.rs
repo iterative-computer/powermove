@@ -357,7 +357,7 @@ fn without_a_keyring_nothing_is_kept() {
     assert_eq!(keyring::write("s", "a", b"token"), Err(Closed::Missing));
     assert_eq!(
         NoYes::Key(NoKey::NoKeyring).to_string(),
-        "Powermove keeps sign-ins in your desktop’s keyring, and none is running."
+        "Powermove keeps sign-ins and keys in your desktop’s keyring, and none is running."
     );
     assert!(turn.world().asked.is_empty());
 }
@@ -404,6 +404,26 @@ fn a_secret_is_kept_replaced_and_forgotten() {
     keyring::delete("s", "a").unwrap();
     assert_eq!(keyring::read("s", "a", Ask::Now), Ok(None));
     assert_eq!(keyring::read("s", "b", Ask::Now), Ok(Some(b"other".to_vec())));
+}
+
+/// The desktop's question would lie under the window that is about to open.
+#[test]
+fn while_the_app_starts_a_locked_keyring_waits_and_asks_once_for_all() {
+    let turn = Turn::take();
+    keyring::write("s", "a", b"one").unwrap();
+    keyring::write("s", "b", b"two").unwrap();
+    // The person has an open mind again, whatever another test left.
+    turn.world().locked = true;
+    assert_eq!(keyring::read("s", "a", Ask::Now), Ok(Some(b"one".to_vec())));
+    (turn.world().locked, turn.world().prompts) = (true, 0);
+    keyring::starting();
+    let readers = ["a", "b"].map(|name| std::thread::spawn(move || keyring::read("s", name, Ask::IfThere)));
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert_eq!(turn.world().prompts, 0);
+    keyring::started();
+    let read = readers.map(|reader| reader.join().unwrap());
+    assert_eq!(read, [Ok(Some(b"one".to_vec())), Ok(Some(b"two".to_vec()))]);
+    assert_eq!(turn.world().prompts, 1);
 }
 
 #[test]

@@ -210,6 +210,7 @@ export interface ExportSnapshot {
       /** H.264 can use the processor on a computer without HEVC. */
       noHevc?: boolean;
       needsOpenH264?: boolean;
+      processorMbps?: { high: number; max: number };
       /** The codec an MP4 can be made in where the chosen one can't. */
       codec?: Codec;
       reason?: string;

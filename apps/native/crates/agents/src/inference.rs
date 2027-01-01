@@ -46,12 +46,11 @@ pub const CATALOGUE: &str = "pm/";
 pub const DEVELOPMENT_CREDENTIAL: &str = "pm-aero-development";
 /// How long a billing or catalogue read may stay silent.
 const READ_IDLE: Duration = Duration::from_secs(15);
-/// Why nobody can use Aero on this system: Powermove's own sign-in isn't
-/// there yet.
-pub const AWAY: Option<&str> = if cfg!(target_os = "macos") {
+/// Why nobody can use Aero on this system: there is no Powermove sign-in.
+pub const AWAY: Option<&str> = if cfg!(any(target_os = "macos", target_os = "linux")) {
     None
 } else {
-    Some("Aero isn’t available on Linux yet. Use Claude Code or Codex.")
+    Some("Aero isn’t available on this system yet. Use Claude Code or Codex.")
 };
 pub const SIGN_IN: &str = "Sign in to Powermove to use Aero.";
 const SIGN_IN_AGAIN: &str = "Your Powermove session ended. Sign in to Powermove again to use Aero.";

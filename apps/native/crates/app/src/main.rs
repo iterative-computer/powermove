@@ -716,6 +716,9 @@ fn main() -> Result<()> {
     if platform::forward_launch(&profile, launch.take()) {
         return Ok(());
     }
+    // A locked keyring's question waits for the window (`cloud::init`).
+    #[cfg(target_os = "linux")]
+    pm_cloud_client::keyring::starting();
     transcription::install(&profile);
     // The app (never a headless host) moves an existing profile's speech
     // model; an unset Cloud | Local choice waits for the plan (`cloud`).
