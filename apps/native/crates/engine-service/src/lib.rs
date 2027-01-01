@@ -684,6 +684,9 @@ struct View {
     /// Where its window finds its pictures.
     #[cfg(target_os = "linux")]
     slot: Arc<screen::Slot>,
+    /// A second window that shows its pictures, and whether it takes them.
+    #[cfg(target_os = "linux")]
+    beside: Option<(screen::Beside, bool)>,
     retired_presenters: Vec<usize>,
     transient_snapshot: Option<Snapshot>,
     transient_content: Option<u64>,
@@ -886,7 +889,24 @@ impl View {
         return Some(screen::Layer {
             slot: self.slot.clone(),
             stamp: self.stamp,
+            both: self.beside().map(|beside| (self.config.output, beside.clone())),
         });
+    }
+    /// The second window that takes its pictures.
+    #[cfg(target_os = "linux")]
+    fn beside(&self) -> Option<&screen::Beside> {
+        self.beside.as_ref().filter(|(_, awake)| *awake).map(|(beside, _)| beside)
+    }
+    /// What its frames are drawn for: its own output or, beside a second
+    /// window, the whole composition, large enough for both.
+    fn drawn_for(&self) -> Output {
+        #[cfg(target_os = "linux")]
+        if let Some(beside) = self.beside() {
+            let snapshot = self.transient_snapshot.as_ref().unwrap_or(&self.config.snapshot);
+            let size = render::comp_size(&snapshot.document, &self.config.composition);
+            return self.config.output.with(beside.output, size);
+        }
+        self.config.output
     }
     fn current_status(&self) -> ViewerStatus {
         let mut status = self.status.clone();
@@ -1801,6 +1821,31 @@ impl Viewer {
     pub fn screen_picture(&self, device: &wgpu::Device) -> Option<screen::ScreenPicture> {
         self.slot.picture(device)
     }
+    /// A second window shows this viewer's pictures too ([`screen::Second`]),
+    /// each drawn once, for the larger of the two.
+    #[cfg(target_os = "linux")]
+    pub fn beside(&self, window: Option<screen::Beside>) -> Result<()> {
+        self.edit(|v| {
+            let same = match (&v.beside, &window) {
+                (Some((old, awake)), Some(new)) => *awake && old.same(new) && new.awake(),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                return Ok(());
+            }
+            if let Some(window) = &window {
+                window.wake();
+            }
+            v.beside = window.map(|window| (window, true));
+            self.interrupt_frame(v);
+            v.stamp.generation += 1;
+            v.stamp.sequence += 1;
+            bump_site(line!(), "");
+            v.dirty = true;
+            Ok(())
+        })
+    }
     /// See [`PresentSync`]; `None` presents pictures on their own again.
     #[cfg(target_os = "macos")]
     pub fn present_sync(&self, sync: Option<PresentSync>) -> Result<()> {
@@ -2449,6 +2494,8 @@ impl EngineService {
                 config,
                 #[cfg(target_os = "linux")]
                 slot: slot.clone(),
+                #[cfg(target_os = "linux")]
+                beside: None,
                 transient_snapshot: None,
                 transient_content: None,
                 setup_edition: None,
@@ -3241,7 +3288,7 @@ fn layer_drag_bytes(view: &View, runtime: &Runtime, now: f64) -> Option<u64> {
         && !view.edit_rested
         && !view.capture
         && runtime.refine_at.is_none_or(|at| at > now))
-    .then_some(view.config.output)
+    .then(|| view.drawn_for())
     .and_then(|out| {
         let doc = &view
             .transient_snapshot
@@ -4775,6 +4822,19 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 None
             };
             let playing = r.transport.clock.is_playing();
+            // A second window that can't be seen is no longer drawn for.
+            #[cfg(target_os = "linux")]
+            if (v.dirty || playing)
+                && let Some((beside, awake)) = &mut v.beside
+                && *awake
+                && !beside.awake()
+            {
+                *awake = false;
+                v.stamp.generation += 1;
+                v.stamp.sequence += 1;
+                bump_site(line!(), "");
+                v.dirty = true;
+            }
             if settling.as_ref().is_some_and(|job| {
                 job.preview && job.id == id && job.stamp == v.stamp
             }) {
@@ -4900,10 +4960,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     let time = Ticks::new(r.transport.clock.snap(media.get()).max(0))
                         .unwrap_or(Ticks::ZERO);
                     let spec = FrameSpec {
-                        scale: FrameSpec::paused_full_scale(&scene, &v.config.output),
+                        scale: FrameSpec::paused_full_scale(&scene, &v.drawn_for()),
                         exact: false,
                         settled: true,
-                        ..FrameSpec::exact(time, v.config.output)
+                        ..FrameSpec::exact(time, v.drawn_for())
                     };
                     ask = Some(SettleAsk {
                         id,
@@ -4969,7 +5029,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     moment: Moment::Playing,
                     exact: false,
                     scale: v.quality.scale(&r.auto, Moment::Playing),
-                    ..FrameSpec::exact(Ticks::ZERO, v.config.output)
+                    ..FrameSpec::exact(Ticks::ZERO, v.drawn_for())
                 };
                 engine.playing_frame = Some(frame);
                 let depth = engine.frames_ahead(&spec);
@@ -5040,7 +5100,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             cursor = id;
             let budget = frame.max(interval);
             let camera_motion = !capture && v.camera_rest_at.is_some();
-            let full = FrameSpec::paused_full_scale(&scene, &v.config.output);
+            let full = FrameSpec::paused_full_scale(&scene, &v.drawn_for());
             let settling = r.full_for == Some(v.stamp);
             let studio_scene = !capture && v.studio_preview == studio::Preview::Refine
                 && engine.draws_studio(&scene, time);
@@ -5055,7 +5115,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 r.studio_auto.content = scene.doc.edition();
                 r.studio_auto.transport = transport_running;
                 // Also while it rests: the picture timed then is of this view.
-                let output = v.config.output;
+                let output = v.drawn_for();
                 r.studio_auto.shows(
                     v.stamp.doc_id, &scene.comp, (output.width, output.height), project_frame * 1000.,
                 );
@@ -5072,7 +5132,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 // A moving picture keeps its size until the scaler for the next
                 // one is made. Those frames say nothing about the next size.
                 if let Some(before) = before.filter(|before| before != scale) {
-                    let output = v.config.output;
+                    let output = v.drawn_for();
                     let next = FrameSpec { scale: *scale, ..FrameSpec::exact(time, output) };
                     if !engine.expect_studio_motion(&next, true) {
                         (*scale, *epoch) = (before, epoch.wrapping_sub(1));
@@ -5119,7 +5179,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let text_grid = (!studio_scene && !camera_motion
                 && quality == 1.
                 && (moment != Moment::Scrub || v.editing || v.recent_edit))
-                .then(|| engine.text_grid_scale(&scene, &v.config.output))
+                .then(|| engine.text_grid_scale(&scene, &v.drawn_for()))
                 .flatten();
             let ready = r
                 .ready
@@ -5148,7 +5208,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 (scale, resting)
             } else if resting && settling {
                 (full, true)
-            } else if resting && FrameSpec::exact(time, v.config.output).settles(&scene) {
+            } else if resting && FrameSpec::exact(time, v.drawn_for()).settles(&scene) {
                 r.full_owed = Some(v.stamp);
                 (1., false)
             } else if resting {
@@ -5169,7 +5229,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             }
             let spec = FrameSpec {
                 time,
-                output: v.config.output,
+                output: v.drawn_for(),
                 // A capture reads the exact picture: a paused frame at full
                 // resolution whatever the moment and quality, drawn only
                 // from exact answers (no stand-in, cache or disk frame of
@@ -6222,7 +6282,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         media: v.paths.clone(),
                         content: v.content,
                     };
-                    (scene, FrameSpec { scale, ..FrameSpec::exact(time, v.config.output) }, r.transport.turns())
+                    (scene, FrameSpec { scale, ..FrameSpec::exact(time, v.drawn_for()) }, r.transport.turns())
                 })
             });
             drop(state);
