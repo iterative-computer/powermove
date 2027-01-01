@@ -1373,7 +1373,10 @@ mod tests {
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
     fn a_uri_list_keeps_files_and_drops_the_rest() {
-        let files = [PathBuf::from("/tmp/a clip.mov"), PathBuf::from("/tmp/b.png")];
+        let files = [
+            PathBuf::from("/tmp/a clip.mov"),
+            PathBuf::from("/tmp/b.png"),
+        ];
         let list = uri_list_from_paths(files.iter());
         assert_eq!(list, "file:///tmp/a%20clip.mov\r\nfile:///tmp/b.png\r\n");
         let list = format!("# copied\r\nhttps://example.com/c.png\r\n{list}");

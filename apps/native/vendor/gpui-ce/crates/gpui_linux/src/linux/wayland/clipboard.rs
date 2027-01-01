@@ -13,9 +13,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 
 use crate::linux::{
     WaylandClientStatePtr,
-    platform::{
-        PIPE_READ_TIMEOUT, paths_from_uri_list, read_fd_with_timeout, uri_list_from_paths,
-    },
+    platform::{PIPE_READ_TIMEOUT, paths_from_uri_list, read_fd_with_timeout, uri_list_from_paths},
 };
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 

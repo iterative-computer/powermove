@@ -13,11 +13,12 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Bounds, BoxShadow, ClipboardEntry, ClipboardItem, Context, ExternalPaths, Image, ImageFormat, DevicePixels, Entity, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, LinuxWindowBackground, MouseButton, ParentElement as _,
-    PathBuilder, Pixels, Point, Render, RenderImage, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, Window, WindowBounds, WindowOptions, canvas, div, hsla, img, linear_color_stop,
-    linear_gradient, point, px, rgb, size,
+    App, AppContext as _, Bounds, BoxShadow, ClipboardEntry, ClipboardItem, Context, DevicePixels,
+    Entity, ExternalPaths, FocusHandle, Hsla, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, LinuxWindowBackground, MouseButton, ParentElement as _, PathBuilder, Pixels,
+    Point, Render, RenderImage, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window,
+    WindowBounds, WindowOptions, canvas, div, hsla, img, linear_color_stop, linear_gradient, point,
+    px, rgb, size,
 };
 use gpui_wgpu::{WgpuContextHandle, wgpu};
 
@@ -292,7 +293,13 @@ fn erased(bounds: Bounds<Pixels>, window: &mut Window) {
 
 impl Render for Everything {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let block = |color: u32| div().absolute().size(px(56.0)).rounded(px(12.0)).bg(rgb(color));
+        let block = |color: u32| {
+            div()
+                .absolute()
+                .size(px(56.0))
+                .rounded(px(12.0))
+                .bg(rgb(color))
+        };
         let rows = (0..40).map(|row| {
             let hue = row as f32 / 40.0;
             div()
@@ -457,39 +464,37 @@ fn photo() -> Arc<RenderImage> {
 }
 
 fn main() {
-    gpui::Application::with_platform(gpui_ce_linux::current_platform(false)).run(
-        |cx: &mut App| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Point::default(),
-                    size(px(1280.0), px(800.0)),
-                ))),
-                linux_window_background: LinuxWindowBackground::Transparent,
-                app_id: Some("powermove-window".into()),
-                ..Default::default()
-            };
-            cx.open_window(options, |window, cx| {
-                let context = WgpuContextHandle::from_window(window).expect("a GPU context");
-                let info = context.adapter_info();
-                println!("{} ({:?}, {})", info.name, info.backend, info.driver_info);
-                count_frames(Meter::new(), window);
-                let picture = cx.new(|_| Picture(Painter::new(context.clone())));
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    focus.focus(window, cx);
-                    Everything {
-                        card: info.name.clone(),
-                        picture,
-                        photo: photo(),
-                        scroll: ScrollHandle::new(),
-                        focus,
-                        pointer: "no pointer yet".into(),
-                        wheel: "no wheel yet".into(),
-                        key: "no key yet".into(),
-                    }
-                })
+    gpui::Application::with_platform(gpui_ce_linux::current_platform(false)).run(|cx: &mut App| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(1280.0), px(800.0)),
+            ))),
+            linux_window_background: LinuxWindowBackground::Transparent,
+            app_id: Some("powermove-window".into()),
+            ..Default::default()
+        };
+        cx.open_window(options, |window, cx| {
+            let context = WgpuContextHandle::from_window(window).expect("a GPU context");
+            let info = context.adapter_info();
+            println!("{} ({:?}, {})", info.name, info.backend, info.driver_info);
+            count_frames(Meter::new(), window);
+            let picture = cx.new(|_| Picture(Painter::new(context.clone())));
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                Everything {
+                    card: info.name.clone(),
+                    picture,
+                    photo: photo(),
+                    scroll: ScrollHandle::new(),
+                    focus,
+                    pointer: "no pointer yet".into(),
+                    wheel: "no wheel yet".into(),
+                    key: "no key yet".into(),
+                }
             })
-            .expect("a window");
-        },
-    );
+        })
+        .expect("a window");
+    });
 }
