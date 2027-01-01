@@ -4,7 +4,10 @@
 //! final move is a rename on the same volume. Nothing appears at the destination
 //! until the file is complete and verified; a failed or cancelled export removes the
 //! temporary file. With [`Overwrite::Fail`] the move is no-clobber (a hard link, then
-//! unlinking the temporary name), so an existing file is never replaced.
+//! unlinking the temporary name), so an existing file is never replaced. Only a volume
+//! with neither hard links nor an exclusive rename (exFAT, some network shares) has the
+//! finished file copied into a name created for it: an app killed during that copy
+//! leaves it incomplete there.
 //!
 //! PNG sequences are folders: the frames go into a temporary folder
 //! `.<name>.<random>.partial` beside the destination, which becomes the destination
@@ -529,7 +532,12 @@ fn copy_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
         io::ErrorKind::AlreadyExists => Error::Exists(to.to_path_buf()),
         _ => failed(e),
     })?;
-    if let Err(e) = io::copy(&mut source, &mut target).and_then(|_| target.sync_all()) {
+    // A network share may have no such sync: the copy is whole all the same.
+    let sync = |file: &fs::File| match file.sync_all() {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => Ok(()),
+        synced => synced,
+    };
+    if let Err(e) = io::copy(&mut source, &mut target).and_then(|_| sync(&target)) {
         drop(target);
         let _ = fs::remove_file(to);
         return Err(failed(e));
@@ -955,7 +963,7 @@ mod tests {
     #[test]
     fn names_as_long_as_a_folder_takes_are_written_and_archived() {
         let dir = scratch("long-name");
-        let dest = dir.join(format!("{}.srt", "あ".repeat(83)));
+        let dest = dir.join(format!("{}.srt", "a".repeat(251)));
         write_file(&dest, b"first", Overwrite::Fail).unwrap();
         write_file(&dest, b"second", Overwrite::Replace).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"second");

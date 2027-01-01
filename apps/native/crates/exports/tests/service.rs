@@ -231,10 +231,7 @@ fn stems_never_share_a_file() {
         fs::write(out.path().join("Film - Voice.wav"), "earlier").unwrap();
         let stem = |name: &str| {
             let file = pm_exports::stem_file_name(out.path(), name, "wav", replace, taken.path()).unwrap();
-            // Kept apart by the disk the files go to.
-            let path = out.path().join(&file);
-            assert!(replace || !path.exists(), "{file}");
-            fs::write(path, name).unwrap();
+            assert!(replace || !out.path().join(&file).exists(), "{file}");
             file
         };
         let names = [
@@ -243,6 +240,10 @@ fn stems_never_share_a_file() {
         ];
         let files: std::collections::HashSet<_> = names.iter().map(|name| stem(name)).collect();
         assert_eq!(files.len(), names.len(), "{files:?}");
+        // Written only now, as an export's files are: the disk keeps them apart too.
+        for file in &files {
+            fs::write(out.path().join(file), "stem").unwrap();
+        }
         let there = fs::read_dir(out.path()).unwrap().count();
         assert_eq!(there, names.len() + usize::from(!replace));
     }
