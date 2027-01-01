@@ -30,6 +30,7 @@ pub use scopes::ScopeResult;
 mod pipelines;
 pub mod preparing;
 pub mod studio;
+pub use pm_studio3d_engine::allowed::refusal as refusal_3d;
 pub mod surface;
 mod threads;
 mod picker_sample;
@@ -609,7 +610,7 @@ impl ViewerStatus {
     /// Why this computer's card draws no 3D, where that is what left a layer
     /// out.
     pub fn refused_3d(&self) -> Option<&str> {
-        self.layer_failures.iter().find_map(|f| pm_studio3d_engine::allowed::refusal(&f.message))
+        self.layer_failures.iter().find_map(|f| refusal_3d(&f.message))
     }
 
     /// What the frame on screen leaves out, for the viewer's status line:

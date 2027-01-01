@@ -2248,8 +2248,11 @@ impl GizmoSurface {
             return true;
         }
         // Lights have no surface. In camera view, flat layers use the
-        // regular picker even when a light spans the whole composition.
-        if !free && scene.items.iter().all(|i| i.is_plane || i.role == Role::Light) {
+        // regular picker even when a light spans the whole composition, and
+        // where the card draws no 3D: what isn't seen takes no click.
+        if !free
+            && (self.host.refuses_3d(cx) || scene.items.iter().all(|i| i.is_plane || i.role == Role::Light))
+        {
             return false;
         }
         let nulls = Scene {
