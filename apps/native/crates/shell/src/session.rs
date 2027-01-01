@@ -145,6 +145,16 @@ impl Session {
             self.key = None;
         }
     }
+    /// The project of the window `id` is gone for good: the window goes too,
+    /// unless it is the only one that had a project. That one reopens on Home.
+    pub fn lose_project(&mut self, id: u64) {
+        if self.windows.iter().any(|w| w.id != id && w.project != NO_PROJECT) {
+            self.remove(id);
+        } else if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+            w.project = NO_PROJECT.into();
+            w.name = None;
+        }
+    }
     /// Only the windows `ids` stay (the windows open at a quit); the file is
     /// then complete.
     pub fn keep(&mut self, ids: &[u64]) {
@@ -299,6 +309,8 @@ pub enum Change {
     Upsert { state: WindowState, key: bool },
     /// The person closed the window.
     Remove(u64),
+    /// The window's project is gone for good (never used, so it was trashed).
+    LoseProject(u64),
     /// A quit: only these windows (the ones open) stay.
     Keep(Vec<u64>),
     /// A quit: this window was in front.
@@ -396,6 +408,7 @@ fn update<'a>(
                 }
             }
             Change::Remove(id) => session.remove(*id),
+            Change::LoseProject(id) => session.lose_project(*id),
             Change::Keep(ids) => session.keep(ids),
             Change::Front(id) => session.key = Some(*id),
             Change::Replace(whole) => session = whole.clone(),
@@ -690,6 +703,22 @@ mod bound_tests {
             fullscreen: false,
             name: None,
         }
+    }
+    #[test]
+    fn a_trashed_projects_window_does_not_come_back() {
+        let mut s = Session {
+            version: 1,
+            windows: vec![w(1, "new", None), w(2, "a", Some(1)), w(3, "b", Some(1))],
+            key: Some(1),
+            complete: true,
+        };
+        s.lose_project(1);
+        let plan = s.launch_plan(true, true);
+        assert_eq!(plan.iter().map(|w| (w.id, w.tab_group)).collect::<Vec<_>>(), [(2, None), (3, Some(2))]);
+        s.lose_project(3);
+        s.lose_project(2);
+        let plan = s.launch_plan(true, true);
+        assert_eq!(plan.iter().map(|w| (w.id, &*w.project)).collect::<Vec<_>>(), [(2, NO_PROJECT)]);
     }
     #[test]
     fn a_session_of_seventy_windows_reopens_its_projects_and_no_home_windows() {

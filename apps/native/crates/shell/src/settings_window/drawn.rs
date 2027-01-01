@@ -1,5 +1,5 @@
 //! Sidebar and keyboard navigation for the Settings window.
-use super::{Event, Section, tile_image_size, tile_png};
+use super::{Event, Section, tile_image_size, tile_pixels};
 use crate::{
     kit::Kit,
     motion::Motion,
@@ -41,7 +41,6 @@ pub struct SettingsChrome {
     sender: async_channel::Sender<Event>,
     sections: RefCell<Vec<Section>>,
     active: RefCell<String>,
-    tiles: RefCell<HashMap<(String, bool), Arc<Image>>>,
     motion: Entity<Motion<u64>>,
     navigation: FocusHandle,
     search: RefCell<Option<Entity<TextField>>>,
@@ -56,7 +55,6 @@ impl SettingsChrome {
             sender,
             sections: RefCell::default(),
             active: RefCell::default(),
-            tiles: RefCell::default(),
             motion: cx.new(|_| Motion::default()),
             navigation: cx.focus_handle().tab_stop(true),
             search: RefCell::default(),
@@ -72,7 +70,8 @@ impl SettingsChrome {
     }
 
     pub fn update_sidebar_appearance(&self) {
-        self.tiles.borrow_mut().clear();
+        // Wayland also sends this on decoration and window-control changes.
+        // The drawn sidebar picks its appearance from the tokens on each draw.
     }
 
     pub fn focus_search(&self) {
@@ -132,24 +131,28 @@ impl SettingsChrome {
         field
     }
 
-    fn tile(&self, id: &str, t: &Tokens) -> Option<impl IntoElement + use<>> {
+    fn tile(id: &str, t: &Tokens) -> Option<impl IntoElement + use<>> {
+        // These are bundled drawings. Keep the decoded tiles across windows
+        // so even the first frame has its icons, without a PNG round trip.
+        thread_local! {
+            static TILES: RefCell<HashMap<(String, bool, u32), Arc<RenderImage>>> = RefCell::default();
+        }
         let dark = t.scheme == Scheme::Dark;
-        let side = t.settings.sidebar_tile as f64;
-        let mut cache = self.tiles.borrow_mut();
-        let key = (id.to_owned(), dark);
-        let image = match cache.get(&key) {
-            Some(image) => image.clone(),
-            None => {
-                let png = tile_png(id, dark, side, 2.)?;
-                let image = Arc::new(Image::from_bytes(ImageFormat::Png, png));
-                cache.insert(key, image.clone());
-                image
+        let side = t.settings.sidebar_tile;
+        let image = TILES.with_borrow_mut(|cache| {
+            let key = (id.to_owned(), dark, side.to_bits());
+            if let Some(image) = cache.get(&key) {
+                return Some(image.clone());
             }
-        };
+            let rgba = tile_pixels(id, dark, side as f64, 2.)?;
+            let image = crate::symbol::picture(rgba.width(), rgba.height(), rgba.into_raw())?;
+            cache.insert(key, image.clone());
+            Some(image)
+        })?;
         Some(
             img(image)
                 .flex_none()
-                .size(px(tile_image_size(side).0 as f32)),
+                .size(px(tile_image_size(side as f64).0 as f32)),
         )
     }
 
@@ -235,7 +238,7 @@ impl SettingsChrome {
                     - tile_image_size(s.sidebar_tile as f64).0 as f32)
                     / 2.))
                 .rounded(px(s.tile_radius + inset))
-                .children(self.tile(&section.id, t))
+                .children(Self::tile(&section.id, t))
                 .child(section.title.clone());
             if section.dim {
                 row = row.opacity(t.translucency.faint);

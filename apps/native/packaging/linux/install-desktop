@@ -1,29 +1,86 @@
-#!/usr/bin/env python3
-"""Register the unpacked folder with this user's desktop."""
-import os
-from pathlib import Path
-import shutil
-import subprocess
+#!/bin/sh
+# Puts Powermove into this user's desktop: the menu entry, the icon, and .pmv
+# files and powermove: links that open it. With --remove it goes out again:
+# projects and settings stay, and what Powermove can make again is deleted.
+set -eu
+root=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)
+app=com.zellzoi.powermove
+folder() { # <value> <otherwise>
+    case $1 in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$2" ;;
+    esac
+}
+data=$(folder "${XDG_DATA_HOME:-}" "$HOME/.local/share")
+profile=$data/$app.native-beta
+entry=applications/$app.desktop
+icon=icons/hicolor/scalable/apps/$app.svg
+kind=mime/packages/$app.xml
 
-root = Path(__file__).resolve().parent
-data = Path(os.getenv("XDG_DATA_HOME", ""))
-if not data.is_absolute():
-    data = Path.home() / ".local/share"
-app = "com.zellzoi.powermove"
-for relative in [f"mime/packages/{app}.xml", f"icons/hicolor/scalable/apps/{app}.svg"]:
-    (data / relative).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(root / "share" / relative, data / relative)
-applications = data / "applications"
-applications.mkdir(parents=True, exist_ok=True)
-name = app + ".desktop"
-entry = (root / "share/applications" / name).read_text()
-binary = str(root / "bin/powermove-native")
-if "\n" in binary or "\r" in binary:
-    raise SystemExit("Move Powermove to a folder without line breaks.")
-# Quoting is parsed twice, first by the desktop file and then by Exec.
-quoted = "".join(("\\" if c in '\\"$\x60' else "") + c for c in binary)
-quoted = quoted.replace("\\", "\\\\").replace("%", "%%")
-(applications / name).write_text(entry.replace("Exec=powermove-native ", f'Exec="{quoted}" '))
-subprocess.run(["update-mime-database", data / "mime"], check=True)
-if shutil.which("update-desktop-database"):
-    subprocess.run(["update-desktop-database", applications], check=True)
+# The desktop's own lists of programs and kinds of files. One that hasn't
+# got the program for a list doesn't read that list either.
+lists() {
+    ! command -v update-mime-database >/dev/null || update-mime-database "$data/mime"
+    ! command -v update-desktop-database >/dev/null || update-desktop-database "$data/applications"
+}
+
+remove() {
+    for exe in /proc/[0-9]*/exe; do
+        case $(readlink "$exe" 2>/dev/null || true) in
+        */powermove-native.bin*)
+            echo "Quit Powermove first. If it isn't open, an agent app still uses it." >&2
+            exit 1
+            ;;
+        esac
+    done
+    "$root/bin/powermove-native" --leave-agent-apps || true
+    for file in "$entry" "$icon" "$kind"; do rm -f "$data/$file"; done
+    if [ -d "$data/mime" ] && [ -d "$data/applications" ]; then lists; fi
+    # Lists and folders that were there only for Powermove.
+    if [ -z "$(ls -A "$data/mime/packages" 2>/dev/null)" ]; then
+        for file in aliases generic-icons globs globs2 icons magic mime.cache subclasses treemagic types version XMLnamespaces; do
+            rm -f "$data/mime/$file"
+        done
+    fi
+    if [ -z "$(find "$data/applications" -name '*.desktop' 2>/dev/null)" ]; then
+        rm -f "$data/applications/mimeinfo.cache"
+    fi
+    for dir in mime/application mime/packages mime applications icons/hicolor/scalable/apps icons/hicolor/scalable icons/hicolor icons; do
+        rmdir "$data/$dir" 2>/dev/null || true
+    done
+    for dir in shader-cache font-cache caches media-cache; do rm -rf "${profile:?}/$dir"; done
+    rm -rf "$data/Powermove Locks"
+    printf 'Powermove is out of this desktop. Now delete %s\n' "$root"
+    [ ! -d "$profile" ] || printf 'Your projects and settings are still in %s\n' "$profile"
+}
+
+install() {
+    case $root in
+    *'
+'*)
+        echo "Move Powermove to a folder without line breaks." >&2
+        exit 1
+        ;;
+    esac
+    for file in "$entry" "$icon" "$kind"; do mkdir -p "$data/${file%/*}"; done
+    cp "$root/share/$icon" "$data/$icon"
+    cp "$root/share/$kind" "$data/$kind"
+    # Quoting is parsed twice, first by the desktop file and then by Exec.
+    program=$(printf '%s\n' "$root/bin/powermove-native" | sed 's/[\\"$`]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
+    while IFS= read -r line; do
+        case $line in
+        "Exec=powermove-native "*) printf 'Exec="%s" %s\n' "$program" "${line#* }" ;;
+        *) printf '%s\n' "$line" ;;
+        esac
+    done <"$root/share/$entry" >"$data/$entry"
+    lists
+}
+
+case ${1:-} in
+'') install ;;
+--remove) remove ;;
+*)
+    echo "Usage: install-desktop [--remove]" >&2
+    exit 64
+    ;;
+esac

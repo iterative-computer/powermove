@@ -48,9 +48,15 @@ XKB data. Explicit `FONTCONFIG_FILE` and `XKB_CONFIG_ROOT` settings take
 precedence.
 
 To register the app, run `Powermove/install-desktop` from the folder's final
-location. It needs Python 3 and shared-mime-info. Run it again after moving
-the folder. It installs the desktop entry, icon and project type under the
-user's XDG data directory. It leaves existing default applications alone.
+location, and again after moving the folder. It installs the desktop entry,
+icon and project type under the user's XDG data directory and leaves
+existing default applications alone. It is a plain `sh` script; the desktop's
+own `update-mime-database` and `update-desktop-database` read the new files.
+
+`Powermove/install-desktop --remove` takes all of that out again, and
+Powermove out of the agent apps it was added to. It deletes what Powermove
+can make again, such as its caches. Projects and settings stay. Then the
+folder itself can be deleted.
 
 For a local test on a newer build system, `--local` produces only a
 `Powermove-local` folder. That folder may require a newer glibc.
