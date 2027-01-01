@@ -16,6 +16,9 @@
 #                            <work> keeps the downloads
 #
 # PM_LOSSLESS=1 adds FFV1, for pm-export's `lossless` tests. Never ship that.
+# PM_PROGRAMS=1 adds what the app has beside it and the cloud has not: ffmpeg
+# and ffprobe over the same libraries, for a video's picture, its filmstrip and
+# what an agent sees and hears of a file. They encode pictures and raw frames.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,7 +34,7 @@ OIDN=("oidn-$ARCH")
 COMPONENTS="$ENGINE/third_party/ffmpeg/required-components.tsv"
 
 [[ "$(uname -s)" == Linux ]] || { echo "builds on Linux only" >&2; exit 1; }
-STAMP="$( { cat "$FFMPEG_LOCK" "$MEDIA_LOCK" "$LINUX_LOCK" "$COMPONENTS" "${BASH_SOURCE[0]}"; echo "$ARCH ${PM_LOSSLESS:-}"; } | sha256sum | cut -d' ' -f1)"
+STAMP="$( { cat "$FFMPEG_LOCK" "$MEDIA_LOCK" "$LINUX_LOCK" "$COMPONENTS" "${BASH_SOURCE[0]}"; echo "$ARCH ${PM_LOSSLESS:-}${PM_PROGRAMS:+ programs}"; } | sha256sum | cut -d' ' -f1)"
 if [[ "$(cat "$OUT/stamp" 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
 
 rm -rf "$WORK/src" "$WORK/build" "$WORK/prefix" "$WORK/log" "$OUT"
@@ -109,20 +112,34 @@ build_ffmpeg() {
   cd "$WORK/src/ffmpeg"
   local kinds=()
   [[ -z "${PM_LOSSLESS:-}" ]] || kinds+=(--enable-encoder=ffv1 --enable-decoder=ffv1)
+  # The last line of the filters is what ffmpeg puts in by itself: for a turned
+  # video, and for where a stretch begins and ends.
+  if [[ -n "${PM_PROGRAMS:-}" ]]; then
+    kinds+=(--enable-ffmpeg --enable-ffprobe --enable-protocol=pipe,fd
+      --enable-filter=scale,crop,fps,tile,thumbnail,setsar,aresample
+      --enable-filter=format,aformat,null,anull,trim,atrim,transpose,rotate,hflip,vflip
+      --enable-encoder=png,mjpeg,rawvideo,pcm_s16le,wrapped_avframe
+      --enable-muxer=image2,image2pipe,rawvideo,pcm_s16le,null)
+  else
+    kinds+=(--disable-avfilter)
+  fi
   while IFS=$'\t' read -r kind name expect _; do
     [[ "$expect" == present ]] || continue
     case "$kind" in demuxer | decoder) kinds+=("--enable-$kind=${name//-/_}") ;; esac
   done < <(sed 's/libvpx\t/libvpx_vp8\t/; s/msmpeg4\t/msmpeg4v3\t/' "$COMPONENTS")
   # Every kind of picture and sound above, by the name of its parser.
   local parsers=aac,ac3,av1,bmp,dnxhd,dvaudio,flac,gif,h263,h264,hevc,mjpeg,mpeg4video,mpegaudio,mpegvideo,opus,png,vc1,vorbis,vp8,vp9,webp
+  # configure, make (twice for a library) and its shell each read the $ of
+  # $ORIGIN once.
   ./configure --prefix="$OUT/ffmpeg" --cc=clang --cxx=clang++ --enable-shared --disable-static \
     --disable-autodetect --enable-pthreads --disable-programs --disable-doc --disable-debug \
-    --disable-everything --disable-network --disable-avdevice --disable-avfilter \
+    --disable-everything --disable-network --disable-avdevice \
     --enable-protocol=file --enable-parser="$parsers" --enable-bsfs --enable-decoder='pcm_*,hap' "${kinds[@]}" \
     --enable-muxer=webm,mov,mp4 --enable-encoder=libvpx_vp8,libvpx_vp9,libopus,aac \
     --enable-ffnvcodec --enable-nvenc --enable-encoder=h264_nvenc,hevc_nvenc \
     --enable-zlib --enable-libvpx --enable-libopus --enable-libdav1d \
-    --pkg-config-flags=--static --extra-ldsoflags='-Wl,-rpath,$$ORIGIN'
+    --pkg-config-flags=--static --extra-ldsoflags='-Wl,-rpath,\\\$\$\$\$ORIGIN' \
+    --extra-ldexeflags='-Wl,--disable-new-dtags,-rpath,\\\$\$ORIGIN/../lib'
   local forbidden
   for forbidden in CONFIG_GPL CONFIG_NONFREE CONFIG_LIBX264 CONFIG_LIBX265 CONFIG_PRORES_KS_ENCODER CONFIG_PRORES_RAW_DECODER; do
     grep -qE "^#define $forbidden 0$" config.h config_components.h || { echo "$forbidden is not 0" >&2; exit 1; }
@@ -130,6 +147,7 @@ build_ffmpeg() {
   grep -qE '^#define CONFIG_HEVC_NVENC_ENCODER 1$' config_components.h || { echo "no NVENC" >&2; exit 1; }
   make -j"$JOBS"
   make install
+  readelf -d "$OUT/ffmpeg/lib/libavformat.so" | grep -qF '[$ORIGIN]' || { echo "the libraries don't look beside them" >&2; exit 1; }
 }
 # The processor's part, the one for NVIDIA cards where there is one, and TBB,
 # which both take from beside them.
