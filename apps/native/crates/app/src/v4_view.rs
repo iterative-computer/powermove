@@ -6905,7 +6905,7 @@ impl SurfaceView {
     fn own_sheet(&self, node: &NodeView, window: &Window) -> bool {
         node.component == Some(Component::SheetAnchor)
             && self.prepared.panel.export_surface
-            && window.viewport_size().width <= px(self.table.tokens.metrics.sheet_width_wide + 1.)
+            && window.viewport_size().width <= px(self.table.tokens.metrics.export_width + 1.)
     }
     /// An own-window sheet that names its body: the window follows the body's
     /// height on a spring instead of jumping to it.
@@ -7074,10 +7074,11 @@ impl SurfaceView {
                 canvas(
                     |bounds, window, cx| {
                         let height = f32::from(bounds.size.height);
-                        if height > 1.
-                            && (window.viewport_size().height - bounds.size.height).abs() > px(0.5)
+                        if height > 1. && bounds.size.width > px(1.)
+                            && ((window.viewport_size().height - bounds.size.height).abs() > px(0.5)
+                                || (window.viewport_size().width - bounds.size.width).abs() > px(0.5))
                         {
-                            pm_shell::resize_from_top(window, height, height, cx);
+                            pm_shell::resize_export_sheet(window, f32::from(bounds.size.width), height, cx);
                         }
                     },
                     |_, _, _, _| {},
@@ -8016,13 +8017,22 @@ impl SurfaceView {
             }
             // Track and fill are the look's progress family.
             Kit::Progress(Some(value)) => {
+                let mut fill = t.look_ink(Slot::ProgressFill, Host::V4).rgb;
+                let mut height = t.metrics.inner_radius;
+                if self.prepared.panel.export_surface && node.semantic.as_deref() == Some("export.progress") {
+                    let done = self.publication.surface.node(node.id)
+                        .and_then(|n| n.props.get("metadata"))
+                        .is_some_and(|m| m["export"]["complete"] == true);
+                    fill = if done { t.colors.export_success } else { t.colors.export_action };
+                    height = 5.;
+                }
                 let track = div()
-                    .h(px(t.metrics.inner_radius))
+                    .h(px(height))
                     .w_full()
                     .rounded(px(t.metrics.inner_radius / 2.))
                     .overflow_hidden()
                     .bg(rgb(t.look_ink(Slot::ProgressTrack, Host::V4).rgb))
-                    .child(div().h_full().w(relative(*value)).bg(rgb(t.look_ink(Slot::ProgressFill, Host::V4).rgb)));
+                    .child(div().h_full().w(relative(*value)).bg(rgb(fill)));
                 element = element.child(track);
             }
             Kit::Gizmo {

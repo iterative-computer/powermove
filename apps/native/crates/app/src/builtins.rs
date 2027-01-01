@@ -562,6 +562,7 @@ pub struct Host {
     /// (PM-397).
     pub(crate) settings_watch: Option<gpui::Subscription>,
     pub export_job: Option<crate::export_coordinator::Job>,
+    pub export_preview: Option<crate::export_coordinator::Preview>,
     pub export_retry: Option<crate::export_coordinator::Frozen>,
     pub export_destination: Option<crate::export_coordinator::Destination>,
     /// What the extensions following exports were told.
@@ -2505,6 +2506,9 @@ impl Controller {
     /// editor's.
     fn surface_tokens(&self, id: &str) -> pm_design::Tokens {
         let host = self.host.borrow();
+        if id == "export" {
+            return export_tokens(host.tokens.accessibility);
+        }
         let windowed = id != "agent"
             && (self.builtins.windows.contains_key(id) || self.builtins.opening_windows.contains(id));
         if windowed { pm_shell::theme::window_tokens(&host.tokens) } else { host.tokens.clone() }
@@ -4084,6 +4088,7 @@ impl Controller {
                 pm_shell::settings_window::default_size().1 as f32,
                 WindowKind::Normal,
             ),
+            "export" => (m.export_width, m.export_height, WindowKind::Dialog),
             _ => (m.sheet_width_wide, m.settings_height, WindowKind::Dialog),
         };
         self.builtins
@@ -4261,6 +4266,12 @@ impl Controller {
                         // A sheet's Return and Escape reach it before
                         // anything inside is clicked.
                         if panel == "export" {
+                            if let Some(native) = pm_shell::appkit::ns_window(window) {
+                                use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua};
+                                native.setAppearance(NSAppearance::appearanceNamed(unsafe {
+                                    NSAppearanceNameDarkAqua
+                                }).as_deref());
+                            }
                             keys.claim(window, cx);
                         }
                         if panel == "agent" {
@@ -4392,6 +4403,7 @@ impl Controller {
     }
     /// Closes the Export sheet. The sheet has no close button of its own.
     pub(crate) fn close_export_sheet(&mut self, cx: &mut Context<Self>) {
+        self.builtins.export_preview = None;
         if let Some(handle) = self.builtins.windows.remove("export") {
             let _ = handle.update(cx, |_, w, _| w.remove_window());
         }
@@ -7316,6 +7328,21 @@ impl crate::gizmo::Host for ControllerDelegate {
         crate::gizmo::text::native_input(initial, window)
     }
 }
+pub(crate) fn export_tokens(accessibility: pm_design::Accessibility) -> pm_design::Tokens {
+    // Export and New Project use the same dark menu palette.
+    let mut t = pm_shell::theme::tokens(pm_design::Scheme::Dark, accessibility);
+    t.colors.panel = 0x211f1e;
+    t.colors.field = 0x322f2e;
+    t.colors.separator = 0x393534;
+    t.colors.accent = t.colors.export_action;
+    if !t.accessibility.increase_contrast {
+        t.colors.text = 0xf6f4f2;
+        t.colors.secondary = 0xbbb6b2;
+        t.colors.muted = 0xa59f9a;
+    }
+    t
+}
+
 struct SurfaceWindow {
     owner: Entity<Controller>,
     panel: String,
