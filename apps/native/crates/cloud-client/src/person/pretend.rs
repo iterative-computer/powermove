@@ -1,5 +1,7 @@
 //! A key for tests and debug builds: it signs without asking anyone. Not in
 //! an app people get.
+#[cfg(not(debug_assertions))]
+compile_error!("a pretend key says yes for a person: never in an app people get");
 use super::{Key, NoKey};
 use ring::{
     rand::SystemRandom,
