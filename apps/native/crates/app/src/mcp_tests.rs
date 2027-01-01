@@ -902,6 +902,9 @@ fn independent_window_stays_usable_while_another_window_awaits_recovery() {
         "Effect + Logo Panel — Cut".into(),
     );
 
+    assert_eq!(f.host.window_recovering("recovering-ae"), Some(1));
+    assert_eq!(f.host.window_recovering("unrelated"), None);
+
     // 1. When Window 1 (the recovering window) is active, default start_session
     //    is refused — even if an ignored `projectId` is smuggled in args.
     f.host.activate_window(1);
@@ -984,6 +987,7 @@ fn independent_window_stays_usable_while_another_window_awaits_recovery() {
     // 5. Clearing Window 1's recovery restores normal behavior.
     f.host.clear_window_recovering(1);
     assert!(f.host.recovering_error_for(Some("recovering-ae")).is_none());
+    assert_eq!(f.host.window_recovering("recovering-ae"), None);
 }
 
 #[::core::prelude::v1::test]

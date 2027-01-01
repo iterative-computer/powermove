@@ -97,6 +97,31 @@ fn done(h: Handle) {
     });
     assert!(completed);
 }
+
+#[test]
+fn changing_sign_in_after_preparation_starts_a_new_process_and_thread() {
+    let dir = Temp::new();
+    let (env, req) = fixture(&dir, Provider::Chatgpt);
+    let saved = Resume {
+        session: "fixture-thread".into(),
+        prompt: String::new(),
+        sign_in: String::new(),
+    };
+    launch::prewarm(&env, req.clone(), Some(saved), reserve(&req)).unwrap();
+    let log = req.workspace.join("log");
+    let prepared = fs::read_to_string(&log).unwrap();
+    let pid = prepared.strip_suffix(" resume\n").unwrap();
+
+    pm_agents::workspace::sign_in_changed(&env.profile, Provider::Chatgpt);
+    done(start(&env, &req, true));
+    let records = fs::read_to_string(log).unwrap();
+    let sent = records.strip_prefix(&prepared).unwrap();
+    let fresh = sent.split_whitespace().next().unwrap();
+    assert_ne!(pid, fresh);
+    assert_eq!(sent, format!("{fresh} start\n{fresh} first\n"));
+    transport::warm::forget(&req.workspace);
+}
+
 #[test]
 fn preparing_sends_no_prompt_and_each_provider_reuses_only_a_matching_session() {
     for provider in [Provider::Chatgpt, Provider::Claude] {
