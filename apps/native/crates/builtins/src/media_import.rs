@@ -356,6 +356,16 @@ pub struct ImportRequest {
     /// instead of on top of each other ([`TrackRun`]).
     pub track_run: Option<TrackRun>,
     pub svg: SvgPlacement,
+    /// Cut Out Subject: what each of `paths` was cut out of, in order.
+    pub cutouts: Vec<CutoutOf>,
+}
+
+/// The layer a cutout's file goes right above, as a copy of it that shows
+/// the file, and the record of the media it was cut out of.
+#[derive(Clone, Debug, Default)]
+pub struct CutoutOf {
+    pub layer: String,
+    pub source: serde_json::Value,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1224,6 +1234,7 @@ impl Builtins {
             None => expand(std::mem::take(&mut request.paths)),
         };
         let total = paths.len();
+        let mut above = vec![];
         for (done, path) in paths.into_iter().enumerate() {
             if cancel.load(Ordering::Acquire) {
                 outcome.cancelled = true;
@@ -1318,6 +1329,9 @@ impl Builtins {
                     asset["timing"] = json!(pm_media::clip::ClipTiming::imported());
                     mark_new_video(&mut asset, pm_render::footage::detected_camera_log(&path));
                 }
+                if let Some(cutout) = request.cutouts.get(done) {
+                    read_as_source(&mut asset, &cutout.source);
+                }
                 if let Some(definition) = &request.layer_definition {
                     asset["layerDefinition"] = json!(definition);
                 }
@@ -1359,7 +1373,12 @@ impl Builtins {
                 })
             });
             match retained {
-                Ok(item) => items.push(item),
+                Ok(item) => {
+                    if let Some(cutout) = request.cutouts.get(done) {
+                        above.push((cutout.layer.clone(), item.id.to_string()));
+                    }
+                    items.push(item);
+                }
                 Err(error) => outcome.failed.push((name, error)),
             }
         }
@@ -1402,6 +1421,8 @@ impl Builtins {
             let stamp = pm_panel_media::Catalog::published(&published)
                 .map_err(|_| "The project's media could not be read")?
                 .stamp;
+            let cutouts = (!above.is_empty()).then(|| cutout_commands(&published, &above)).transpose()?;
+            let label = cutouts.is_some().then_some("Cut Out Subject");
             let model_only = request.place_at.is_none() && !request.models && !request.add_3d;
             let (layers, place, notices) = match request
                 .place_at
@@ -1436,8 +1457,10 @@ impl Builtins {
                 }
                 None => (vec![], vec![], vec![]),
             };
+            let (layers, place) = cutouts.unwrap_or((layers, place));
             let reply = self
-                .admit_media(
+                .admit_media_as(
+                    label,
                     &stamp,
                     items.clone(),
                     &into,
@@ -1507,6 +1530,59 @@ impl Builtins {
         }
         outcome.notes.extend(sequence.and_then(|s| s.missing));
         Ok(outcome)
+    }
+}
+
+/// A copy right above each layer, showing the asset paired with it: the
+/// copies' ids and the commands making them.
+fn cutout_commands(
+    published: &Published,
+    above: &[(String, String)],
+) -> Result<(Vec<String>, Vec<Command>), String> {
+    let root = published.snapshot.root().ok_or(SWITCHED)?;
+    let (mut ids, mut commands) = (vec![], vec![]);
+    for (layer, asset) in above {
+        let name = pm_kernel::model::find_layer(root, layer)
+            .and_then(|at| pm_kernel::model::layer_at(root, &at))
+            .and_then(|l| l.get("name")?.to_value().as_str().map(str::to_owned))
+            .ok_or("The layer was deleted while its subject was being cut out")?;
+        let id = pm_kernel::commands::new_id("L");
+        commands.push(
+            LayerCommand::Duplicate { layer_ids: vec![layer.clone()], new_ids: vec![id.clone()] }.into(),
+        );
+        let mut patch = Map::new();
+        patch.insert("asset", Value::from(asset.as_str()));
+        // The sound stays with the clip.
+        patch.insert("embeddedAudio", Value::Bool(false));
+        commands.push(
+            pm_kernel::ContentCommand::Set { layer_id: id.clone(), patch, time: 0. }.into(),
+        );
+        let patch = pm_kernel::commands::layers::LayerPatch {
+            name: Some(format!("{name} cutout")),
+            ..Default::default()
+        };
+        commands.push(LayerCommand::Set { layer_id: id.clone(), patch }.into());
+        ids.push(id);
+    }
+    Ok((ids, commands))
+}
+/// A cutout holds its source's own colour codes at its source's own times,
+/// so it is read as the source is, whatever its tags say. Only its alpha is
+/// its own.
+fn read_as_source(asset: &mut serde_json::Value, source: &serde_json::Value) {
+    let Some(asset) = asset.as_object_mut() else {
+        return;
+    };
+    for key in ["timing", "videoColor", "cameraLog", "interpret"] {
+        match source.get(key) {
+            Some(value) => asset.insert(key.into(), value.clone()),
+            None => asset.remove(key),
+        };
+    }
+    if let Some(interpret) = asset.get_mut("interpret").and_then(|i| i.as_object_mut()) {
+        for key in ["alpha", "alphaMatte", "gainMap"] {
+            interpret.remove(key);
+        }
     }
 }
 
@@ -4573,6 +4649,67 @@ mod tests {
         let undo = Request::new(Caller::native(), pm_kernel::HistoryCall::Undo);
         kernel.call("p", undo).wait().unwrap().unwrap();
         assert_eq!(state(), (0, 0));
+    }
+
+    /// Cut Out Subject: the cutout is a copy of its clip right above it,
+    /// read as its media is, and one Undo takes both away.
+    #[test]
+    fn a_cutout_lands_right_above_its_clip_and_is_read_as_its_media_is() {
+        let (f, _) = opened(
+            r##"{"id":"p","name":"Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000",
+              "assets":{"talk":{"id":"talk","name":"talk.mov","kind":"video","dur":20}},"comps":{},"layers":[
+                {"id":"title","type":"text","name":"Title","from":0,"dur":4,"p":{},"d":{"text":"BIG"}},
+                {"id":"clip","type":"video","name":"Talk","from":1,"dur":4,"p":{},"d":{"asset":"talk","trim":2,"speed":1,"embeddedAudio":true}},
+                {"id":"under","type":"text","name":"Under","from":0,"dur":4,"p":{},"d":{"text":"LOW"}}]}"##,
+        );
+        let kernel = f.actor.handle();
+        let source = json!({"id":"talk","cameraLog":"slog3",
+            "interpret":{"frameRate":24,"alpha":"ignore","gainMap":"sdrBase"}});
+        let layers = || {
+            let published = kernel.published("p").unwrap();
+            let root = published.snapshot.root().unwrap();
+            let comp = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref()).unwrap();
+            let comp: serde_json::Value =
+                serde_json::from_str(&pm_model::json::to_canonical_string(&comp.to_value())).unwrap();
+            comp["layers"].as_array().unwrap().clone()
+        };
+        let before = layers();
+        let outcome = f
+            .runtime
+            .import_media(
+                document(&f),
+                &f.root,
+                ImportRequest {
+                    paths: vec![write(&f.root, "talk cutout.png", PNG)],
+                    cutouts: vec![CutoutOf { layer: "clip".into(), source }],
+                    ..Default::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let after = layers();
+        let names: Vec<_> = after.iter().map(|l| l["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Title", "Talk cutout", "Talk", "Under"]);
+        let (cutout, clip) = (&after[1], &after[2]);
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(kernel.published("p").unwrap().selection.layers(), [cutout["id"].as_str().unwrap()]);
+        assert_eq!(clip, &before[1], "the clip stays as it was");
+        assert_eq!((&cutout["from"], &cutout["dur"], &cutout["d"]["trim"]), (&clip["from"], &clip["dur"], &clip["d"]["trim"]));
+        assert_eq!(cutout["d"]["embeddedAudio"], false, "the sound stays with the clip");
+        let published = kernel.published("p").unwrap();
+        let root: serde_json::Value = serde_json::from_str(&pm_model::json::to_canonical_string(
+            &published.snapshot.root().unwrap().to_value(),
+        ))
+        .unwrap();
+        let asset = &root["assets"][cutout["d"]["asset"].as_str().unwrap()];
+        assert_eq!(asset["name"], "talk cutout.png");
+        assert_eq!((&asset["cameraLog"], &asset["interpret"]), (&json!("slog3"), &json!({"frameRate":24})));
+        assert_eq!(published.history.undo_label.as_deref(), Some("Cut Out Subject"));
+        let undo = Request::new(Caller::native(), pm_kernel::HistoryCall::Undo);
+        kernel.call("p", undo).wait().unwrap().unwrap();
+        assert_eq!(layers(), before);
+        let root = kernel.published("p").unwrap().snapshot.root().unwrap().to_value();
+        assert_eq!(pm_kernel::asset_order::keys(&root).len(), 1);
     }
 
     #[test]
