@@ -278,7 +278,11 @@ impl Host {
             let back = back.clone();
             cx.on_focus_lost(window, move |_, window, cx| {
                 if !window.has_active_prompt() {
-                    let target = window.focus_lost_restore_target(cx).unwrap_or_else(|| back.clone());
+                    // An explicit blur ends editing. Focusing a field's wrapper
+                    // opens it again. Only restore an ancestor for a stale handle.
+                    let target = window.focused(cx)
+                        .and_then(|_| window.focus_lost_restore_target(cx))
+                        .unwrap_or_else(|| back.clone());
                     window.focus(&target, cx);
                 }
             })
