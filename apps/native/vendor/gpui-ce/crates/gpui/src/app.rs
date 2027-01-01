@@ -737,6 +737,8 @@ pub struct WindowFrame {
     pub app_id: String,
     /// The shadow's room ([`Window::set_outer_margin`]).
     pub margin: Pixels,
+    /// How much of it takes the pointer.
+    pub reach: Pixels,
     /// Makes the view that draws the frame, with [`Window::framed`] in it. A
     /// window without [`TitlebarOptions`] has its buttons in its content.
     pub build: fn(Option<TitlebarOptions>, &mut Window, &mut App) -> AnyView,
@@ -1407,7 +1409,7 @@ impl App {
             match Window::new(handle.into(), options, cx) {
                 Ok(mut window) => {
                     if let Some((frame, _)) = &frame {
-                        window.set_outer_margin(frame.margin);
+                        window.set_outer_margin(frame.margin, frame.reach);
                     }
                     cx.window_update_stack.push(id);
                     let root_view = build_root_view(&mut window, cx);

@@ -2428,6 +2428,21 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn set_pointer_bounds(&self, bounds: Option<Bounds<Pixels>>) {
+        let state = self.borrow();
+        let region = bounds.map(|bounds| {
+            let region = state.globals.compositor.create_region(&state.globals.qh, ());
+            let [x, y] = [bounds.left(), bounds.top()].map(|at| f32::from(at).floor() as i32);
+            let [right, bottom] = [bounds.right(), bounds.bottom()].map(|at| f32::from(at).ceil() as i32);
+            region.add(x, y, right - x, bottom - y);
+            region
+        });
+        state.surface.set_input_region(region.as_ref());
+        if let Some(region) = region {
+            region.destroy();
+        }
+    }
+
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let state = self.borrow();
         if !state.active {
