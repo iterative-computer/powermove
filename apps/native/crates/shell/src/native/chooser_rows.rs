@@ -38,6 +38,11 @@ pub struct Row {
     pub disabled: bool,
     pub stays: bool,
 }
+impl Row {
+    pub fn choosable(&self) -> bool {
+        matches!(self.part, Some(Part::Model | Part::Effort)) && !self.disabled
+    }
+}
 /// `[[label, value], …]` as the panel sends the usage monitor.
 fn pairs(list: &serde_json::Value) -> Vec<(String, String)> {
     list.as_array()
@@ -141,6 +146,30 @@ impl Spec {
             .filter(|&i| self.rows[i].part == Some(Part::Model) && !self.rows[i].disabled)
             .take(9)
             .collect()
+    }
+    /// The listed row the arrows light after `lit`, round the ends. The
+    /// reasoning menu's walk starts from the current level.
+    pub fn step(&self, query: &str, lit: Option<usize>, up: bool) -> Option<usize> {
+        let rows: Vec<usize> =
+            self.listed(query).into_iter().filter(|&i| self.rows[i].choosable()).collect();
+        let at = lit.or_else(|| self.level()).and_then(|l| rows.iter().position(|&i| i == l));
+        let next = match at {
+            None if up => rows.len().checked_sub(1)?,
+            None => 0,
+            Some(p) if up => (p + rows.len() - 1) % rows.len(),
+            Some(p) => (p + 1) % rows.len(),
+        };
+        rows.get(next).copied()
+    }
+    /// The row Return chooses: the lit one, the current level, or the first.
+    pub fn chosen(&self, query: &str, lit: Option<usize>) -> Option<usize> {
+        lit.or_else(|| self.level())
+            .or_else(|| self.listed(query).into_iter().find(|&i| self.rows[i].choosable()))
+    }
+    fn level(&self) -> Option<usize> {
+        (self.menu == Menu::Effort)
+            .then(|| self.of(Part::Effort).find(|(_, r)| r.checked).map(|(i, _)| i))
+            .flatten()
     }
     /// The list after `next` is the same list (the same harness chosen): a
     /// model or a level picked in it keeps the list's scroll position.

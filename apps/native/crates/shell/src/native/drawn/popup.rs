@@ -1,5 +1,5 @@
 //! A window's menus share one overlay. All geometry is in the parent's points.
-use super::palette::Search;
+use super::{chooser::Chooser, palette::Search};
 use crate::{MenuEntry, kit, layout::Rect, menu, symbol};
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Tokens};
@@ -131,9 +131,11 @@ type Done = Box<dyn FnOnce(Option<String>, &mut Window, &mut App)>;
 pub(super) struct Popup {
     levels: Vec<Level>,
     anchor: Rect,
-    above: bool,
+    pub above: bool,
     icons: Vec<String>,
     pub search: Option<Search>,
+    /// The model picker, drawn in place of the levels.
+    pub chooser: Option<Chooser>,
     done: Option<Done>,
     prefix: String,
     typed: Instant,
@@ -235,6 +237,7 @@ impl Popup {
             above: false,
             icons: vec![],
             search: None,
+            chooser: None,
             done: Some(Box::new(done)),
             prefix: String::new(),
             typed: Instant::now(),
@@ -242,7 +245,7 @@ impl Popup {
         }
     }
 
-    fn preselect(&mut self, selected: Option<usize>) {
+    pub(super) fn preselect(&mut self, selected: Option<usize>) {
         let level = &mut self.levels[0];
         level.selected = selected
             .filter(|&i| level.items.get(i).is_some_and(selectable))
@@ -520,7 +523,7 @@ fn heading_towards(from: Point<Pixels>, pos: Point<Pixels>, child: Rect) -> bool
 }
 
 #[derive(Debug, PartialEq)]
-enum Action {
+pub(super) enum Action {
     Stay,
     Close,
     Choose(String),
@@ -534,6 +537,7 @@ enum Kind {
     Menu,
     Palette,
     Picker,
+    Chooser,
 }
 
 struct Route {
@@ -557,6 +561,13 @@ pub(super) fn picker_open(id: WindowId) -> bool {
     WINDOWS.with_borrow(|map| {
         map.get(&id)
             .is_some_and(|route| route.open.get() == Some(Kind::Picker))
+    })
+}
+
+/// The window the model picker is open in.
+pub(super) fn chooser_window() -> Option<WindowId> {
+    WINDOWS.with_borrow(|map| {
+        map.iter().find(|(_, route)| route.open.get() == Some(Kind::Chooser)).map(|(id, _)| *id)
     })
 }
 
@@ -656,7 +667,7 @@ pub(super) struct Layer {
     before: Option<FocusHandle>,
     open: Rc<Cell<Option<Kind>>>,
     hover_task: Option<Task<()>>,
-    pointer: Point<Pixels>,
+    pub pointer: Point<Pixels>,
 }
 
 impl Layer {
@@ -665,8 +676,9 @@ impl Layer {
         self.before = window.focused(cx);
         self.focus.focus(window, cx);
         self.pointer = window.mouse_position();
-        let empty = popup.levels[0].items.is_empty();
+        let empty = popup.levels[0].items.is_empty() && popup.chooser.is_none();
         self.open.set(Some(match &popup.search {
+            None if popup.chooser.is_some() => Kind::Chooser,
             None => Kind::Menu,
             Some(s) if s.palette => Kind::Palette,
             Some(_) => Kind::Picker,
@@ -697,10 +709,17 @@ impl Layer {
         cx.notify();
     }
 
-    fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn chooser(&mut self) -> Option<&mut Chooser> {
+        self.popup.as_mut()?.chooser.as_mut()
+    }
+
+    pub fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::Stay => cx.notify(),
             Action::Choose(command) => {
+                if self.chooser().is_some_and(|c| c.stays(&command, window)) {
+                    return;
+                }
                 if let Some(search) = self.popup.as_mut().and_then(|p| p.search.as_mut())
                     && search.choose(&command, window, cx)
                 {
@@ -729,7 +748,9 @@ impl Layer {
                 .or_else(|| (key.chars().count() == 1).then_some(key))
         };
         let action =
-            if m.secondary() && key == "k" && popup.search.as_ref().is_some_and(|s| s.palette) {
+            if let Some(chooser) = &mut popup.chooser {
+                chooser.key(key, text, m.secondary())
+            } else if m.secondary() && key == "k" && popup.search.as_ref().is_some_and(|s| s.palette) {
                 Action::Close
             } else {
                 popup.key(key, text, m.shift)
@@ -816,6 +837,9 @@ impl Render for Layer {
                     }
                 }),
             );
+        }
+        if let Some(chooser) = &popup.chooser {
+            return root.children(chooser.draw(popup.anchor, &t, window, cx)).into_any_element();
         }
         for (depth, level) in popup.levels.iter().enumerate() {
             let b = level.bounds;

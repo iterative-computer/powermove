@@ -107,5 +107,17 @@ Powermove out of the agent apps it was added to. It deletes what Powermove
 can make again, such as its caches. Projects and settings stay. Then the
 folder itself can be deleted.
 
+## The agents
+
+The Agent panel downloads Claude Code and Codex from npm the first time each is
+used, checked against the size and SHA-512 pinned in the build, and keeps both
+programs, and the sign-ins made in them, in Powermove's profile. A login that
+Claude Code or Codex already has on the computer is never looked for. Claude
+Code keeps its commands to the project with `bubblewrap` and `socat`, which the
+system has to have; Codex brings its own copy of `bubblewrap`. Ubuntu 24.04
+also stops both from using it until AppArmor has a profile for it. Without that
+Codex runs no command in Project access, and Claude Code starts only with Full
+access. Aero needs a Powermove account, which Linux doesn't have yet.
+
 For a local test on a newer build system, `--local` produces only a
 `Powermove-local` folder. That folder may require a newer glibc.

@@ -51,6 +51,8 @@ look() { # [title]
   line=$(ours | grep -- "${1:-}" | tail -1)
   [[ -n $line ]] || return 1
   read -r X Y W H STATE < <(awk -v u="$UNIT" '{ for (i = 1; i < 5; i++) printf "%d ", $i / u + 0.5; $1 = $2 = $3 = $4 = ""; print }' <<<"$line")
+  # GNOME lists a window before it has a size.
+  ((W > 0))
 }
 sized() { look && (($(math "abs($W - $1)") <= ${3:-3} && $(math "abs($H - $2)") <= ${3:-3})); }
 rests() { look && local was="$X $Y $W $H" && sleep 1.5 && look && [[ $was = "$X $Y $W $H" ]]; }

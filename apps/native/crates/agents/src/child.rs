@@ -1,6 +1,10 @@
-//! What a process Powermove starts must not inherit from the thread that
-//! starts it.
-use std::process::Command;
+//! How Powermove starts and ends an agent's processes: what one must not
+//! inherit from the thread that starts it, and a group of its own, so that
+//! ending it ends what it started too.
+use std::{
+    process::{Child, Command},
+    time::{Duration, Instant},
+};
 
 /// Start `command` with no signal blocked.
 ///
@@ -30,6 +34,41 @@ pub fn own_signals(command: &mut Command) -> &mut Command {
         }
     }
     command
+}
+
+/// Start `command` with its own signals (`own_signals`) and as the leader of
+/// a process group, which `end` ends whole.
+pub fn own_group(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    own_signals(command)
+}
+/// Ends a child started with `own_group` and everything left in its group:
+/// asked first, for as long as `grace`, then killed.
+pub fn end(child: &mut Child, grace: Duration) {
+    // A group outlives its leader while anything is left in it, and its id
+    // isn't given to another process for that long.
+    let group = child.id() as i32;
+    let signal = |signal| {
+        #[cfg(unix)]
+        // SAFETY: signals only the group this child leads.
+        unsafe {
+            libc::kill(-group, signal);
+        }
+    };
+    if !grace.is_zero() {
+        signal(libc::SIGTERM);
+        let end = Instant::now() + grace;
+        while Instant::now() < end && !child.try_wait().is_ok_and(|status| status.is_some()) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    signal(libc::SIGKILL);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(all(test, unix))]
@@ -63,5 +102,30 @@ mod tests {
         let own = ended(true);
         assert_eq!(own.status.signal(), Some(libc::SIGTERM), "{own:?}");
         assert!(own.stdout.is_empty());
+    }
+
+    /// What the child started ends with it, also when that ignores SIGTERM.
+    #[test]
+    fn ending_a_child_ends_what_it_started() {
+        use std::io::{BufRead as _, BufReader};
+        for grace in [Duration::ZERO, Duration::from_millis(200)] {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "(trap '' TERM; sleep 60) & echo $!; wait"])
+                .stdout(std::process::Stdio::piped());
+            let mut child = own_group(&mut command).spawn().unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            let started: i32 = line.trim().parse().unwrap();
+            let gone = || unsafe { libc::kill(started, 0) } != 0;
+            assert!(!gone());
+            end(&mut child, grace);
+            // Nobody's child now: the system reaps it in its own time.
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !gone() && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(gone(), "{grace:?}");
+        }
     }
 }

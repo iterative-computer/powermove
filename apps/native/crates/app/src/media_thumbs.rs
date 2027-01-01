@@ -1007,7 +1007,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "Aero has no replies here yet")]
     fn reply_video_has_a_poster_and_display_dimensions() {
         let Some((ffmpeg, _)) = crate::pro_media::ffmpeg() else { return };
         let dir = tempfile::tempdir().unwrap();
