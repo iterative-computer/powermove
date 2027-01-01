@@ -308,6 +308,7 @@ impl AtomicOutput {
             .map_err(|e| io(e, &self.temp))?
             .map(|e| e.map(|e| e.path()).map_err(|e| io(e, &self.temp)))
             .collect::<Result<_, _>>()?;
+        files.retain(|f| !is_companion(f));
         files.sort();
         if files.is_empty() {
             return Err(Error::Io("the encoder wrote no files".into()));
@@ -332,7 +333,7 @@ impl AtomicOutput {
                     archive_existing(&to)?;
                     fs::rename(f, &to).map_err(|e| io(e, &to))?;
                 }
-                let _ = fs::remove_dir(&self.temp);
+                let _ = fs::remove_dir_all(&self.temp);
                 // Only after every new frame is in place: stale frames of the same
                 // sequence from an earlier, longer export.
                 remove_stale_frames(&self.destination, &names)?;
@@ -391,6 +392,15 @@ fn clear_hidden(file: &fs::File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Whether `path` is the `._<name>` file macOS keeps beside `<name>` for its
+/// extended attributes on a volume without them (exFAT, FAT32). It is no
+/// output of ours: it moves and goes with its file.
+fn is_companion(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str()?.strip_prefix("._"))
+        .is_some_and(|name| fs::symlink_metadata(path.with_file_name(name)).is_ok())
 }
 
 /// `<name>_<digits>.<ext>` split into (name, digit count, ext).
@@ -1013,6 +1023,25 @@ mod tests {
         copy_no_replace(&from, &to).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"new");
         assert!(!from.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn companion_files_are_not_taken_for_frames() {
+        let dir = scratch("companions");
+        let dest = dir.join("Frames");
+        fs::create_dir(&dest).unwrap();
+        let out = AtomicOutput::folder(&dest, Overwrite::Replace, None).unwrap();
+        let temp = out.temp_path().to_path_buf();
+        fs::write(temp.join("Frames_00000.png"), b"frame").unwrap();
+        // What exFAT shows beside the frame; an empty one is no failed frame.
+        fs::write(temp.join("._Frames_00000.png"), b"").unwrap();
+        out.commit().unwrap();
+        assert_eq!(fs::read(dest.join("Frames_00000.png")).unwrap(), b"frame");
+        assert!(!temp.exists());
+        // A name that only looks like one is a file of its own.
+        fs::write(dir.join("._alone.png"), b"x").unwrap();
+        assert!(!is_companion(&dir.join("._alone.png")));
         fs::remove_dir_all(dir).unwrap();
     }
 
