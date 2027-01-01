@@ -178,7 +178,7 @@ fn watch_client() {
     let mut client = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
     client.gone = true;
     if let Some(lost) = &client.running {
-        eprintln!("Powermove host: the client is gone; stopping its call");
+        eprintln!("Powermove host: the MCP client is gone; stopping its call");
         lost.store(true, Ordering::Release);
     }
 }
