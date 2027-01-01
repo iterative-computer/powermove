@@ -1,5 +1,4 @@
-//! The Mac's facts for the super properties and the performance summary,
-//! read on the telemetry thread.
+//! The Mac's facts.
 
 fn sysctl_string(name: &str) -> Option<String> {
     let name = std::ffi::CString::new(name).ok()?;
@@ -63,29 +62,19 @@ pub fn ram_bytes() -> u64 {
 
 /// e.g. "26.1".
 pub fn macos_version() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
-        format!("{}.{}", v.majorVersion, v.minorVersion)
-    }
-    #[cfg(not(target_os = "macos"))]
-    "unknown".into()
+    let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    format!("{}.{}", v.majorVersion, v.minorVersion)
 }
 
 /// The language and region codes only (e.g. "en", "US").
 pub fn locale() -> (String, String) {
-    #[cfg(target_os = "macos")]
-    {
-        let locale = objc2_foundation::NSLocale::currentLocale();
-        let language = locale.languageCode().to_string();
-        let region = locale
-            .regionCode()
-            .map(|r| r.to_string())
-            .unwrap_or_default();
-        (language, region)
-    }
-    #[cfg(not(target_os = "macos"))]
-    (String::new(), String::new())
+    let locale = objc2_foundation::NSLocale::currentLocale();
+    let language = locale.languageCode().to_string();
+    let region = locale
+        .regionCode()
+        .map(|r| r.to_string())
+        .unwrap_or_default();
+    (language, region)
 }
 
 /// This process's physical footprint (what Activity Monitor shows), bytes.
@@ -103,17 +92,11 @@ pub fn footprint() -> u64 {
 }
 
 /// 0 nominal … 3 critical.
-pub fn thermal_state() -> u8 {
-    #[cfg(target_os = "macos")]
-    return objc2_foundation::NSProcessInfo::processInfo()
-        .thermalState()
-        .0
-        .clamp(0, 3) as u8;
-    #[cfg(not(target_os = "macos"))]
-    0
+pub fn thermal_state() -> Option<u8> {
+    let state = objc2_foundation::NSProcessInfo::processInfo().thermalState();
+    Some(state.0.clamp(0, 3) as u8)
 }
 
-#[cfg(target_os = "macos")]
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOPSCopyPowerSourcesInfo() -> *const std::ffi::c_void;
@@ -121,7 +104,6 @@ unsafe extern "C" {
         snapshot: *const std::ffi::c_void,
     ) -> *const std::ffi::c_void;
 }
-#[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(cf: *const std::ffi::c_void);
@@ -135,7 +117,6 @@ unsafe extern "C" {
 
 /// Running on battery power now.
 pub fn on_battery() -> bool {
-    #[cfg(target_os = "macos")]
     // SAFETY: the snapshot is released after its (non-owned) type string is
     // copied out.
     unsafe {
@@ -150,8 +131,6 @@ pub fn on_battery() -> bool {
         CFRelease(snapshot);
         ok && std::ffi::CStr::from_ptr(buf.as_ptr()).to_bytes() == b"Battery Power"
     }
-    #[cfg(not(target_os = "macos"))]
-    false
 }
 
 /// When this process started (seconds since 1970).
@@ -171,8 +150,8 @@ pub fn process_start() -> Option<f64> {
     (n == size).then(|| info.pbi_start_tvsec as f64 + info.pbi_start_tvusec as f64 / 1e6)
 }
 
-/// When the Mac last started (seconds since 1970).
-pub fn boot_time() -> Option<f64> {
+/// Which start of the Mac this is: when it was (seconds since 1970).
+pub fn boot() -> Option<f64> {
     let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::timeval>();
     let name = c"kern.boottime";
@@ -198,7 +177,7 @@ mod tests {
         assert!(super::macos_version().contains('.'));
         assert!(super::footprint() > 0);
         let start = super::process_start().unwrap();
-        assert!(start > super::boot_time().unwrap());
+        assert!(start > super::boot().unwrap());
         let _ = (super::on_battery(), super::thermal_state(), super::locale());
     }
 }

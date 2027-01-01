@@ -192,14 +192,16 @@ fn look(workspace: Workspace, macs: bool, cx: &mut App) {
         return;
     }
     page(cx).reading.insert(about.to_string(), false);
-    let here = person::here(cx);
+    let keys = person::person(cx);
     super::run(
         cx,
         move |cloud| {
+            // Here too: a keyring may take its time.
+            let here = keys.and_then(|(_, keys)| keys.fingerprint().ok().flatten());
             // Either is shown without the other.
             Ok(std::thread::scope(|s| {
                 let macs = macs.then(|| s.spawn(|| cloud.macs()));
-                (read(cloud, &workspace), macs.map(joined))
+                (read(cloud, &workspace), macs.map(joined), here)
             }))
         },
         move |answer, cx| {
@@ -210,9 +212,9 @@ fn look(workspace: Workspace, macs: bool, cx: &mut App) {
             let listed = super::lists(cx).and_then(|l| l.workspaces.iter().find(|w| w.id == about)).cloned();
             let page = page(cx);
             let again = page.reading.remove(about.as_str()) == Some(true);
-            let (read, macs) = match answer {
-                Ok(both) => both,
-                Err(error) => (Err(error.clone()), Some(Err(error))),
+            let (read, macs, here) = match answer {
+                Ok(all) => all,
+                Err(error) => (Err(error.clone()), Some(Err(error)), None),
             };
             if now {
                 page.read_at = Some(Instant::now());
@@ -462,6 +464,12 @@ pub fn fact(cx: &App) -> Value {
             row["error"] = json!(why);
         }
         super::library::noted(row, cx);
+        #[cfg(not(target_os = "macos"))]
+        for says in ["label", "detail", "error", "group", "actionLabel"] {
+            if let Some(words) = row[says].as_str().map(|words| pm_kernel::error::local(words).into_owned()) {
+                row[says] = json!(words);
+            }
+        }
     }
     json!({"rows": rows})
 }

@@ -1159,7 +1159,7 @@ fn sheet_up() -> bool {
 }
 #[cfg(not(target_os = "macos"))]
 fn sheet_up() -> bool {
-    false
+    crate::sheets::layer::any()
 }
 /// What to say, the button and what it does, and what it is told by.
 fn news(cx: &App) -> Option<(String, &'static str, Value, String)> {

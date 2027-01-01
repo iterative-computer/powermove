@@ -351,13 +351,8 @@ fn sheet_frame(flow: &SignInFlow) -> Frame {
 }
 
 /// The sheet itself, on a window.
-#[cfg(target_os = "macos")]
 mod sheet;
-#[cfg(target_os = "macos")]
 pub use sheet::open;
-/// Accounts are not here yet.
-#[cfg(not(target_os = "macos"))]
-pub fn open(_: pm_shell::OsWindow, _: &mut gpui::App) {}
 
 #[cfg(test)]
 mod tests {

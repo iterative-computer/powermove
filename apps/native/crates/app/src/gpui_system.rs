@@ -148,7 +148,7 @@ mod elsewhere {
         }
         pub fn note(_: f64, _: &'static str) {}
         pub fn note_now(_: &'static str) {}
-        pub fn observe(_: fn(f32), _: fn(u8)) {}
+        pub use gpui_wgpu::feel::observe;
     }
     pub(crate) mod launch {
         pub fn enabled() -> bool {

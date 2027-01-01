@@ -11,6 +11,16 @@ pub fn method_is(method: &str, suffix: &str) -> bool {
             .strip_suffix(suffix)
             .is_some_and(|s| s.ends_with('/'))
 }
+/// The provider's own message for one fragment of a reply or its reasoning.
+pub fn text_delta(method: &str) -> bool {
+    [
+        "item/agentMessage/delta",
+        "item/reasoning/textDelta",
+        "item/reasoning/summaryTextDelta",
+    ]
+    .iter()
+    .any(|delta| method_is(method, delta))
+}
 pub fn normalized_type(v: &Value) -> String {
     v.as_str().unwrap_or("").replace('_', "").to_lowercase()
 }

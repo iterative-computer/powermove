@@ -186,11 +186,9 @@ pub fn handles(info: &JpegInfo) -> bool {
     [tj::TJCS_RGB, tj::TJCS_YCbCr, tj::TJCS_GRAY].contains(&info.colorspace)
 }
 
-/// A CMYK or YCCK JPEG without a CMYK profile has no colorimetry. Its
-/// samples are read as Blink reads them (libjpeg's inverted, Adobe-style
-/// CMYK: R = C′·K′, likewise G and B), in float instead of Blink's integer
-/// truncation, into 16-bit device RGB read as sRGB.
-fn device_cmyk(h: &Handle, bytes: &[u8], info: &JpegInfo, pool: &FramePool) -> Result<StillImage> {
+/// The samples of a CMYK or YCCK JPEG as stored: libjpeg's inverted,
+/// Adobe-style CMYK, where 255 is no ink.
+fn cmyk_samples(h: &Handle, bytes: &[u8], info: &JpegInfo) -> Result<Vec<u8>> {
     if info.precision != 8 || info.lossless {
         return Err(MediaError::unsupported("deep/lossless CMYK JPEG"));
     }
@@ -216,6 +214,16 @@ fn device_cmyk(h: &Handle, bytes: &[u8], info: &JpegInfo, pool: &FramePool) -> R
     if rc != 0 && unsafe { tj::tj3GetErrorCode(h.0) } == tj::TJERR_FATAL as i32 {
         return Err(h.error("CMYK decode"));
     }
+    Ok(cmyk)
+}
+
+/// A CMYK or YCCK JPEG without a CMYK profile has no colorimetry. Its
+/// samples are read as Blink reads them (R = C′·K′, likewise G and B), in
+/// float instead of Blink's integer truncation, into 16-bit device RGB read
+/// as sRGB.
+fn device_cmyk(h: &Handle, bytes: &[u8], info: &JpegInfo, pool: &FramePool) -> Result<StillImage> {
+    let (w, height) = (info.width, info.height);
+    let cmyk = cmyk_samples(h, bytes, info)?;
     let rgba: Vec<u16> = cmyk
         .chunks_exact(4)
         .flat_map(|p| {
@@ -269,13 +277,25 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     let info = header(&h, &bytes)?;
     if !handles(&info) {
         // CMYK and YCCK: colorimetric through a CMYK profile (ICC.1, by
-        // ColorSync), otherwise device CMYK.
-        let cmyk_profile = profile(&h).is_some_and(|p| p.get(16..20) == Some(b"CMYK"));
-        return if cmyk_profile {
-            super::imageio::read_frame(path, 0, pool, ImageFormat::Jpeg)
-        } else {
-            device_cmyk(&h, &bytes, &info, pool)
+        // ColorSync on the Mac), otherwise device CMYK.
+        let Some(_profile) = profile(&h).filter(|p| p.get(16..20) == Some(b"CMYK")) else {
+            return device_cmyk(&h, &bytes, &info, pool);
         };
+        #[cfg(target_os = "macos")]
+        return super::imageio::read_frame(path, 0, pool, ImageFormat::Jpeg);
+        #[cfg(not(target_os = "macos"))]
+        return super::imageio::inked(
+            cmyk_samples(&h, &bytes, &info)?
+                .iter()
+                .map(|&v| 1.0 - f32::from(v) / 255.0)
+                .collect(),
+            (info.width, info.height),
+            _profile,
+            ImageFormat::Jpeg,
+            ImageBackend::LibjpegTurbo,
+            exif_orientation(&bytes),
+            pool,
+        );
     }
     let (w, ht) = (info.width, info.height);
     if w == 0 || ht == 0 || w > 1 << 16 || ht > 1 << 16 {

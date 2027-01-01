@@ -11,7 +11,8 @@
 //! an approval must verify against that key in this build. It can't go back to
 //! an earlier approval, it never moves below the build's own pin, and what it
 //! names must also carry its maker's code signature (`SignedProbe`) before it
-//! is run. An empty key turns a runtime's updates off.
+//! is run. On Linux the makers sign their checksums instead: those are checked
+//! before the approval is signed. An empty key turns a runtime's updates off.
 use crate::{
     runtime::{self, Arch, NativeProbe, Pin, Probe, Runtime, unfit},
 };
@@ -44,12 +45,9 @@ fn domain(runtime: Runtime) -> &'static [u8] {
         Runtime::Codex => b"powermove-codex-runtime-v1\n",
     }
 }
-/// The public key approvals are signed for (base64, 32 bytes). An approval
-/// names the Mac's packages and Apple's signatures only, so elsewhere a
-/// build's own pins are what runs.
+/// The public key approvals are signed for (base64, 32 bytes).
 fn key(runtime: Runtime) -> &'static str {
     match runtime {
-        _ if !cfg!(target_os = "macos") => "",
         Runtime::Claude => include_str!("../fixtures/claude-approval-key.txt"),
         Runtime::Codex => include_str!("../fixtures/codex-approval-key.txt"),
     }
@@ -83,8 +81,28 @@ pub struct Approval {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
+    /// The Macs' archives, each by its SHA-512.
     pub arm64: String,
     pub x64: String,
+    /// Linux's. Approvals from before it was named have none.
+    #[serde(rename = "linux-x64")]
+    pub linux_x64: Option<Archive>,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Archive {
+    pub integrity: String,
+    pub size: Option<u64>,
+}
+impl Release {
+    /// The archive for this system.
+    fn archive(self, arch: Arch) -> Option<Archive> {
+        match arch {
+            Arch::X64 if cfg!(target_os = "linux") => self.linux_x64,
+            Arch::Arm64 if cfg!(target_os = "linux") => None,
+            Arch::Arm64 => Some(Archive { integrity: self.arm64, size: None }),
+            Arch::X64 => Some(Archive { integrity: self.x64, size: None }),
+        }
+    }
 }
 /// `2.1.354` in order; anything else (a prerelease) is no release version.
 fn number(version: &str) -> Option<[u64; 3]> {
@@ -230,13 +248,10 @@ impl Approvals {
             // back since, over going back.
             return here.filter(|_| step != Ordering::Less).unwrap_or(bundled);
         }
-        Pin {
-            integrity: match arch {
-                Arch::Arm64 => release.arm64,
-                Arch::X64 => release.x64,
-            },
-            version: release.version,
-            ..bundled
+        let version = release.version.clone();
+        match release.archive(arch) {
+            Some(Archive { integrity, size }) => Pin { version, integrity, size, ..bundled },
+            None => bundled,
         }
     }
     /// Whether the version here is newer than the one to run: it was taken back.
@@ -287,6 +302,10 @@ impl SignedProbe {
 impl Probe for SignedProbe {
     /// `binary` is `<tree>/bin/<name>`.
     fn version(&mut self, binary: &Path) -> io::Result<String> {
+        // A Linux program carries no signature of its own.
+        if cfg!(target_os = "linux") {
+            return NativeProbe.version(binary);
+        }
         let (name, identifier, team) = maker(self.0);
         let theirs = format!("=anchor apple generic and certificate leaf[subject.OU] = \"{team}\"");
         let unsigned = |file: &Path| unfit(format!("{} isn't signed by {name}", file.display()));
@@ -334,6 +353,8 @@ pub(crate) mod tests {
     pub(crate) fn signed(runtime: Runtime, payload: &Value) -> (String, Vec<u8>) {
         sign(7, domain(runtime), payload)
     }
+    /// A machine Powermove has a build for.
+    const HERE: Arch = if cfg!(target_os = "linux") { Arch::X64 } else { Arch::Arm64 };
     const BOTH: [Runtime; 2] = [Runtime::Claude, Runtime::Codex];
     struct Root(PathBuf, Approvals);
     impl Root {
@@ -361,7 +382,7 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(&tree, self.0.join(name)).unwrap();
         }
         fn version(&self) -> String {
-            self.1.pin(Arch::Arm64, Updates::On).version
+            self.1.pin(HERE, Updates::On).version
         }
     }
     impl Drop for Root {
@@ -373,13 +394,14 @@ pub(crate) mod tests {
         format!("PM_{}_APPROVAL_KEY", runtime.name().to_uppercase())
     }
     fn release(runtime: Runtime, sequence: u64, version: &str) -> Value {
-        json!({"sequence":sequence,(runtime.name()):{"version":version,"arm64":"sha512-a","x64":"sha512-b"}})
+        json!({"sequence":sequence,(runtime.name()):{"version":version,"arm64":"sha512-a","x64":"sha512-b",
+            "linux-x64":{"integrity":"sha512-c","size":9}}})
     }
     fn approve(runtime: Runtime, sequence: u64, version: &str) -> Vec<u8> {
         signed(runtime, &release(runtime, sequence, version)).1
     }
     fn own(runtime: Runtime) -> String {
-        runtime::bundled_pin(runtime, Arch::Arm64).version
+        runtime::bundled_pin(runtime, HERE).version
     }
 
     #[test]
@@ -388,8 +410,15 @@ pub(crate) mod tests {
             let root = Root::new(runtime);
             assert_eq!(root.version(), own(runtime));
             assert_eq!(root.take(approve(runtime, 1, "999.0.1")), "999.0.1");
-            assert_eq!(root.1.pin(Arch::Arm64, Updates::On).integrity, "sha512-a");
-            assert_eq!(root.1.pin(Arch::X64, Updates::On).integrity, "sha512-b");
+            let pin = |arch| root.1.pin(arch, Updates::On);
+            if cfg!(target_os = "linux") {
+                assert_eq!((pin(Arch::X64).integrity, pin(Arch::X64).size), ("sha512-c".into(), Some(9)));
+                // Powermove has no such build, so nothing is approved for it.
+                assert_eq!(pin(Arch::Arm64).version, own(runtime));
+            } else {
+                assert_eq!(pin(Arch::Arm64).integrity, "sha512-a");
+                assert_eq!(pin(Arch::X64).integrity, "sha512-b");
+            }
             assert_eq!(root.take(approve(runtime, 2, "999.0.0")), "999.0.0");
             // An earlier approval again, or one of the same turn, changes nothing.
             assert_eq!(root.take(approve(runtime, 1, "999.0.1")), "999.0.0");
@@ -398,6 +427,16 @@ pub(crate) mod tests {
             assert_eq!(root.take(approve(runtime, 3, "0.1.0")), own(runtime));
             assert_eq!(root.take(approve(runtime, 4, "999.0.2")), "999.0.2");
             assert_eq!(root.take(signed(runtime, &json!({"sequence":5,(runtime.name()):null})).1), own(runtime));
+        }
+    }
+    /// Those signed before Linux was named are still the Macs'.
+    #[test]
+    fn an_approval_without_linux_leaves_it_the_builds_own() {
+        for runtime in BOTH {
+            let root = Root::new(runtime);
+            let macs = json!({"sequence":1,(runtime.name()):{"version":"999.0.1","arm64":"sha512-a","x64":"sha512-b"}});
+            let expected = if cfg!(target_os = "linux") { own(runtime) } else { "999.0.1".into() };
+            assert_eq!(root.take(signed(runtime, &macs).1), expected);
         }
     }
     #[test]
@@ -426,7 +465,7 @@ pub(crate) mod tests {
             let _ = fs::remove_file(root.1.file("approved-checked"));
             off.check(Updates::On, || panic!("asked"));
             fs::write(root.1.file("approved.json"), good).unwrap();
-            assert_eq!(off.pin(Arch::Arm64, Updates::On).version, own(runtime));
+            assert_eq!(off.pin(HERE, Updates::On).version, own(runtime));
         }
     }
     #[test]
@@ -471,7 +510,7 @@ pub(crate) mod tests {
             assert_eq!(root.version(), own(runtime));
             // An approved one installed earlier stays, over going back.
             root.install("999.0.0");
-            assert_eq!((root.version(), root.1.pin(Arch::Arm64, Updates::On).integrity), ("999.0.0".into(), "sha512-z".into()));
+            assert_eq!((root.version(), root.1.pin(HERE, Updates::On).integrity), ("999.0.0".into(), "sha512-z".into()));
             // The next approval is tried.
             assert_eq!(root.take(approve(runtime, 2, "999.0.2")), "999.0.2");
             // One that was itself taken back doesn't stay, whatever becomes
@@ -484,17 +523,17 @@ pub(crate) mod tests {
     fn with_updates_off_only_a_version_that_is_here_or_a_step_back_is_run() {
         for runtime in BOTH {
             let root = Root::new(runtime);
-            let off = || root.1.pin(Arch::Arm64, Updates::Withdrawals).version;
+            let off = || root.1.pin(HERE, Updates::Withdrawals).version;
             root.take(approve(runtime, 1, "999.0.1"));
             assert_eq!(off(), own(runtime), "approved, but never downloaded");
             root.install("999.0.0");
             assert_eq!(off(), "999.0.0", "the approved one here stays");
             root.install("999.0.1");
             assert_eq!(off(), "999.0.1");
-            assert!(!root.1.taken_back(&root.1.pin(Arch::Arm64, Updates::Withdrawals)));
+            assert!(!root.1.taken_back(&root.1.pin(HERE, Updates::Withdrawals)));
             root.take(approve(runtime, 2, "999.0.0"));
             assert_eq!(off(), "999.0.0", "a step back is taken");
-            assert!(root.1.taken_back(&root.1.pin(Arch::Arm64, Updates::Withdrawals)));
+            assert!(root.1.taken_back(&root.1.pin(HERE, Updates::Withdrawals)));
             root.take(signed(runtime, &json!({"sequence":3,(runtime.name()):null})).1);
             assert_eq!(off(), own(runtime));
         }
@@ -517,9 +556,6 @@ pub(crate) mod tests {
     /// is shared: one runtime's approval is never the other's.
     #[test]
     fn the_shipped_keys_are_empty_or_valid_and_apart() {
-        if !cfg!(target_os = "macos") {
-            return assert!(BOTH.iter().all(|runtime| key(*runtime).is_empty()), "approvals are the Mac's");
-        }
         for runtime in BOTH {
             let shipped = Approvals::new(runtime, Path::new("/"), &BTreeMap::new());
             assert!(key(runtime).trim().is_empty() || shipped.key.is_some());
@@ -534,6 +570,7 @@ pub(crate) mod tests {
         assert_eq!(codex.take(approve(Runtime::Codex, 2, "999.0.0")), "999.0.0");
         assert_eq!(codex.take(signed(Runtime::Codex, &json!({"sequence":3})).1), "999.0.0");
     }
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_binary_its_maker_didnt_sign_is_never_run() {
         for runtime in BOTH {

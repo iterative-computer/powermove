@@ -404,20 +404,13 @@ pub fn app_name() -> &'static str {
 const ABSENT: [&str; 0] = [];
 #[cfg(not(target_os = "macos"))]
 const ABSENT: &[&str] = &[
-    "accountSettings",
-    "approvedMacs",
     "bringWorkspace",
-    "cloudSignIn",
     "review.dismiss",
     "review.done",
     "review.next",
     "review.previous",
     "review.turn",
-    "reviewLink",
-    "share",
-    "sync",
     "welcomeIntro",
-    "workspaceSettings",
 ];
 /// Whether this system has the part of the app `command` belongs to.
 pub fn is_here(command: &str) -> bool {

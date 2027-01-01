@@ -531,8 +531,14 @@ fn shot_of(window: &pm_shell::OsWindowRef, bounds: Bounds<Pixels>, scope: Scope)
     })
 }
 #[cfg(not(target_os = "macos"))]
-fn shot_of(_: &pm_shell::OsWindowRef, _: Bounds<Pixels>, _: Scope) -> Option<Shot> {
-    None
+fn shot_of(_: &pm_shell::OsWindowRef, bounds: Bounds<Pixels>, _: Scope) -> Option<Shot> {
+    let area = pm_shell::window_capture::Area {
+        x: f32::from(bounds.origin.x) as f64,
+        y: f32::from(bounds.origin.y) as f64,
+        w: f32::from(bounds.size.width) as f64,
+        h: f32::from(bounds.size.height) as f64,
+    };
+    (area.w >= 2. && area.h >= 2.).then_some(Shot { window: 0, area })
 }
 /// What the card's field writes.
 #[derive(Clone, Debug, PartialEq)]
@@ -1000,15 +1006,35 @@ impl CommentsSurface {
         let (parent, origin) = (window.window_handle(), window.bounds().origin);
         self.busy = Some("Starting…");
         cx.notify();
+        #[cfg(target_os = "macos")]
         let allowed = film::ask_microphone();
+        #[cfg(target_os = "linux")]
+        let (tokens, profile, shot) = (
+            self.tokens.clone(), crate::cloud::profile(cx), shot_of(&native, self.bounds.get(), self.scope),
+        );
+        let draft = self.draft.as_ref().unwrap().attachments.id.clone();
         cx.spawn(async move |this, cx| {
-            let allowed = allowed.recv().await.unwrap_or_else(|_| Err("The microphone isn’t available.".into()));
+            #[cfg(target_os = "macos")]
+            let allowed = allowed.recv().await.unwrap_or_else(|_| Err("The microphone isn’t available.".into())).map(Some);
+            #[cfg(target_os = "linux")]
+            let allowed = film::linux::prepare(
+                profile, shot, &native, &tokens, cx.background_executor().clone(),
+            ).await;
             let _ = this.update(cx, |s, cx| {
                 s.busy = None;
                 cx.notify();
-                let started = allowed.and_then(|()| {
+                if s.draft.as_ref().is_none_or(|d| d.attachments.id != draft) {
+                    return;
+                }
+                let Some(ready) = allowed.transpose() else { return };
+                let started = ready.and_then(|input| {
                     let shot = shot_of(&native, s.bounds.get(), s.scope).ok_or("The viewer isn’t on screen.")?;
-                    Recorder::start(ffmpeg, shot)
+                    #[cfg(target_os = "macos")]
+                    let () = input;
+                    #[cfg(target_os = "macos")]
+                    return Recorder::start(ffmpeg, shot);
+                    #[cfg(target_os = "linux")]
+                    Recorder::start(ffmpeg, shot, input)
                 });
                 match started {
                     Ok(recorder) => {
@@ -1072,6 +1098,10 @@ impl CommentsSurface {
             ];
         }
         let shot = film.window.as_ref().and_then(|w| shot_of(w, bounds, scope));
+        #[cfg(target_os = "linux")]
+        if let (Some(window), Some(shot)) = (&film.window, shot) {
+            let _ = window.handle().update(cx, |_, window, _| film.recorder.capture(window, shot.area));
+        }
         let running = film.recorder.tick(shot, View { position, zoom, center });
         if !running {
             self.finish_recording(cx);
@@ -1883,7 +1913,7 @@ impl CommentsSurface {
                 .on_click(cx.listener(|s, _, _, cx| s.clear_ink(cx)))
                 .into_any_element()
         });
-        [Some(clip), clear, cfg!(target_os = "macos").then(|| record.into_any_element())]
+        [Some(clip), clear, Some(record.into_any_element())]
     }
     /// What goes with the comment being written, each with its remove.
     fn draft_chips(&self, kit: &Kit, cx: &mut Context<Self>) -> Vec<AnyElement> {

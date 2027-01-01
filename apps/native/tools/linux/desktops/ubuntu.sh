@@ -2,7 +2,7 @@ set -e; export DEBIAN_FRONTEND=noninteractive
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; chmod +x /usr/sbin/policy-rc.d
 apt-get update -q
 apt-get install -y -q --no-install-recommends "${@:-locales}" \
-  gnome-shell gnome-shell-extension-ubuntu-dock ubuntu-settings ubuntu-session gnome-session-common mutter mutter-common-bin gnome-settings-daemon gnome-session-bin nautilus gnome-text-editor \
+  gnome-shell gjs gnome-shell-extension-ubuntu-dock ubuntu-settings ubuntu-session gnome-session-common mutter mutter-common-bin gnome-settings-daemon gnome-session-bin nautilus gnome-text-editor \
   xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk xdg-desktop-portal-kde \
   kwin-wayland kwin-x11 plasma-desktop plasma-workspace plasma-workspace-wayland dolphin breeze kde-cli-tools kde-config-gtk-style libkf5config-bin qdbus-qt5 \
   xvfb xserver-xorg-core xwayland xfwm4 xfce4-session xfce4-panel xfce4-settings xfdesktop4 xfconf openbox xterm xdotool wmctrl x11-utils x11-xserver-utils x11-apps xclip xinput \

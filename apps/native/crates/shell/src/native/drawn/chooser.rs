@@ -50,7 +50,7 @@ impl Chooser {
     pub fn stays(&self, command: &str, window: &mut Window) -> bool {
         let stays = self.spec.rows.iter().enumerate().any(|(i, r)| r.stays && pick(i) == command);
         if stays {
-            menu_bar::send(&self.sender, command, window);
+            menu_bar::send(&self.sender, command, None, window);
         }
         stays
     }
@@ -352,7 +352,7 @@ impl Host {
         let levels = levels.map(|(i, r)| MenuEntry::item(&r.label, pick(i)).checked(r.checked)).collect();
         let mut popup = Popup::new(levels, anchor, move |key, window, _| {
             if let Some(key) = key.or_else(|| last.borrow_mut().take()) {
-                menu_bar::send(&sender, &key, window);
+                menu_bar::send(&sender, &key, None, window);
             }
         });
         popup.above = true;

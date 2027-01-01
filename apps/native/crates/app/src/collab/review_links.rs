@@ -1,20 +1,12 @@
 //! Settings › Workspaces › Review Links: every link of a workspace, what can
 //! be done to one, and what is said where someone goes and theirs end.
 use super::{
-    form::Form,
+    form::{Form, blank},
     person::At,
     settings::{For, bytes, button, confirm, doing, row, said},
 };
-#[cfg(target_os = "macos")]
-use super::share_sheet::small;
 use crate::{dialogs::sheet_layout::native::Sheet, review::links};
 use gpui::{App, ClipboardItem};
-#[cfg(target_os = "macos")]
-use objc2::{MainThreadMarker, MainThreadOnly};
-#[cfg(target_os = "macos")]
-use objc2_app_kit::NSPopUpButton;
-#[cfg(target_os = "macos")]
-use objc2_foundation::{NSRect, NSString};
 use pm_cloud_client::{
     Cloud, Error,
     wire::{
@@ -152,14 +144,12 @@ impl Set {
         }
     }
 }
-#[cfg(target_os = "macos")]
 fn sheet(link: &Review, ends: &[End], tokens: &Tokens) -> Sheet {
-    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (set, muted) = (Set::of(link), tokens.colors.muted);
-    let mut sheet = Sheet::new("Review Link", tokens, false, mtm);
+    let mut sheet = blank("Review Link", tokens);
     sheet.line(&link.title, tokens.typography.body.into(), tokens.colors.secondary);
     if link.url.is_some() {
-        sheet.control("copy", "Link", small("Copy", mtm).into_super());
+        sheet.press("copy", "Link", "Copy");
     }
     let note = |sheet: &mut Sheet, text: &str| _ = sheet.note(text, "", muted);
     sheet.toggle("on", "Link Is On", set.on, true);
@@ -168,16 +158,9 @@ fn sheet(link: &Review, ends: &[End], tokens: &Tokens) -> Sheet {
     sheet.toggle("comments", "Allow New Comments", set.comments, true);
     sheet.toggle("protected", "Ask for a Password", set.password, true);
     sheet.text("password", "Password", "", false, true);
-    if let Some(field) = sheet.fields.get("password") {
-        let says = if link.password { "Unchanged" } else { "At least 4 characters" };
-        field.setPlaceholderString(Some(&NSString::from_str(says)));
-    }
+    sheet.placeholder("password", if link.password { "Unchanged" } else { "At least 4 characters" });
     sheet.show_row("password", set.password);
-    let choice = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
-    for (name, _) in ends {
-        choice.addItemWithTitle(&NSString::from_str(name));
-    }
-    sheet.control("ends", "Link Ends", choice.into_super().into_super());
+    sheet.popup("ends", "Link Ends", ends.iter().map(|(name, _)| name.clone()).collect(), 0, true);
     sheet.button("end", "End Link…", true, false, false);
     sheet.button("cancel", "Cancel", true, false, true);
     sheet.button("apply", "Save", true, true, false);
@@ -190,7 +173,6 @@ pub(super) fn manage(who: For, link: ReviewRow, at: At, cx: &mut App) {
         cx.defer(move |cx| show(who, link, at, cx));
     });
 }
-#[cfg(target_os = "macos")]
 fn show(who: For, link: Review, at: At, cx: &mut App) {
     let ends = ends(link.ends_at, Time(pm_kernel::locks::now_ms() as i64), &super::day);
     let parts = (sheet(&link, &ends, &at.tokens), Default::default());
@@ -203,10 +185,10 @@ fn show(who: For, link: Review, at: At, cx: &mut App) {
             }
         }
         "protected" => {
-            let (sheet, asked) = (&form.open.sheet, form.open.on("protected"));
-            sheet.show_row("password", asked);
-            if let Some(field) = sheet.fields.get("password").filter(|_| asked) {
-                sheet.window.makeFirstResponder(Some(field));
+            let asked = form.open.on("protected");
+            form.open.sheet.show_row("password", asked);
+            if asked {
+                form.open.enter("password");
             }
             form.open.enable("apply", Set::read(form).whole(&link));
         }
@@ -240,8 +222,6 @@ fn show(who: For, link: Review, at: At, cx: &mut App) {
         _ => {}
     });
 }
-#[cfg(not(target_os = "macos"))]
-fn show(_: For, _: Review, _: At, _: &mut App) {}
 /// End Link…, which there is no way back from.
 pub(super) fn end(who: For, link: Uuid, title: &str, window: &pm_shell::OsWindowRef, cx: &mut App) {
     confirm(

@@ -202,8 +202,15 @@ fn reply_dimensions(path: &Path, probe: &Path) -> Option<(u64, u64)> {
     Some(if rotation % 180 != 0 { (h, w) } else { (w, h) })
 }
 
+#[cfg(target_os = "linux")]
+mod pdf;
+
 pub fn make_attachment(path: &Path, of: PreviewOf, ffmpeg: Option<&Path>) -> Option<Preview> {
     let meta = std::fs::metadata(path).ok()?;
+    #[cfg(target_os = "linux")]
+    if of == PreviewOf::Picture && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        return pdf::preview(path, &meta);
+    }
     let mut hash = blake3::Hasher::new_derive_key("powermove attachment preview 2");
     hash.update(path.as_os_str().as_encoded_bytes());
     hash.update(&meta.len().to_le_bytes());

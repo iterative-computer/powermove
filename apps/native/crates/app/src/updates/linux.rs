@@ -1,26 +1,16 @@
 use gpui::App;
-use pm_agents::approved::{Switch, Updates};
 use pm_kernel::state::StateSnapshot;
-use std::{
-    path::PathBuf,
-    sync::Arc,
-};
+use std::path::PathBuf;
 pub(crate) fn info_string(_key: &str) -> Option<String> {
     None
 }
 pub(crate) fn available(_cx: &App) -> bool {
     false
 }
-pub(crate) fn auto_download(_state: &StateSnapshot) -> bool {
-    false
+/// The agents' programs are kept up to date. The app itself is not.
+pub(crate) fn follow(state: &StateSnapshot, cx: &mut App) {
+    super::runtime_updates(cx).set(super::runtime_updates_for(super::auto_download(state)));
 }
-pub(crate) fn runtime_updates(_cx: &mut App) -> Arc<Switch> {
-    Arc::new(runtime_updates_switch(false))
-}
-pub(crate) fn runtime_updates_switch(_on: bool) -> Switch {
-    Switch::new(Updates::Never)
-}
-pub(crate) fn follow(_state: &StateSnapshot, _cx: &mut App) {}
 pub(crate) fn check_quietly(_cx: &App) {}
 pub(crate) fn relaunch_now(_cx: &mut App) {}
 /// Linux packages are updated by hand. Show the installed version beside

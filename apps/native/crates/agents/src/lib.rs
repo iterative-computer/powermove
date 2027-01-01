@@ -171,12 +171,16 @@ pub enum Event {
 impl Event {
     /// A text fragment of a reply or its reasoning: one per provider token. Its
     /// effect lives in the conversation, so hosts checkpoint it, not each one.
+    /// Those a stopped run still sends arrive as the provider's own messages.
     pub fn streamed(&self) -> bool {
         match self {
             Event::Trace { value, .. } => {
                 matches!(value["kind"].as_str(), Some("answer" | "thought"))
             }
             Event::Progress { .. } => true,
+            Event::Notification(message) => message["method"]
+                .as_str()
+                .is_some_and(protocol::text_delta),
             _ => false,
         }
     }

@@ -1,5 +1,8 @@
 //! Worker-only delivery planning and original-media project closure. No JS,
 //! codec or filesystem work belongs on the UI thread.
+#[cfg(target_os = "linux")]
+pub mod openh264;
+
 use crate::LockShared;
 use pm_kernel::Snapshot;
 use pm_promedia::export_panel::{Codec, Format, Options};
@@ -578,7 +581,9 @@ pub fn capabilities(
             result[name] = unchecked(name);
             continue;
         }
-        let check = |codec: Codec| -> Result<(), String> {
+        let mut no_hevc = false;
+        let mut needs_cpu = false;
+        let mut check = |codec: Codec| -> Result<(), String> {
             let mut options = options.clone();
             (options.format, options.codec) = (format, codec);
             let planned = plan(snapshot, &options, time)?;
@@ -620,24 +625,53 @@ pub fn capabilities(
             // names and the sheet offers Export Without Them.
             let plan = pm_export::render::plan_export_with(&job, &probe_check)
                 .map_err(|e| e.to_string())?;
-            let _encoder = pm_export::OutputSink::new(&plan.spec).map_err(|e| e.to_string())?;
-            Ok(())
+            use pm_export::CardLacks::{Encoder, Hevc, TenBit};
+            match pm_export::OutputSink::new(&plan.spec) {
+                // A previous recording may have loaded the codec here.
+                #[cfg(target_os = "linux")]
+                Ok(pm_export::OutputSink::Movie(sink)) => {
+                    needs_cpu |= !sink.hardware_encoder();
+                    Ok(())
+                }
+                Ok(_) => Ok(()),
+                // Only an export can download the library. The sheet can
+                // offer it as soon as both graphics encoders have declined.
+                Err(pm_export::Error::NeedsOpenH264) => {
+                    needs_cpu = true;
+                    Ok(())
+                }
+                Err(e) => {
+                    if matches!(plan.spec.codec, pm_export::Codec::Hevc { .. })
+                        && matches!(e, pm_export::Error::Card(Encoder | Hevc | TenBit))
+                    {
+                        no_hevc = true;
+                    }
+                    Err(e.to_string())
+                }
+            }
         };
         result[name] = match check(options.codec) {
             Ok(()) => json!({"available":true}),
             Err(reason) => unavailable(&reason),
         };
-        // A card that doesn't encode a picture this large in H.264 may in HEVC.
-        let other = match options.codec {
-            Codec::H264 => Codec::Hevc,
-            Codec::Hevc => Codec::H264,
-        };
-        if cfg!(not(target_os = "macos"))
-            && format == Format::Mp4
-            && result[name]["available"] == false
-            && check(other).is_ok()
-        {
-            result[name]["codec"] = json!(other);
+        // H.264 may have opened on the processor. Probe HEVC in its own
+        // right, even when the selected format works. HDR always uses HEVC.
+        if cfg!(target_os = "linux") && format == Format::Mp4 {
+            if options.dynamic_range == pm_promedia::export_panel::DynamicRange::Sdr {
+                let other = match options.codec {
+                    Codec::H264 => Codec::Hevc,
+                    Codec::Hevc => Codec::H264,
+                };
+                if check(other).is_ok() && result[name]["available"] == false {
+                    result[name]["codec"] = json!(other);
+                }
+            }
+            if needs_cpu {
+                result[name]["needsOpenH264"] = json!(true);
+            }
+            if no_hevc {
+                result[name]["noHevc"] = json!(true);
+            }
         }
     }
     result
@@ -826,18 +860,22 @@ mod tests {
             assert_eq!(found[format]["available"], made_here(format), "{format}: {found}");
         }
     }
-    /// NVENC's H.264 ends at 4096: the sheet says so and still offers HEVC.
-    #[cfg(not(target_os = "macos"))]
+    /// A working H.264 encoder says nothing about HEVC.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_picture_too_wide_for_h264_is_offered_in_hevc() {
+    fn the_sheet_checks_hevc_even_when_h264_works() {
         let mut o = options();
-        (o.scale, o.width, o.height) = (pm_promedia::export_panel::Scale::Custom("custom".into()), 5000, 256);
-        let found = capabilities(&fixture(""), &o, 0., &BTreeMap::new());
-        assert_eq!(found["mp4"]["available"], false, "{found}");
-        assert_eq!(found["mp4"]["codec"], "hevc", "{found}");
+        let project = fixture("");
+        let h264 = capabilities(&project, &o, 0., &BTreeMap::new());
+        assert_eq!(h264["mp4"]["available"], true, "{h264}");
         o.codec = Codec::Hevc;
-        let found = capabilities(&fixture(""), &o, 0., &BTreeMap::new());
-        assert_eq!(found["mp4"], json!({"available":true}));
+        let hevc = capabilities(&project, &o, 0., &BTreeMap::new());
+        if hevc["mp4"]["available"] == false {
+            assert_eq!(hevc["mp4"]["codec"], "h264", "{hevc}");
+            assert_eq!(h264["mp4"]["noHevc"], true, "{h264}");
+        } else {
+            assert!(h264["mp4"]["noHevc"].is_null());
+        }
     }
     #[test]
     fn rational_work_range_and_frame_count_match_engine_half_up_rule() {

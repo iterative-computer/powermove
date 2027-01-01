@@ -1,0 +1,163 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<!-- What a person is asked before Powermove does it for their account, one
+     action for each name in cloud-client's person.rs. The person's own
+     password or fingerprint, every time, and only at this computer. -->
+<policyconfig>
+  <vendor>Powermove</vendor>
+  <icon_name>com.zellzoi.powermove</icon_name>
+  <action id="com.zellzoi.powermove.invite">
+    <description>Invite someone to your Powermove project or workspace</description>
+    <message>Enter your password to invite someone to your Powermove project or workspace</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.accept-invite">
+    <description>Accept an invitation in Powermove</description>
+    <message>Enter your password to accept an invitation in Powermove</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.make-owner">
+    <description>Make someone an owner of your Powermove workspace</description>
+    <message>Enter your password to make someone an owner of your Powermove workspace</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.approve-mac">
+    <description>Let another computer approve things for your Powermove account</description>
+    <message>Enter your password to let another computer approve things for your Powermove account</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.remove-mac">
+    <description>Stop a computer from approving things for your Powermove account</description>
+    <message>Enter your password to stop a computer from approving things for your Powermove account</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.accept-guest-change">
+    <description>Take over an extension that a guest changed in Powermove</description>
+    <message>Enter your password to take over an extension that a guest changed in Powermove</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.widen-guest-reading">
+    <description>Let guests read more extensions of your Powermove project</description>
+    <message>Enter your password to let guests read more extensions of your Powermove project</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.unblock-extension">
+    <description>Unblock an extension in your Powermove workspace</description>
+    <message>Enter your password to unblock an extension in your Powermove workspace</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.share-extension">
+    <description>Share extensions with your Powermove workspace</description>
+    <message>Enter your password to share extensions with your Powermove workspace</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.keep-together">
+    <description>Keep two copies of an extension in step in Powermove</description>
+    <message>Enter your password to keep two copies of an extension in step in Powermove</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.keep-separate">
+    <description>Keep two copies of an extension apart in Powermove</description>
+    <message>Enter your password to keep two copies of an extension apart in Powermove</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.sync-library">
+    <description>Sync your Powermove Library with a workspace</description>
+    <message>Enter your password to sync your Powermove Library with a workspace</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.stop-library-sync">
+    <description>Stop syncing your Powermove Library with a workspace</description>
+    <message>Enter your password to stop syncing your Powermove Library with a workspace</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.raise-storage-limit">
+    <description>Raise what Powermove may charge you for storage</description>
+    <message>Enter your password to raise what Powermove may charge you for storage</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.change-plan">
+    <description>Change your Powermove plan and pay for it</description>
+    <message>Enter your password to change your Powermove plan and pay for it</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.accept-render-request">
+    <description>Render a project for someone else in Powermove</description>
+    <message>Enter your password to render a project for someone else in Powermove</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="com.zellzoi.powermove.start-history-again">
+    <description>Start the history of a shared Powermove project again</description>
+    <message>Enter your password to start the history of a shared Powermove project again</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

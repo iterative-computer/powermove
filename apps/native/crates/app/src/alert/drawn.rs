@@ -1,6 +1,7 @@
 //! The alert Powermove draws itself, over the window it is about.
 use super::{view::Question, *};
 use crate::sheets::layer;
+use pm_kernel::error::local;
 use pm_shell::OsWindowRef;
 use std::rc::Rc;
 
@@ -51,7 +52,7 @@ impl<A: Clone + 'static> Alert<A> {
             destructive: button.destructive,
         });
         let buttons = buttons.collect();
-        let (message, informative) = (self.message.clone(), self.informative.clone());
+        let (message, informative) = (local(&self.message).into_owned(), local(&self.informative).into_owned());
         let id = Rc::new(std::cell::Cell::new(0));
         let (dismissed, chosen) = (tx.clone(), id.clone());
         let choose = move |at: usize| {

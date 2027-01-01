@@ -1853,13 +1853,13 @@ fn interpret_footage_facts() {
     let facts = media_facts(&dir.join("image/icc-adobergb.png"), None).unwrap();
     assert_eq!(facts.kind, MediaKind::Still);
     assert!(
-        matches!(get(&facts, "primaries").origin, FactOrigin::File { ref source } if source.contains("ColorSync"))
+        matches!(get(&facts, "primaries").origin, FactOrigin::File { ref source } if source.contains("ICC profile, converted"))
     );
     // The profile's curve, applied by ColorSync: linear, from the file.
     let transfer = get(&facts, "transfer");
     assert!(
         transfer.value == "linear"
-            && matches!(transfer.origin, FactOrigin::File { ref source } if source.contains("ColorSync")),
+            && matches!(transfer.origin, FactOrigin::File { ref source } if source.contains("ICC profile, converted")),
         "{transfer:?}"
     );
     // A transfer override sets the profile aside: the samples are read as
@@ -1883,7 +1883,7 @@ fn interpret_footage_facts() {
         for m in ["primaries", "transfer"] {
             let f = get(&facts, m);
             assert!(
-                matches!(f.origin, FactOrigin::File { ref source } if source.contains("Converted to sRGB by ImageIO")),
+                matches!(f.origin, FactOrigin::File { ref source } if source.contains("Converted to sRGB")),
                 "{m}: {f:?}"
             );
         }

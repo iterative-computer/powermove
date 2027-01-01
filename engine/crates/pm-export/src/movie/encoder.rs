@@ -1,7 +1,6 @@
-//! The card's encoder: NVENC through FFmpeg, set to what the Mac's encoder is
-//! asked for (`mac::vt`): the profile, the tier's average rate, a keyframe at
-//! least every two seconds, B-frames, the colour description, limited range
-//! and where the chroma sits.
+//! H.264 and HEVC through FFmpeg. Try the requested picture and rate on
+//! NVENC, then Vulkan Video, then (for H.264) OpenH264. Only the encoder
+//! and the layout of the planes it takes differ.
 //!
 //! With the `lossless` feature, for tests, FFV1 stands in its place, so that
 //! a machine without a card can show which frames an encoder was given.
@@ -16,13 +15,36 @@ use crate::ff::{Dict, EAGAIN, check, cstr, rational};
 use crate::settings::{ChromaLocation, Codec, ExportSpec};
 use crate::{CardLacks, Error};
 
-/// Whether frames are encoded by a card.
-pub const ON_A_CARD: bool = cfg!(not(feature = "lossless"));
+pub(super) type Prepare = Box<dyn Fn() -> Result<(), Error> + Send + Sync>;
+static PREPARE: std::sync::OnceLock<Prepare> = std::sync::OnceLock::new();
+
+/// An editor export runs in its own process. Only that process may fetch
+/// the codec, only when it reaches the processor, including a retry at frame
+/// zero. Probing in the editor and rendering in the cloud never download.
+pub fn prepare_openh264(prepare: impl Fn() -> Result<(), Error> + Send + Sync + 'static) {
+    let _ = PREPARE.set(Box::new(prepare));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Backend {
+    Nvenc,
+    Vulkan(u32),
+    OpenH264,
+    Ffv1,
+}
+
+impl Backend {
+    fn hardware(self) -> bool {
+        matches!(self, Self::Nvenc | Self::Vulkan(_))
+    }
+}
 
 /// Where encoded packets go: the packet and the unit of its times.
 pub type Out<'a> = dyn FnMut(*mut ff::AVPacket, ff::AVRational) -> Result<(), Error> + 'a;
 
 pub struct Encoder {
+    backend: Backend,
+    uploaded: *mut ff::AVFrame,
     ctx: *mut ff::AVCodecContext,
     siting: Option<Siting>,
     frame: *mut ff::AVFrame,
@@ -36,6 +58,7 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe {
             ff::av_packet_free(&mut self.packet);
+            ff::av_frame_free(&mut self.uploaded);
             ff::av_frame_free(&mut self.frame);
             ff::avcodec_free_context(&mut self.ctx);
         }
@@ -43,44 +66,140 @@ impl Drop for Encoder {
 }
 
 impl Encoder {
-    pub fn new(spec: &ExportSpec) -> Result<Self, Error> {
-        if ON_A_CARD {
-            let told = std::env::var("PM_MEMORY_FREE").ok();
-            room(spec, available(told.as_deref()))?;
+    #[cfg(test)]
+    pub(super) fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    pub fn new(spec: &ExportSpec, prepare: Option<&Prepare>) -> Result<Self, Error> {
+        if cfg!(feature = "lossless") {
+            return Self::open(spec, Backend::Ffv1);
         }
-        match Self::open(spec) {
-            Err(_) if ON_A_CARD => Err(Error::Card(lacks(spec))),
-            opened => opened,
+        let told = std::env::var("PM_MEMORY_FREE").ok();
+        let memory = room(spec, available(told.as_deref()));
+        if memory.is_ok() && let Ok(encoder) = Self::open(spec, Backend::Nvenc) {
+            return Ok(encoder);
+        }
+        if let Some(encoder) = Self::fallback(spec, Backend::Nvenc, memory.is_ok(), prepare)? {
+            return Ok(encoder);
+        }
+        memory?;
+        Err(Error::Card(lacks(spec)))
+    }
+
+    pub fn retry(&mut self, spec: &ExportSpec, prepare: Option<&Prepare>) -> Result<bool, Error> {
+        if !self.hardware() {
+            return Ok(false);
+        }
+        let previous = self.backend;
+        // Release the driver's pinned frames before opening the next encoder.
+        *self = Self::empty(previous);
+        match Self::fallback(spec, previous, true, prepare)? {
+            Some(next) => {
+                *self = next;
+                Ok(true)
+            }
+            None => Ok(false),
         }
     }
 
-    fn open(spec: &ExportSpec) -> Result<Self, Error> {
-        let mut this = Self {
+    fn fallback(
+        spec: &ExportSpec,
+        previous: Backend,
+        try_card: bool,
+        prepare: Option<&Prepare>,
+    ) -> Result<Option<Self>, Error> {
+        let first = match previous {
+            Backend::Vulkan(index) => index + 1,
+            _ => 0,
+        };
+        if try_card && let Some(encoder) = Self::vulkan(spec, first) {
+            return Ok(Some(encoder));
+        }
+        if !matches!(spec.codec, Codec::H264 { .. }) {
+            return Ok(None);
+        }
+        openh264_size(spec)?;
+        let prepare = prepare.or_else(|| PREPARE.get());
+        if let Some(prepare) = prepare {
+            prepare()?;
+        }
+        match Self::open(spec, Backend::OpenH264) {
+            Ok(encoder) => Ok(Some(encoder)),
+            Err(_) if prepare.is_none() => Err(Error::NeedsOpenH264),
+            Err(_) => Err(Error::OpenH264("OpenH264 can’t export this video size or frame rate.".into())),
+        }
+    }
+
+    pub fn hardware(&self) -> bool {
+        self.backend.hardware()
+    }
+
+    // A laptop may have more than one adapter. FFmpeg numbers them from
+    // zero and returns ENODEV when there are no more.
+    fn vulkan(spec: &ExportSpec, first: u32) -> Option<Self> {
+        if unsafe { ff::av_hwdevice_find_type_by_name(c"vulkan".as_ptr()) } == ff::AV_HWDEVICE_TYPE_NONE {
+            return None;
+        }
+        for index in first..16 {
+            match Self::open(spec, Backend::Vulkan(index)) {
+                Ok(encoder) => return Some(encoder),
+                Err(Error::Card(CardLacks::Encoder)) => break,
+                Err(_) => continue,
+            }
+        }
+        None
+    }
+
+    fn empty(backend: Backend) -> Self {
+        Self {
+            backend,
+            uploaded: ptr::null_mut(),
             ctx: ptr::null_mut(),
             siting: None,
             frame: ptr::null_mut(),
             packet: ptr::null_mut(),
-        };
-        let (name, format, options) = choice(spec);
+        }
+    }
+
+    pub(super) fn open(spec: &ExportSpec, backend: Backend) -> Result<Self, Error> {
+        if backend == Backend::OpenH264 {
+            openh264_size(spec)?;
+        }
+        let mut this = Self::empty(backend);
+        let (name, format, options) = choice(spec, backend);
         unsafe {
             let codec = ff::avcodec_find_encoder_by_name(cstr(name).as_ptr());
             if codec.is_null() {
                 return Err(Error::Encode(format!("this FFmpeg has no {name}")));
             }
             this.ctx = ff::avcodec_alloc_context3(codec);
-            let c = &mut *this.ctx;
+            let c = this.ctx.as_mut().ok_or_else(no_memory)?;
             c.width = spec.width as c_int;
             c.height = spec.height as c_int;
             c.pix_fmt = format;
+            if let Backend::Vulkan(index) = backend {
+                vulkan_frames(c, index)?;
+                this.uploaded = ff::av_frame_alloc();
+                if this.uploaded.is_null() {
+                    return Err(no_memory());
+                }
+            }
             // A frame's time is its number.
             c.time_base = rational(spec.rate.den(), spec.rate.num());
             c.framerate = rational(spec.rate.num(), spec.rate.den());
             // A page that plays it gets its frames in order, and a keyframe a second.
             let web = for_a_page(spec);
             c.gop_size = ((if web { 1.0 } else { 2.0 } * spec.rate.to_f64()).floor() as c_int).max(1);
-            c.max_b_frames = if ON_A_CARD && !web { 3 } else { 0 };
+            c.max_b_frames = if backend == Backend::Nvenc && !web { 3 } else { 0 };
             c.bit_rate = i64::from(spec.codec.bitrate_bps().unwrap_or(0));
             c.rc_max_rate = 2 * c.bit_rate;
+            // OpenH264 otherwise writes one slice on one core. Keep small
+            // pictures whole, where the extra slice edges cost more.
+            if backend == Backend::OpenH264 && c.width * c.height >= 1920 * 1080 {
+                c.slices = 4;
+                c.thread_count = 4;
+            }
             let (primaries, transfer, matrix) = spec.tags.cicp();
             c.color_primaries = primaries.into();
             c.color_trc = transfer.into();
@@ -96,14 +215,17 @@ impl Encoder {
                 &format!("open {name}"),
                 ff::avcodec_open2(this.ctx, codec, &mut options.0),
             )?;
-            if ON_A_CARD && spec.tags.chroma_location() == ChromaLocation::TopLeft {
+            if backend != Backend::Ffv1 && spec.tags.chroma_location() == ChromaLocation::TopLeft {
                 let par = this.parameters();
                 this.siting = Some(Siting::new(par.0, c.time_base)?);
             }
             this.packet = ff::av_packet_alloc();
             this.frame = ff::av_frame_alloc();
-            let f = &mut *this.frame;
-            (f.format, f.width, f.height) = (c.pix_fmt, c.width, c.height);
+            if this.packet.is_null() {
+                return Err(no_memory());
+            }
+            let f = this.frame.as_mut().ok_or_else(no_memory)?;
+            (f.format, f.width, f.height) = (format, c.width, c.height);
             (f.color_range, f.colorspace) = (c.color_range, c.colorspace);
             (f.color_primaries, f.color_trc) = (c.color_primaries, c.color_trc);
             f.chroma_location = c.chroma_sample_location;
@@ -131,14 +253,26 @@ impl Encoder {
         input: &EncoderInput,
         mut out: impl FnMut(*mut ff::AVPacket, ff::AVRational) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        if self.ctx.is_null() {
+            return Err(Error::VideoStopped);
+        }
         unsafe {
             check("reuse a frame", ff::av_frame_make_writable(self.frame))?;
             let f = &mut *self.frame;
             f.pts = index as i64;
-            if ON_A_CARD {
+            if self.hardware() {
                 write_planes(f, input)?;
             } else {
                 write_apart(f, input)?;
+            }
+            if !self.uploaded.is_null() {
+                ff::av_frame_unref(self.uploaded);
+                check("allocate a Vulkan frame", ff::av_hwframe_get_buffer(
+                    (*self.ctx).hw_frames_ctx, self.uploaded, 0,
+                ))?;
+                check("upload a frame", ff::av_hwframe_transfer_data(self.uploaded, f, 0))?;
+                check("copy frame properties", ff::av_frame_copy_props(self.uploaded, f))?;
+                return self.send(self.uploaded, &mut out);
             }
         }
         self.send(self.frame, &mut out)
@@ -149,6 +283,9 @@ impl Encoder {
         &mut self,
         mut out: impl FnMut(*mut ff::AVPacket, ff::AVRational) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        if self.ctx.is_null() {
+            return Err(Error::VideoStopped);
+        }
         self.send(ptr::null_mut(), &mut out)
     }
 
@@ -185,9 +322,12 @@ fn for_a_page(spec: &ExportSpec) -> bool {
 }
 
 /// The encoder for `spec`, the frames it takes, and its options.
-fn choice(spec: &ExportSpec) -> (&'static str, c_int, Vec<(&'static str, String)>) {
+fn choice(spec: &ExportSpec, backend: Backend) -> (&'static str, c_int, Vec<(&'static str, String)>) {
     let ten = spec.codec.depth() == 10;
-    if !ON_A_CARD {
+    if backend == Backend::OpenH264 {
+        return ("libopenh264", ff::AV_PIX_FMT_YUV420P, vec![("profile", "high".into())]);
+    }
+    if backend == Backend::Ffv1 {
         let format = if ten {
             ff::AV_PIX_FMT_YUV420P10LE
         } else {
@@ -205,6 +345,14 @@ fn choice(spec: &ExportSpec) -> (&'static str, c_int, Vec<(&'static str, String)
     } else {
         ff::AV_PIX_FMT_NV12
     };
+    if matches!(backend, Backend::Vulkan(_)) {
+        let name = if matches!(spec.codec, Codec::Hevc { .. }) {
+            "hevc_vulkan"
+        } else {
+            "h264_vulkan"
+        };
+        return (name, format, vec![("profile", profile.into()), ("tune", "hq".into())]);
+    }
     let options = [
         ("profile", profile),
         ("preset", "p6"),
@@ -219,6 +367,50 @@ fn choice(spec: &ExportSpec) -> (&'static str, c_int, Vec<(&'static str, String)
     (name, format, options.map(|(k, v)| (k, v.into())).to_vec())
 }
 
+// Level 5.2 counts padded 16×16 macroblocks, including partial blocks
+// along both edges. Don't fetch a codec that can't take the picture.
+fn openh264_size(spec: &ExportSpec) -> Result<(), Error> {
+    if spec.width.div_ceil(16) * spec.height.div_ceil(16) > 36_864 {
+        return Err(Error::Card(CardLacks::Size));
+    }
+    Ok(())
+}
+
+fn no_memory() -> Error {
+    Error::Encode("Not enough memory for the video encoder".into())
+}
+
+/// FFmpeg keeps the device alive through the pool, which the codec owns.
+/// The pool takes the same NV12 or P010 pictures as NVENC.
+unsafe fn vulkan_frames(c: &mut ff::AVCodecContext, index: u32) -> Result<(), Error> {
+    unsafe {
+        let mut device = ptr::null_mut();
+        let opened = ff::av_hwdevice_ctx_create(
+            &mut device,
+            ff::AV_HWDEVICE_TYPE_VULKAN,
+            cstr(&index.to_string()).as_ptr(),
+            ptr::null_mut(),
+            0,
+        );
+        if opened == -libc::ENODEV {
+            return Err(Error::Card(CardLacks::Encoder));
+        }
+        check("open Vulkan", opened)?;
+        c.hw_frames_ctx = ff::av_hwframe_ctx_alloc(device);
+        ff::av_buffer_unref(&mut device);
+        let pool = c.hw_frames_ctx.as_mut().ok_or_else(no_memory)?;
+        let frames = &mut *pool.data.cast::<ff::AVHWFramesContext>();
+        c.sw_pix_fmt = c.pix_fmt;
+        c.pix_fmt = ff::AV_PIX_FMT_VULKAN;
+        frames.format = c.pix_fmt;
+        frames.sw_format = c.sw_pix_fmt;
+        frames.width = c.width;
+        frames.height = c.height;
+        check("open the Vulkan frame pool", ff::av_hwframe_ctx_init(c.hw_frames_ctx))?;
+        Ok(())
+    }
+}
+
 /// What stays free for everything else on the computer.
 const SPARE: u64 = 1_500_000_000;
 
@@ -228,10 +420,6 @@ const SPARE: u64 = 1_500_000_000;
 /// 441 for 10, over 12 GB for an 8K picture.
 pub fn room(spec: &ExportSpec, available: Option<u64>) -> Result<(), Error> {
     let a_pixel = if spec.codec.depth() == 10 { 450 } else { 375 };
-    // H.264 ends at 4096: a card refuses more before it takes anything.
-    if matches!(spec.codec, Codec::H264 { .. }) && spec.width.max(spec.height) > 4096 {
-        return Ok(());
-    }
     let needed = u64::from(spec.width) * u64::from(spec.height) * a_pixel;
     match available {
         Some(available) if available < needed + SPARE => Err(Error::Memory { needed, available }),
@@ -257,7 +445,8 @@ fn lacks(spec: &ExportSpec) -> CardLacks {
     let opens = |codec| {
         let mut small = spec.clone();
         (small.width, small.height, small.codec) = (640, 360, codec);
-        Encoder::open(&small).is_ok()
+        Encoder::open(&small, Backend::Nvenc).is_ok()
+            || Encoder::vulkan(&small, 0).is_some()
     };
     let bitrate_bps = 4_000_000;
     let hevc = Codec::Hevc {
@@ -267,7 +456,7 @@ fn lacks(spec: &ExportSpec) -> CardLacks {
     match spec.codec {
         same if opens(same) => CardLacks::Size,
         Codec::Hevc { ten_bit: true, .. } if opens(hevc) => CardLacks::TenBit,
-        Codec::Hevc { .. } if opens(Codec::H264 { bitrate_bps, web: false }) => CardLacks::Hevc,
+        Codec::Hevc { .. } => CardLacks::Hevc,
         _ => CardLacks::Encoder,
     }
 }
@@ -293,9 +482,27 @@ unsafe fn write_planes(f: &mut ff::AVFrame, input: &EncoderInput) -> Result<(), 
     Ok(())
 }
 
-/// Writes `input` as FFV1 takes it: chroma in two planes, ten bits low.
+/// OpenH264 and FFV1 take chroma in two planes, ten bits low for FFV1.
 unsafe fn write_apart(f: &mut ff::AVFrame, input: &EncoderInput) -> Result<(), Error> {
     for (k, plane) in input.planes.iter().enumerate() {
+        if let PlaneData::U8(data) = &plane.data {
+            for (y, row) in data.chunks_exact(plane.row_samples).enumerate() {
+                unsafe {
+                    let line = |k: usize| f.data[k].offset(y as isize * f.linesize[k] as isize);
+                    if k == 0 {
+                        ptr::copy_nonoverlapping(row.as_ptr(), line(0), row.len());
+                    } else {
+                        let (cb, cr) = (line(1), line(2));
+                        for (x, pair) in row.chunks_exact(2).enumerate() {
+                            *cb.add(x) = pair[0];
+                            *cr.add(x) = pair[1];
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let PlaneData::U16(data) = &plane.data else { unreachable!() };
         // The luma plane, then Cb and Cr in turn.
         let parts = k + 1;
         for y in 0..plane.rows {
@@ -303,10 +510,7 @@ unsafe fn write_apart(f: &mut ff::AVFrame, input: &EncoderInput) -> Result<(), E
                 let (at, part) = (y * plane.row_samples + x, k + x % parts);
                 unsafe {
                     let row = f.data[part].offset(y as isize * f.linesize[part] as isize);
-                    match &plane.data {
-                        PlaneData::U8(d) => *row.add(x / parts) = d[at],
-                        PlaneData::U16(d) => *row.cast::<u16>().add(x / parts) = d[at] >> 6,
-                    }
+                    *row.cast::<u16>().add(x / parts) = data[at] >> 6;
                 }
             }
         }

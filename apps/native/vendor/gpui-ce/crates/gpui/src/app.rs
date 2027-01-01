@@ -1724,6 +1724,12 @@ impl App {
         self.platform.compositor_name()
     }
 
+    /// On Linux, returns how many screens there are and the largest scale
+    /// among them (a whole number on Wayland: a window knows its own exactly).
+    pub fn screens(&self) -> (u32, f32) {
+        self.platform.screens()
+    }
+
     /// Returns the file URL of the executable with the specified name in the application bundle
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.platform.path_for_auxiliary_executable(name)

@@ -46,15 +46,18 @@ def dependencies(binary, env):
             yield match[1], Path(match[2])
 
 
-def strip(binary, debug):
+def strip(binary, debug, names=False):
     """Takes names and line numbers out of a program. `debug` keeps them for
-    reading a crash log of this build (tools/linux/trace.py)."""
+    reading a crash log of this build (tools/linux/trace.py). With `names` the
+    functions' names stay in the program, 4 MB of the download: a hang or a
+    panic names its calls as it is caught, and nobody can add them to a hang's
+    report afterwards."""
     if debug:
         if " .debug_line " not in command("readelf", "-SW", binary):
             raise SystemExit(f"{binary.name} was built without line numbers (README.md)")
         debug.mkdir(parents=True, exist_ok=True)
         command("objcopy", "--only-keep-debug", "--compress-debug-sections", binary, debug / f"{binary.name}.debug")
-    command("strip", "--strip-unneeded", binary)
+    command("strip", "--strip-debug" if names else "--strip-unneeded", binary)
 
 
 def speech_runtime(root, runtime):
@@ -85,6 +88,16 @@ def version(app, local):
         raise SystemExit(f"{app.name} was not built as PM_BUILD_COMMIT={commit} (README.md)")
     number = re.search(r'^version = "(.+)"', (HERE.parents[1] / "Cargo.toml").read_text(), re.M)[1]
     return f"Version: {number}+{commit}\n"
+
+
+def identify(root, app):
+    """Says that this is the Powermove given out, whose app then reports its
+    use and crashes while the person shares them (docs/telemetry.md)."""
+    if b"https://us.i.posthog.com" not in app.read_bytes():
+        raise SystemExit(f"{app.name} was built without --features telemetry (README.md)")
+    file = root / "share/powermove/id"
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(APP + "\n")
 
 
 def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
@@ -142,7 +155,7 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
                 library(name, source)
 
     for binary in binaries + list(lib.glob("*.so*")):
-        strip(binary, debug if binary in binaries[:3] and not local else None)
+        strip(binary, debug if binary in binaries[:3] and not local else None, names=binary == binaries[0])
         versions = re.findall(r"GLIBC_(\d+)\.(\d+)", command("readelf", "-V", binary))
         newest = max(((int(a), int(b)) for a, b in versions), default=(0, 0))
         if newest > (2, 39) and not local:
@@ -168,8 +181,11 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
     (root / "control").write_text(version(app, local) + (HERE / "control").read_text())
     copy(HERE / f"{APP}.desktop", root / f"share/applications/{APP}.desktop")
     copy(HERE / f"{APP}.xml", root / f"share/mime/packages/{APP}.xml")
+    copy(HERE / f"{APP}.policy", root / f"share/polkit-1/actions/{APP}.policy")
     copy(HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg",
          root / f"share/icons/hicolor/scalable/apps/{APP}.svg")
+    copy(HERE.parents[1] / "bundle/little-victory-deep.wav",
+         root / "share/sounds/powermove/little-victory-deep.wav")
     shutil.copytree(oidn / "share/doc/oidn", root / "share/doc/oidn")
     fonts = HERE.parents[3] / "engine/crates/pm-text/fonts"
     copy(HERE / "powermove-native", root / "bin/powermove-native")
@@ -189,8 +205,11 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--local", action="store_true",
-                        help="Build a test folder for this system only, without a distribution archive")
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument("--local", action="store_true",
+                      help="Build a test folder for this system only, without a distribution archive")
+    kind.add_argument("--release", action="store_true",
+                      help="Build the package that is given out. Any other sends no usage or crash reports")
     parser.add_argument("app", type=Path)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("helper", type=Path)
@@ -206,6 +225,8 @@ def main():
         debug = Path(work) / "Powermove-debug"
         bundle(root, debug, args.app, args.compiler, args.helper,
                Path(os.environ["PM_FFMPEG_DIR"]), Path(os.environ["OIDN_DIR"]), local=args.local)
+        if args.release:
+            identify(root, args.app)
         if args.local:
             root.rename(dest)
             return

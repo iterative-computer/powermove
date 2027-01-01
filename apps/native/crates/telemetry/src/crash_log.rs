@@ -2,6 +2,7 @@
 //! library's) leaves `<profile>/crashes/crash-<time>-<pid>.log`, as a
 //! panic leaves `last-panic.log`. `tools/linux/trace.py` names its addresses.
 //! It never leaves this computer, and holds file names without their folders.
+//! What a report of it may say is in `live::crash`.
 //!
 //! The handler runs wherever the crash was, perhaps with the allocator or the
 //! loader locked. So it makes system calls only, on a stack of its own, and
@@ -35,6 +36,8 @@ struct Ready {
     /// having no descriptor left.
     spare: [c_int; 2],
     build: String,
+    /// When this process started and which build it is, as a line.
+    process: String,
     program: Vec<u8>,
     start: u64,
     before: [libc::sigaction; SIGNALS.len()],
@@ -78,6 +81,9 @@ pub fn install(folder: &Path, version: &str, build: &str) {
         return;
     };
     let program = std::env::current_exe().unwrap_or_default();
+    let image = crate::process::program();
+    let id = image.iter().flat_map(|p| &p.build_id).map(|b| format!("{b:02x}")).collect::<String>();
+    let started = crate::process::started().unwrap_or(0.);
     // SAFETY: plain calls with memory of their own. Asking the unwinder once
     // lets it set itself up now rather than in the crash.
     unsafe {
@@ -90,8 +96,8 @@ pub fn install(folder: &Path, version: &str, build: &str) {
             spare: [one.into_raw_fd(), two.into_raw_fd()],
             build: format!(" version={version} build={build} pid="),
             program: program.file_name().unwrap_or_default().as_encoded_bytes().to_vec(),
-            // The program's headers are in its first page.
-            start: libc::getauxval(libc::AT_PHDR) & !0xfff,
+            process: format!("\nprogram: started={started:.2} id={id}"),
+            start: image.map_or(0, |p| p.start),
             before,
         };
         if READY.set(ready).is_err() {
@@ -115,11 +121,11 @@ pub fn install(folder: &Path, version: &str, build: &str) {
 }
 
 unsafe extern "C" {
-    fn _Unwind_Backtrace(
+    pub(crate) fn _Unwind_Backtrace(
         each: extern "C" fn(*mut c_void, *mut c_void) -> c_int,
         argument: *mut c_void,
     ) -> c_int;
-    fn _Unwind_GetIP(frame: *mut c_void) -> usize;
+    pub(crate) fn _Unwind_GetIP(frame: *mut c_void) -> usize;
     fn pm_crash_on_stack(crash: *mut c_void, top: *mut u8, run: extern "C" fn(*mut c_void));
 }
 // Runs `run` on another stack. Its frame is found through rbp, which stays on
@@ -251,7 +257,7 @@ extern "C" fn write(crash: *mut c_void) {
     if crash.code > 0 {
         out.text(" address ").hex(crash.address);
     }
-    out.text("\nlibraries:\n");
+    out.text(&ready.process).text("\nlibraries:\n");
     libraries(out, &ready.program);
     out.text("backtrace:\nprogram at ").hex(ready.start).text("\ncrashed at ").hex(crash.at).text("\n");
     // What is known so far, should the unwinder crash too.

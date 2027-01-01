@@ -4,7 +4,7 @@ The packager uses the files in the installed dependencies first. These
 are texts missing from the installed trees. When updating a dependency,
 compare its notices with these copies.
 
-* FFmpeg, zlib, Opus, dav1d and libvpx come from the archives named and
+* FFmpeg, zlib, Opus, dav1d, libvpx and zimg come from the archives named and
   hashed in `engine/third_party/ffmpeg/sources.lock`. OpenEXR, Imath and
   libjpeg-turbo come from `engine/crates/pm-media/native/sources.lock`.
   The headers of OpenH264 and Vulkan come from the Linux lock below; OpenH264
