@@ -16,7 +16,10 @@
 //! A network of its own is there where the system lets a program make one. It
 //! isn't needed: no socket can be made in it.
 use super::*;
-use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W, c_int, c_ulong};
+use libc::{
+    BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W, c_int,
+    c_ulong,
+};
 use std::io::Error as IoError;
 
 const NO_LANDLOCK: Error = Error::Invalid(
@@ -223,8 +226,8 @@ fn only(program: &[libc::sock_filter]) -> Result<()> {
 
 /// Needed whenever V8 runs, whatever the arguments.
 #[rustfmt::skip]
-const ALWAYS: [i64; 23] = [
-    libc::SYS_futex, libc::SYS_madvise, libc::SYS_munmap, libc::SYS_mprotect, libc::SYS_pkey_mprotect,
+const ALWAYS: [i64; 22] = [
+    libc::SYS_madvise, libc::SYS_munmap, libc::SYS_mprotect, libc::SYS_pkey_mprotect,
     libc::SYS_mremap, libc::SYS_brk, libc::SYS_getpid, libc::SYS_gettid, libc::SYS_getrandom, libc::SYS_sched_yield,
     libc::SYS_rt_sigprocmask, libc::SYS_rt_sigaction, libc::SYS_rt_sigreturn, libc::SYS_sigaltstack,
     libc::SYS_set_robust_list, libc::SYS_rseq, libc::SYS_sysinfo, libc::SYS_gettimeofday, libc::SYS_time,
@@ -250,6 +253,18 @@ const THREAD: i32 = libc::CLONE_VM
     | libc::CLONE_SETTLS
     | libc::CLONE_PARENT_SETTID
     | libc::CLONE_CHILD_CLEARTID;
+/// What one thread may ask of another's waiting. Left out is a lock whose
+/// holder takes over the rank of who waits for it (`FUTEX_LOCK_PI` and those
+/// around it): nothing here uses one, and it is the kernel's hardest part.
+const WAITING: [i32; 7] = [
+    libc::FUTEX_WAIT,
+    libc::FUTEX_WAKE,
+    libc::FUTEX_REQUEUE,
+    libc::FUTEX_CMP_REQUEUE,
+    libc::FUTEX_WAKE_OP,
+    libc::FUTEX_WAIT_BITSET,
+    libc::FUTEX_WAKE_BITSET,
+];
 /// Memory that the limit doesn't count.
 const UNCOUNTED: i32 = libc::MAP_SHARED | libc::MAP_GROWSDOWN | libc::MAP_HUGETLB;
 
@@ -283,6 +298,17 @@ fn calls(own: u32) -> Vec<libc::sock_filter> {
     // The time, but of another process or a descriptor: those are negative, and
     // so are this process's threads, which alone have the bit 4.
     let clock = || vec![step(HAS, 1 << 31, 0, 1), step(HAS, 4, 0, 1), allow()];
+    // The operation, without the two bits any of them may have.
+    let waiting = || {
+        let bits = (libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME) as u32;
+        let mut passes = vec![step(BPF_ALU | BPF_AND | BPF_K, !bits, 0, 0)];
+        passes.extend(
+            WAITING
+                .into_iter()
+                .flat_map(|operation| is(operation as u32)),
+        );
+        passes
+    };
     let mut all = vec![
         load(4),
         step(IS, PROCESSOR, 1, 0),
@@ -304,6 +330,7 @@ fn calls(own: u32) -> Vec<libc::sock_filter> {
             3,
             vec![step(HAS, UNCOUNTED as u32, 1, 0), allow()],
         ),
+        (libc::SYS_futex, 1, waiting()),
         (libc::SYS_clock_gettime, 0, clock()),
         (libc::SYS_clock_nanosleep, 0, clock()),
         (libc::SYS_read, 0, is(0)),

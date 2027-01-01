@@ -117,6 +117,11 @@ mod linux {
         let mut time = [0i64; 2];
         call!(SYS_clock_gettime, (!pid << 3) | 2, &mut time)
     }
+    /// One of the operations of `futex`, on a lock nobody has.
+    fn wait_on(operation: i32) -> IoResult<()> {
+        let mut lock = 0u32;
+        call!(SYS_futex, &raw mut lock, operation, 0, 0usize, 0usize, 0)
+    }
     fn map(flags: i32, bytes: usize) -> IoResult<*mut u8> {
         let rights = libc::PROT_READ | libc::PROT_WRITE;
         // SAFETY: new memory at a place of the kernel's choice.
@@ -200,6 +205,7 @@ mod linux {
         ("use a descriptor it was left", |_| call!(SYS_read, LEFT, &mut [0u8; 4], 4), Some(libc::EBADF)),
         ("make a file in memory", |_| opens!(SYS_memfd_create, c"x".as_ptr(), 0), None),
         ("copy a descriptor", |_| opens!(SYS_dup, 0), None),
+        ("take a lock that lends its rank", |_| wait_on(libc::FUTEX_LOCK_PI), None),
         ("make memory nobody counts", |_| map(libc::MAP_SHARED, 4096).map(drop), None),
         ("end without the app", |_| call!(SYS_prctl, libc::PR_SET_PDEATHSIG, 0), None),
         ("be dumped", |_| call!(SYS_prctl, libc::PR_SET_DUMPABLE, 1), None),
@@ -347,6 +353,12 @@ mod linux {
                 "of 1024 system calls, {} pass, and no other",
                 PASSES.len()
             ));
+            // What a thread may ask of another's waiting, with the two bits that
+            // go with any of them. Those that pass would wait here for ever.
+            let refused = (0..0x1000).filter(|o| ![0, 1, 3, 4, 5, 9, 10].contains(&(o & !0x180)));
+            for operation in refused {
+                assert_eq!(word(&wait_on(operation)), "EPERM", "futex {operation}");
+            }
             const PART: usize = 16 << 20;
             let mut filled = 0;
             let full = loop {
