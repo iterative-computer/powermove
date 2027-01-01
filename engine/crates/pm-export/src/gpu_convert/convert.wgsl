@@ -164,9 +164,15 @@ fn pq_scalar(nits_in: f32) -> f32 {
         return 0.0;
     }
     let pv = pow(nits / 10000.0, 2610.0 / 16384.0);
-    let num = 3424.0 / 4096.0 + (2413.0 / 128.0) * pv;
-    let den = 1.0 + (2392.0 / 128.0) * pv;
-    return pow(num / den, 2523.0 / 32.0);
+    // The PQ ratio is nearly one. Rounding it to f32 before raising
+    // it to 78.84 magnifies the error at a quantization boundary.
+    // log(num/den) = -2 atanh((den-num)/(den+num)). Factor den-num
+    // exactly to avoid cancellation. For 0 <= x <= 21/235, the terms
+    // after x^7 contribute less than 5e-11 to atanh(x).
+    let x = (21.0 * (1.0 - pv)) / (235.0 + 4805.0 * pv);
+    let xx = x * x;
+    let series = 1.0 + xx * (1.0 / 3.0 + xx * (1.0 / 5.0 + xx / 7.0));
+    return exp((-2.0 * 2523.0 / 32.0) * x * series);
 }
 
 fn hlg_scalar(scene_in: f32) -> f32 {
