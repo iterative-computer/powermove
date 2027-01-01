@@ -100,3 +100,25 @@ impl Host {
         panels_moved || native
     }
 }
+
+/// Effects and layers appear only once the person starts searching.
+fn add_palette_content(choices: &mut Vec<crate::transient::Choice>, state: &MenuState) {
+    use crate::{menu, transient::Choice};
+
+    choices.extend(state.palette_effects.iter().map(|(id, name)| {
+        Choice::new(
+            format!("Effect · {name}"),
+            menu::palette_command("palette.addEffect", &[serde_json::json!(id)]),
+        )
+        .within("Effect")
+        .on_search()
+    }));
+    choices.extend(state.palette_layers.iter().map(|(id, name)| {
+        Choice::new(
+            name.clone(),
+            menu::palette_command("palette.selectLayer", &[serde_json::json!(id)]),
+        )
+        .within("Layer")
+        .on_search()
+    }));
+}
