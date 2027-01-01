@@ -5,6 +5,7 @@
 KIT has:
   machine/          what machine.sh made: base and one engine; complete when machine.here lies beside it
   machine.sh, box.py, calls.rs    of this source: the last is the list of system calls the walls allow
+  tests/<name>      the engine's tests that ask the card about its pictures, as programs; may be missing
   projects/<name>/  folders a Mac packed (docs/engine/sent-folder.md). `tiny` is only for learning, see below.
 A project may still be on its way here: its folder is complete when <name>.here lies beside it. `last` beside them: no more come.
 
@@ -31,7 +32,7 @@ KIT, OUT = os.path.abspath(options.kit), os.path.abspath(options.out)
 HERE, WORK = "/opt/powermove", "/run/rehearsal"
 END = options.until
 OPENERS = 8
-said = {"steps": {}, "projects": {}, "walls": {}, "learned": {}, "notes": []}
+said = {"steps": {}, "projects": {}, "walls": {}, "learned": {}, "tests": {}, "notes": []}
 
 
 def save():
@@ -118,6 +119,19 @@ def set_up():
                     "libraries": len(os.listdir(f"{HERE}/card/lib")) if os.path.isdir(f"{HERE}/card/lib") else 0}
     said["machine"] = {"cores": os.cpu_count(), "memory": int(re.search(r"MemTotal:\s+(\d+)", text("/proc/meminfo"))[1]) * 1024, "kernel": os.uname().release,
                        "groups": os.path.exists("/sys/fs/cgroup/cgroup.controllers"), "dumps": dumps[:200], "mapper": os.path.exists("/dev/mapper/control")}
+
+
+def ask_tests():
+    """Whether the card's own compiler gets our shaders right: a driver has given wrong colours without an error."""
+    engine, = glob.glob(f"{HERE}/engines/*")
+    env = {"HOME": "/tmp", "LD_LIBRARY_PATH": f"{engine}/lib", "PATH": os.environ["PATH"]}
+    for path in sorted(glob.glob(f"{KIT}/tests/*")):
+        began = time.time()
+        code, out, why = run(path, "--test-threads", "1", limit=min(150, left() / 4), env=env)
+        said["tests"][os.path.basename(path)] = {
+            "code": code, "passed": len(re.findall(r"\.\.\. ok$", out, re.M)), "failed": re.findall(r"^    (\w[\w:]*)$", out.rpartition("failures:")[2], re.M)[:60],
+            "why": "" if code == 0 else (out[-1500:] + why[-500:]), "seconds": time.time() - began}
+        save()
 
 
 class Watch(threading.Thread):
@@ -631,6 +645,7 @@ def main():
     said["began"] = time.time()
     step("set_up", set_up)
     tell("the machine is set up")
+    step("tests", ask_tests)
     watch = Watch()
     for name in arrivals():
         if name == "tiny":
