@@ -592,6 +592,9 @@ impl NativeControl {
         let mut size = ButtonSize::regular(&t, self.button());
         size.height = self.face_height();
         size.flat = true;
+        if self.button() != Button::Primary {
+            size.weight = t.typography.regular_weight;
+        }
         // What is glass on a Mac floats: it stays raised.
         match self.shape {
             Shape::Regular => size.radius = t.metrics.inner_radius,
@@ -695,7 +698,9 @@ impl NativeControl {
                 };
                 let (lead, trail) = self.popup_pads(&t);
                 let pads = lead + trail;
-                let fits = words + t.space.hair + CHEVRON + pads;
+                // A plain one keeps the words well clear of the chevrons.
+                let gap = if self.inline || self.well { t.space.hair } else { t.space.xl };
+                let fits = words + gap + CHEVRON + pads;
                 if self.inline { fits } else { fits.max(m.value_column) }
             }
         };
@@ -1201,7 +1206,7 @@ impl NativeControl {
         .child(quiet_symbol(
             if self.pull { "popup.chevron" } else { "chevron.up.chevron.down" },
             CHEVRON,
-            style.quiet_text().unwrap_or(c.secondary),
+            style.quiet_text().unwrap_or(if self.well { c.secondary } else { ink }),
             window,
         ))
     }
