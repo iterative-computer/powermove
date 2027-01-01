@@ -3,6 +3,8 @@
 //! arithmetic only (see `pm-code3d`).
 use crate::{Error, Result, fail, schema, service::Evaluator};
 use pm_code3d::{Geo, Inputs, Knob, Scene};
+#[cfg(target_os = "linux")]
+pub use pm_code3d::text_fonts;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -113,6 +115,7 @@ pub fn inputs(object: &Value, layers: BTreeMap<String, Arc<Geo>>, light: bool) -
 }
 
 struct Kept {
+    fonts: [u64; 3],
     code: String,
     inputs: Inputs,
     scene: Arc<Scene>,
@@ -131,7 +134,10 @@ fn same(a: &Inputs, b: &Inputs, scene: &Scene) -> bool {
 }
 /// Build the scene, or take the one the last frames already built.
 pub fn build(code: &str, inputs: Inputs) -> Result<Arc<Scene>> {
-    let find = |kept: &[Kept]| kept.iter().position(|k| k.code == code && same(&k.inputs, &inputs, &k.scene));
+    let fonts = crate::letters::version();
+    let find = |kept: &[Kept]| kept.iter().position(|k| {
+        k.code == code && (k.scene.letters.is_empty() || k.fonts == fonts) && same(&k.inputs, &inputs, &k.scene)
+    });
     if let Ok(mut kept) = BUILT.lock()
         && let Some(at) = find(&kept)
     {
@@ -148,7 +154,7 @@ pub fn build(code: &str, inputs: Inputs) -> Result<Arc<Scene>> {
         if older.len() >= 2 {
             kept.remove(older[0]);
         }
-        kept.push(Kept { code: code.into(), inputs, scene: scene.clone() });
+        kept.push(Kept { fonts, code: code.into(), inputs, scene: scene.clone() });
         let weight = |k: &Kept| k.scene.parts.iter().map(|p| p.geo.triangles.len()).sum::<usize>();
         while kept.len() > 12 || kept.len() > 1 && kept.iter().map(weight).sum::<usize>() > 4_000_000 {
             kept.remove(0);

@@ -98,7 +98,13 @@ impl std::fmt::Debug for FontReply {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// A project, the source of a model, and the text it produced.
+#[cfg(target_os = "linux")]
+pub type ModelText = Arc<dyn Fn(u64, &str, Option<&str>, f32, &str) + Send + Sync>;
+
 struct Shared {
+    #[cfg(target_os = "linux")]
+    model_text: Mutex<Option<ModelText>>,
     asks: Mutex<VecDeque<FontAsk>>,
     wake: Mutex<Option<Wake>>,
     generation: AtomicU64,
@@ -162,6 +168,8 @@ impl FontBroker {
             project: None,
             held: None,
             shared: Arc::new(Shared {
+            #[cfg(target_os = "linux")]
+            model_text: Mutex::default(),
             asks: Mutex::new(VecDeque::new()),
             wake: Mutex::new(None),
             generation: AtomicU64::new(0),
@@ -173,6 +181,22 @@ impl FontBroker {
             projects: Mutex::new(HashMap::new()),
             held: Mutex::default(),
         })}
+    }
+
+    /// Let the project host record families computed while a model runs.
+    #[cfg(target_os = "linux")]
+    pub fn set_model_text(&self, record: ModelText) {
+        *lock(&self.shared.model_text) = Some(record);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn model_text(&self, source: &str, family: Option<&str>, weight: f32, words: &str) {
+        if let Some(project) = self.project {
+            let record = lock(&self.shared.model_text).clone();
+            if let Some(record) = record {
+                record(project, source, family, weight, words);
+            }
+        }
     }
 
     /// What wakes the font service's thread (the host's sink: it calls

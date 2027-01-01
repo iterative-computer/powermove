@@ -51,15 +51,17 @@ pub(super) fn apply(
         .collect();
     let mut programs = Programs::default();
     let written = in_order(written);
-    let make = |object: &Value, shapes| {
+    let make = |object: &Value, shapes| crate::Fonts::lettering(fonts, || {
         let code = pm_scene3d::code::of(object).unwrap_or("");
         let built = pm_scene3d::code::build(code, pm_scene3d::code::inputs(object, shapes, moving)).map_err(|e| e.to_string())?;
         if let Some(fonts) = fonts {
+            #[cfg(target_os = "linux")]
+            fonts.report(code, &built.letters);
             fonts.keep(&built.letters)?;
         }
         let meshes = meshes(&built)?;
         Ok::<_, String>((built, meshes))
-    };
+    });
     // Those that stand alone are made side by side.
     let alone: Vec<&Value> = written.iter().filter(|(_, layers, _)| layers.is_empty()).map(|(o, ..)| *o).collect();
     let mut made = if alone.len() > 1 { pm_model::parallel::map(alone.len(), |i| make(alone[i], BTreeMap::new())) } else { vec![] }.into_iter();
