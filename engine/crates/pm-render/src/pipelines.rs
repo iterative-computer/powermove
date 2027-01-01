@@ -90,6 +90,43 @@ pub struct SourceUniform {
     pub chroma_divisor: [f32; 4],
 }
 
+impl SourceUniform {
+    /// The samples are working values as they stand: `identity` in
+    /// `source.wgsl`'s `to_working`.
+    fn is_identity(&self) -> bool {
+        self.a[1] == 0 && self.a[2] == 0 && self.c[3] == 0
+    }
+}
+
+/// `source.wgsl` and what it calls; the plain pass leaves out every transfer,
+/// gamut and tone curve, which an identity reading never comes to.
+fn source_code(plain: bool) -> String {
+    let source = include_str!("shaders/source.wgsl");
+    if !plain {
+        return format!(
+            "{}\n{}\n{}\n{}\n{source}",
+            pm_color::wgsl::COLOR,
+            pm_color::tonemap::wgsl(),
+            pm_color::cst::tone_wgsl(),
+            pm_color::camera_log::wgsl(),
+        );
+    }
+    let mut code = format!("{}\n", pm_color::wgsl::COLOR);
+    let mut color = false;
+    for line in source.lines() {
+        match line.trim() {
+            "// COLOR" => color = true,
+            "// END COLOR" => color = false,
+            _ if !color => code.extend([line, "\n"]),
+            _ => {}
+        }
+    }
+    // The identity is all that is left of `to_working`.
+    let left = "    if (identity) {\n        return c;\n    }\n}";
+    assert!(code.contains(left), "source.wgsl's to_working changed");
+    code.replace(left, "    return c;\n}")
+}
+
 /// The bytes of a plain `repr(C)` value.
 pub fn bytes_of<T: Copy>(value: &T) -> &[u8] {
     // SAFETY: only used with the repr(C) uniform structs above, which hold
@@ -134,6 +171,9 @@ pub struct Pipelines {
     background: [Arc<LazyRenderPipeline>; 3],
     flip: [Arc<LazyRenderPipeline>; 3],
     source: [Arc<LazyComputePipeline>; 3],
+    plain_source: [Arc<LazyComputePipeline>; 3],
+    /// See [`crate::Renderer::set_plain_sources`].
+    pub(crate) plain_sources: bool,
     /// Level 2 sampling (`crate::sampling`).
     pub(crate) resample: crate::sampling::gpu::Resampler,
 }
@@ -470,7 +510,7 @@ impl Pipelines {
                 label: Some("pm source rgba8"),
                 entries: &source_entries(wgpu::TextureFormat::Rgba8Unorm),
             });
-        let source = [
+        let sources = [
             (
                 wgpu::TextureFormat::Rgba16Float,
                 "rgba16float",
@@ -489,21 +529,14 @@ impl Pipelines {
                 "8u",
                 &source_layout_rgba8,
             ),
-        ]
-        .map(|(_, name, bits, layout)| {
+        ];
+        let source_pass = |plain: bool, (_, name, bits, layout)| {
             let device = device.clone();
             let pipeline_layout = layout_with(&[layout]);
             LazyComputePipeline::new(move || {
-                let code = format!(
-                    "{}\n{}\n{}\n{}\n{}",
-                    pm_color::wgsl::COLOR,
-                    pm_color::tonemap::wgsl(),
-                    pm_color::cst::tone_wgsl(),
-                    pm_color::camera_log::wgsl(),
-                    include_str!("shaders/source.wgsl")
-                        .replace("OUT_FORMAT", name)
-                        .replace("OUT_BITS", bits)
-                );
+                let code = source_code(plain)
+                    .replace("OUT_FORMAT", name)
+                    .replace("OUT_BITS", bits);
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("pm-render source"),
                     source: wgpu::ShaderSource::Wgsl(code.into()),
@@ -517,7 +550,9 @@ impl Pipelines {
                     cache: None,
                 })
             })
-        });
+        };
+        let source = sources.map(|of| source_pass(false, of));
+        let plain_source = sources.map(|of| source_pass(true, of));
         // The depth and id surface (compiled lazily on first depth_id request).
         let id_module = lazy_module("pm-render id", include_str!("shaders/id.wgsl").to_owned());
         let depth_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -605,6 +640,8 @@ impl Pipelines {
             background: background.map(Arc::new),
             flip: flip.map(Arc::new),
             source: source.map(Arc::new),
+            plain_source: plain_source.map(Arc::new),
+            plain_sources: false,
         }
     }
 
@@ -692,11 +729,12 @@ impl Pipelines {
         }
     }
 
-    /// Working-format pipelines that can first appear after a cut.
+    /// Working-format pipelines that can first appear after a cut, until it
+    /// is told to stop.
     pub(crate) fn prewarm_variants(
         &self,
         format: wgpu::TextureFormat,
-    ) -> impl FnOnce() + Send + use<> {
+    ) -> impl FnOnce(&std::sync::atomic::AtomicBool) + Send + use<> {
         let i = format_index(format);
         let pipelines = [
             &self.draw[i],
@@ -712,8 +750,11 @@ impl Pipelines {
             &self.scene_add[i],
         ]
         .map(Arc::clone);
-        move || {
+        move |stop| {
             for pipeline in pipelines {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 pipeline.get();
             }
         }
@@ -731,26 +772,36 @@ impl Pipelines {
         self.id_3d.get()
     }
 
-    pub fn source(&self, format: wgpu::TextureFormat) -> &wgpu::ComputePipeline {
-        self.source[format_index(format)].get()
+    /// The pass that does `reading` into `format`.
+    pub(crate) fn source(
+        &self,
+        format: wgpu::TextureFormat,
+        reading: &SourceUniform,
+    ) -> &wgpu::ComputePipeline {
+        let passes = if self.plain_sources && reading.is_identity() {
+            &self.plain_source
+        } else {
+            &self.source
+        };
+        passes[format_index(format)].get()
     }
 
     /// Makes the source pass for `format`, unless it is there. It reads every
     /// transfer, gamut and tone curve, and a Vulkan driver takes seconds over
-    /// it: a host has it made before a picture needs it.
+    /// it: a host has it made before a picture needs it. The plain pass comes
+    /// first if it is used.
     pub(crate) fn prewarm_source(
         &self,
         format: wgpu::TextureFormat,
     ) -> Option<impl FnOnce() + Send + use<>> {
         let source = self.source[format_index(format)].clone();
+        let plain = self.plain_sources.then(|| self.plain_source[format_index(format)].clone());
         (!source.is_built()).then_some(move || {
+            if let Some(plain) = plain {
+                plain.get();
+            }
             source.get();
         })
-    }
-
-    /// The source pass bind group layout for its output storage format.
-    pub fn source_layout(&self, format: wgpu::TextureFormat) -> wgpu::BindGroupLayout {
-        self.source(format).get_bind_group_layout(0)
     }
 
     #[cfg(test)]

@@ -4411,8 +4411,22 @@ mod tests {
     }
     /// A rendered frame's half floats are rounded by the processor, a drawn
     /// one's by the card: the same on the Mac, and elsewhere a value between
-    /// two may go to either (one unit in the last place below 1.0).
-    const CARD_ROUNDING: f64 = if cfg!(target_os = "macos") { 0. } else { 1. / 2048. };
+    /// two may go to either: one unit in the last place, which doubles with
+    /// each power of two a light is brighter than white.
+    fn card_rounding(value: f64) -> f64 {
+        if cfg!(target_os = "macos") { 0. } else { value.abs().max(0.5).log2().floor().exp2() / 1024. }
+    }
+    /// The largest difference between two pictures' samples that isn't the
+    /// card's rounding.
+    fn apart_beyond_rounding(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .filter(|(a, b)| (*a - *b).abs() > card_rounding(a.abs().max(b.abs())))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f64::max)
+    }
     /// The largest difference between two pictures' samples.
     fn apart(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
         assert_eq!(a.len(), b.len());
@@ -4452,9 +4466,9 @@ mod tests {
                 let (_, drawn) = paused_picture(None, &scene, drawable);
                 let (from_disk, rendered) = paused_picture(Some(&disk), &scene, drawable);
                 assert!(from_disk, "{drawable:?}: the frame on disk is shown");
-                let apart = apart(&rendered, &drawn);
-                assert!(
-                    apart <= CARD_ROUNDING,
+                let apart = apart_beyond_rounding(&rendered, &drawn);
+                assert_eq!(
+                    apart, 0.,
                     "export default {export_default}, {drawable:?}: the blur differs by {apart}"
                 );
             }
@@ -4888,9 +4902,9 @@ mod tests {
         let rendered = settled_pictures(Some(&disk), scene, definitions, &drawables);
         for ((drawable, drawn), rendered) in drawables.iter().zip(&drawn).zip(&rendered) {
             assert!(rendered.0, "{drawable:?}: the frame on disk is shown");
-            let apart = apart(&rendered.1, &drawn.1);
-            assert!(
-                apart <= CARD_ROUNDING,
+            let apart = apart_beyond_rounding(&rendered.1, &drawn.1);
+            assert_eq!(
+                apart, 0.,
                 "{drawable:?}: the paused picture changes by {apart} when its frame is rendered"
             );
         }

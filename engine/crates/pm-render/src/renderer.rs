@@ -456,6 +456,24 @@ fn effect_viewport_request(
     Some(expanded)
 }
 
+/// The threads that make pipelines a later frame may need.
+#[derive(Default)]
+struct FramePrewarms {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+// A Vulkan driver is unloaded when the program ends: nothing may still be
+// compiling in it then.
+#[cfg(not(target_os = "macos"))]
+impl Drop for FramePrewarms {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The renderer.
 pub struct Renderer {
     device: wgpu::Device,
@@ -466,6 +484,7 @@ pub struct Renderer {
     svg_warned: std::collections::HashMap<String, Vec<(String, String)>>,
     pipelines: Pipelines,
     prewarmed_formats: std::collections::HashSet<(wgpu::TextureFormat, bool, bool)>,
+    frame_prewarms: FramePrewarms,
     media: MediaCache,
     pool: TargetPool,
     scene3d: Scene3dRenderer,
@@ -567,6 +586,7 @@ impl Renderer {
             text_gpu,
             pipelines,
             prewarmed_formats: Default::default(),
+            frame_prewarms: Default::default(),
             media,
             pool,
             scene3d: Scene3dRenderer::default(),
@@ -736,14 +756,16 @@ impl Renderer {
             let warm_pixels = self
                 .effects
                 .prewarm_pixel_passes(&self.device, format, linear);
-            let _ = std::thread::Builder::new()
+            let stop = self.frame_prewarms.stop.clone();
+            let thread = std::thread::Builder::new()
                 .name("pm-frame-prewarm".into())
                 .spawn(move || {
-                    warm_pipelines();
-                    if effects {
+                    warm_pipelines(&stop);
+                    if effects && !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         warm_pixels();
                     }
                 });
+            self.frame_prewarms.threads.extend(thread);
         }
         queued += self.shaders.prewarm(
             &self.device,
@@ -754,6 +776,15 @@ impl Renderer {
             false,
         );
         queued
+    }
+
+    /// Whether stills and video whose samples are working values as they stand
+    /// (sRGB and Rec.709 in a Standard project) are read by a pass of their
+    /// own, without any colour conversion. The values are the same; a Vulkan
+    /// driver makes that pass in a fraction of the time. Off unless a host
+    /// asks, and set before anything is drawn.
+    pub fn set_plain_sources(&mut self, plain: bool) {
+        self.pipelines.plain_sources = plain;
     }
 
     /// What makes the pass that reads stills and video into `format`, for a
