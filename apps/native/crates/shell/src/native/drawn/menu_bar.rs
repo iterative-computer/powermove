@@ -8,38 +8,13 @@ use crate::{
     menu,
     native::MenuState,
 };
-use gpui::{App, KeyDownEvent, KeyUpEvent, PlatformInput, Window};
+use gpui::{App, Bounds, KeyDownEvent, KeyUpEvent, Pixels, PlatformInput, Window};
 use serde_json::Value;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
 };
-
-pub(super) fn available(command: &str) -> bool {
-    !command.starts_with("review.")
-        && !matches!(
-            command,
-            "viewer.popout"
-                | "viewer.comments"
-                | "checkForUpdates"
-                | "whatsNew"
-                | "newFile"
-                | "newExtension"
-                | "native.saveTake"
-                | "share"
-                | "reviewLink"
-                | "sync"
-                | "newBranch"
-                | "generateCaptions"
-                | "agent"
-                | "toolComment"
-                | "store"
-                | "welcomeIntro"
-                | "panelLibrary"
-                | "look.reset"
-        )
-}
 
 fn role(name: &str) -> Option<&'static str> {
     match name {
@@ -105,9 +80,6 @@ pub(super) fn entries(state: &MenuState) -> Vec<MenuEntry> {
         for item in items {
             if item.label.is_empty() {
                 separator = !out.is_empty();
-                continue;
-            }
-            if !available(&item.command) {
                 continue;
             }
             let mut command = item.command.as_str();
@@ -225,6 +197,10 @@ pub(super) fn entries(state: &MenuState) -> Vec<MenuEntry> {
                 {
                     interpret.push(MenuEntry::item(label, format!("viewer.interpret.{i}")));
                 }
+                viewer.push(MenuEntry::item(
+                    "Interpret Footage…",
+                    "viewer.interpretFootage",
+                ));
                 viewer.push(MenuEntry::submenu("Interpret Selection As", interpret));
                 children.push(MenuEntry::separator());
                 children.push(MenuEntry::submenu("Viewer", viewer));
@@ -251,28 +227,31 @@ pub(super) fn send(sender: &async_channel::Sender<Command>, key: &str, window: &
 }
 
 pub(super) fn open(host: &Rc<RefCell<Host>>, window: &mut Window, cx: &mut App) {
+    open_at(host, None, window, cx)
+}
+
+pub(super) fn open_at(
+    host: &Rc<RefCell<Host>>,
+    anchor: Option<Bounds<Pixels>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let host = host.borrow();
     let sender = host.sender.clone();
     let items = entries(&host.menu_state.borrow().clone().unwrap_or_default());
-    let point = window.mouse_position();
-    let x = if f32::from(point.y) < 50. {
-        (f32::from(point.x) - 12.).max(6.)
-    } else {
-        6.
-    };
-    let popup = popup::Popup::new(
-        items,
+    let anchor = anchor.map_or(
         Rect {
-            x,
+            x: 6.,
             y: 36.,
             ..Default::default()
         },
-        move |key, window, _| {
-            if let Some(key) = key {
-                send(&sender, &key, window);
-            }
-        },
+        popup::rect,
     );
+    let popup = popup::Popup::new(items, anchor, move |key, window, _| {
+        if let Some(key) = key {
+            send(&sender, &key, window);
+        }
+    });
     popup::show(window, cx, popup);
 }
 
@@ -343,13 +322,12 @@ impl Default for Keys {
 }
 
 fn bindings(mut table: Vec<Binding>) -> Vec<Binding> {
-    table.retain(|b| available(&b.command));
+    table.retain(|b| menu::is_here(&b.command));
     // The menu bar answers these after the editor declines them.
     for (_, items) in menu::menus() {
         for item in items {
             if item.role.is_some()
                 || item.chord.is_empty()
-                || !available(&item.command)
                 || table
                     .iter()
                     .any(|b| b.command == item.command && b.args == item.args)
@@ -368,6 +346,21 @@ fn bindings(mut table: Vec<Binding>) -> Vec<Binding> {
                 loose: false,
             });
         }
+    }
+    // A text field owns editing keys. File and window shortcuts follow
+    // their commands even after reassignment in Settings.
+    for binding in &mut table {
+        binding.in_fields = matches!(
+            binding.command.as_str(),
+            "save"
+                | "saveAs"
+                | "open"
+                | "newProject"
+                | "newWindow"
+                | "closeTab"
+                | "closeWindow"
+                | "settings"
+        );
     }
     keymap::platform_bindings(table)
 }
@@ -453,10 +446,13 @@ pub(super) fn key_down(
         .any(|c| c.contains("TextField"));
     keys.in_field = field;
     if field
-        && !matches!(
-            chord.as_str(),
-            "ctrl+s" | "ctrl+shift+s" | "ctrl+o" | "ctrl+n" | "ctrl+q" | "ctrl+w" | "ctrl+,"
-        )
+        && chord != "ctrl+q"
+        && !(event.keystroke.modifiers.secondary()
+            && keys
+                .resolver
+                .bindings
+                .iter()
+                .any(|b| b.in_fields && b.chord == chord))
     {
         return false;
     }
@@ -635,6 +631,26 @@ mod tests {
     use gpui::{Keystroke, Modifiers};
 
     #[test]
+    fn fields_keep_their_editing_keys_and_follow_reassigned_save() {
+        let mut map = keymap::Keymap::default();
+        map.bind("save", &["cmd+shift+f8".into()], vec![]).unwrap();
+        let bindings = bindings(keymap::effective(&map));
+        let field = |chord: &str| bindings.iter().find(|b| b.chord == chord && b.in_fields);
+        assert_eq!(field("ctrl+shift+f8").unwrap().command, "save");
+        for chord in [
+            "ctrl+z",
+            "ctrl+shift+z",
+            "ctrl+c",
+            "ctrl+v",
+            "ctrl+a",
+            "tab",
+            "space",
+        ] {
+            assert!(field(chord).is_none(), "{chord} belongs to the text field");
+        }
+    }
+
+    #[test]
     fn a_linux_key_press_reaches_the_displayed_action() {
         for (key, modifiers, name) in [
             ("s", Modifiers::secondary_key(), "save"),
@@ -646,6 +662,7 @@ mod tests {
             ),
             ("{", Modifiers::secondary_key(), "sendToBack"),
             ("+", Modifiers::secondary_key(), "zoomIn"),
+            ("k", Modifiers::secondary_key(), "palette"),
             ("w", Modifiers::secondary_key(), "closeTab"),
             ("q", Modifiers::secondary_key(), "quit"),
         ] {
