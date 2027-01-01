@@ -108,7 +108,8 @@ impl Render for ExportCard {
             let t = v.surface_tokens(PANEL);
             let m = t.metrics;
             let edge = 2. * t.space.lg;
-            let tall = v.builtins.views.get(PANEL).map_or(0., |view| view.read(cx).natural_body_height());
+            let view = v.builtins.views.get(PANEL).map(|view| view.read(cx));
+            let tall = view.map_or(0., |view| view.sheet_height.get());
             let tall = if tall > 0.5 { tall } else { m.settings_height };
             let height = tall.min(f32::from(room.height) - edge);
             let bounds = pm_shell::layout::Rect {

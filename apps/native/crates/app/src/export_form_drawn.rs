@@ -23,6 +23,8 @@ pub(crate) struct Place {
     owner: WeakEntity<Controller>,
     /// How tall all of them are: the sheet shows as much as it has room for.
     pub tall: f32,
+    /// Whether they have been laid out, so that `tall` is no guess.
+    pub known: bool,
 }
 impl Render for Place {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -34,8 +36,8 @@ impl Render for Place {
             let tall = form.height();
             cx.defer(move |cx| {
                 let _ = place.update(cx, |place, cx| {
-                    if tall > 0. && place.tall != tall {
-                        place.tall = tall;
+                    if tall > 0. && (place.tall != tall || !place.known) {
+                        (place.tall, place.known) = (tall, true);
                         cx.notify();
                     }
                 });
@@ -54,7 +56,7 @@ impl Controller {
         }
         if self.builtins.export_form.is_none() {
             let owner = cx.weak_entity();
-            let place = cx.new(|_| Place { owner, tall: pm_shell::scale().metrics.sheet_body_max });
+            let place = cx.new(|_| Place { owner, tall: pm_shell::scale().metrics.sheet_body_max, known: false });
             self.builtins.natives.views.borrow_mut().insert(PAGE.into(), place.clone().into());
             self.builtins.export_form = Some(ExportForm { form: Form::new(Page::Export), place });
         }

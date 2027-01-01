@@ -737,6 +737,9 @@ pub struct SurfaceView {
     truncated: Rc<RefCell<HashMap<Id, bool>>>,
     /// The height a sheet's body wants, measured as it is laid out.
     sheet_fit: Rc<std::cell::Cell<f32>>,
+    /// Off the Mac, the height of the whole sheet over the editor as last
+    /// laid out (`sheets::export`).
+    pub(crate) sheet_height: Rc<std::cell::Cell<f32>>,
     /// End-anchored scrollers' tokens and whether the reader is away, by node.
     follow: RefCell<HashMap<Id, Follow>>,
     /// While an agent tool draws (`agent::probe`), controls record where they
@@ -1026,6 +1029,7 @@ impl SurfaceView {
             settle: 0,
             truncated: Default::default(),
             sheet_fit: Default::default(),
+            sheet_height: Default::default(),
             follow: Default::default(),
             probing: false,
             pill_ink: Default::default(),
@@ -6899,7 +6903,7 @@ impl SurfaceView {
             .and_then(|p| self.prepared.node(p))
             .is_some_and(|p| self.fitted_sheet(p, window));
         if node.sheet_body && in_fitted_sheet {
-            return self.sheet_body(element.into_any_element(), id);
+            return self.sheet_body(element.into_any_element(), id, cx);
         }
         let placed = self.place(element.into_any_element(), node, window, cx);
         if node.outline_first.is_some() {
@@ -6983,12 +6987,22 @@ impl SurfaceView {
                 .iter()
                 .any(|c| self.prepared.node(*c).is_some_and(|c| c.sheet_body))
     }
+    /// Whether the height of the sheet's own form has been laid out.
+    fn sheet_known(&self, _cx: &App) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let form = self.natives.views.borrow().get(crate::export_form::PAGE).cloned();
+            form.and_then(|form| form.downcast::<crate::export_form::Place>().ok()).is_none_or(|form| form.read(_cx).known)
+        }
+        #[cfg(target_os = "macos")]
+        true
+    }
     /// The body of a sheet in its own window. It takes the room the window
     /// leaves between the title and the actions and clips what does not fit;
     /// the height it wants sets where the window is heading. The window grows
     /// and shrinks from its top edge on the layout spring, so nothing inside
     /// is moved by the animation but the actions riding the bottom edge.
-    fn sheet_body(&self, element: AnyElement, id: Id) -> AnyElement {
+    fn sheet_body(&self, element: AnyElement, id: Id, cx: &App) -> AnyElement {
         use pm_design::motion::{Animated, POINT_PRECISION, Preset, Spring};
         let t = &self.table.tokens;
         let spring = t.spring(Preset::Layout);
@@ -6999,6 +7013,8 @@ impl SurfaceView {
         // what is in it.
         let drawn = !cfg!(target_os = "macos");
         let height = values.borrow().get(&id).filter(|_| drawn).map(|value| value.get());
+        // Nothing springs from a height that was a guess.
+        let known = self.sheet_known(cx);
         let content = div().flex_none().relative().child(element).child(
             canvas(
                 {
@@ -7022,7 +7038,7 @@ impl SurfaceView {
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        if wanted.get() < 1. {
+                        if wanted.get() < 1. || !known {
                             return;
                         }
                         let viewport = if drawn {
@@ -7128,7 +7144,22 @@ impl SurfaceView {
         // In its own sheet window (Export) the sheet is the whole window.
         let own_window = self.own_sheet(node, window);
         if own_window && !cfg!(target_os = "macos") {
-            return element;
+            let (tall, view) = (self.sheet_height.clone(), cx.entity().downgrade());
+            let measure = canvas(
+                move |bounds, window, _| {
+                    let height = f32::from(bounds.size.height);
+                    if tall.replace(height) != height {
+                        // Its card is drawn before it.
+                        let view = view.clone();
+                        window.on_next_frame(move |_, cx| {
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            );
+            let sheet = div().relative().child(element).child(measure.absolute().inset_0());
+            return div().flex_none().w_full().child(sheet).into_any_element();
         }
         let position = if node.component == Some(Component::SheetAnchor) {
             let width = window.viewport_size().width;
@@ -8725,8 +8756,6 @@ impl Render for SurfaceView {
             // measured without what they stretched past their floor.
             let fillers: Vec<(Id, ScrollHandle, f32)> = scrolls
                 .iter()
-                // A sheet over the editor is as tall as its content.
-                .filter(|_| cfg!(target_os = "macos") || !self.prepared.panel.export_surface)
                 .filter_map(|(id, handle)| {
                     let node = self.prepared.node(*id)?;
                     (node.scroll_y && !node.hidden && !self.left_out(*id))
