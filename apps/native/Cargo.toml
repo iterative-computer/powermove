@@ -15,6 +15,13 @@ incremental = false
 [profile.test]
 debug = 0
 incremental = false
+# The drag tests time a gesture through frame submission. Build that path
+# with the engine workspace's test optimization and keep debug assertions.
+package.pm-kernel.opt-level = 2
+package.pm-model.opt-level = 2
+package.pm-eval.opt-level = 2
+package.pm-render.opt-level = 2
+package.pm-engine-service.opt-level = 2
 
 # Shipped app bundle binaries: thin-LTO, single codegen unit, line-table .dSYM
 # packed alongside. Debug info is stripped from the shipped Mach-O and function
