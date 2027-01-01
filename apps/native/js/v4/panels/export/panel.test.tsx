@@ -1214,6 +1214,18 @@ test.each<[string, ExportSnapshot["run"], string, object]>([
   expect(sent[0]).toMatchObject({ command, args });
   await f.root.dispose();
 });
+test("Escape after a finished export closes the sheet as Done does", async () => {
+  const seed = initial();
+  seed.run = done;
+  const f = await mounted(seed);
+  f.model.key("Escape");
+  await f.root.flush();
+  const sent = f.requests.flatMap(({ operation }) =>
+    operation.type === "command" ? [operation.command] : [],
+  );
+  expect(sent).toEqual(["export.dismiss"]);
+  await f.root.dispose();
+});
 test("a preset is saved under the typed name, and choosing it brings its options back", async () => {
   const f = await mounted();
   f.model.name(true);

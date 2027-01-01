@@ -292,12 +292,13 @@ impl SheetView {
         let hidden = (words.reserve != words.text && !words.reserve.is_empty())
             .then(|| div().invisible().child(words.reserve.clone()));
         div()
-            .relative()
             .text_size(px(words.size))
             .line_height(px((words.size * 1.4).round()))
             .text_color(rgb(words.rgb))
             .map(|d| match hidden {
-                Some(hidden) => d.child(hidden).child(div().absolute().inset_0().child(words.text.clone())),
+                Some(hidden) => d.child(
+                    div().relative().child(hidden).child(div().absolute().inset_0().child(words.text.clone())),
+                ),
                 None => d.child(words.text.clone()),
             })
     }

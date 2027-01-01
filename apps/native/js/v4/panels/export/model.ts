@@ -1139,6 +1139,11 @@ export class ExportModel {
       await this.cancel();
       return true;
     }
+    // After an export, Escape is its Done.
+    if (key === "Escape" && this.current.run.phase === "done") {
+      await this.dismissCompleted();
+      return true;
+    }
     // A failed export's sheet: Escape is its Close, as Return is its Retry.
     if (key === "Escape" && this.current.run.phase === "failed") {
       await this.closeFailure();

@@ -9,10 +9,13 @@
 //!
 //! The panel never sees a path: an asset's runtime state carries an opaque
 //! key (`thumb/<digest>`) that only the view layer resolves ([`resolve`]).
+use gpui::{App, ImageSource, ImgResourceLoader, RenderImage, Window};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    rc::Rc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 /// Thumbnail width in pixels: twice the narrowest column (`thumbnail_min`).
@@ -42,6 +45,72 @@ pub fn filmstrip_frame(asset: &str, n: usize) -> Option<PathBuf> {
 fn registry() -> &'static Mutex<HashMap<String, PathBuf>> {
     static KEYS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
     KEYS.get_or_init(Default::default)
+}
+
+/// The keys of an export's pictures, each in place of the one before.
+pub const EXPORT_PREVIEW: &str = "export-preview/";
+/// A picture whose file is replaced again and again (the frame an export last
+/// wrote): the one before stays in view until the next can be drawn, and a
+/// picture on its way is waited for, however many come after it.
+#[derive(Default)]
+pub struct Latest {
+    shown: Option<(PathBuf, Arc<RenderImage>)>,
+    awaited: Option<PathBuf>,
+}
+impl Latest {
+    /// What to draw now that `path` is the newest (`None`: its file is gone
+    /// and the next not yet named). `load` asks for a file's picture (`None`:
+    /// not yet), `drop` lets go of one no longer drawn.
+    fn next<E>(
+        &mut self,
+        path: Option<&Path>,
+        mut load: impl FnMut(&Path) -> Option<Result<Arc<RenderImage>, E>>,
+        mut drop: impl FnMut(&Path, Option<Arc<RenderImage>>),
+    ) -> Option<Arc<RenderImage>> {
+        // The one that was awaited, then the newest.
+        for _ in 0..2 {
+            let new = path.filter(|path| self.shown.as_ref().is_none_or(|shown| shown.0 != *path));
+            let Some(file) = self.awaited.clone().or_else(|| new.map(Path::to_owned)) else { break };
+            self.awaited = Some(file.clone());
+            let Some(loaded) = load(&file) else { break };
+            self.awaited = None;
+            let Ok(image) = loaded else {
+                drop(&file, None);
+                break;
+            };
+            if let Some((file, image)) = self.shown.replace((file, image)) {
+                drop(&file, Some(image));
+            }
+        }
+        self.shown.as_ref().map(|shown| shown.1.clone())
+    }
+    /// The picture of `key`, or the last one while it loads.
+    pub fn source(this: &Rc<RefCell<Self>>, key: &str) -> ImageSource {
+        let path = resolve(key);
+        let this = this.clone();
+        ImageSource::Custom(Arc::new(move |window: &mut Window, cx: &mut App| {
+            let mut gone = Vec::new();
+            let image = this.borrow_mut().next(
+                path.as_deref(),
+                |file| window.use_asset::<ImgResourceLoader>(&file.to_owned().into(), cx),
+                |file, image| gone.push((file.to_owned(), image)),
+            );
+            for (file, image) in gone {
+                cx.remove_asset::<ImgResourceLoader>(&file.into());
+                if let Some(image) = image {
+                    cx.drop_image(image, Some(window));
+                }
+            }
+            image.map(Ok)
+        }))
+    }
+    /// Its export is over: the next one doesn't begin with its picture.
+    pub fn end(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some((file, image)) = std::mem::take(self).shown {
+            cx.remove_asset::<ImgResourceLoader>(&file.into());
+            cx.drop_image(image, Some(window));
+        }
+    }
 }
 
 fn agent_cache_root() -> &'static Mutex<Option<PathBuf>> {
@@ -868,6 +937,34 @@ fn write_png_sized(path: &Path, rgba: &[u8], width: u32, height: u32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An export writes its next picture before the last can be drawn: one
+    /// stays in view all the while, and each that leaves is let go of.
+    #[test]
+    fn a_picture_stays_until_the_next_can_be_drawn() {
+        let image = || Arc::new(RenderImage::new(Vec::<image::Frame>::new()));
+        let pictures: HashMap<PathBuf, _> = ["1", "2", "3"].map(|n| (PathBuf::from(n), image())).into();
+        let gone = RefCell::new(Vec::new());
+        let mut latest = Latest::default();
+        let mut next = |path: Option<&str>, ready: &[&str]| {
+            let image = latest.next(
+                path.map(Path::new),
+                |file| ready.iter().any(|r| Path::new(r) == file).then(|| pictures.get(file).cloned().ok_or(())),
+                |file, _| gone.borrow_mut().push(file.to_owned()),
+            )?;
+            pictures.iter().find(|p| Arc::ptr_eq(p.1, &image)).map(|p| p.0.to_str().unwrap().to_owned())
+        };
+        let shown = |n: &str| Some(n.to_owned());
+        assert_eq!(next(Some("1"), &[]), None);
+        assert_eq!(next(Some("1"), &["1"]), shown("1"));
+        assert_eq!(next(None, &[]), shown("1"), "its file is gone, the next not named");
+        assert_eq!(next(Some("2"), &[]), shown("1"), "the next is on its way");
+        assert_eq!(next(Some("3"), &[]), shown("1"), "and still waited for");
+        assert_eq!(next(Some("3"), &["2"]), shown("2"));
+        assert_eq!(next(Some("3"), &["2", "3"]), shown("3"));
+        assert_eq!(next(Some("unreadable"), &["unreadable"]), shown("3"));
+        assert_eq!(*gone.borrow(), ["1", "2", "unreadable"].map(PathBuf::from));
+    }
 
     /// A still, a sequence and an audio file get a thumbnail at thumbnail
     /// size under the cache; a second ask finds the same file; the panel's
