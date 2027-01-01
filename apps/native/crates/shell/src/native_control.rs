@@ -3813,6 +3813,10 @@ fn row_title(option: &Value) -> Retained<NSString> {
             .unwrap_or(""),
     )
 }
+/// A line between groups of rows: an item of its own that can't be chosen.
+fn is_line(option: &Value) -> bool {
+    option.get("separator") == Some(&Value::Bool(true))
+}
 /// One menu item a row, in order. (`addItemWithTitle:` would drop an
 /// earlier row of the same title, and an action's index would then name
 /// another row.)
@@ -3832,6 +3836,10 @@ fn add_items(popup: &NSPopUpButton, options: &[Value]) {
         menu.addItem(&title);
     }
     for option in options {
+        if is_line(option) {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        }
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -3890,7 +3898,7 @@ fn set_rows(target: &Target, popup: &NSPopUpButton, next: &[Value], value: &Valu
         state.pending.take();
         if shown.as_slice() != next {
             let first = isize::from(popup.pullsDown());
-            for (index, option) in next.iter().enumerate() {
+            for (index, option) in next.iter().enumerate().filter(|(_, o)| !is_line(o)) {
                 let title = row_title(option);
                 if let Some(item) = popup.itemAtIndex(index as isize + first) {
                     if item.title() != title {
