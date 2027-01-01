@@ -30,5 +30,9 @@ pub mod oidn;
 
 mod parallel;
 
+/// `wgpu::AdapterInfo::vendor` of the cards our Open Image Denoise has a part
+/// for. It runs on the processor beside any other.
+pub const NVIDIA: u32 = 0x10de;
+
 /// The error of every render that stopped because its caller asked it to.
 pub const SUPERSEDED: &str = "Studio refinement superseded";
