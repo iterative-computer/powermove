@@ -17,7 +17,7 @@ oidn-x86_64   2.5.1   743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404c
 oidn-aarch64  2.5.1   e71fd043a70f1cc80e301d1b90df6c1f536098c4dd94baa612742f6db3369c36  oidn-2.5.1  Apache-2.0  LICENSE.txt  https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.src.tar.gz
 ispc-aarch64  1.32.0  ddb892a25ffb2f212a63c59540262556e50cc72b1b0c89bed7735d66da69626d  ispc-v1.32.0-linux.aarch64  BSD-3-Clause  LICENSE.txt  https://github.com/ispc/ispc/releases/download/v1.32.0/ispc-v1.32.0-linux.aarch64.tar.gz
 #
-# Vulkan Video uses the driver's loader at run time. OpenH264 is built
-# from source and linked into libavcodec for H.264 on the processor.
+# Vulkan Video uses the driver's loader at run time. Of OpenH264 only the
+# headers are used: the app fetches Cisco's own file of this version.
 vulkan-headers  1.4.321  7c1874f9186d9e7d5245e279cdccaa77a66ed8f52871b428630aeb771dc7623c  Vulkan-Headers-1.4.321  Apache-2.0  LICENSE.md,LICENSES/Apache-2.0.txt  https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/refs/tags/v1.4.321
 openh264  2.6.0  558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69  openh264-2.6.0  BSD-2-Clause  LICENSE  https://codeload.github.com/cisco/openh264/tar.gz/refs/tags/v2.6.0
