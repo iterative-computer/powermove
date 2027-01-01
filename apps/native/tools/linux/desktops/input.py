@@ -40,6 +40,11 @@ class Gnome:
         path = ask(cast, "/org/gnome/Mutter/ScreenCast", cast).CreateSession({"remote-desktop-session-id": ident})
         self.stream = ask(cast, path, cast + ".Session").RecordMonitor("", dbus.Dictionary({}, signature="sv"))
         self.session.Start()
+        # GNOME 51 counts the pointer in the screen's pixels, 46 in points.
+        shell = ask("org.gnome.Shell", "/org/gnome/Shell", "org.freedesktop.DBus.Properties")
+        config = ask("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig")
+        old = int(str(shell.Get("org.gnome.Shell", "ShellVersion")).split(".")[0]) <= 46
+        self.scale = 1.0 if old else float(config.GetCurrentState()[2][0][2])
         # A seat has a mouse and a keyboard only once they were used: the first
         # press would be lost on a program that is just told of them.
         self.move(5, 500)
@@ -47,7 +52,7 @@ class Gnome:
             self.key("Shift_L", down)
 
     def move(self, x, y):
-        self.session.NotifyPointerMotionAbsolute(self.stream, float(x), float(y))
+        self.session.NotifyPointerMotionAbsolute(self.stream, float(x) * self.scale, float(y) * self.scale)
 
     def button(self, button, down):
         self.session.NotifyPointerButton(self.dbus.Int32(BUTTONS[button]), down)
