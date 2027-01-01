@@ -729,11 +729,12 @@ impl Pipelines {
         }
     }
 
-    /// Working-format pipelines that can first appear after a cut.
+    /// Working-format pipelines that can first appear after a cut, until it
+    /// is told to stop.
     pub(crate) fn prewarm_variants(
         &self,
         format: wgpu::TextureFormat,
-    ) -> impl FnOnce() + Send + use<> {
+    ) -> impl FnOnce(&std::sync::atomic::AtomicBool) + Send + use<> {
         let i = format_index(format);
         let pipelines = [
             &self.draw[i],
@@ -749,8 +750,11 @@ impl Pipelines {
             &self.scene_add[i],
         ]
         .map(Arc::clone);
-        move || {
+        move |stop| {
             for pipeline in pipelines {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 pipeline.get();
             }
         }
