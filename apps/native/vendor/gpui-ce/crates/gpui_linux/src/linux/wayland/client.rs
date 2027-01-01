@@ -423,7 +423,7 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
-    fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
+    pub(super) fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
         let Some(startup_activation_token) = self.startup_activation_token.take() else {
             return;
         };
@@ -1103,8 +1103,11 @@ impl LinuxClient for WaylandClient {
             target_output,
         )?;
 
-        if window.0.toplevel().is_some() {
-            state.consume_startup_activation_token(&window.0.surface());
+        if window.0.is_window() {
+            // One that is still hidden takes it when it shows.
+            if window.0.toplevel().is_some() {
+                state.consume_startup_activation_token(&window.0.surface());
+            }
             window.0.regenerate_icons(&state.icon_sizes);
         }
         state.windows.insert(surface_id, window.0.clone());
