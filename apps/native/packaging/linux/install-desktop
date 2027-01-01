@@ -57,7 +57,6 @@ remove() {
 # What the app takes from the system (control) and this one hasn't got.
 missing() {
     [ -x /usr/bin/curl ] || echo "Install curl: Powermove gets agents and speech models with it." >&2
-    command -v file >/dev/null || echo "Install file: Powermove checks linked media with it." >&2
     for list in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
         /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do
         [ ! -s "$list" ] || return 0

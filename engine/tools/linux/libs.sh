@@ -130,6 +130,9 @@ build_ffmpeg() {
   # Single film scans, Photoshop composites, Targa images and Core Audio
   # recordings. Targa has no signature and uses the image2 demuxer.
   kinds+=(--enable-decoder=dpx,psd,targa --enable-demuxer=image_dpx_pipe,image_psd_pipe,caf)
+  # SMPTE 302M audio in transport streams, elementary AC-3 audio and
+  # uncompressed video carried in NUT.
+  kinds+=(--enable-decoder=s302m --enable-demuxer=ac3,nut)
   # Every kind of picture and sound above, by the name of its parser.
   local parsers=aac,ac3,av1,bmp,dnxhd,dvaudio,flac,gif,h263,h264,hevc,mjpeg,mpeg4video,mpegaudio,mpegvideo,opus,png,vc1,vorbis,vp8,vp9,webp
   # configure, make (twice for a library) and its shell each read the $ of
