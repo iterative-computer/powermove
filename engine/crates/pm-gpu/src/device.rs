@@ -36,13 +36,31 @@ pub fn required_features() -> wgpu::Features {
 /// and blending (32-bit precision), passthrough shaders (Metal's safe
 /// math mode for color-critical programs, `crate::msl`), pass timestamps
 /// (the job engine's GPU time per submission, contract 13), and on Linux
-/// memory that Studio's denoiser can open on the same card.
+/// memory that Studio's denoiser can open on the same card and compiled
+/// pipelines a host can keep between runs.
 pub fn optional_features() -> wgpu::Features {
     wgpu::Features::FLOAT32_FILTERABLE
         | wgpu::Features::FLOAT32_BLENDABLE
         | wgpu::Features::PASSTHROUGH_SHADERS
         | wgpu::Features::TIMESTAMP_QUERY
         | wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD
+        | wgpu::Features::PIPELINE_CACHE
+}
+
+/// Where adapters come from. Off the Mac the process keeps its first one:
+/// NVIDIA's Vulkan driver is unloaded with the last instance, and crashes
+/// when another thread makes a new one meanwhile.
+fn instance() -> wgpu::Instance {
+    let new = || {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
+        wgpu::Instance::new(desc)
+    };
+    if cfg!(target_os = "macos") {
+        return new();
+    }
+    static KEPT: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+    KEPT.get_or_init(new).clone()
 }
 
 impl Gpu {
@@ -59,10 +77,7 @@ impl Gpu {
     }
 
     fn adapter() -> Result<wgpu::Adapter, DeviceError> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(desc);
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        pollster::block_on(instance().request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))

@@ -188,7 +188,7 @@ fn the_wheel_turns_a_slider_that_was_pressed_and_no_other(cx: &mut TestAppContex
     let notch = |cx: &mut VisualTestContext| {
         cx.simulate_event(ScrollWheelEvent {
             position: at,
-            delta: ScrollDelta::Lines(point(0., 1.)),
+            delta: ScrollDelta::Lines(point(0., 3.)),
             ..Default::default()
         });
     };
@@ -220,4 +220,37 @@ fn one_that_is_off_answers_nothing(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("space right");
         assert_eq!(said(&stage, cx), [] as [Value; 0]);
     }
+}
+
+#[gpui::test]
+fn a_colour_is_pulled_and_escape_still_closes_its_picker(cx: &mut TestAppContext) {
+    let (stage, cx) = stage(cx, Kind::Well, json!("#ff0000"), json!([]), |_| {});
+    let at = along(&stage, 0.5, cx);
+    let open = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        stage.read_with(cx, |stage, cx| stage.control.read(cx).picker.is_some())
+    };
+    cx.simulate_click(at, Modifiers::none());
+    assert!(open(cx));
+    // The plane stands under the well: its left end has no colour in it.
+    let plane = at + point(px(0.), px(60.));
+    down(plane, cx);
+    drag(point(px(0.), px(0.)), cx);
+    up(point(px(0.), px(0.)), cx);
+    assert_eq!(said(&stage, cx).last(), Some(&json!("#ffffff")));
+    assert!(open(cx), "a pull that ends elsewhere leaves it open");
+    cx.simulate_keystrokes("escape");
+    assert!(!open(cx));
+}
+
+#[gpui::test]
+fn a_large_button_has_room_for_its_title(cx: &mut TestAppContext) {
+    let (stage, cx) = stage(cx, Kind::Push, Value::Null, json!([]), |_| {});
+    stage.update(cx, |stage, cx| {
+        stage.control.update(cx, |c, _| {
+            let regular = c.width();
+            assert!(c.large(0.) > regular, "its words are larger");
+            assert_eq!(c.large(300.), 300.);
+        })
+    });
 }

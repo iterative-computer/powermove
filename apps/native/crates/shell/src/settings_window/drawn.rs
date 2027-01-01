@@ -1,6 +1,8 @@
 //! Sidebar and keyboard navigation for the Settings window.
 use super::{Event, Section, tile_image_size, tile_png};
 use crate::{
+    kit::Kit,
+    motion::Motion,
     native::preferences,
     text::{TextEvent, TextField, TextKind},
 };
@@ -40,6 +42,7 @@ pub struct SettingsChrome {
     sections: RefCell<Vec<Section>>,
     active: RefCell<String>,
     tiles: RefCell<HashMap<(String, bool), Arc<Image>>>,
+    motion: Entity<Motion<u64>>,
     navigation: FocusHandle,
     search: RefCell<Option<Entity<TextField>>>,
     focus_search: Cell<bool>,
@@ -54,6 +57,7 @@ impl SettingsChrome {
             sections: RefCell::default(),
             active: RefCell::default(),
             tiles: RefCell::default(),
+            motion: cx.new(|_| Motion::default()),
             navigation: cx.focus_handle().tab_stop(true),
             search: RefCell::default(),
             focus_search: Cell::default(),
@@ -167,6 +171,18 @@ impl SettingsChrome {
         if window.focused(cx).is_none() {
             window.focus(&self.navigation, cx);
         }
+        let kit = self.motion.update(cx, |motion, cx| {
+            motion.frame(window);
+            Kit::new(t, motion, |m| m, window, cx)
+        });
+        let close_left = cx
+            .button_layout()
+            .is_some_and(|layout| layout.left.contains(&Some(WindowButton::Close)));
+        let close = || {
+            kit.icon_button("settings-close", "xmark", "Close", false)
+                .size(px(t.metrics.field))
+                .on_click(|_, window, cx| window.request_close(cx))
+        };
         let sidebar = div()
             .flex()
             .flex_col()
@@ -184,7 +200,10 @@ impl SettingsChrome {
                     .h(px(t.metrics.field))
                     .flex_none()
                     .mb(px(t.space.md))
-                    .child(search.clone()),
+                    .flex()
+                    .gap(px(t.space.sm))
+                    .when(close_left, |d| d.child(close()))
+                    .child(div().flex_1().min_w_0().child(search.clone())),
             );
         let active = self.active.borrow();
         let mut title = String::new();
@@ -224,18 +243,22 @@ impl SettingsChrome {
                 let sender = self.sender.clone();
                 let navigation = self.navigation.clone();
                 let id = section.id.clone();
-                row = row.hover_style(|style| style.bg(rgb(c.hover))).on_click(
-                    move |_, window, cx| {
+                row = row
+                    .when(!selected, |d| d.hover_style(|style| style.bg(rgb(c.hover))))
+                    .on_click(move |_, window, cx| {
                         window.focus(&navigation, cx);
                         let _ = sender.try_send(Event::Select(id.clone()));
-                    },
-                );
+                    });
             }
             if selected {
-                row = row.bg(rgb(if self.navigation.is_focused(window) {
-                    c.fill_strong
-                } else {
-                    c.fill
+                // AppKit's quaternaryLabelColor in light mode is 10% black
+                // over the sidebar, even when focus moves into the form.
+                row = row.bg(rgb(match t.scheme {
+                    Scheme::Light => {
+                        pm_design::mix(c.panel_secondary, c.black, t.translucency.pressed)
+                    }
+                    Scheme::Dark if self.navigation.is_focused(window) => c.fill_strong,
+                    Scheme::Dark => c.fill,
                 }));
             }
             list = list.child(row);
@@ -269,7 +292,11 @@ impl SettingsChrome {
                             .pb(px(t.space.sm))
                             .text_size(px(t.text_size.xl))
                             .font_weight(FontWeight(s.header_weight))
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(title)
+                            .when(!close_left, |d| d.child(close())),
                     )
                     .child(page),
             )
@@ -286,7 +313,7 @@ impl SettingsChrome {
                     "]" => {
                         let _ = chrome.sender.try_send(Event::Forward);
                     }
-                    "w" | "," => window.remove_window(),
+                    "w" | "," => window.request_close(cx),
                     _ => return,
                 }
                 cx.stop_propagation();

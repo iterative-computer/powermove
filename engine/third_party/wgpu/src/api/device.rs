@@ -756,6 +756,19 @@ impl Device {
         let cache = unsafe { self.inner.create_pipeline_cache(desc) };
         PipelineCache { inner: cache }
     }
+
+    /// Powermove: the cache of every pipeline made from here on that names
+    /// none of its own. The first one set stays (POWERMOVE.md).
+    pub fn set_pipeline_cache(&self, cache: PipelineCache) {
+        if let Some(core) = self.inner.as_core_opt() {
+            core.pm_cache.set(cache);
+        }
+    }
+
+    /// Powermove: how many pipelines were made through that cache.
+    pub fn cached_pipelines(&self) -> u64 {
+        self.inner.as_core_opt().map_or(0, |core| core.pm_cache.made())
+    }
 }
 
 /// [`Features::EXPERIMENTAL_RAY_QUERY`] must be enabled on the device in order to call these functions.

@@ -2850,6 +2850,12 @@ impl SurfaceView {
                     }
                 }),
             );
+        // A drawn field is the Tab stop itself: one more around it would hand
+        // the keyboard straight back on Shift-Tab.
+        #[cfg(not(target_os = "macos"))]
+        if let Some(focus) = self.focus.get_mut(&id) {
+            *focus = field.focus_handle(cx);
+        }
         if let Some(focus) = self.focus.get(&id) {
             let subscription = cx.on_focus(focus, window, move |v, _, cx| {
                 if v.prepared.node(id).is_some_and(|n| n.binding.is_some()) {
@@ -8417,7 +8423,7 @@ impl SurfaceView {
                 wrapper = wrapper.aria_value(value.clone());
             }
         }
-        if let Some(focus) = self.focus.get(&id) {
+        if let Some(focus) = self.focus.get(&id).filter(|_| cfg!(target_os = "macos")) {
             let focus = &focus.clone().tab_stop(true).tab_index(0);
             wrapper = wrapper.track_focus(focus).tab_index(0);
         }
@@ -8932,7 +8938,12 @@ impl Tooltip {
     }
 }
 impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The Mac's own menus take the pointer, and the tip goes with it.
+        #[cfg(not(target_os = "macos"))]
+        if pm_shell::menu_open(_window) {
+            return div().into_any_element();
+        }
         if self.in_the_way(cx) {
             return div().into_any_element();
         }
