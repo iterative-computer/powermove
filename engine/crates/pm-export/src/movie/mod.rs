@@ -32,6 +32,7 @@ use crate::{Delivered, Error};
 pub struct MovieSink {
     // Drop order: the muxer closes its file before `output` removes it.
     encoder: encoder::Encoder,
+    prepare: Option<encoder::Prepare>,
     muxer: mux::Muxer,
     // Sound sent before the first picture must survive a change of encoder.
     leading_audio: Option<Vec<f32>>,
@@ -46,6 +47,19 @@ pub struct MovieSink {
 
 impl MovieSink {
     pub fn new(spec: &ExportSpec) -> Result<Self, Error> {
+        Self::open(spec, None)
+    }
+
+    /// A recording in the app has its own cancellation and progress.
+    /// Ask for the codec only when this recording needs the processor.
+    pub fn with_openh264(
+        spec: &ExportSpec,
+        prepare: impl Fn() -> Result<(), Error> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        Self::open(spec, Some(Box::new(prepare)))
+    }
+
+    fn open(spec: &ExportSpec, prepare: Option<encoder::Prepare>) -> Result<Self, Error> {
         spec.validate()?;
         let refused = match spec.codec {
             Codec::H264 { .. } | Codec::Hevc { .. } if spec.alpha != AlphaOutput::None => {
@@ -63,7 +77,14 @@ impl MovieSink {
             return Err(Error::MacOnly(what));
         }
         pm_media::ff::init();
-        Self::with_encoder(spec, encoder::Encoder::new(spec)?)
+        let encoder = encoder::Encoder::new(spec, prepare.as_ref())?;
+        let mut sink = Self::with_encoder(spec, encoder)?;
+        sink.prepare = prepare;
+        Ok(sink)
+    }
+
+    pub fn hardware_encoder(&self) -> bool {
+        self.encoder.hardware()
     }
 
     fn with_encoder(spec: &ExportSpec, encoder: encoder::Encoder) -> Result<Self, Error> {
@@ -76,6 +97,7 @@ impl MovieSink {
         let muxer = mux::Muxer::new(output.temp_path(), spec, encoder.parameters())?;
         Ok(Self {
             encoder,
+            prepare: None,
             muxer,
             leading_audio: Some(Vec::new()),
             output,
@@ -169,7 +191,7 @@ impl Sink for MovieSink {
             let muxer = &mut self.muxer;
             match self.encoder.encode(index, input, |packet, unit| muxer.video(packet, unit)) {
                 Ok(()) => break,
-                Err(Error::Encode(_)) if index == 0 && self.encoder.retry(&self.spec)? => {
+                Err(Error::Encode(_)) if index == 0 && self.encoder.retry(&self.spec, self.prepare.as_ref())? => {
                     muxer.close()?;
                     *muxer = mux::Muxer::new(
                         self.output.temp_path(), &self.spec, self.encoder.parameters(),
