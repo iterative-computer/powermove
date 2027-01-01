@@ -411,6 +411,17 @@ fn an_encoder_that_would_take_the_last_memory_is_refused() {
     assert!(encoder::room(&of(3840, 2160), gb(4)).is_err());
 }
 
+/// A number the check is told counts; anything else is as if it wasn't told.
+#[test]
+fn the_memory_told_counts_only_as_a_number() {
+    assert_eq!(encoder::available(Some("1000000000")), Some(1_000_000_000));
+    let own = encoder::available(None);
+    for nonsense in ["", "lots", "-1", "12 GB"] {
+        let found = encoder::available(Some(nonsense));
+        assert_eq!(found.is_some(), own.is_some(), "{nonsense:?}");
+    }
+}
+
 /// WebM needs no card: libvpx and libopus write it here as on the Mac.
 #[test]
 fn a_webm_passes_the_check() {
