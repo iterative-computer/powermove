@@ -4,12 +4,16 @@
 //!
 //! A project that is already open brings its window forward. Otherwise the
 //! project opens in the frontmost editor when that window is empty, and in a
-//! new window when it isn't: windows own their projects, so an open from
-//! Finder never replaces the one a person is working in.
+//! new window or, in Tabs mode, a new tab when it isn't: windows own their
+//! projects, so an open from Finder never replaces the one a person is
+//! working in.
 use crate::session::Controller;
 use gpui::*;
 use pm_kernel::session::ShellReply;
-use pm_services::entrypoints::{AuthLink, EntryHook, EntryQueue};
+use pm_services::{
+    ServiceError, ServiceErrorCode,
+    entrypoints::{AuthLink, EntryHook, EntryQueue},
+};
 use std::{collections::VecDeque, path::PathBuf};
 
 /// What a new editor window opens instead of restoring its last project.
@@ -38,6 +42,10 @@ struct Entries {
     ready: bool,
     next_window: VecDeque<Pending>,
     editors: Vec<(WeakEntity<Controller>, AnyWindowHandle)>,
+    /// The editor the person was in last.
+    last: Option<AnyWindowHandle>,
+    /// A file waits for the project that is opening or closing.
+    waiting: bool,
 }
 impl Global for Entries {}
 
@@ -381,10 +389,15 @@ pub fn register(controller: &Entity<Controller>, window: AnyWindowHandle, cx: &m
         cx.defer(|cx| {
             let packaged = crate::platform::bundle_id().as_deref()
                 == Some(pm_environment::BUNDLE_ID);
-            let _ = EntryQueue::register(packaged, false, &mut Hook { cx });
+            let _ = EntryQueue::register(packaged, false, &mut Hook { cx, opened: false });
             drain(cx);
         });
     }
+}
+
+/// The person is in the editor `window` now.
+pub(crate) fn note_active(window: AnyWindowHandle, cx: &mut App) {
+    cx.default_global::<Entries>().last = Some(window);
 }
 
 /// The editor in the window with this id, if it is still open.
@@ -442,14 +455,38 @@ fn drain(cx: &mut App) {
         return;
     }
     let mut queue = std::mem::take(&mut cx.global_mut::<Entries>().queue);
-    // The hook never fails: an open reports its own failure (S004 alert and
+    // The hook fails only for a file that has to wait: an open reports its own failure (S004 alert and
     // Error Log row) in the window it was given.
-    let _ = queue.drain(&mut Hook { cx });
-    cx.global_mut::<Entries>().queue = queue;
+    let _ = queue.drain(&mut Hook { cx, opened: false });
+    let (_, files) = queue.pending();
+    let entries = cx.global_mut::<Entries>();
+    entries.queue = queue;
+    if files > 0 && !std::mem::replace(&mut entries.waiting, true) {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+            cx.update(|cx| {
+                cx.global_mut::<Entries>().waiting = false;
+                drain(cx);
+            });
+        })
+        .detach();
+    }
+}
+
+/// The editor's window comes forward, its tab shown. The Mac has brought the
+/// app itself forward for a file; elsewhere that is the window's to do.
+fn come_forward(editor: &Entity<Controller>, cx: &mut App) {
+    let window = editor.read(cx).host.borrow().window.clone();
+    #[cfg(target_os = "macos")]
+    crate::gpui_system::raise_if_active(&window, cx);
+    #[cfg(not(target_os = "macos"))]
+    pm_shell::bring_forward(&window);
 }
 
 struct Hook<'a> {
     cx: &'a mut App,
+    /// It has opened its file: the next one is for another turn.
+    opened: bool,
 }
 impl EntryHook for Hook<'_> {
     /// The Powermove Cloud sign-in waiting in its browser step takes it; a
@@ -470,38 +507,61 @@ impl EntryHook for Hook<'_> {
             .iter()
             .filter_map(|(editor, window)| Some((editor.upgrade()?, *window)))
             .collect();
+        // Projects open and close one at a time, and an open that meets
+        // another is dropped: the file stays in the queue until then.
+        let busy = live.iter().any(|(e, _)| e.read(cx).mcp.operation_in_progress());
+        if busy || std::mem::replace(&mut self.opened, true) {
+            return Err(ServiceError::message(ServiceErrorCode::Unavailable, "another project is opening"));
+        }
         // Already open: that window comes forward (only if the app is active).
         if let Some((editor, _)) = live
             .iter()
             .find(|(e, _)| e.read(cx).session.as_ref().is_some_and(|s| s.project == id))
         {
-            let window = editor.read(cx).host.borrow().window.clone();
-            crate::gpui_system::raise_if_active(&window, cx);
+            come_forward(editor, cx);
             return Ok(());
         }
         let active = cx.active_window();
-        let empty = |e: &Entity<Controller>, cx: &App| {
-            let v = e.read(cx);
-            v.session.is_none() && !v.opening
-        };
         let target = live
             .iter()
-            .filter(|(e, _)| empty(e, cx))
+            .filter(|(e, _)| e.read(cx).vacant())
             .min_by_key(|(_, w)| Some(*w) != active)
             .map(|(e, _)| e.clone());
+        if let Some(editor) = target {
+            let path = path.to_path_buf();
+            editor.update(cx, |v, cx| v.open_file(path, cx));
+            come_forward(&editor, cx);
+            return Ok(());
+        }
+        let file = Pending::File(path.to_path_buf());
+        // No window has the keyboard while another app does, nor for a moment
+        // after the start: the tab goes to the window the person was in last,
+        // or the one that was in front when the app quit.
+        if pm_shell::tabs_mode() {
+            let last = cx.global::<Entries>().last;
+            let front = |(e, w): &&(Entity<Controller>, AnyWindowHandle)| {
+                if Some(*w) == active {
+                    3
+                } else if Some(*w) == last {
+                    2
+                } else {
+                    u8::from(e.read(cx).host.borrow().restored_front)
+                }
+            };
+            if let Some(leader) = live.iter().max_by_key(front).map(|(e, _)| e.read(cx).shell_window_id(cx)) {
+                open_in_new_tab(file, leader, cx);
+                return Ok(());
+            }
+        }
         // One project per window: with no empty window the front one's
         // project gives way (asking about unsaved work first).
-        let target = target.or_else(|| {
-            live.iter()
-                .find(|(_, w)| Some(*w) == active)
-                .map(|(e, _)| e.clone())
-        });
+        let target = live
+            .iter()
+            .find(|(e, w)| Some(*w) == active && !e.read(cx).opening && !e.read(cx).close_pending)
+            .map(|(e, _)| e.clone());
         match target {
-            Some(editor) => {
-                let path = path.to_path_buf();
-                editor.update(cx, |v, cx| v.open_file(path, cx));
-            }
-            None => open_in_new_window(Pending::File(path.to_path_buf()), cx),
+            Some(editor) => editor.update(cx, |v, cx| v.replace_project(file, cx)),
+            None => open_in_new_window(file, cx),
         }
         Ok(())
     }
