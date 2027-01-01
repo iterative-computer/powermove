@@ -4113,7 +4113,14 @@ impl<W: Write> Writer<W> {
                         writeln!(self.out, "{level}bool {gate_name} = true;")?;
                     }
 
-                    writeln!(self.out, "{level}while(true) {{",)?;
+                    // Powermove: a loop runs on a value Metal's compiler can't know.
+                    // With `while(true)` it can get a loop wrong whose turns it
+                    // can count (`POWERMOVE.md`).
+                    let start = self.namer.call("loop_start");
+                    let go_on = self.namer.call("loop_on");
+                    writeln!(self.out, "{level}volatile bool {start} = true;")?;
+                    writeln!(self.out, "{level}bool {go_on} = {start};")?;
+                    writeln!(self.out, "{level}while({go_on}) {{")?;
                     if let Some((_, ref break_and_inc)) = force_loop_bound_statements {
                         writeln!(self.out, "{break_and_inc}")?;
                     }
