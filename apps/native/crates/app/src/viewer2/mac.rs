@@ -840,55 +840,16 @@ pub fn screens() -> Vec<serde_json::Value> {
 }
 
 impl Controller {
-    /// The outline and handles: drawn by the app over the picture
-    /// (`gizmo_layer`), on screen with the first picture of the revision
-    /// they show (`gizmo_depicts`), never ahead of it.
-    pub fn set_gizmos(
-        &mut self,
-        lines: Vec<OverlayLine>,
-        at: Option<crate::gizmo_layer::Placement>,
-    ) {
+    pub(super) fn gizmo_parent(&self) -> Option<(bool, objc2::rc::Retained<objc2_quartz_core::CALayer>, f64)> {
         // They are of the editor's own picture.
         let bare = self.bare_picture || crate::review::flip::is_on(self);
         let host = self.host.borrow();
         let Some(parent) = crate::gizmo_layer::layer_of(&host.viewer_view()) else {
-            return;
+            return None;
         };
         let scale = host.window.backingScaleFactor();
         drop(host);
-        // Of the playhead as it stands. The skimmer's picture is of another
-        // time, and one the playhead has left never comes.
-        let start = |seconds: f64| crate::session::frame_start_at(self.rate, seconds);
-        let time = self.gizmo_time.filter(|_| self.skimming.at.is_none()).and_then(start).filter(|time| start(self.sought()) == Some(*time));
-        self.gizmo_lock.attach(parent);
-        self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
-            depicts: if at.is_some() {
-                self.gizmo_depicts
-            } else {
-                crate::gizmo_layer::Depicts::Now
-            },
-            time,
-            lines: if bare { Vec::new() } else { lines },
-            marks: if bare { Vec::new() } else { self.gizmo_marks.clone() },
-            at,
-            scale,
-            since: std::time::Instant::now(),
-        });
-    }
-    /// The picture on screen finished: outlines waiting for it (or an
-    /// earlier one) that its present didn't take show now; one waiting past
-    /// `GIZMO_WAIT_AT_MOST` (a failed frame, a hidden viewer) shows anyway.
-    pub fn settle_gizmos(&self, frame: Option<&pm_engine_service::FrameReport>) {
-        if let Some(frame) = frame {
-            self.gizmo_lock.retired(frame.stamp.revision, frame.time.get());
-        }
-        if self
-            .gizmo_lock
-            .waiting_since()
-            .is_some_and(|since| since.elapsed() >= GIZMO_WAIT_AT_MOST)
-        {
-            self.gizmo_lock.flush();
-        }
+        Some((bare, parent, scale))
     }
     /// Re-applies output mode, media, Preview Resolution and overlays to
     /// every viewer of this editor (after any viewer is created or an option

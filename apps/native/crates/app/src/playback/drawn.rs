@@ -255,7 +255,7 @@ impl Stage {
             v.update_builtins(cx);
         }
         v.tell_presented(frame);
-        v.settle_gizmos();
+        v.settle_gizmos(None);
         v.watch_still(frame, cx);
         // The front window's restored project is on screen: the other
         // restored windows open theirs now.
