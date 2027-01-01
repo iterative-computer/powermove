@@ -141,7 +141,7 @@ fn sample(v: &mut Controller) -> PerformanceSample {
             .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Playing)
     });
     let mut metrics = BTreeMap::new();
-    let presented = status.as_ref().map_or(0, |s| s.presented);
+    let presented = status.as_ref().map_or(0, |s| v.frame_facts.presented(s));
     if playing {
         if let Some((at, before)) = v.perf.last {
             let seconds = now.duration_since(at).as_secs_f64();

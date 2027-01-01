@@ -27,6 +27,11 @@ pub(crate) struct FrameFacts {
     /// The preview rate measured while playing: since when, the frames
     /// presented then, and the last second's rate.
     preview: RefCell<Option<(std::time::Instant, u64, Option<u32>)>>,
+    /// How many pictures of the viewer a window that draws them itself (not
+    /// on a Mac) has drawn: the engine's count has those it passed over too.
+    pub drawn: std::cell::Cell<u64>,
+    /// Where the status line has room for the rate while playing.
+    pub rate_room: pm_shell::integration::LiveSlot,
 }
 
 impl FrameFacts {
@@ -58,10 +63,14 @@ impl FrameFacts {
         *kept = Some((state.registries.clone(), names.clone()));
         names
     }
+    /// The viewer's count of frames it presented.
+    pub fn presented(&self, status: &pm_engine_service::ViewerStatus) -> u64 {
+        if cfg!(target_os = "macos") { status.presented } else { self.drawn.get() }
+    }
     /// v1's playback state in the status line: "Playback paused", or while
     /// playing the frames presented in the last second ("Preview 24 fps"),
-    /// "Measuring FPS…" until a second has passed. `presented` is the
-    /// viewer's count of frames it presented.
+    /// "Measuring FPS…" until a second has passed. `presented` is
+    /// [`Self::presented`].
     pub fn playback_state(&self, playing: bool, presented: u64, now: std::time::Instant) -> String {
         let mut kept = self.preview.borrow_mut();
         if !playing {

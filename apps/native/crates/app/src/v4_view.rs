@@ -8658,7 +8658,7 @@ fn washes(node: &NodeView) -> bool {
 }
 
 /// A token colour as GPUI holds it, back to 0xRRGGBB.
-fn ink_of(color: Hsla) -> u32 {
+pub(crate) fn ink_of(color: Hsla) -> u32 {
     let c = hsla_to_rgba(color);
     let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
     (byte(c.red) << 16) | (byte(c.green) << 8) | byte(c.blue)
