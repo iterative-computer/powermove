@@ -46,6 +46,8 @@ mod entry;
 mod effect_lab;
 mod error_log;
 mod export_coordinator;
+#[cfg_attr(not(target_os = "macos"), path = "export_form_absent.rs")]
+mod export_form;
 mod extension_exports;
 mod render_queue;
 mod render_request;

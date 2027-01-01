@@ -1,4 +1,4 @@
-//! The edit the client's video was made from, in a timeline of its own: the
+//! The edit the watcher's video was made from, in a timeline of its own: the
 //! version is read from the project's history into a kernel nobody else knows,
 //! so that nothing of it can be saved, sent, undone or mistaken for the open
 //! project. It is drawn as the timeline draws, under a shade, and only its
@@ -33,7 +33,7 @@ pub(super) struct Edit {
     whole: bool,
     pub length: f64,
     kernel: KernelActor,
-    /// What the client wrote, over it.
+    /// What the watcher wrote, over it.
     #[cfg(target_os = "macos")]
     pins: Option<Entity<Pins>>,
 }
@@ -188,14 +188,14 @@ pub(crate) fn kind_symbol(kind: &str) -> Option<&'static str> {
     })
 }
 
-/// The timeline's panel while the client's video is looked at. Until its edit
+/// The timeline's panel while the watcher's video is looked at. Until its edit
 /// is read, the open one stands there under the same shade.
 pub(crate) fn panel(v: &mut Controller, bounds: pm_shell::layout::Rect, window: &mut Window, cx: &mut Context<Controller>) -> Option<AnyElement> {
     let tokens = v.timeline_panel_tokens();
     let body = (bounds.h - tokens.metrics.header).max(0.);
     let own = v.own_builtin_panel("timeline", bounds, window, cx);
     #[cfg(target_os = "macos")]
-    let notes = v.builtins.client_notes.clone();
+    let notes = v.builtins.link_notes.clone();
     let Some(edit) = &mut v.flip.edit else {
         return Some(div().relative().w_full().h(px(body)).children(own).child(shade(&tokens, cx).inset_0().occlude()).into_any_element());
     };

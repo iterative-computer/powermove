@@ -319,7 +319,7 @@ pub struct StoredMedia {
 pub enum UploadOf {
     Media { sha: Sha256, size: u64 },
     Object { sha: Sha1, size: u64 },
-    /// A video for a client, under its review link.
+    /// A video for a watcher, under its review link.
     Review { sha: Sha256, size: u64 },
 }
 #[derive(Clone, Debug, PartialEq, Deserialize)]

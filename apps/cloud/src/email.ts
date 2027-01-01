@@ -60,13 +60,13 @@ export const footageEndingEmail = (workspace: string, { why, sent, on, bytes, ow
   const keep = owner ? `To keep ${sent === 'only' ? it : 'the footage'} in the cloud, open Settings in Powermove and choose a plan, or fix the payment.` : `An owner can keep ${it} in the cloud by paying for ${it} in Settings.`;
   if (sent === 'only') return messageEmail(`Review videos in “${plain(workspace)}” leave the cloud on ${day}`, [
     `The plan of “${plain(workspace)}” has no review links.`,
-    `Clients can watch until ${day}. Then we’ll take the videos ${amount && `(${amount}) `}out of the cloud. Comments stay.`,
+    `They can be watched until ${day}. Then we’ll take the videos ${amount && `(${amount}) `}out of the cloud. Comments stay.`,
     'Projects, their footage and history stay in the cloud, and nothing on your Mac changes.',
     keep,
   ]);
   return messageEmail(`Footage in “${plain(workspace)}” leaves the cloud on ${day}`, [
     why === 'plan' ? `“${plain(workspace)}” stores what its plan doesn’t cover.` : `The extra storage “${plain(workspace)}” paid for runs out, and nothing renews it.`,
-    ...sent && why === 'plan' ? ['Videos sent to clients by review links go too: this plan has no links. Comments stay.'] : [],
+    ...sent && why === 'plan' ? ['Videos at review links go too: this plan has no links. Comments stay.'] : [],
     `From ${day} we’ll take ${amount && `${amount} of `}footage out of the cloud, files only old versions use first. Until then, open its projects in Powermove to download what you need.`,
     'Edits, their history and extensions stay in the cloud, and nothing on your Mac changes.',
     keep,

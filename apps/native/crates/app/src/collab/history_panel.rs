@@ -50,8 +50,8 @@ struct One {
     name: Option<String>,
     /// What the project is now.
     now: bool,
-    /// The clients who were sent it.
-    sent: Vec<String>,
+    /// The numbers it was sent to a review link as.
+    sent: Vec<u32>,
     /// What was made from the other, once that is read.
     two: Compared,
     /// Where what it changed is seen best.
@@ -112,12 +112,13 @@ impl One {
             _ => format!("the version of {day}, {time}"),
         }
     }
-    /// "Sent to Alder", nothing for one that nobody was sent.
-    fn sent_to(&self) -> String {
+    /// "Sent as V2", nothing for one that nobody was sent.
+    fn sent_as(&self) -> String {
         if self.sent.is_empty() {
             return String::new();
         }
-        format!("Sent to {}", pm_shell::avatar::names(self.sent.iter().map(String::as_str)))
+        let numbers: Vec<_> = self.sent.iter().map(|number| format!("V{number}")).collect();
+        format!("Sent as {}", pm_shell::avatar::names(numbers.iter().map(String::as_str)))
     }
     /// What others did came in with it.
     fn pulled(&self) -> bool {
@@ -245,24 +246,24 @@ impl History {
     }
 }
 
-/// Who was sent which version, by the project's links.
-type Sent = BTreeMap<ObjectId, Vec<String>>;
+/// Which version was sent as which video, by the project's links.
+type Sent = BTreeMap<ObjectId, Vec<u32>>;
 fn sent(document: &str, cx: &gpui::App) -> Sent {
     let mut sent = Sent::new();
     for review in links::of(document, cx).into_iter().rev() {
         for video in review.videos.iter().filter(|video| video.state != VideoState::Withdrawn) {
             let Some(version) = &video.commit else { continue };
-            let to: &mut Vec<String> = sent.entry(version.0).or_default();
-            if !to.contains(&review.client) {
-                to.push(review.client.clone());
+            let to = sent.entry(version.0).or_default();
+            if !to.contains(&video.number) {
+                to.push(video.number);
             }
         }
     }
     sent
 }
 /// The versions of the branch that is open, newest first, and whether there
-/// are older ones. `behind`: the project was changed since the newest. What a
-/// client was sent stands among them by when, though it was never saved.
+/// are older ones. `behind`: the project was changed since the newest. What
+/// was sent stands among them by when, though it was never saved.
 fn read(history: &ProjectHistory, limit: usize, behind: bool, ratio: f64, sent: &Sent) -> Result<(Vec<One>, bool), String> {
     let said = |e: pm_project_history::Error| e.to_string();
     let sessions = history.sessions(limit).map_err(said)?;
@@ -337,7 +338,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
             heading,
             name: one.called(),
             about: said([&one.by, &time]),
-            aside: one.sent_to(),
+            aside: one.sent_as(),
             current: one.now,
             picture: one.small.clone(),
         }
@@ -355,7 +356,7 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, more: Option<String>, 
     Spec {
         people: vec![person],
         title: one.called(),
-        note: said([by, &format!("{day}, {time}"), &one.sent_to()]),
+        note: said([by, &format!("{day}, {time}"), &one.sent_as()]),
         sides: match one.base {
             Some(_) => one.two.sides("Before", caption, t),
             None => one.two.one(caption, t),
@@ -757,10 +758,10 @@ mod tests {
         assert_eq!(called(|one| one.what = "Merged Warm Evening".into()), "Merged Warm Evening");
         assert_eq!(called(|one| (one.touched, one.base) = (Some(String::new()), None)), "First version");
         open.at = 1;
-        open.all[1].sent = vec!["Alder".into(), "Dana".into()];
+        open.all[1].sent = vec![2, 1];
         let shown = spec(&open, &people, None, &t);
-        assert_eq!((&*shown.entries[1].aside, &*shown.entries[0].aside), ("Sent to Alder and Dana", ""));
-        assert!(shown.note.ends_with(" · Sent to Alder and Dana"));
+        assert_eq!((&*shown.entries[1].aside, &*shown.entries[0].aside), ("Sent as V2 and V1", ""));
+        assert!(shown.note.ends_with(" · Sent as V2 and V1"));
         assert_eq!((shown.button.as_deref(), &*shown.title, shown.other), (Some("Restore This Version"), "First Cut", None));
         // The first there is was made from nothing.
         open.all[1].base = None;

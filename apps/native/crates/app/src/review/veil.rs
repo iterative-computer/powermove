@@ -1,4 +1,4 @@
-//! Keeps a client's words out of what agents see of the app's windows. What
+//! Keeps a watcher's words out of what agents see of the app's windows. What
 //! shows them has [`veil`] in it, and a capture taken for an agent covers
 //! those places ([`cover`]): only a held run ([`super::fix`]) is given a note,
 //! and only the one it is about.
@@ -8,7 +8,7 @@ use gpui::{App, Bounds, Global, IntoElement, Pixels, Styled as _, Window, canvas
 struct Found(Vec<Bounds<Pixels>>);
 impl Global for Found {}
 
-/// A child of whatever shows a client's words, drawing or picture: it covers
+/// A child of whatever shows a watcher's words, drawing or picture: it covers
 /// all of it.
 pub fn veil() -> impl IntoElement {
     let tell = |bounds, (), window: &mut Window, cx: &mut App| {
@@ -19,7 +19,7 @@ pub fn veil() -> impl IntoElement {
     };
     canvas(|_, _, _| {}, tell).absolute().inset_0()
 }
-/// Where client words are in `window` now: it is drawn once more for it, and
+/// Where watcher words are in `window` now: it is drawn once more for it, and
 /// that frame shown to nobody.
 fn places(window: &mut Window, cx: &mut App) -> Vec<Bounds<Pixels>> {
     cx.set_global(Found(vec![]));
@@ -65,7 +65,7 @@ mod tests {
         }
     }
     #[test]
-    fn a_clients_words_are_covered_where_they_are() {
+    fn their_words_are_covered_where_they_are() {
         let mut cx = TestAppContext::single();
         let window = cx.open_window(size(px(100.), px(50.)), |_, _| Shows(true));
         let covered = |above: usize, cx: &mut TestAppContext| {
