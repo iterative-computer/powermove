@@ -784,9 +784,16 @@ fn main() -> Result<()> {
     let gate = first_run::gate(plan, handle.clone(), tools, server.clone());
     #[cfg(not(target_os = "macos"))]
     let gate: pm_shell::Gate = Box::new(move |finish, cx| {
-        sheets::install(cx);
+        // The interface's own faces, before a window draws a word.
         #[cfg(target_os = "linux")]
-        platform::receive_launches(cx);
+        {
+            let fonts = pm_text::registry::BUNDLED_FONTS.iter().map(|f| (*f).into()).collect();
+            if let Err(error) = cx.text_system().add_fonts(fonts) {
+                eprintln!("The interface’s fonts couldn’t be read: {error:#}");
+            }
+            platform::receive_launches(cx);
+        }
+        sheets::install(cx);
         gate(finish, cx)
     });
     // Projects open as tabs or in windows of their own, by the setting,

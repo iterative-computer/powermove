@@ -29,5 +29,5 @@ pub fn font_families() -> Vec<String> {
 }
 #[cfg(not(target_os = "macos"))]
 pub fn font_families() -> Vec<String> {
-    vec![]
+    pm_text::registry::LinuxRegistry::new().family_names()
 }
