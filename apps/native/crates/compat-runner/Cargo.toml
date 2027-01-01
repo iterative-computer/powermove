@@ -55,7 +55,8 @@ path = "src/main.rs"
 # Linux has no HTTP stack of its own (net_linux.rs).
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "gzip", "brotli", "deflate"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
+sha1 = "0.10"
 bytes = "1"
 http-body = "1"
 # Nor a decoder of pictures and clips (pixels_linux.rs): the engine's read them.

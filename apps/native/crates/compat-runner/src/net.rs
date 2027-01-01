@@ -424,6 +424,8 @@ mod system {
 
 #[cfg(target_os = "macos")]
 pub(crate) use system::forgetful;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use system::{line, runtime};
 
 struct Http {
     result: Slot,
