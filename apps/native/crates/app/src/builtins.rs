@@ -2400,6 +2400,13 @@ impl Controller {
             } else {
                 open.contains(&id)
             };
+            // show_builtin mounts Settings and waits for its page before
+            // opening the drawn window. Don't race it for the mount ticket.
+            if cfg!(not(target_os = "macos")) && id == "settings"
+                && self.builtins.opening_windows.contains(id)
+            {
+                continue;
+            }
             if shown && runtime.is_parked(id) {
                 self.unpark(id, cx);
             } else if !shown
@@ -4356,9 +4363,9 @@ impl Controller {
                     });
                 }
             };
-            // Settings' window comes up at once; its page fills in when the
-            // panel has shown (a first show can take a while).
-            if id == "settings" {
+            // AppKit keeps Settings hidden while its page mounts. A drawn
+            // window is visible from its first frame, so await its page here.
+            if cfg!(target_os = "macos") && id == "settings" {
                 cx.spawn(async move |cx| run_show(cx).await).detach();
             } else {
                 run_show(cx).await;
@@ -4435,6 +4442,14 @@ impl Controller {
                     if let Some(tokens) = &popover {
                         pm_shell::popover_frame(window, tokens);
                     }
+                    #[cfg(not(target_os = "macos"))]
+                    let chrome = if settings {
+                        crate::settings_window::install(owner.clone(), cx)
+                    } else {
+                        None
+                    };
+                    #[cfg(target_os = "macos")]
+                    let chrome = None;
                     cx.new(|cx| {
                         cx.observe(&owner, |_, _, cx| cx.notify()).detach();
                         let keys = PopoverKeys::new(cx);
@@ -4504,7 +4519,7 @@ impl Controller {
                             drag: None,
                             cancelled_press: false,
                             editor: parent,
-                            chrome: None,
+                            chrome,
                         }
                     })
                 },
@@ -4528,17 +4543,6 @@ impl Controller {
                         }
                         // Settings' AppKit frame goes on once GPUI hears its
                         // view's size changes (after the window is built).
-                        #[cfg(not(target_os = "macos"))]
-                        if settings {
-                            let owner = cx.entity();
-                            cx.defer(move |cx| {
-                                let chrome = crate::settings_window::install(owner, cx);
-                                let _ = handle.update(cx, |w, _, cx| {
-                                    w.chrome = chrome;
-                                    cx.notify();
-                                });
-                            });
-                        }
                         #[cfg(target_os = "macos")]
                         if settings {
                             let owner = cx.entity();
