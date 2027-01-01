@@ -65,6 +65,8 @@ pub struct Transport {
     pub audio: Option<std::sync::Arc<AudioLink>>,
     // Deadline, previous device epoch, requested rate, requested media start.
     awaiting: Option<(i64, Option<u32>, PlaybackRate, i64)>,
+    /// A Play whose first picture isn't drawn yet.
+    undrawn: Option<Undrawn>,
     /// The last wait for the audio clock that ended: how long it took (µs)
     /// and whether it ended on the host clock instead. Taken by the trace.
     pub started: Option<(i64, bool)>,
@@ -75,6 +77,16 @@ pub struct Transport {
     /// The Mixer's monitor solo (`None`: every strip), kept for a link that
     /// opens later.
     solo: Option<std::collections::HashSet<String>>,
+}
+/// How long a Play waits for its first picture before it starts without.
+const FIRST_PICTURE_MAX_US: i64 = 10_000_000;
+/// What a start still needs once its picture is there, for the sound to be
+/// queued: a picture drawn sooner costs the start nothing.
+const DRAWN_LEAD_US: i64 = PREROLL_US / 2;
+#[derive(Clone, Copy)]
+struct Undrawn {
+    rate: PlaybackRate,
+    asked: i64,
 }
 /// The first vsync on `grid` at or after `at` (host µs). The picture can only
 /// change on vsync, so a run whose first sample is heard exactly on that line
@@ -103,6 +115,7 @@ impl Transport {
             clock: TransportClock::new(frame_ticks),
             audio: None,
             awaiting: None,
+            undrawn: None,
             started: None,
             fallback: false,
             audible: false,
@@ -172,8 +185,78 @@ impl Transport {
     pub(crate) fn pause_at(&mut self, at: i64) {
         self.clock.apply(TransportCommand::Pause, at);
         self.awaiting = None;
+        self.undrawn = None;
         if let Some(audio) = &self.audio {
             audio.send(AudioCtl::Pause);
+        }
+    }
+
+    /// Plays once the picture it starts from is drawn as playing ones are
+    /// ([`Self::drawn`]), so the sound never runs ahead of a picture that
+    /// isn't there. A change of speed while it plays is a [`Self::command`].
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn play_drawn(&mut self, rate: PlaybackRate, now: i64) {
+        if self.clock.is_playing() || self.awaiting.is_some() || rate.num == 0 {
+            return self.command(TransportCommand::Play { rate }, now);
+        }
+        let asked = self.undrawn.map_or(now, |play| play.asked);
+        self.clock.hold(self.start_from(rate, now), now);
+        self.undrawn = Some(Undrawn { rate, asked });
+    }
+    /// A Play waits for its first picture.
+    pub(crate) fn undrawn(&self) -> bool {
+        self.undrawn.is_some()
+    }
+    /// The picture a Play waited for is there, or never will be: it starts.
+    pub(crate) fn drawn(&mut self, now: i64) {
+        if let Some(Undrawn { rate, asked }) = self.undrawn.take() {
+            let at = (asked + PREROLL_US).max(now + DRAWN_LEAD_US);
+            let before = self.audio_epoch();
+            self.play(rate, now, at, false, before);
+        }
+    }
+    /// The epoch of the device clock's last sample.
+    fn audio_epoch(&self) -> Option<u32> {
+        let clock = self.audio.as_ref()?.clock()?;
+        clock.latest().map(|sample| sample.epoch)
+    }
+    /// Where a run at `rate` starts: at the playhead, or past the end (or
+    /// back before the start) from the other side.
+    fn start_from(&self, rate: PlaybackRate, now: i64) -> i64 {
+        let from = self.clock.picture_at(now);
+        let range = self.clock.loop_range();
+        let start = range.map_or(0, |r| r.start.get());
+        let end = range.map(|r| r.end.get()).or(self.clock.end());
+        if rate.num > 0 && end.is_some_and(|end| from >= end) {
+            return start;
+        }
+        if rate.num < 0 && from <= start {
+            return end.unwrap_or(from);
+        }
+        from
+    }
+    /// Picture and sound start on the first vsync from `at`.
+    fn play(&mut self, rate: PlaybackRate, now: i64, at: i64, running: bool, before: Option<u32>) {
+        let mut from = self.clock.picture_at(now);
+        if !running {
+            from = self.start_from(rate, now);
+            self.clock.hold(from, now);
+        }
+        let start = align_to_grid(at, self.grid);
+        self.clock.play_at(rate, now, start);
+        if let Some(a) = self.audio.as_ref().filter(|_| self.audible) {
+            a.send(AudioCtl::Play {
+                from,
+                rate,
+                at: start,
+            });
+            self.clock.hold(from, now);
+            self.awaiting = Some((
+                now + crate::clock::AUDIO_START_TIMEOUT_US,
+                before,
+                rate,
+                from,
+            ));
         }
     }
 
@@ -182,48 +265,25 @@ impl Transport {
             self.pause_at(now);
             return;
         }
-        let before = self
-            .audio
-            .as_ref()
-            .and_then(|a| a.clock())
-            .and_then(|c| c.latest())
-            .map(|s| s.epoch);
+        let before = self.audio_epoch();
         let rate = self.awaiting.map_or(self.clock.rate(), |a| a.2);
         let running = self.clock.is_playing() || self.awaiting.is_some();
+        // Any other way to start or move on replaces a Play still undrawn; a
+        // seek only moves it.
+        if !matches!(
+            cmd,
+            TransportCommand::Seek { .. }
+                | TransportCommand::SetLoop { .. }
+                | TransportCommand::AudioScrub { .. }
+        ) {
+            self.undrawn = None;
+        }
         match cmd {
             TransportCommand::Play { rate } => {
                 if running && rate == self.clock.rate() {
                     return;
                 }
-                let mut from = self.clock.picture_at(now);
-                if !running {
-                    let range = self.clock.loop_range();
-                    let start = range.map_or(0, |r| r.start.get());
-                    let end = range.map(|r| r.end.get()).or(self.clock.end());
-                    if rate.num > 0 && end.is_some_and(|end| from >= end) {
-                        from = start;
-                    }
-                    if rate.num < 0 && from <= start {
-                        from = end.unwrap_or(from);
-                    }
-                    self.clock.hold(from, now);
-                }
-                let start = align_to_grid(now + PREROLL_US, self.grid);
-                self.clock.play_at(rate, now, start);
-                if let Some(a) = self.audio.as_ref().filter(|_| self.audible) {
-                    a.send(AudioCtl::Play {
-                        from,
-                        rate,
-                        at: start,
-                    });
-                    self.clock.hold(from, now);
-                    self.awaiting = Some((
-                        now + crate::clock::AUDIO_START_TIMEOUT_US,
-                        before,
-                        rate,
-                        from,
-                    ));
-                }
+                self.play(rate, now, now + PREROLL_US, running, before);
             }
             TransportCommand::PlayAround {
                 pre_roll,
@@ -286,6 +346,9 @@ impl Transport {
         }
     }
     pub fn poll(&mut self, now: i64) -> ClockSample {
+        if self.undrawn.is_some_and(|play| now >= play.asked + FIRST_PICTURE_MAX_US) {
+            self.drawn(now);
+        }
         if let Some(a) = &self.audio {
             if let Some(s) = a.clock().and_then(|c| c.latest()) {
                 let accept = match self.awaiting {
@@ -350,14 +413,17 @@ impl Transport {
         self.clock.host_at(media)
     }
     pub fn running(&self) -> bool {
-        self.clock.is_playing() || self.awaiting.is_some()
+        self.clock.is_playing() || self.awaiting.is_some() || self.undrawn.is_some()
     }
     /// The range it plays around in.
     pub(crate) fn turns(&self) -> Option<pm_protocol::common::TickRange> {
         self.clock.loop_range().filter(|r| r.is_valid())
     }
     pub fn rate(&self) -> PlaybackRate {
-        self.awaiting.map_or(self.clock.rate(), |a| a.2)
+        self.undrawn
+            .map(|play| play.rate)
+            .or(self.awaiting.map(|a| a.2))
+            .unwrap_or(self.clock.rate())
     }
 }
 
@@ -444,6 +510,95 @@ mod start_wait_tests {
         assert!(transport.fallback && transport.clock.is_playing());
         transport.poll(asked + 2 * crate::clock::AUDIO_START_TIMEOUT_US);
         assert_eq!(transport.started, None, "reported once");
+    }
+}
+
+#[cfg(test)]
+mod undrawn_tests {
+    use super::*;
+    use pm_protocol::common::{TICKS_PER_SECOND as S, Ticks};
+
+    const PLAY: PlaybackRate = PlaybackRate::NORMAL;
+
+    #[test]
+    fn a_play_starts_when_its_first_picture_is_there() {
+        let mut transport = Transport::new(S / 30);
+        transport.clock.hold(2 * S, 0);
+        transport.play_drawn(PLAY, 0);
+        assert!(transport.undrawn() && transport.running());
+        assert_eq!(transport.rate(), PLAY, "the button shows it playing");
+        let sample = transport.poll(3_000_000);
+        assert_eq!(sample.state, TransportState::Stopped);
+        assert_eq!(sample.media_time.get(), 2 * S);
+
+        transport.drawn(3_000_000);
+        assert!(!transport.undrawn() && transport.clock.is_playing());
+        let starts = 3_000_000 + DRAWN_LEAD_US;
+        assert_eq!(transport.clock.media_at(starts), 2 * S, "nothing is passed over");
+        assert_eq!(transport.clock.media_at(starts + 1_000_000), 3 * S);
+    }
+
+    /// The sound is asked for with the picture, not with the Play.
+    #[test]
+    fn the_sound_waits_too() {
+        let doc = pm_model::Document::new(None, 1);
+        let link = AudioLink::start(doc, "C".into(), Default::default(), Box::new(|_| {}));
+        let link = std::sync::Arc::new(link.unwrap());
+        let mut transport = Transport::new(S / 30);
+        (transport.audio, transport.audible) = (Some(link.clone()), true);
+        transport.play_drawn(PLAY, 0);
+        transport.poll(3_000_000);
+        assert_eq!(link.status().ingress_request_us, None);
+        transport.drawn(3_000_000);
+        assert!(link.status().ingress_request_us.is_some());
+    }
+
+    /// The start is where a Play puts it that waits for nothing.
+    #[test]
+    fn a_picture_drawn_at_once_costs_the_start_nothing() {
+        let (mut waited, mut plain) = (Transport::new(S / 30), Transport::new(S / 30));
+        waited.play_drawn(PLAY, 1_000);
+        waited.drawn(1_000 + PREROLL_US - DRAWN_LEAD_US);
+        plain.command(TransportCommand::Play { rate: PLAY }, 1_000);
+        let at = 1_000_000;
+        assert_eq!(waited.clock.media_at(at), plain.clock.media_at(at));
+    }
+
+    #[test]
+    fn a_picture_that_never_comes_does_not_stop_it() {
+        let mut transport = Transport::new(S / 30);
+        transport.play_drawn(PLAY, 5);
+        transport.poll(5 + FIRST_PICTURE_MAX_US - 1);
+        assert!(transport.undrawn());
+        transport.poll(5 + FIRST_PICTURE_MAX_US);
+        assert!(!transport.undrawn() && transport.clock.is_playing());
+    }
+
+    #[test]
+    fn a_pause_takes_it_back_and_a_seek_moves_it() {
+        let mut transport = Transport::new(S / 30);
+        transport.play_drawn(PLAY, 0);
+        transport.pause_at(10);
+        assert!(!transport.running());
+        transport.drawn(20);
+        assert!(!transport.running(), "a late picture starts nothing");
+
+        transport.play_drawn(PLAY, 30);
+        let seek = TransportCommand::Seek {
+            time: Ticks::new(4 * S).unwrap(),
+            mode: pm_protocol::clock::SeekMode::Exact,
+        };
+        transport.command(seek, 40);
+        assert!(transport.undrawn());
+        transport.drawn(50);
+        assert_eq!(transport.clock.media_at(30 + PREROLL_US), 4 * S);
+
+        // At the end it starts over, and that is the picture it waits for.
+        let mut transport = Transport::new(S / 30);
+        transport.clock.set_end(Some(S));
+        transport.clock.hold(S, 0);
+        transport.play_drawn(PLAY, 0);
+        assert_eq!(transport.poll(1).media_time.get(), 0);
     }
 }
 

@@ -105,6 +105,18 @@ unresolved composition also leaves nothing to hear but is reported as the
 viewer's status error. Pause and seek cannot adopt the previous run's device
 epoch. The inherited audio-start timeout is used; fallback is visible in status.
 
+Off the Mac a Play also waits for its first picture (`Transport::play_drawn`):
+the clock holds at the playhead and the sound isn't asked for until a playing
+picture of that time is drawn, at most ten seconds. One drawn within half the
+preroll costs the start nothing. On the Mac a run starts after the preroll
+whatever the picture does, as before.
+
+A Vulkan driver can take seconds over the pass that reads stills and video
+(`Renderer::prewarm_source`, one per output format). The engine has it made on
+threads of its own when it starts and when a project opens, and keeps every
+compiled pipeline in `shader-cache/pipelines` (`pipelines.rs`): one file for a
+card, its driver and a build, with a hash; any other is ignored and replaced.
+
 `jobs::ExportRequest::new` freezes the kernel document/revision, `JobSpec::Export`,
 media catalog and destination. A worker calls `ExportHandle::start(executable,
 request)`: that executable starts itself with `--engine-job`. Integrators must

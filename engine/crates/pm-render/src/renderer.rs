@@ -756,6 +756,32 @@ impl Renderer {
         queued
     }
 
+    /// What makes the pass that reads stills and video into `format`, for a
+    /// thread of the host's own. `None`: it is there.
+    pub fn prewarm_source(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> Option<impl FnOnce() + Send + use<>> {
+        self.pipelines.prewarm_source(format)
+    }
+
+    /// The formats the stills and video of `composition` are read into: the
+    /// working one, and bytes for the frames of a playing preview.
+    pub fn source_formats(document: &Document, composition: &str) -> Vec<wgpu::TextureFormat> {
+        let media = media_prepare::program_layers(document, composition)
+            .iter()
+            .filter_map(|layer| pm_eval::node::string(layer.get("type")))
+            .any(|kind| matches!(kind.as_str(), Some("video" | "image")));
+        if !media {
+            return Vec::new();
+        }
+        let precision = document
+            .root()
+            .and_then(|root| crate::composite::color::project_color(root).ok())
+            .map_or(Precision::Float16, |color| color.precision);
+        vec![pm_gpu::target::working_format(precision), wgpu::TextureFormat::Rgba8Unorm]
+    }
+
     /// Time spent building or waiting for effect pipelines since the last sample.
     pub fn take_effect_program_build_us(&mut self) -> u64 {
         self.effects.take_program_build_us()
