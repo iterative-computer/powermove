@@ -759,6 +759,8 @@ export class ExportModel {
       ["export"],
     );
     if (this.disposed) await this.stop();
+    // Also has the formats checked before the sheet is first opened.
+    else await this.command("export.queue.list");
   }
   async command(id: string, args: Json = {}) {
     if (this.disposed) throw new Error("Export panel retired");
