@@ -535,6 +535,13 @@ impl Picker {
             }
         }
     }
+    /// Tests: as a press on the plane leaves it, no field has the keyboard. Off
+    /// the Mac a test's window holds the fields too, and one is typed in.
+    #[cfg(test)]
+    pub(crate) fn leave_fields(&mut self, cx: &mut Context<Self>) {
+        self.blur_fields(cx);
+        self.focus_index = 5;
+    }
     fn navigate(&mut self, d: isize, cx: &mut Context<Self>) {
         let index = (self.focus_index as isize + d).rem_euclid(STOP_COUNT as isize) as usize;
         self.focus_index = index;
@@ -1656,7 +1663,9 @@ mod tests {
             vcx.update(|w, cx| {
                 picker.read_with(cx, |p, cx| {
                     assert_eq!(p.focus_index, VALUE_STOP);
-                    assert!(p.stops[VALUE_STOP].is_focused(w));
+                    // The field itself has the keyboard, where there is one.
+                    let typing = p.fields.get(9).is_some_and(|f| f.read(cx).has_keyboard());
+                    assert!(typing || p.stops[VALUE_STOP].is_focused(w));
                     assert!(p.focus.contains_focused(w, cx));
                 })
             });

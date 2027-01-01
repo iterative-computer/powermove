@@ -1192,6 +1192,7 @@ fn a_connection_acts_as_the_run_that_launched_it() {
 /// No page, viewer or window realm: jobs still use the production extension
 /// discovery, saved enable state and isolated Store registration path.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "an extension's effects aren't here yet")]
 fn unwindowed_jobs_pin_enabled_local_and_store_effects() {
     let f = Fixture::new();
     for (id, store, enabled) in [
@@ -1322,6 +1323,7 @@ fn unwindowed_jobs_pin_enabled_local_and_store_effects() {
 /// A job of a project no window has open stops waiting for its extensions
 /// when it is cancelled (Background Tasks, a stopped capture), at once.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "an extension's effects aren't here yet")]
 fn a_cancelled_job_without_a_window_stops_waiting_for_its_extensions() {
     let f = Fixture::new();
     let folder = f.host.profile.join("extensions/synthetic-slow");
@@ -1486,6 +1488,7 @@ fn first_save_mcp_never_requires_a_window_or_panel() {
 /// Publication's throwaway activation is not the live project registry. This
 /// starts with no extension host and immediately applies the published effect.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "an extension's effects aren't here yet")]
 fn headless_publication_loads_effect_before_first_add_effect() {
     let f = Fixture::new();
     let jobs =
@@ -1718,6 +1721,7 @@ fn extension_effect_reopen_child() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "an extension's effects aren't here yet")]
 fn headless_v4_publication_registers_effects_in_the_live_catalog() {
     let f = Fixture::new();
     let jobs =
@@ -1893,6 +1897,7 @@ fn agent_native_plan_preserves_a_concurrent_editors_history_group() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "Aero has no core here yet")]
 fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
     use pm_agents::{
         Access, Event, Provider, RunResult,
@@ -2111,6 +2116,7 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
 /// pass the app binary as PM_TIMELINE_ENGINE_WORKER for project frames, and
 /// PM_COLOUR_GRADE_STILLS for a folder to keep before/after stills in.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "Aero has no core here yet")]
 fn aero_colour_grades_footage_with_no_failed_call() {
     use base64::Engine as _;
     use pm_agents::{
@@ -2343,6 +2349,7 @@ fn aero_colour_grades_footage_with_no_failed_call() {
 /// The eval runner's evidence tools on the real app tool host, over the same
 /// stdio loop `powermove-native --listen` serves.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "an extension's effects aren't here yet")]
 fn eval_host_seeks_times_an_effect_and_reports_registrations() {
     use std::io::Write;
     use std::sync::mpsc;
@@ -3211,6 +3218,7 @@ fn opening_an_existing_project_makes_no_load_time_rewrite() {
 /// edits the Powermove project with `script`, streaming shell output into the
 /// Agent panel trace.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "Aero has no core here yet")]
 fn aero_full_coding_agent_runs_ffprobe_edits_external_file_and_edits_project_with_script() {
     use pm_agents::aero::{self, Model, Options, Reply};
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -4521,7 +4521,7 @@ mod tests {
                 "-i",
                 "color=black:s=2000x1200:r=30:d=0.1",
                 "-c:v",
-                "prores_videotoolbox",
+                if cfg!(target_os = "macos") { "prores_videotoolbox" } else { "prores" },
                 "-profile:v",
                 "proxy",
             ],

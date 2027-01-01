@@ -1371,7 +1371,7 @@ fn timeline_mcp_saved_project_strips_move_and_trim(cx: &mut TestAppContext) {
 }
 
 fn press_select_all(stage: &mut Stage, cx: &mut TestAppContext) {
-    stage.vcx.simulate_keystrokes("cmd-a");
+    stage.vcx.simulate_keystrokes("secondary-a");
     stage.idle(cx);
 }
 
