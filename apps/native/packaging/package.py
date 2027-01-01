@@ -212,13 +212,13 @@ HELPER_ENTITLEMENTS = {
 
 
 # Bundle resources the app reads by name (bundle-dev.sh copies the same set).
-RESOURCES = {
-    "little-victory-deep.wav": "bundle/little-victory-deep.wav",
+CREDITS = {
     "Credits.rtf": "bundle/Credits.rtf",
     "Distortion Waves License.txt": "bundle/Distortion Waves License.txt",
     "Pierre Icons License.txt": "crates/shell/icons/pierre/LICENSE",
     "Winkfold Avatars License.txt": "crates/shell/assets/avatars/LICENSE",
 }
+RESOURCES = {"little-victory-deep.wav": "bundle/little-victory-deep.wav", **CREDITS}
 
 
 def bundle(executable, destination, channel, version, build,
