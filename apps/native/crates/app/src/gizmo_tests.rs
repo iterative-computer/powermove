@@ -4578,7 +4578,7 @@ fn the_mouse_wheel_zooms_in_blenders_steps_and_pans_with_ctrl_or_shift(cx: &mut 
     in_3d(&mut s, cx);
     let h = applied(&s);
     let a = view(&s);
-    let notch = gpui::ScrollDelta::Lines(point(0., super::studio3d::NOTCH_LINES));
+    let notch = gpui::ScrollDelta::Lines(point(0., crate::gizmo::studio3d::NOTCH_LINES));
     scroll(&mut s, cx, notch, Modifiers::none());
     let b = view(&s);
     assert!((reach(a) / reach(b) - 1.2).abs() < 1e-6, "{} {}", reach(a), reach(b));
