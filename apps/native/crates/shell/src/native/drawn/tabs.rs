@@ -25,6 +25,8 @@ const CLOSE_ROOM: f32 = tab::CLOSE_PAD + tab::CLOSE + tab::GAP;
 /// Between the name, the branch and the state of the one project.
 const TITLE_JOIN: f32 = 12.;
 const CHEVRON: f32 = 9.;
+/// Less than this of a cut off tab shows nothing of it, half as much again all.
+const SLIVER: f32 = 48.;
 /// How far one notch of a wheel scrolls the strip.
 const WHEEL_LINE: f32 = 40.;
 
@@ -827,8 +829,12 @@ impl Chrome {
                 }
                 _ => animate(&self.motion.values, place, to, pm_design::motion::Spring::SNAP),
             };
+            // Too little of a tab to read its name is left out.
+            let seen = (x + cell.width).min(offset + layout.viewport as f32) - x.max(offset);
+            let clear = ((seen - SLIVER) / (SLIVER / 2.)).clamp(0., 1.);
             let element = self
                 .cell(cell, i, x, held.map(|c| c.3), &stood[..projects], kit, inks, &t, window, cx)
+                .when(held.is_none() && seen < cell.width && clear < 1., |d| d.opacity(clear))
                 .into_any_element();
             if held.is_some() {
                 lifted = Some(element);

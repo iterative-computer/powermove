@@ -317,20 +317,26 @@ impl Host {
             let place = div().absolute().top_0().left_0().w_full().h(height).style().clone();
             div().absolute().inset_0().when(ink < 1., |d| d.opacity(ink)).child(AnyView::from(chrome).cached(place))
         });
-        let surround = host.borrow().viewer_rect.get().filter(|_| !aside);
+        // The viewer stands where this frame puts it: known once it is painted.
+        let surround = (!aside).then(|| host.borrow().viewer_rect.clone()).map(|rect| {
+            let color = rgb(tokens.colors.viewer);
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    if let Some(r) = rect.get() {
+                        let at = Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
+                        window.paint_quad(fill(at, color));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
         let inside = rounded(div())
             .absolute()
             .inset_0()
             .overflow_hidden()
-            .children(surround.map(|r| {
-                div()
-                    .absolute()
-                    .left(px(r.x))
-                    .top(px(r.y))
-                    .w(px(r.w))
-                    .h(px(r.h))
-                    .bg(rgb(tokens.colors.viewer))
-            }))
+            .children(surround)
             .children(under.map(layer))
             .child(content)
             .children(over.map(layer))
@@ -353,7 +359,7 @@ impl Host {
                 tiling != Tiling::tiled(),
                 |d| d.shadow(window_shadow(&tokens, window.is_window_active())),
             ))
-            .child(watch_button())
+            .child(watch_button(host))
             .child(inside)
             .children(edges(tiling, window))
             .child(menu_overlay(window, cx))
@@ -380,8 +386,67 @@ impl Host {
             if on_bar && matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 return false;
             }
+            let field = window.context_stack().iter().any(|c| c.contains("TextField"));
+            if !window.has_active_prompt() && !host.borrow().keys.recording {
+                // Nothing in the window has the keyboard: Tab starts at the bar.
+                let m = event.keystroke.modifiers;
+                if event.keystroke.key == "tab"
+                    && !(m.control || m.alt || m.platform)
+                    && window.focused(cx).is_none_or(|focus| focus == *back)
+                    && !host.borrow().composition_canvas_focused()
+                    && host.borrow().focus_toolbar(m.shift)
+                {
+                    host.borrow().keyboard_navigated.set(true);
+                    return true;
+                }
+                if let Some((command, args)) = host.borrow().moves_on(event, field, on_bar) {
+                    host.borrow().keyboard_navigated.set(true);
+                    host.borrow().send_command(command, args);
+                    return true;
+                }
+                if !field && host.borrow().control_keeps(event) {
+                    return false;
+                }
+            }
         }
         menu_bar::key_down(host, event, window, cx)
+    }
+    /// Tab goes to the next control, through the bar too, and Ctrl+F6 to the
+    /// next panel; Ctrl+Tab as well when there is no other tab. A field and
+    /// the canvas have their own use for Tab.
+    fn moves_on(
+        &self,
+        event: &KeyDownEvent,
+        field: bool,
+        on_bar: bool,
+    ) -> Option<(&'static str, Vec<serde_json::Value>)> {
+        let m = event.keystroke.modifiers;
+        if m.alt || m.platform {
+            return None;
+        }
+        let points = || matches!(self.bar.borrow().tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        match (event.keystroke.key.as_str(), m.control) {
+            ("tab" | "f6", true) if m.shift => Some(("shellPanelPrevious", vec![])),
+            ("tab" | "f6", true) => Some(("shellPanelNext", vec![])),
+            ("tab", false) if field => None,
+            ("tab", false) if !on_bar && self.composition_canvas_focused() && (!m.shift || points()) => None,
+            ("tab", false) if m.shift => Some(("shellFocusPrevious", vec![on_bar.into()])),
+            ("tab", false) => Some(("shellFocusNext", vec![on_bar.into()])),
+            _ => None,
+        }
+    }
+    /// Return and the arrows are the focused control's, and Space when Tab
+    /// went to it; after a click Space still plays.
+    fn control_keeps(&self, event: &KeyDownEvent) -> bool {
+        if event.keystroke.modifiers.modified() {
+            return false;
+        }
+        let control = self.keyboard_control_focus.get();
+        match event.keystroke.key.as_str() {
+            "enter" | "up" | "down" | "left" | "right" => control || self.splitter_focus,
+            "space" => control && self.keyboard_navigated.get(),
+            _ => false,
+        }
     }
     /// Asks for a frame of the bar.
     fn changed(&self) {
@@ -982,12 +1047,16 @@ fn edges(tiling: Tiling, window: &Window) -> Vec<AnyElement> {
 }
 
 /// Tells the launch side when the left button goes down and comes up over the
-/// window, whoever takes the press.
-fn watch_button() -> impl IntoElement {
+/// window, whoever takes the press. Any press ends going about by Tab.
+fn watch_button(host: &Rc<RefCell<Host>>) -> impl IntoElement + use<> {
+    let host = host.clone();
     canvas(
         |_, _, _| (),
-        |_, _, window, _| {
-            window.on_mouse_event(|event: &MouseDownEvent, phase, _, _| {
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+                if phase.capture() {
+                    host.borrow().keyboard_navigated.set(false);
+                }
                 if phase.capture() && event.button == MouseButton::Left {
                     crate::launch::note_button(true);
                 }

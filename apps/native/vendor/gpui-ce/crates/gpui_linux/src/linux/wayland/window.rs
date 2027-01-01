@@ -137,6 +137,9 @@ pub struct WaylandWindowState {
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
+    /// The newest size of an interactive resize that came before the last
+    /// one was drawn, and its serial: the next frame takes it.
+    throttled_configure: Option<(u32, InProgressConfigure)>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -646,6 +649,7 @@ impl WaylandWindowState {
             window_bounds: options.bounds,
             in_progress_configure: None,
             resize_throttle: false,
+            throttled_configure: None,
             client,
             appearance,
             handle,
@@ -985,9 +989,16 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame(&self) {
-        self.frame_loop.set(FrameLoop::Ticking);
         let mut state = self.state.borrow_mut();
         state.resize_throttle = false;
+        if let Some((serial, configure)) = state.throttled_configure.take() {
+            let newer = state.in_progress_configure.replace(configure);
+            drop(state);
+            self.handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
+            state = self.state.borrow_mut();
+            state.in_progress_configure = newer;
+        }
+        self.frame_loop.set(FrameLoop::Ticking);
         // GPUI may throttle this tick without calling draw, so leave the request
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
@@ -1148,8 +1159,11 @@ impl WaylandWindowStatePtr {
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
                     // Limit interactive resizes to once per vblank
+                    state.throttled_configure = None;
                     if configure.resizing && state.resize_throttle {
-                        state.surface_state.ack_configure(serial);
+                        state.throttled_configure = Some((serial, configure));
+                        drop(state);
+                        self.schedule_frame();
                         return;
                     } else if configure.resizing {
                         state.resize_throttle = true;
