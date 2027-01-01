@@ -4,7 +4,7 @@
 pub mod sheet_layout;
 
 /// This computer, in a sentence.
-pub const HERE: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
+pub use pm_kernel::error::HERE;
 
 pub mod recovery;
 

@@ -6335,6 +6335,8 @@ impl Controller {
                     }
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            "about" => crate::alert::about(&self.host.borrow().window),
             // The gear and ⌘, toggle: Settings showing closes, back to the
             // tab it came forward over; open behind another tab, it comes
             // forward. Its rows have saved as they changed (as its × closes).

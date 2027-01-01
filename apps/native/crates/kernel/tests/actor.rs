@@ -124,7 +124,7 @@ fn reads_of_the_history_publish_nothing() {
     }));
     assert!(events.recv_timeout(Duration::from_millis(100)).is_err());
     call(Call::History(HistoryCall::Undo));
-    assert!(events.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert!(events.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
     assert!(!holds());
 }
 
@@ -300,8 +300,17 @@ fn a_project_that_is_looked_at_takes_nothing_from_the_person() {
     }
     let now = kernel.published("P").unwrap();
     assert!(Arc::ptr_eq(&was, &now), "nothing was even published");
-    let told = events.try_iter().filter(|e| matches!(e, KernelEvent::LooksOnly { .. })).count();
+    // An event may come just after its answer.
+    let told = std::iter::from_fn(|| events.recv_timeout(std::time::Duration::from_secs(5)).ok())
+        .filter(|e| matches!(e, KernelEvent::LooksOnly { .. }))
+        .take(number * 2)
+        .count();
     assert_eq!(told, number * 2);
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| matches!(e, KernelEvent::LooksOnly { .. }))
+    );
 
     let panels = WorkspaceCall::Mutate { next: parse("{\"a\":1}").unwrap(), threw: None };
     kernel.call_blocking("P", Request::new(Caller::realm(9, 1, Origin::Interface), panels)).unwrap();

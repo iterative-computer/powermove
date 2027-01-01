@@ -1805,6 +1805,11 @@ fn split_and_trim_render_identical_frames_around_cut_headlessly() {
             .into_os_string()
     }))
     .join("bin/ffmpeg");
+    let background = if cfg!(target_os = "macos") {
+        ("taskpolicy", ["-b"])
+    } else {
+        ("nice", ["-n19"])
+    };
     for (path, args) in [
         (
             &video,
@@ -1834,8 +1839,8 @@ fn split_and_trim_render_identical_frames_around_cut_headlessly() {
         ),
     ] {
         assert!(
-            std::process::Command::new("taskpolicy")
-                .arg("-b")
+            std::process::Command::new(background.0)
+                .args(background.1)
                 .arg(&ffmpeg)
                 .args(["-v", "error", "-y"])
                 .args(args)
