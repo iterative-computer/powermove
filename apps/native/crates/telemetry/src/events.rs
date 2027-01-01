@@ -80,12 +80,19 @@ pub struct SuperProperties {
     /// "release", "beta" or "dev".
     pub channel: &'static str,
     /// e.g. "26.1".
+    #[cfg(target_os = "macos")]
     pub macos_version: String,
-    /// e.g. "Apple M3 Max".
+    #[cfg(not(target_os = "macos"))]
+    #[serde(flatten)]
+    pub linux: Linux,
+    /// e.g. "Apple M3 Max", "AMD Ryzen 9 9950X 16-Core Processor".
     pub chip: String,
     pub ram_bucket: &'static str,
-    pub display_count: u32,
-    pub display_max_scale: f32,
+    /// On Linux both are known once the first window is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_max_scale: Option<f32>,
     /// Language code only, e.g. "en".
     pub locale: String,
     /// Region code only, e.g. "US".
@@ -98,10 +105,34 @@ pub struct SuperProperties {
     pub session_id: String,
 }
 
+/// What only Linux has to say with every event: one system is many there.
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, Clone, Serialize)]
+pub struct Linux {
+    #[serde(rename = "$os")]
+    pub os: &'static str,
+    /// The distribution's version, e.g. "24.04", or "unknown".
+    #[serde(rename = "$os_version")]
+    pub os_version: String,
+    /// The distribution's own id, e.g. "ubuntu", "fedora".
+    pub distribution: String,
+    /// "GNOME", "KDE", … from a fixed list, else "other".
+    pub desktop: &'static str,
+    /// "Wayland" or "X11", known once the first window is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_server: Option<&'static str>,
+    /// As its driver names it, e.g. "NVIDIA GeForce RTX 5080".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphics_card: Option<String>,
+    /// The driver and its version, e.g. "radv Mesa 25.2.3".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphics_driver: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchKind {
-    /// The first launch since the Mac started (no app binary pages cached).
+    /// The first launch since the computer started (no app binary pages cached).
     Cold,
     Warm,
 }
@@ -399,8 +430,9 @@ pub struct PerfSummary {
     pub peak_footprint_mb: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_metal_mb: Option<u64>,
-    /// "nominal", "fair", "serious" or "critical".
-    pub thermal_state_max: &'static str,
+    /// "nominal", "fair", "serious" or "critical" (a Mac says).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thermal_state_max: Option<&'static str>,
     pub on_battery: bool,
     /// Events the capture queue dropped because it was full.
     pub telemetry_dropped: u64,
@@ -679,9 +711,37 @@ pub fn clean_id(id: &str) -> Option<String> {
     ok.then(|| id.to_owned())
 }
 
+/// A name a maker gave a part of the computer or its driver, e.g. "AMD Radeon
+/// RX 6800/6800 XT (RADV NAVI21)", at most 80 characters. Anything that could
+/// be a path or a person's text is refused.
+pub fn part_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    let ok = !name.is_empty()
+        && name.len() <= 80
+        && !name.starts_with(['/', '~', '.'])
+        && !name.contains(" /home")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b" ()@.,+-_/:".contains(&b));
+    ok.then(|| name.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_is_named_and_a_path_is_not() {
+        for name in [
+            "AMD Ryzen 9 9950X 16-Core Processor",
+            "Intel(R) Core(TM) i7-8550U CPU @ 1.80GHz",
+            "AMD Radeon RX 6800/6800 XT (RADV NAVI21)",
+            "llvmpipe (LLVM 20.1.2, 256 bits)",
+        ] {
+            assert_eq!(part_name(name).as_deref(), Some(name));
+        }
+        for bad in ["", "/home/jane/driver.so", "Mesa /home/jane/mesa", "Jane’s card", "a\nb", &"x".repeat(81)] {
+            assert_eq!(part_name(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn events_serialize_by_name_with_only_their_properties() {

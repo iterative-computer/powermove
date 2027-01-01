@@ -14,6 +14,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use pm_design::Tokens;
+use pm_telemetry::Via;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -134,7 +135,7 @@ impl Search {
             .iter()
             .any(|c| c.command == key && c.stays)
         {
-            menu_bar::send(&self.sender, key, window);
+            menu_bar::send(&self.sender, key, Some(Via::Palette), window);
             return true;
         }
         false
@@ -293,7 +294,7 @@ impl Host {
         };
         let mut popup = Popup::new(vec![], anchor.unwrap_or_default(), move |key, window, _| {
             if let Some(key) = key.or_else(|| dismiss.borrow_mut().take()) {
-                menu_bar::send(&sender, &key, window);
+                menu_bar::send(&sender, &key, Some(Via::Palette), window);
             }
         });
         popup.search = Some(search);

@@ -181,7 +181,7 @@ pub fn summarize(counts: &[u64]) -> Option<ContextFrames> {
 pub struct Peaks {
     pub footprint: u64,
     pub metal: Option<u64>,
-    pub thermal: u8,
+    pub thermal: Option<u8>,
     pub on_battery: bool,
 }
 

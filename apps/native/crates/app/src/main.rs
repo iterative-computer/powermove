@@ -733,7 +733,7 @@ fn main() -> Result<()> {
     let job_overrides = raster_overrides::OverrideWindows::default();
     let agent_overrides = job_overrides.clone();
     let jobs_broker = broker.clone();
-    let (actor, engine, mcp_host, tools) = std::thread::spawn(move || -> Result<_> {
+    let (actor, engine, mcp_host, tools, graphics) = std::thread::spawn(move || -> Result<_> {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
             journal_root: Some(worker_profile.join("journals")),
             text: Some(text_host::text_host(&text_fonts)),
@@ -755,6 +755,7 @@ fn main() -> Result<()> {
             eprintln!("Powermove removed {} unfinished export file(s) a forced quit left.", removed.len());
         }
         let gpu = pm_gpu::Gpu::new("powermove-native")?;
+        let graphics = (gpu.info.name.clone(), format!("{} {}", gpu.info.driver, gpu.info.driver_info));
         let engine = Arc::new(pm_engine_service::EngineService::start_with_fonts(
             gpu,
             fonts,
@@ -774,7 +775,7 @@ fn main() -> Result<()> {
             mcp::resolve_runs(&mut automation);
         }
         // The server itself starts once the library is attached (first_run).
-        Ok((actor, engine, mcp_host, tools))
+        Ok((actor, engine, mcp_host, tools, graphics))
     })
     .join()
     .map_err(|_| anyhow::anyhow!("Engine initialization panicked"))??;
@@ -801,7 +802,9 @@ fn main() -> Result<()> {
     };
     #[cfg(not(target_os = "macos"))]
     let card_bytes = None;
-    let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, card_bytes);
+    // A Mac's chip says which card it has.
+    let graphics = (!cfg!(target_os = "macos")).then_some(graphics);
+    let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, card_bytes, graphics);
     diag::line(serde_json::json!({"telemetry": format!("{telemetry_mode:?}")}));
     let service = Rc::new(RefCell::new(
         FontService::new().map_err(anyhow::Error::msg)?,

@@ -1,4 +1,5 @@
 // Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
+pub mod feel;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;
