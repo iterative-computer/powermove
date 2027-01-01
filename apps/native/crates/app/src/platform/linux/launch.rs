@@ -155,6 +155,11 @@ mod tests {
 
     #[test]
     fn launches_reach_only_the_same_profile_and_recover_after_exit() {
+        const CHILD: &str = "PM_TEST_LAUNCH_PROFILE";
+        if let Some(profile) = std::env::var_os(CHILD) {
+            assert!(start(Path::new(&profile), Some("a #.pmv".into())));
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -165,7 +170,15 @@ mod tests {
             .unwrap();
         let url = as_url(Path::new("a #.pmv")).unwrap();
         assert!(url.ends_with("a%20%23.pmv"));
-        assert!(bind(dir, &profile, &url).unwrap().is_none());
+        // The second process can hand off a file before the first has even
+        // opened its window or started reading the socket.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("launches_reach_only_the_same_profile_and_recover_after_exit")
+            .env("XDG_RUNTIME_DIR", dir)
+            .env(CHILD, &profile)
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
         let mut buf = [0; 512];
         let len = server.recv(&mut buf).unwrap();
         assert_eq!(&buf[..len], url.as_bytes());
