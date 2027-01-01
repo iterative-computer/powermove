@@ -133,6 +133,16 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
     ],
   ],
   [
+    "a processor that makes H.264 but no HEVC",
+    (s) => {
+      s.capabilities.mp4 = { available: true, noHevc: true };
+    },
+    [
+      '~ ComboBox "Preset" = "Share (H.264)" (Settings to start from.): Share (H.264) | Edit and Grade (ProRes 422 HQ) | Transparent (ProRes 4444) | — | Save as Preset…',
+      '~ ComboBox "Format" = "MP4 · H.264" (This computer’s graphics card can’t export HEVC.): MP4 · H.264 | QuickTime · ProRes | WebM · VP9',
+    ],
+  ],
+  [
     "a format no computer of this kind writes",
     (s) => {
       s.capabilities.prores = {
@@ -1504,5 +1514,25 @@ test("off the Mac nothing speaks of a Mac", async () => {
   const said = JSON.stringify([...f.root.host.nodes.values()].map((n) => n.props));
   expect(said).toContain("Show in Folder");
   expect(said).not.toMatch(/\bMac\b|in Finder|Touch ID/);
+  await f.root.dispose();
+});
+
+test("the processor codec has its own control and Cisco credit", async () => {
+  const s = initial();
+  s.openH264 = true;
+  s.capabilities.mp4 = { available: true, noHevc: true, needsOpenH264: true };
+  const f = await mounted(s);
+  const control = named(f.root, "export.openH264");
+  expect(control.props.value).toBe(true);
+  const copy = JSON.stringify(f.commits);
+  expect(copy).toContain("OpenH264 Video Codec provided by Cisco Systems, Inc.");
+  await event(f.root, control.id, "change", { value: false });
+  await Bun.sleep(5);
+  expect(f.requests.at(-1)?.operation).toMatchObject({
+    type: "command",
+    command: "export.plan",
+    args: { openH264: false },
+  });
+  expect(f.model.options).not.toHaveProperty("openH264");
   await f.root.dispose();
 });
