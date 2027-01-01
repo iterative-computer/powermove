@@ -8,6 +8,8 @@ pub use mac::*;
 #[cfg(not(target_os = "macos"))]
 mod drawn;
 #[cfg(not(target_os = "macos"))]
+pub mod export;
+#[cfg(not(target_os = "macos"))]
 pub mod layer;
 #[cfg(not(target_os = "macos"))]
 mod view;
