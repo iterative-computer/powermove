@@ -13,7 +13,8 @@ here=$(dirname "$(readlink -f "$0")")
 IFS=x read -r wide high <<<"${PM_SCREEN:-1600x1000}"
 
 if ((EUID == 0)); then
-  mkdir -p /run/dbus "/run/user/$PM_UID" /tmp/.X11-unix /home/person
+  # The sound's session manager ends without the folders of logind.
+  mkdir -p /run/dbus /run/systemd/{seats,sessions,users,machines} "/run/user/$PM_UID" /tmp/.X11-unix /home/person
   chmod 1777 /tmp/.X11-unix
   chown "$PM_UID:$PM_UID" "/run/user/$PM_UID" /home/person
   chmod 700 "/run/user/$PM_UID"

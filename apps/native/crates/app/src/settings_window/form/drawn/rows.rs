@@ -10,7 +10,11 @@ use pm_shell::{
 impl Draw<'_, '_> {
     /// The element of a node the page's plain parts don't draw.
     pub(super) fn row_kind(&mut self, node: &Node, style: &str) -> Option<AnyElement> {
+        if node.r#type == "virtual-list" {
+            return Some(self.list(node));
+        }
         match style {
+            "row" if metadata(node)["extensionBadge"].is_string() => return Some(self.extension(node)),
             "disclosureRow" => return Some(self.disclosure(node)),
             "value" => return Some(self.value(node)),
             "help" => return Some(self.help(node)),
@@ -30,6 +34,7 @@ impl Draw<'_, '_> {
             Some(Component::NumberField) => Some(self.typed(node, true)),
             Some(Component::TextField) if !search => Some(self.typed(node, false)),
             Some(Component::ProgressRow) => Some(self.progress(node)),
+            Some(Component::EmptyState) => Some(self.empty(node)),
             _ => None,
         }
     }
@@ -124,6 +129,12 @@ impl Draw<'_, '_> {
         let press = move |owner: &mut Controller, cx: &mut Context<Controller>| {
             owner.form_control(of, generation, id, Kind::Push, Value::Null, cx);
         };
+        // One that opens a kind of extension has its tile and its count.
+        let kind = meta["symbol"].as_str().filter(|_| meta["plain"] != true);
+        let attention = meta["attention"].as_u64().unwrap_or(0);
+        let small = |words: String, ink: u32| {
+            div().flex_none().text_size(px(t.text_size.xs)).text_color(rgb(ink)).child(words)
+        };
         let row = div()
             .relative()
             .flex()
@@ -132,8 +143,19 @@ impl Draw<'_, '_> {
             .min_h(px(s.row))
             .px(px(s.row_inset))
             .py(px(s.row_padding))
-            .child(div().flex_1().min_w_0().child(part("title")))
-            .child(div().flex_none().text_color(rgb(t.colors.secondary)).child(part("value")))
+            .children(kind.and_then(|symbol| extensions::tile(kind_tile(symbol), t)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(kind.is_some(), |d| d.font_weight(FontWeight(s.heading_weight)))
+                    .child(part("title")),
+            )
+            .when(attention > 0, |d| d.child(small(format!("{attention} needs attention"), t.colors.danger)))
+            .children(meta["count"].as_u64().map(|count| small(count.to_string(), t.colors.secondary)))
+            .when(kind.is_none(), |d| {
+                d.child(div().flex_none().text_color(rgb(t.colors.secondary)).child(part("value")))
+            })
             .child(symbol_turned(
                 "chevron.right",
                 t.text_size.xs,

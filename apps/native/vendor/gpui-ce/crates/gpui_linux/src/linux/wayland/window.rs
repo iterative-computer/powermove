@@ -1963,11 +1963,22 @@ impl PlatformWindow for WaylandWindow {
 
         let executor = state.globals.executor.clone();
         drop(state);
+        let content = window_geometry.size.map(|v| px(v as f32));
         if !self.0.is_configured() {
-            self.borrow_mut().asked_size = Some(window_geometry.size.map(|v| px(v as f32)));
+            self.borrow_mut().asked_size = Some(content);
         }
         executor
-            .spawn(async move { state_ptr.resize(size) })
+            .spawn(async move {
+                // The compositor may have given the frame to the window meanwhile: the
+                // size it asked for stays, with the room around it that there is now.
+                let outer = {
+                    let state = state_ptr.state.borrow();
+                    compute_outer_size(state.inset(), Some(content), state.tiling)
+                };
+                if let Some(outer) = outer {
+                    state_ptr.resize(outer);
+                }
+            })
             .detach();
     }
 
