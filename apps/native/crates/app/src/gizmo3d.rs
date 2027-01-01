@@ -32,7 +32,7 @@ const CLICK_WAITS: Option<std::time::Duration> = if cfg!(target_os = "macos") {
 /// Points of a smoothed mouse wheel that make one notch, as the 2D viewer's.
 const NOTCH_POINTS: f32 = 40.;
 /// Lines a plain mouse wheel reports for one notch: a list goes on by as many.
-pub(super) const NOTCH_LINES: f32 = if cfg!(target_os = "macos") { 1. } else { 3. };
+pub(crate) const NOTCH_LINES: f32 = if cfg!(target_os = "macos") { 1. } else { 3. };
 /// The scroll being handled comes from a mouse wheel whose driver smooths it
 /// (Logi Options+, many high-resolution wheels). It reports points, as a
 /// trackpad does, but only fingers on a touch surface give a scroll phases.
