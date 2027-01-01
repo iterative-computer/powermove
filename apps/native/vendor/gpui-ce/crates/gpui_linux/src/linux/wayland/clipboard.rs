@@ -1,18 +1,19 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use std::{
-    fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{FileDescriptor, Pipe};
+use gpui_util::ResultExt as _;
 use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::{
     WaylandClientStatePtr,
-    platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout},
+    platform::{PIPE_READ_TIMEOUT, paths_from_uri_list, read_fd_with_timeout, uri_list_from_paths},
 };
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 
@@ -120,6 +121,17 @@ impl<T: ReceiveData> DataOffer<T> {
         Some(ClipboardItem::new_string(result))
     }
 
+    fn read_files(&self, connection: &Connection) -> Option<ClipboardItem> {
+        if !self.has_mime_type(FILE_LIST_MIME_TYPE) {
+            return None;
+        }
+        let list = String::from_utf8(self.read_bytes(connection, FILE_LIST_MIME_TYPE)?).ok()?;
+        let paths = paths_from_uri_list(&list);
+        (!paths.0.is_empty()).then(|| ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(paths)],
+        })
+    }
+
     fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
         for format in ImageFormat::iter() {
             let mime_type = format.mime_type();
@@ -180,9 +192,40 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    /// What other programs may ask of the clipboard's contents.
+    pub fn mime_types(&self) -> Vec<&'static str> {
+        let Some(contents) = &self.contents else {
+            return Vec::new();
+        };
+        let mut types = Vec::new();
+        for entry in contents.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(_) => types.push(FILE_LIST_MIME_TYPE),
+                ClipboardEntry::Image(image) => types.push(image.format.mime_type()),
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        if contents.text().is_some() {
+            types.extend(TEXT_MIME_TYPES);
+        }
+        types
+    }
+
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        let Some(contents) = &self.contents else {
+            return;
+        };
+        let bytes = contents.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::ExternalPaths(paths) if mime_type == FILE_LIST_MIME_TYPE => {
+                Some(uri_list_from_paths(paths.paths().iter()).into_bytes())
+            }
+            ClipboardEntry::Image(image) if mime_type == image.format.mime_type() => {
+                Some(image.bytes.clone())
+            }
+            _ => None,
+        });
+        if let Some(bytes) = bytes.or_else(|| contents.text().map(String::into_bytes)) {
+            self.send_bytes(fd, bytes);
         }
     }
 
@@ -207,7 +250,8 @@ impl Clipboard {
         }
 
         let item = offer
-            .read_text(&self.connection)
+            .read_files(&self.connection)
+            .or_else(|| offer.read_text(&self.connection))
             .or_else(|| offer.read_image(&self.connection))?;
 
         self.cached_read = Some(item.clone());
@@ -233,11 +277,20 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        // A picture is more than a pipe holds; the window doesn't wait for its reader.
+        let mut fd = FileDescriptor::new(fd);
+        let Some(file) = fd
+            .set_non_blocking(true)
+            .and_then(|()| fd.as_file())
+            .log_err()
+        else {
+            return;
+        };
         let mut written = 0;
         self.loop_handle
             .insert_source(
                 calloop::generic::Generic::new(
-                    File::from(fd),
+                    file,
                     calloop::Interest::WRITE,
                     calloop::Mode::Level,
                 ),

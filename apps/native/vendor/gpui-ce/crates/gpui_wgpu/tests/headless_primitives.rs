@@ -582,3 +582,183 @@ fn content_mask_fades_quad_edges() {
     // The unfaded right edge still clips hard at the mask boundary.
     assert_eq!(pixel(101, 50)[0], 0);
 }
+
+const SQUARE: Size<DevicePixels> = Size {
+    width: DevicePixels(48),
+    height: DevicePixels(48),
+};
+
+fn square_mask() -> ContentMask<ScaledPixels> {
+    mask(48.0, 48.0)
+}
+
+/// P-ERASE-QUAD, as `gpui_apple` tests it.
+#[test]
+fn an_erasing_quad_clears_only_what_is_under_it() {
+    let mut renderer = WgpuHeadlessRenderer::new().expect("headless renderer");
+    for smoothing in [0.0, 0.6] {
+        let quad = |bounds, color, radius: f32, padding| Quad {
+            bounds,
+            content_mask: square_mask(),
+            background: solid_background(color).into(),
+            corner_radii: Corners::all(ScaledPixels(radius)),
+            corner_smoothing: smoothing,
+            padding,
+            ..Default::default()
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(bounds(0.0, 0.0, 48.0, 48.0), gpui::red(), 0.0, 0));
+        scene.insert_primitive(quad(bounds(8.0, 8.0, 32.0, 32.0), gpui::black(), 10.0, 1));
+        scene.insert_primitive(quad(bounds(20.0, 20.0, 8.0, 8.0), gpui::white(), 0.0, 0));
+        scene.finish();
+        let image = renderer
+            .render_scene_to_image(&scene, SQUARE)
+            .expect("render must succeed");
+        let pixel = |x, y| image.get_pixel(x, y).0;
+        assert_eq!(pixel(2, 2), [255, 0, 0, 255], "outside is untouched");
+        assert_eq!(pixel(8, 8), [255, 0, 0, 255], "outside the rounded corner");
+        assert_eq!(pixel(14, 24), [0, 0, 0, 0], "the area is clear again");
+        assert_eq!(pixel(24, 24), [255; 4], "what follows draws over it");
+    }
+}
+
+/// P-FLAT-OPACITY, as `gpui_apple` tests it: a group drawn in place has the
+/// pixels its own target gave.
+#[test]
+fn an_opacity_group_drawn_in_place_matches_its_isolated_pixels() {
+    let mut renderer = WgpuHeadlessRenderer::new().expect("headless renderer");
+    let tile = tile(
+        &renderer,
+        AtlasKey::Svg(RenderSvgParams {
+            path: "flat-opacity-test".into(),
+            size: Size {
+                width: DevicePixels(8),
+                height: DevicePixels(8),
+            },
+        }),
+        (0..64u8).map(|i| i * 4).collect(),
+    );
+    let quad = |bounds, background: gpui::Background| Quad {
+        bounds,
+        content_mask: square_mask(),
+        background: background.into(),
+        corner_radii: Corners::all(ScaledPixels(3.0)),
+        ..Default::default()
+    };
+    let solid = |h, s, l, a| solid_background(gpui::hsla(h, s, l, a));
+    let mut draw = |isolated: bool| {
+        let marker = |is_start| gpui::FilterBoundary {
+            order: 0,
+            bounds: bounds(0.0, 0.0, 48.0, 48.0),
+            content_mask: square_mask(),
+            corner_radii: Corners::default(),
+            corner_smoothing: 0.0,
+            filters: Default::default(),
+            opacity: 0.45,
+            is_start,
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(
+            bounds(0.0, 0.0, 48.0, 48.0),
+            solid(0.6, 0.5, 0.3, 1.0),
+        ));
+        scene.insert_primitive(marker(true));
+        scene.insert_primitive(quad(
+            bounds(2.0, 2.0, 12.0, 12.0),
+            solid(0.1, 0.9, 0.6, 0.8),
+        ));
+        scene.insert_primitive(quad(
+            bounds(18.0, 2.0, 12.0, 12.0),
+            linear_gradient(
+                45.0,
+                linear_color_stop(gpui::hsla(0.8, 0.9, 0.4, 1.0), 0.0),
+                linear_color_stop(gpui::hsla(0.1, 0.8, 0.6, 0.3), 1.0),
+            ),
+        ));
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            padding: 0,
+            bounds: bounds(2.0, 18.0, 16.0, 16.0),
+            content_mask: square_mask(),
+            color: gpui::white().into(),
+            tile,
+            transformation: gpui::TransformationMatrix::unit(),
+        });
+        if isolated {
+            // Two clear quads, one over the other, keep the target.
+            for _ in 0..2 {
+                scene.insert_primitive(quad(
+                    bounds(40.0, 40.0, 4.0, 4.0),
+                    solid(0.0, 0.0, 0.0, 0.0),
+                ));
+            }
+        }
+        scene.insert_primitive(marker(false));
+        scene.finish();
+        assert_eq!(scene.requires_offscreen_rendering(), isolated);
+        renderer
+            .render_scene_to_image(&scene, SQUARE)
+            .expect("render must succeed")
+    };
+    let (flat, isolated) = (draw(false), draw(true));
+    for (x, y, expected) in isolated.enumerate_pixels() {
+        let actual = flat.get_pixel(x, y);
+        for (a, b) in actual.0.iter().zip(expected.0) {
+            assert!(
+                a.abs_diff(b) <= 2,
+                "({x}, {y}): {actual:?} in place, {expected:?} isolated"
+            );
+        }
+    }
+    assert_ne!(
+        flat.get_pixel(8, 8),
+        flat.get_pixel(46, 24),
+        "the group is drawn"
+    );
+}
+
+/// [`ScaledFilter::DotMatrix`] reaches the composite shader, accent included.
+#[test]
+fn a_dot_matrix_draws_its_group_as_dots() {
+    let mut renderer = WgpuHeadlessRenderer::new().expect("headless renderer");
+    let mut draw = |accent: Option<u32>| {
+        let marker = |is_start| gpui::FilterBoundary {
+            order: 0,
+            bounds: bounds(0.0, 0.0, 48.0, 48.0),
+            content_mask: square_mask(),
+            corner_radii: Corners::default(),
+            corner_smoothing: 0.0,
+            filters: accent
+                .map(|accent| ScaledFilter::DotMatrix {
+                    detail: 0.5,
+                    resolve: 0.0,
+                    accent,
+                    scale: 1.0,
+                })
+                .into_iter()
+                .collect(),
+            opacity: 1.0,
+            is_start,
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(marker(true));
+        scene.insert_primitive(Quad {
+            bounds: bounds(0.0, 0.0, 48.0, 48.0),
+            content_mask: square_mask(),
+            background: solid_background(gpui::white()).into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(marker(false));
+        scene.finish();
+        renderer
+            .render_scene_to_image(&scene, SQUARE)
+            .expect("render must succeed")
+    };
+    let (plain, red, green) = (draw(None), draw(Some(0xff0000)), draw(Some(0x00ff00)));
+    let sum = |image: &image::RgbaImage, channel: usize| {
+        image.pixels().map(|p| u64::from(p.0[channel])).sum::<u64>()
+    };
+    assert_ne!(plain, red, "the dots are drawn");
+    assert!(sum(&red, 0) > sum(&red, 1), "in their accent");
+    assert!(sum(&green, 1) > sum(&green, 0), "in their accent");
+}

@@ -31,6 +31,8 @@ pub mod glsl;
 #[cfg(feature = "glsl")]
 pub mod msl;
 pub mod readback;
+#[cfg(target_os = "linux")]
+pub mod share;
 pub mod target;
 
 pub use blocks::Blocks;

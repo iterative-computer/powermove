@@ -10,9 +10,9 @@ mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::{coreaudio, default_output_info, default_output_state};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "output"))]
 pub(crate) mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "output"))]
 pub use linux::{default_output_info, default_output_state};
 
 /// What the default output device reports.
@@ -33,21 +33,21 @@ impl DeviceInfo {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "output"))))]
 pub fn default_output_state(_: u32) -> Option<(u32, u32)> {
     None
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "output"))))]
 pub fn default_output_info() -> Result<DeviceInfo> {
     Err(AudioError::Device("no output device".into()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "output"))]
 use linux::Stream;
 #[cfg(target_os = "macos")]
 type Stream = cpal::Stream;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "output"))))]
 type Stream = std::convert::Infallible;
 
 /// A running output stream. The callback receives the interleaved buffer,
@@ -60,7 +60,7 @@ pub struct OutputStream {
     overloads: Arc<AtomicU64>,
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "output"))))]
 impl OutputStream {
     pub fn open(_: impl FnMut(&mut [f32], usize, u64) + Send + 'static) -> Result<OutputStream> {
         Err(AudioError::Device("no output device".into()))

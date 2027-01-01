@@ -8,6 +8,10 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 mod mac;
 #[cfg(target_os = "macos")]
 use mac::system;
+#[cfg(not(target_os = "macos"))]
+mod elsewhere;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use elsewhere::glyph as elsewhere;
 /// Only the bundled glyphs are drawn off the Mac.
 #[cfg(not(target_os = "macos"))]
 fn system(_: &str, _: f32, _: Weight, _: u32, _: f32) -> Option<Arc<RenderImage>> {
@@ -179,4 +183,83 @@ pub fn picture(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Arc<RenderI
     }
     let buffer = image::RgbaImage::from_raw(width, height, rgba)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+}
+
+/// Off the Mac a name without a glyph is an empty square: none may be used.
+#[cfg(all(test, not(target_os = "macos")))]
+mod every_symbol_has_a_glyph {
+    use std::path::Path;
+
+    /// The names a line of source gives for a symbol.
+    fn names(line: &str) -> Vec<&str> {
+        let mut out = vec![];
+        for key in ["symbol=", "symbol: ", "symbol(", "Symbol(", "Titled(", "\"symbol\": "] {
+            for (at, _) in line.match_indices(key) {
+                let rest = line[at + key.len()..].trim_start_matches(['{', '&', ' ']);
+                let rest = rest.strip_prefix("Some(").unwrap_or(rest);
+                let mut before = "";
+                for (i, part) in rest.split('"').enumerate() {
+                    let name = !part.is_empty()
+                        && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.');
+                    // The first thing it is given, or one of two or more by turns.
+                    let turn = ["? ", ": ", "=> ", "{ "].iter().any(|end| before.ends_with(end));
+                    if i % 2 == 1 && name && (before.is_empty() || turn && part.contains('.')) {
+                        out.push(part);
+                    }
+                    before = part;
+                }
+            }
+        }
+        out
+    }
+    fn look(dir: &Path, seen: &mut usize, without: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+            if path.is_dir() {
+                if !["tests", "mac", "node_modules", "target", "fixtures", "compiler"].contains(&name.as_str()) {
+                    look(&path, seen, without);
+                }
+                continue;
+            }
+            let source = [".rs", ".ts", ".tsx"].iter().any(|end| name.ends_with(end));
+            if !source || name.contains("test") || name == "mac.rs" {
+                continue;
+            }
+            for (n, line) in std::fs::read_to_string(&path).unwrap_or_default().lines().enumerate() {
+                for symbol in names(line) {
+                    *seen += 1;
+                    if crate::icons::glyph(symbol).is_none() {
+                        without.push(format!("{symbol}: {}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn in_the_app_and_its_panels() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut seen, mut without) = (0, vec![]);
+        for dir in ["..", "../../js/v4"] {
+            look(&here.join(dir), &mut seen, &mut without);
+        }
+        assert!(seen > 150, "only {seen} names were found");
+        assert!(without.is_empty(), "no glyph for\n{}", without.join("\n"));
+    }
+    #[test]
+    fn and_each_draws_inside_its_square() {
+        let side = 64usize;
+        let source = include_str!("elsewhere.rs");
+        let table = &source[source.find("Some(match name {").unwrap()..];
+        let arms = table.lines().filter_map(|line| line.trim_start().split_once("\" => "));
+        let names: Vec<&str> = arms.flat_map(|(names, _)| names.split('"').filter(|n| !n.is_empty() && *n != " | ")).collect();
+        assert!(names.len() > 90, "{}", names.len());
+        for name in names {
+            let glyph = crate::icons::glyph(name).unwrap_or_else(|| panic!("{name}"));
+            let c = crate::icons::coverage(glyph, side as u32).unwrap_or_else(|| panic!("{name} doesn't parse"));
+            let inked = c.iter().filter(|a| **a > 128).count();
+            assert!(inked > side * side / 40, "{name} draws too little: {inked}");
+            let mut edge = (0..side).flat_map(|i| [i, (side - 1) * side + i, i * side, i * side + side - 1]);
+            assert!(edge.all(|i| c[i] < 128), "{name} touches its square's edge");
+        }
+    }
 }

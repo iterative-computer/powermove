@@ -475,10 +475,11 @@ impl Controller {
                     // sheet that waits for its answer would never show.
                     let asked = this.update(cx, |v, _| {
                         let host = v.host.borrow();
-                        match host.window.attachedSheet() {
-                            Some(sheet) => replace_question(&existing).sheet(&sheet),
-                            None => replace_question(&existing).sheet(&host.window),
+                        #[cfg(target_os = "macos")]
+                        if let Some(sheet) = host.window.attachedSheet() {
+                            return replace_question(&existing).sheet(&sheet);
                         }
+                        replace_question(&existing).sheet(&host.window)
                     });
                     match asked {
                         Ok(rx) if rx.recv().await == Ok(Some(true)) => Some((destination, true)),
@@ -589,6 +590,23 @@ impl Controller {
                         cx.notify();
                     }
                 });
+            }
+            // A new export, including one added to the queue, gets its own
+            // notice even when this project was already opened here.
+            #[cfg(target_os = "linux")]
+            if retry_extensions.is_none() && !job.cancel.load(Ordering::Acquire) {
+                let snapshot = p.snapshot.clone();
+                let notice = cx.background_executor()
+                    .spawn(async move { crate::text_host::export_font_notice(&snapshot) }).await;
+                if let Some(line) = notice {
+                    let _ = this.update(cx, |v, cx| {
+                        v.errors.borrow_mut().push("Export", &line);
+                        if v.published.as_ref().is_some_and(|now| now.snapshot.doc_id == p.snapshot.doc_id) {
+                            v.message = line;
+                            cx.notify();
+                        }
+                    });
+                }
             }
             let extensions = if let Some(bundle) = retry_extensions {
                 bundle
@@ -1238,7 +1256,7 @@ async fn execute_inner(
     let mut queue_foreground = None;
     loop {
         if frozen.queue.is_some() {
-            let foreground = objc2_app_kit::NSRunningApplication::currentApplication().isActive();
+            let foreground = crate::gpui_system::in_front();
             if queue_foreground != Some(foreground) {
                 if let Some(handle) = job.handle.lock().unwrap().as_ref() { handle.queue_foreground(foreground); }
                 queue_foreground = Some(foreground);
@@ -1651,7 +1669,7 @@ pub(crate) fn draw(
         .map_err(|e| e.to_string())?;
     let (mut goes_on, mut in_front) = (true, None);
     loop {
-        let front = Some(objc2_app_kit::NSRunningApplication::currentApplication().isActive());
+        let front = Some(crate::gpui_system::in_front());
         if in_front != front {
             in_front = front;
             handle.queue_foreground(front == Some(true));

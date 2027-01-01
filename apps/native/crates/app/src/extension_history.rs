@@ -55,6 +55,7 @@ pub(crate) fn start(profile: PathBuf) {
         .name("pm-extension-links".into())
         .spawn(move || {
             // SAFETY: sets only this thread's own scheduling class.
+            #[cfg(target_os = "macos")]
             unsafe {
                 libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
             }
@@ -69,6 +70,7 @@ pub(crate) fn start(profile: PathBuf) {
         .name("pm-extension-history".into())
         .spawn(move || {
             // SAFETY: sets only this thread's own scheduling class.
+            #[cfg(target_os = "macos")]
             unsafe {
                 libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
             }

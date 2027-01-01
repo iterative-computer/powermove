@@ -1015,14 +1015,14 @@ impl Scene {
                             layer: layer_id.clone(), animator: animator.clone(), from: layer.from, active,
                             locked: layer.effectively_locked,
                         });
-                        (RowContent::Property { state: KeyState::Static, keys: vec![] }, false)
+                        (RowContent::Property { state: KeyState::Static, keys: vec![] }, model.row_selected(&row.id))
                     }
                     RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. } => (
                         RowContent::Property {
                             state: KeyState::Static,
                             keys: vec![],
                         },
-                        false,
+                        model.row_selected(&row.id),
                     ),
                     RowId::Property { layer_id, channel } => {
                         let layer = model.index.layer(layer_id).ok_or(Error::DuplicateId)?;
@@ -1037,7 +1037,7 @@ impl Scene {
                         } else {
                             KeyState::Animated
                         };
-                        (RowContent::Property { state, keys }, false)
+                        (RowContent::Property { state, keys }, model.row_selected(&row.id))
                     }
                 };
                 let accessibility_label = match &row.id {
@@ -2010,6 +2010,10 @@ impl Scene {
         let Some(selection) = &self.selection else {
             return row.selected;
         };
+        // Only a rebuilt scene changes the rows selected inside a layer.
+        if matches!(row.content, RowContent::Property { .. }) {
+            return row.selected;
+        }
         matches!(&row.content, RowContent::Layer { clip: Some(clip), .. }
             if selection.layers.contains(&clip.id))
     }

@@ -29,6 +29,11 @@ mod kind {
             Self(handle)
         }
     }
+    impl From<&OsWindowRef> for OsWindow {
+        fn from(window: &OsWindowRef) -> Self {
+            *window
+        }
+    }
 }
 pub use kind::*;
 

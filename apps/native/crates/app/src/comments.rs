@@ -499,6 +499,7 @@ struct Pressed {
 }
 /// Where `bounds` (window points) of `window` is on screen, for the camera.
 /// The comments' own layer is filmed with the window under it.
+#[cfg(target_os = "macos")]
 fn shot_of(window: &pm_shell::OsWindowRef, bounds: Bounds<Pixels>, scope: Scope) -> Option<Shot> {
     let under = (scope == Scope::Interface).then(|| window.parentWindow()).flatten();
     let mtm = objc2::MainThreadMarker::new()?;
@@ -514,6 +515,10 @@ fn shot_of(window: &pm_shell::OsWindowRef, bounds: Bounds<Pixels>, scope: Scope)
             h: f64::from(f32::from(bounds.size.height)),
         },
     })
+}
+#[cfg(not(target_os = "macos"))]
+fn shot_of(_: &pm_shell::OsWindowRef, _: Bounds<Pixels>, _: Scope) -> Option<Shot> {
+    None
 }
 /// What the card's field writes.
 #[derive(Clone, Debug, PartialEq)]
@@ -1841,7 +1846,7 @@ impl CommentsSurface {
                 .on_click(cx.listener(|s, _, _, cx| s.clear_ink(cx)))
                 .into_any_element()
         });
-        [Some(clip), clear, Some(record.into_any_element())]
+        [Some(clip), clear, cfg!(target_os = "macos").then(|| record.into_any_element())]
     }
     /// What goes with the comment being written, each with its remove.
     fn draft_chips(&self, kit: &Kit, cx: &mut Context<Self>) -> Vec<AnyElement> {

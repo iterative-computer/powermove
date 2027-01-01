@@ -5,11 +5,16 @@ use pm_mcp::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    net::{Ipv4Addr, TcpListener},
+    io::{BufRead as _, BufReader, Write as _},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     process::Command,
-    sync::{Arc, Barrier},
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 struct Connection;
@@ -301,6 +306,9 @@ fn running_stdio_proxy_reconnects_new_descriptor_without_replaying_or_inheriting
             Ok(json!([]))
         }
         fn invoke(&mut self, name: &str, _: Value) -> Result<Value> {
+            if name == "open_project" {
+                return Ok(pm_mcp::success(json!({"projectId":"p"})));
+            }
             if name == "start_session" {
                 self.active = true;
                 return Ok(pm_mcp::success(json!({"started":true})));
@@ -358,7 +366,7 @@ fn running_stdio_proxy_reconnects_new_descriptor_without_replaying_or_inheriting
         failed["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("not replayed")
+            .contains("was not sent and changed nothing")
     );
     assert_eq!(first.load(Ordering::SeqCst), 1);
     let second = Arc::new(AtomicUsize::new(0));
@@ -368,6 +376,9 @@ fn running_stdio_proxy_reconnects_new_descriptor_without_replaying_or_inheriting
         calls: counter.clone(),
     })
     .unwrap();
+    assert_eq!(call(8, "tools/call", "mutate")["result"]["isError"], true);
+    assert_eq!(second.load(Ordering::SeqCst), 0);
+    assert_eq!(call(9, "tools/call", "open_project")["result"]["isError"], false);
     let fresh = call(5, "tools/call", "mutate");
     assert_eq!(
         fresh["result"]["content"][0]["text"],
@@ -562,9 +573,18 @@ fn the_eval_host_and_proxy_work_under_the_runners_long_run_path() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// As the app asks a helper for the library.
+fn ask_for_library(
+    profile: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<pm_mcp::transport::HandoffOutcome> {
+    use pm_mcp::transport::{HANDOFF_WAIT, request_headless_handoff};
+    request_headless_handoff(profile, timeout, HANDOFF_WAIT, || {})
+}
+
 #[test]
 fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
-    use pm_mcp::transport::{HandoffHandler, HandoffOutcome, request_headless_handoff};
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome};
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpStream,
@@ -589,7 +609,7 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
         serde_json::from_slice(&fs::read(app_profile.descriptor()).unwrap()).unwrap();
     assert_eq!(app_desc["role"], "app");
     assert_eq!(
-        request_headless_handoff(&app_profile.0, Duration::from_secs(2)).unwrap(),
+        ask_for_library(&app_profile.0, Duration::from_secs(2)).unwrap(),
         HandoffOutcome::NoHeadlessHost
     );
     assert!(app_profile.descriptor().exists());
@@ -648,7 +668,7 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
     // Authenticated handoff releases the lock and removes connection.json so
     // an app-role server can bind immediately.
     assert_eq!(
-        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
+        ask_for_library(&profile.0, Duration::from_secs(2)).unwrap(),
         HandoffOutcome::HandedOff
     );
     assert_eq!(released.load(Ordering::SeqCst), 1);
@@ -665,34 +685,185 @@ fn headless_handoff_releases_descriptor_and_refuses_app_or_unauthenticated() {
 }
 
 #[test]
-fn headless_handoff_refusal_keeps_server_alive() {
-    use pm_mcp::transport::{HandoffHandler, request_headless_handoff};
+fn a_host_that_is_exporting_serves_on_and_is_waited_for() {
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome, request_headless_handoff};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    struct BusyHandoff;
-    impl HandoffHandler for BusyHandoff {
+    struct Exporting(Arc<AtomicBool>);
+    impl HandoffHandler for Exporting {
         fn check(&self) -> Result<()> {
-            Err(pm_mcp::Error::invalid("busy exporting"))
+            if self.0.load(Ordering::SeqCst) {
+                return Err(pm_mcp::Error::invalid("busy exporting"));
+            }
+            Ok(())
         }
         fn release(&self) -> Result<()> {
-            panic!("release must not run when check refuses");
+            assert!(
+                !self.0.load(Ordering::SeqCst),
+                "it let go during the export"
+            );
+            Ok(())
         }
     }
 
     let profile = Profile::new();
-    let mut headless =
-        LoopbackServer::start_headless_with(&profile.0, || Connection, BusyHandoff).unwrap();
-    let err = request_headless_handoff(&profile.0, Duration::from_secs(2))
-        .expect_err("busy handoff must be refused");
-    assert!(err.message.contains("busy exporting"), "{err}");
+    let exporting = Arc::new(AtomicBool::new(true));
+    let mut headless = LoopbackServer::start_headless_with(
+        &profile.0,
+        || Connection,
+        Exporting(exporting.clone()),
+    )
+    .unwrap();
+    let waited = AtomicBool::new(false);
+    let ask = |busy| {
+        request_headless_handoff(&profile.0, Duration::from_secs(2), busy, || {
+            waited.store(true, Ordering::SeqCst);
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        ask(Duration::from_millis(300)),
+        HandoffOutcome::StillWorking
+    );
+    assert!(waited.load(Ordering::SeqCst), "it never said that it waits");
     assert!(profile.descriptor().exists());
     assert!(pm_mcp::transport::has_running_host(&profile.0).unwrap());
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        exporting.store(false, Ordering::SeqCst);
+    });
+    assert_eq!(ask(Duration::from_secs(20)), HandoffOutcome::HandedOff);
+    ends.join().unwrap();
     headless.shutdown();
+}
+
+/// What the person's Stop reaches: an export that refuses the handoff, and a
+/// call the handoff waits for. Only a fresh request, for this very process.
+#[test]
+fn a_request_to_stop_reaches_a_host_before_and_during_its_handoff() {
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome, request_headless_handoff};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant, SystemTime};
+
+    /// Exports until stopped once, then works on a call until stopped again.
+    struct Working(Arc<AtomicUsize>);
+    impl HandoffHandler for Working {
+        fn check(&self) -> Result<()> {
+            if self.0.load(Ordering::SeqCst) == 0 {
+                return Err(pm_mcp::Error::invalid("busy exporting"));
+            }
+            Ok(())
+        }
+        fn stop(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn release(&self) -> Result<()> {
+            let began = Instant::now();
+            while self.0.load(Ordering::SeqCst) < 2 && began.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        }
+    }
+    let profile = Profile::new();
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let _host =
+        LoopbackServer::start_headless_with(&profile.0, || Connection, Working(stopped.clone()))
+            .unwrap();
+    let request = profile.0.join("mcp/handoff.stop");
+    let write = |pid: u32| fs::write(&request, json!({"pid":pid}).to_string()).unwrap();
+    let ask =
+        |busy| request_headless_handoff(&profile.0, Duration::from_secs(2), busy, || {}).unwrap();
+    let brief = Duration::from_millis(400);
+
+    write(std::process::id() + 1);
+    assert_eq!(ask(brief), HandoffOutcome::StillWorking);
+    assert_eq!(
+        stopped.load(Ordering::SeqCst),
+        0,
+        "meant for another process"
+    );
+    write(std::process::id());
+    fs::File::options()
+        .write(true)
+        .open(&request)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+    assert_eq!(ask(brief), HandoffOutcome::StillWorking);
+    assert_eq!(
+        stopped.load(Ordering::SeqCst),
+        0,
+        "left behind by an earlier app"
+    );
+
+    write(std::process::id());
+    assert_eq!(ask(brief), HandoffOutcome::StillWorking);
+    assert_eq!(stopped.load(Ordering::SeqCst), 1, "one request, one stop");
+    assert!(!request.exists());
+    // It agreed and no longer listens.
+    write(std::process::id());
+    assert_ne!(ask(Duration::from_secs(10)), HandoffOutcome::StillWorking);
+    assert_eq!(stopped.load(Ordering::SeqCst), 2);
+    assert!(!request.exists());
+}
+
+/// A helper that is stuck is ended, once the person chose to stop it. The app
+/// itself, or anything else that isn't a helper, never is.
+#[test]
+fn a_helper_that_does_not_stop_is_ended_and_nothing_else_is() {
+    use pm_mcp::transport::stop_headless_host;
+    use std::io::BufRead as _;
+    use std::time::{Duration, Instant};
+
+    let holding = |profile: &Profile, flag: &str| {
+        fs::create_dir_all(profile.0.join("store")).unwrap();
+        let mut child = Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl,json,os,signal,sys,time
+signal.signal(signal.SIGTERM,signal.SIG_IGN)
+library=open(sys.argv[1]+'/store/library.lock','w'); json.dump({'pid':os.getpid()},library); library.flush()
+handoff=open(sys.argv[1]+'/mcp/handoff.lock','w'); fcntl.flock(handoff,fcntl.LOCK_EX)
+print('held',flush=True); time.sleep(60)",
+            ])
+            .arg(&profile.0)
+            .arg(flag)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut held = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut held)
+            .unwrap();
+        assert_eq!(held, "held\n");
+        child
+    };
+    let profile = Profile::new();
+    let mut stuck = holding(&profile, "--powermove-mcp");
+    let began = Instant::now();
+    stop_headless_host(&profile.0, Duration::from_millis(300));
+    assert!(
+        began.elapsed() >= Duration::from_millis(300),
+        "it had no time to stop"
+    );
+    assert!(!stuck.wait().unwrap().success());
+    assert!(!profile.0.join("mcp/handoff.stop").exists());
+
+    let profile = Profile::new();
+    let mut app = holding(&profile, "--gui");
+    stop_headless_host(&profile.0, Duration::from_millis(100));
+    let alive = app.try_wait().unwrap().is_none();
+    let _ = app.kill();
+    let _ = app.wait();
+    assert!(alive, "it ended what isn't a helper");
+    assert!(!profile.0.join("mcp/handoff.stop").exists());
 }
 
 #[test]
 fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_untouched() {
-    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
+    use pm_mcp::transport::HandoffOutcome;
     use std::time::Duration;
 
     // 1. Legacy descriptor (no `role` field) owned by a same-user `--powermove-mcp` process.
@@ -705,7 +876,7 @@ fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_unt
         .unwrap();
     profile.write(&descriptor(legacy_mcp.id(), port));
     assert_eq!(
-        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
+        ask_for_library(&profile.0, Duration::from_secs(2)).unwrap(),
         HandoffOutcome::HandedOff
     );
     let status = legacy_mcp.wait().unwrap();
@@ -721,11 +892,317 @@ fn legacy_headless_descriptor_without_role_is_stopped_but_non_mcp_process_is_unt
         .unwrap();
     profile.write(&descriptor(gui_like.id(), port));
     assert_eq!(
-        request_headless_handoff(&profile.0, Duration::from_secs(2)).unwrap(),
+        ask_for_library(&profile.0, Duration::from_secs(2)).unwrap(),
         HandoffOutcome::NoHeadlessHost
     );
     assert!(gui_like.try_wait().unwrap().is_none());
     assert!(profile.descriptor().exists());
     let _ = gui_like.kill();
     let _ = gui_like.wait();
+}
+
+/// The app waits for a helper that is finishing a call, longer than for one
+/// that doesn't answer at all.
+#[test]
+fn a_busy_headless_host_is_waited_for() {
+    use pm_mcp::transport::{HandoffHandler, HandoffOutcome};
+    use std::time::Duration;
+
+    struct Finishing;
+    impl HandoffHandler for Finishing {
+        fn release(&self) -> Result<()> {
+            std::thread::sleep(Duration::from_millis(1500));
+            Ok(())
+        }
+    }
+    let profile = Profile::new();
+    let _host = LoopbackServer::start_headless_with(&profile.0, || Connection, Finishing).unwrap();
+    assert_eq!(
+        ask_for_library(&profile.0, Duration::from_millis(500)).unwrap(),
+        HandoffOutcome::HandedOff
+    );
+}
+
+/// Frozen before it was asked, a host still has the library: that is a wait,
+/// which the person can end, and not a library that won't open.
+#[test]
+fn a_host_that_never_answers_is_waited_for_until_it_ends() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
+    use std::io::Read as _;
+    let profile = Profile::new();
+    // Accepts connections, as the system does for a frozen process.
+    let mut frozen = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import socket,time
+s=socket.create_server(('127.0.0.1',0),backlog=32); print('%05d'%s.getsockname()[1],flush=True); time.sleep(60)",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = [0; 5];
+    frozen.stdout.as_mut().unwrap().read_exact(&mut port).unwrap();
+    let mut record: Value = serde_json::from_slice(&descriptor(
+        frozen.id(),
+        std::str::from_utf8(&port).unwrap().parse().unwrap(),
+    ))
+    .unwrap();
+    record["role"] = json!("mcp-headless");
+    profile.write(record.to_string().as_bytes());
+    let waited = AtomicBool::new(false);
+    let ask = |busy| {
+        request_headless_handoff(&profile.0, Duration::from_secs(5), busy, || {
+            waited.store(true, Ordering::SeqCst)
+        })
+        .unwrap()
+    };
+    assert_eq!(ask(Duration::from_millis(300)), HandoffOutcome::StillWorking);
+    assert!(waited.load(Ordering::SeqCst), "nobody was told");
+    assert!(profile.descriptor().exists(), "it was given up on");
+    // The person has it stopped during the next wait.
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| ask(Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!asked.is_finished());
+        frozen.kill().unwrap();
+        frozen.wait().unwrap();
+        assert_eq!(asked.join().unwrap(), HandoffOutcome::HandedOff);
+    });
+}
+
+/// A host for two: what a call of `invoke` works on until it is let go or its
+/// client is lost.
+struct Together {
+    lost: Arc<AtomicBool>,
+    finish: Arc<AtomicBool>,
+    ended: Arc<AtomicUsize>,
+    progress: Option<Box<dyn FnMut(Value) + Send>>,
+}
+impl ToolConnection for Together {
+    fn set_progress(&mut self, progress: Option<Box<dyn FnMut(Value) + Send>>) {
+        self.progress = progress;
+    }
+    fn list(&mut self) -> Result<Value> {
+        Ok(json!([]))
+    }
+    fn invoke(&mut self, name: &str, _: Value) -> Result<Value> {
+        if name == "large" {
+            return Ok(json!("x".repeat(16 << 20)));
+        }
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(20) {
+            let halted = self.lost.load(Ordering::SeqCst);
+            if halted || self.finish.load(Ordering::SeqCst) {
+                self.ended.fetch_add(1, Ordering::SeqCst);
+                return Ok(json!(if halted { "halted" } else { "done" }));
+            }
+            if let Some(progress) = &mut self.progress {
+                progress(json!("x".repeat(1 << 20)));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("nothing ended the call");
+    }
+    fn disconnect(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn lost_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.lost.clone())
+    }
+}
+struct Shared {
+    profile: Profile,
+    host: LoopbackServer,
+    finish: Arc<AtomicBool>,
+    ended: Arc<AtomicUsize>,
+    /// Calls that had ended when the library was let go of.
+    released: Arc<AtomicUsize>,
+}
+impl Shared {
+    fn new() -> Self {
+        struct Lets(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl pm_mcp::transport::HandoffHandler for Lets {
+            fn release(&self) -> Result<()> {
+                self.1.store(self.0.load(Ordering::SeqCst), Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let profile = Profile::new();
+        let finish = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicUsize::new(usize::MAX));
+        let made = (finish.clone(), ended.clone());
+        let host = LoopbackServer::start_headless_with(
+            &profile.0,
+            move || Together {
+                lost: Arc::default(),
+                finish: made.0.clone(),
+                ended: made.1.clone(),
+                progress: None,
+            },
+            Lets(ended.clone(), released.clone()),
+        )
+        .unwrap();
+        Self { profile, host, finish, ended, released }
+    }
+    fn client(&self) -> Client {
+        Client::connect(&self.profile)
+    }
+    fn ask(&self) -> pm_mcp::transport::HandoffOutcome {
+        ask_for_library(&self.profile.0, Duration::from_secs(5)).unwrap()
+    }
+}
+struct Client(TcpStream, BufReader<TcpStream>);
+impl Client {
+    fn connect(profile: &Profile) -> Self {
+        let record: Value = serde_json::from_slice(&fs::read(profile.descriptor()).unwrap()).unwrap();
+        let port = record["port"].as_u64().unwrap() as u16;
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let mut client = Self(stream.try_clone().unwrap(), BufReader::new(stream));
+        writeln!(client.0, "{}", json!({"id":0,"method":"connect","token":record["token"]})).unwrap();
+        assert_eq!(client.answer().unwrap()["result"]["connected"], true);
+        client
+    }
+    fn call(&mut self, id: u32) {
+        let call = json!({"id":id,"method":"tools/call","name":"work","arguments":{}});
+        writeln!(self.0, "{call}").unwrap();
+    }
+    /// `None` once the connection has ended.
+    fn answer(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        self.1.read_line(&mut line).unwrap();
+        (!line.is_empty()).then(|| serde_json::from_str(&line).unwrap())
+    }
+}
+
+/// A second agent that joined a helper finishes its call before the library
+/// changes hands, gets its answer, and begins no other.
+#[test]
+fn another_agents_call_is_finished_before_the_library_changes_hands() {
+    let shared = Shared::new();
+    let (mut busy, mut idle) = (shared.client(), shared.client());
+    busy.call(1);
+    busy.call(2);
+    std::thread::sleep(Duration::from_millis(200));
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| shared.ask());
+        assert_eq!(idle.answer(), None, "one at rest is closed at once");
+        // Longer than the moment a finished connection has to close.
+        std::thread::sleep(Duration::from_millis(5500));
+        assert!(!asked.is_finished(), "the library went during the call");
+        shared.finish.store(true, Ordering::SeqCst);
+        assert_eq!(busy.answer().unwrap(), json!({"id":1,"result":"done"}));
+        assert_eq!(asked.join().unwrap(), pm_mcp::transport::HandoffOutcome::HandedOff);
+    });
+    assert_eq!(shared.released.load(Ordering::SeqCst), 1);
+    assert_eq!(shared.ended.load(Ordering::SeqCst), 1, "the next call ran too");
+}
+#[test]
+fn a_stop_or_a_lost_client_ends_another_agents_call() {
+    for stopped in [true, false] {
+        let shared = Shared::new();
+        let mut busy = shared.client();
+        busy.call(1);
+        std::thread::sleep(Duration::from_millis(200));
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(|| shared.ask());
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!asked.is_finished());
+            if stopped {
+                let request = shared.profile.0.join("mcp/handoff.stop");
+                fs::write(request, json!({"pid":std::process::id()}).to_string()).unwrap();
+                assert_eq!(busy.answer().unwrap()["result"], "halted");
+            } else {
+                busy.0.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            assert_eq!(asked.join().unwrap(), pm_mcp::transport::HandoffOutcome::HandedOff);
+        });
+        assert_eq!(shared.released.load(Ordering::SeqCst), 1);
+    }
+}
+/// An agent that freezes with its answer on the way never takes it.
+#[test]
+fn an_answer_nobody_reads_does_not_keep_the_library() {
+    for asked in [true, false] {
+        let mut shared = Shared::new();
+        let mut frozen = shared.client();
+        writeln!(frozen.0, "{}", json!({"id":1,"method":"tools/call","name":"large","arguments":{}})).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let began = Instant::now();
+        if asked {
+            assert_eq!(shared.ask(), pm_mcp::transport::HandoffOutcome::HandedOff);
+        } else {
+            shared.host.shutdown();
+        }
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(8), "{took:?}");
+    }
+}
+/// Nor does one that freezes during a call that tells its progress, once the
+/// person stops it.
+#[test]
+fn progress_nobody_reads_does_not_outlast_a_stop() {
+    let mut shared = Shared::new();
+    let mut frozen = shared.client();
+    let call = json!({"id":1,"method":"tools/call","name":"work","arguments":{},"progress":true});
+    writeln!(frozen.0, "{call}").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let clients = shared.host.clients();
+    let began = Instant::now();
+    clients.leave();
+    shared.host.shutdown();
+    let took = began.elapsed();
+    assert!(took < pm_mcp::transport::STOP_WAIT, "{took:?}");
+    assert_eq!(shared.ended.load(Ordering::SeqCst), 1);
+}
+/// The person stops the work, then the app is quit: the host stays, refuses
+/// what was sent before, and later works for the same agent again.
+#[test]
+fn a_stopped_agent_that_joined_a_host_can_work_again() {
+    let shared = Shared::new();
+    let mut busy = shared.client();
+    busy.call(1);
+    busy.call(2);
+    std::thread::sleep(Duration::from_millis(200));
+    shared.host.clients().stop();
+    assert_eq!(busy.answer().unwrap()["result"], "halted");
+    let refused = busy.answer().unwrap();
+    assert!(refused["error"].as_str().unwrap().contains("did not run"), "{refused}");
+    std::thread::sleep(pm_mcp::transport::STOP_WAIT);
+    shared.finish.store(true, Ordering::SeqCst);
+    busy.call(3);
+    assert_eq!(busy.answer().unwrap(), json!({"id":3,"result":"done"}));
+    // That stop says nothing about a call the library is asked for during.
+    shared.finish.store(false, Ordering::SeqCst);
+    busy.call(4);
+    std::thread::sleep(Duration::from_millis(200));
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| shared.ask());
+        std::thread::sleep(Duration::from_secs(1));
+        shared.finish.store(true, Ordering::SeqCst);
+        assert_eq!(busy.answer(), Some(json!({"id":4,"result":"done"})));
+        assert_eq!(asked.join().unwrap(), pm_mcp::transport::HandoffOutcome::HandedOff);
+    });
+}
+/// The app never waits for what an agent runs in it, or it couldn't quit.
+#[test]
+fn the_app_quits_during_an_agents_call() {
+    let profile = Profile::new();
+    let ended = Arc::new(AtomicUsize::new(0));
+    let made = ended.clone();
+    let mut app = LoopbackServer::start_with(&profile.0, move || Together {
+        lost: Arc::default(),
+        finish: Arc::default(),
+        ended: made.clone(),
+        progress: None,
+    })
+    .unwrap();
+    let mut client = Client::connect(&profile);
+    client.call(1);
+    std::thread::sleep(Duration::from_millis(300));
+    let began = Instant::now();
+    app.shutdown();
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(ended.load(Ordering::SeqCst), 1);
 }

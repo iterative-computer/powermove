@@ -1,10 +1,11 @@
 //! A window on Linux with everything the renderer has to draw, and a picture
-//! the engine draws on the same device, painted without a copy. It says which
+//! that a thread of its own draws on the same device, painted without a copy. It says which
 //! card it is on, what the last pointer, wheel and key events were, and every
 //! five seconds how many frames it drew and what each cost the main thread.
 //!
 //! `cargo run -p gpui_ce_linux --example window`, in a Wayland or X11 session.
 use std::{
+    borrow::Cow,
     sync::{
         Arc, Mutex,
         mpsc::{Sender, channel},
@@ -13,14 +14,14 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Bounds, BoxShadow, Context, DevicePixels, Entity, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, LinuxWindowBackground, MouseButton, ParentElement as _,
-    PathBuilder, Pixels, Point, Render, RenderImage, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, Window, WindowBounds, WindowOptions, canvas, div, hsla, img, linear_color_stop,
-    linear_gradient, point, px, rgb, size,
+    App, AppContext as _, Bounds, BoxShadow, ClipboardEntry, ClipboardItem, Context, DevicePixels,
+    Entity, ExternalPaths, FocusHandle, Hsla, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, LinuxWindowBackground, MouseButton, ParentElement as _, PathBuilder, Pixels,
+    Point, Render, RenderImage, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window,
+    WindowBounds, WindowOptions, canvas, div, hsla, img, linear_color_stop, linear_gradient, point,
+    px, rgb, size,
 };
-use gpui_ce_wgpu::{WgpuContextHandle, WgpuDeviceRequirements, wgpu};
-use pm_gpu::device::Gpu;
+use gpui_wgpu::{WgpuContextHandle, wgpu};
 
 const PICTURE: (u32, u32) = (1920, 1080);
 
@@ -37,21 +38,21 @@ struct Time { seconds: f32 }
     return vec4f(mix(sky, vec3f(1.0), bar), 1.0);
 }";
 
-/// The engine's part: draws a picture on a thread of its own each time one is
+/// Another part of the program: draws a picture on a thread of its own each time one is
 /// asked for, into a texture nobody shows.
-struct Engine {
+struct Painter {
     ask: Sender<()>,
     newest: Arc<Mutex<Option<Arc<wgpu::Texture>>>>,
 }
 
-impl Engine {
-    fn new(gpu: Arc<Gpu>) -> Self {
+impl Painter {
+    fn new(gpu: WgpuContextHandle) -> Self {
         let (ask, asked) = channel::<()>();
         let newest = Arc::<Mutex<Option<Arc<wgpu::Texture>>>>::default();
         let slot = newest.clone();
         std::thread::spawn(move || {
             let format = wgpu::TextureFormat::Rgba8Unorm;
-            let device = &gpu.device;
+            let device = gpu.device();
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("picture"),
                 source: wgpu::ShaderSource::Wgsl(PICTURE_SHADER.into()),
@@ -116,7 +117,7 @@ impl Engine {
                     }
                 };
                 let now = start.elapsed().as_secs_f32();
-                gpu.queue.write_buffer(&seconds, 0, &now.to_ne_bytes());
+                gpu.queue().write_buffer(&seconds, 0, &now.to_ne_bytes());
                 let view = texture.create_view(&Default::default());
                 let mut encoder = device.create_command_encoder(&Default::default());
                 {
@@ -134,7 +135,7 @@ impl Engine {
                     pass.set_bind_group(0, &bindings, &[]);
                     pass.draw(0..3, 0..1);
                 }
-                gpu.queue.submit([encoder.finish()]);
+                gpu.queue().submit([encoder.finish()]);
                 *slot.lock().unwrap() = Some(texture);
             }
         });
@@ -143,7 +144,7 @@ impl Engine {
 }
 
 /// The picture alone, so that a new one draws nothing else again.
-struct Picture(Engine);
+struct Picture(Painter);
 
 impl Render for Picture {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -293,7 +294,13 @@ fn erased(bounds: Bounds<Pixels>, window: &mut Window) {
 
 impl Render for Everything {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let block = |color: u32| div().absolute().size(px(56.0)).rounded(px(12.0)).bg(rgb(color));
+        let block = |color: u32| {
+            div()
+                .absolute()
+                .size(px(56.0))
+                .rounded(px(12.0))
+                .bg(rgb(color))
+        };
         let rows = (0..40).map(|row| {
             let hue = row as f32 / 40.0;
             div()
@@ -331,6 +338,9 @@ impl Render for Everything {
                 let key = &event.keystroke;
                 let said = format!("key {key}, types {:?}", key.key_char);
                 this.heard(|t| &mut t.key, said, cx);
+                if key.modifiers.control {
+                    clipboard(&key.key, cx);
+                }
             }))
             .child(div().text_xl().child(format!("Powermove on {}", self.card)))
             .child(
@@ -422,6 +432,25 @@ impl Render for Everything {
 
 /// A picture with an edge in each corner, so that a flip or a swap of
 /// channels shows.
+/// Ctrl+C copies this program's file, Ctrl+X a drawing, and Ctrl+V says what
+/// is there, for a second window of this program to try.
+fn clipboard(key: &str, cx: &mut App) {
+    let entry = match key {
+        "c" => ClipboardEntry::ExternalPaths(ExternalPaths(
+            std::env::current_exe().into_iter().collect(),
+        )),
+        "x" => ClipboardEntry::Image(Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec())),
+        "v" => {
+            println!("clipboard {:?}", cx.read_from_clipboard());
+            return;
+        }
+        _ => return,
+    };
+    cx.write_to_clipboard(ClipboardItem {
+        entries: vec![entry],
+    });
+}
+
 fn photo() -> Arc<RenderImage> {
     let pixels = image::RgbaImage::from_fn(110, 110, |x, y| {
         // GPUI's pictures are BGRA.
@@ -436,51 +465,43 @@ fn photo() -> Arc<RenderImage> {
 }
 
 fn main() {
-    let gpu = Arc::<Mutex<Option<Arc<Gpu>>>>::default();
-    gpui::Application::with_platform(gpui_ce_linux::current_platform(false)).run(
-        move |cx: &mut App| {
-            let made = gpu.clone();
-            cx.set_gpu_requirements(Box::new(WgpuDeviceRequirements {
-                device: Some(Arc::new(move |adapter| {
-                    let gpu = Arc::new(Gpu::from_adapter(adapter, "powermove")?);
-                    *made.lock().unwrap() = Some(gpu.clone());
-                    Ok((gpu.device.clone(), gpu.queue.clone()))
-                })),
-                ..Default::default()
-            }));
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Point::default(),
-                    size(px(1280.0), px(800.0)),
-                ))),
-                linux_window_background: LinuxWindowBackground::Transparent,
-                app_id: Some("powermove-window".into()),
-                ..Default::default()
-            };
-            cx.open_window(options, |window, cx| {
-                let context = WgpuContextHandle::from_window(window).expect("a GPU context");
-                let info = context.adapter_info();
-                println!("{} ({:?}, {})", info.name, info.backend, info.driver_info);
-                let gpu = gpu.lock().unwrap().clone().expect("the engine's device");
-                assert_eq!(context.device(), &gpu.device, "one device for both");
-                count_frames(Meter::new(), window);
-                let picture = cx.new(|_| Picture(Engine::new(gpu)));
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    focus.focus(window, cx);
-                    Everything {
-                        card: info.name.clone(),
-                        picture,
-                        photo: photo(),
-                        scroll: ScrollHandle::new(),
-                        focus,
-                        pointer: "no pointer yet".into(),
-                        wheel: "no wheel yet".into(),
-                        key: "no key yet".into(),
-                    }
-                })
+    gpui::Application::with_platform(gpui_ce_linux::current_platform(false)).run(|cx: &mut App| {
+        // The font the app ships, as the app adds it.
+        cx.text_system()
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../../../../../../engine/crates/pm-text/fonts/inter/Inter.ttf"
+            ))])
+            .expect("Inter");
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(1280.0), px(800.0)),
+            ))),
+            linux_window_background: LinuxWindowBackground::Transparent,
+            app_id: Some("powermove-window".into()),
+            ..Default::default()
+        };
+        cx.open_window(options, |window, cx| {
+            let context = WgpuContextHandle::from_window(window).expect("a GPU context");
+            let info = context.adapter_info();
+            println!("{} ({:?}, {})", info.name, info.backend, info.driver_info);
+            count_frames(Meter::new(), window);
+            let picture = cx.new(|_| Picture(Painter::new(context.clone())));
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                focus.focus(window, cx);
+                Everything {
+                    card: info.name.clone(),
+                    picture,
+                    photo: photo(),
+                    scroll: ScrollHandle::new(),
+                    focus,
+                    pointer: "no pointer yet".into(),
+                    wheel: "no wheel yet".into(),
+                    key: "no key yet".into(),
+                }
             })
-            .expect("a window");
-        },
-    );
+        })
+        .expect("a window");
+    });
 }

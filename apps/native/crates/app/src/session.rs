@@ -386,6 +386,7 @@ pub struct Controller {
     pub popout: Option<crate::viewer2::Popout>,
     /// Studio 3D views beyond the first (3d-studio.md §2).
     pub studio_panes: Vec<crate::studio_panes::Pane>,
+    #[cfg(target_os = "macos")]
     pub studio_pane_targets: Vec<objc2::rc::Retained<objc2_foundation::NSObject>>,
     pub studio_pane_sender: Option<async_channel::Sender<(usize, isize)>>,
     pub(crate) studio_pane_scenes: crate::studio_panes::PaneScenes,
@@ -1373,6 +1374,27 @@ impl Controller {
         {
             on.insert((*command).to_owned());
         }
+        // The Mac's View menu keeps these marks itself (`viewer2`).
+        #[cfg(not(target_os = "macos"))]
+        {
+            use pm_engine_service::MediaMode;
+            on.insert(format!("viewer.output.{}", v.output_mode.name()));
+            on.insert(
+                match v.media_mode {
+                    MediaMode::Automatic => "viewer.media.automatic",
+                    MediaMode::Originals => "viewer.media.originals",
+                    MediaMode::ProxyPreferred => "viewer.media.preferred",
+                    MediaMode::ProxyOnly => "viewer.media.proxy",
+                }
+                .to_owned(),
+            );
+            if v.skimming.on {
+                on.insert("toggleSkimming".to_owned());
+            }
+            if v.skimming.audio {
+                on.insert("toggleAudioSkimming".to_owned());
+            }
+        }
         if let Some(timeline) = &v.builtins.timeline {
             if timeline.read(cx).hides_shy() {
                 on.insert("timeline.toggleShy".to_owned());
@@ -1482,7 +1504,7 @@ mod first_save_tests {
 pub(crate) fn tell_front_waiting(asking: gpui::EntityId, name: &str, cx: &mut App) {
     let shown = crate::entry::editors(cx)
         .into_iter()
-        .find(|c| c.entity_id() != asking && c.read(cx).host.borrow().window.isKeyWindow());
+        .find(|c| c.entity_id() != asking && crate::gpui_system::is_key(&c.read(cx).host.borrow().window, cx));
     if let Some(front) = shown {
         let text = waiting_note(name);
         front.update(cx, |v, cx| v.note(text, cx));
@@ -1977,13 +1999,16 @@ impl Controller {
             }
         })
         .detach();
-        let layer = host.borrow().viewer_layer();
-        pm_engine_service::layers::configure_layer(
-            objc2::MainThreadMarker::new().unwrap(),
-            &layer,
-            &engine.metal_device(),
-        )
-        .expect("viewer layer");
+        #[cfg(target_os = "macos")]
+        {
+            let layer = host.borrow().viewer_layer();
+            pm_engine_service::layers::configure_layer(
+                objc2::MainThreadMarker::new().unwrap(),
+                &layer,
+                &engine.metal_device(),
+            )
+            .expect("viewer layer");
+        }
         host.borrow().set_viewer_label("Composition viewer");
         let builtins = crate::builtins::Host::default();
         // A viewer made before the window's extensions start draws their
@@ -2086,6 +2111,7 @@ impl Controller {
             playback: Default::default(),
             popout: None,
             studio_panes: vec![],
+            #[cfg(target_os = "macos")]
             studio_pane_targets: vec![],
             studio_pane_sender: None,
             studio_pane_scenes: Default::default(),
@@ -3003,7 +3029,7 @@ impl Controller {
     /// open then is one its owner left open; the kernel decides that when
     /// the call runs (and waits for an agent's edit that is applying).
     pub fn not_editing(&self, cx: &App) -> bool {
-        objc2_app_kit::NSEvent::pressedMouseButtons() == 0
+        !crate::gpui_system::button_held()
             && !self
                 .builtins
                 .gizmos
@@ -3169,6 +3195,8 @@ impl Controller {
             (Clipboard::Keys(keys), "Powermove keyframes".to_owned(), None)
         };
         layer_commands::set_clipboard(clipboard);
+        #[cfg(target_os = "linux")]
+        let text = crate::platform::layer_text(text);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         if cut {
             if let Some(layer_ids) = cut_layers {
@@ -3590,11 +3618,15 @@ impl Controller {
                 pm_engine_service::trace::now()
             };
         }
-        objc2::MainThreadMarker::new()
+        #[cfg(target_os = "macos")]
+        if let Some(t) = objc2::MainThreadMarker::new()
             .and_then(|main| objc2_app_kit::NSApplication::sharedApplication(main).currentEvent())
             .map(|e| e.timestamp())
             .filter(|t| t.is_finite() && *t > 0.)
-            .unwrap_or_else(pm_engine_service::trace::now)
+        {
+            return t;
+        }
+        pm_engine_service::trace::now()
     }
     pub fn seek(&mut self, seconds: f64) {
         self.seek_at(seconds, Self::event_time());
@@ -4044,7 +4076,7 @@ impl Controller {
                         // the affected project stays strictly protected.
                         v.mcp.mark_window_recovering(window_key, project_id.clone(), name.clone());
                         // Mark the project while its question waits for the front.
-                        let hidden = !halfway && !v.host.borrow().window.isKeyWindow();
+                        let hidden = !halfway && !crate::gpui_system::is_key(&v.host.borrow().window, cx);
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
@@ -5081,6 +5113,7 @@ impl Controller {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: Some(self.host.borrow().own_viewer_layer()),
             rate: self.rate,
             end: Some((self.duration() * TICKS_PER_SECOND as f64) as i64),
@@ -5669,6 +5702,9 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !pm_shell::menu::is_here(&cmd.name) {
+            return true;
+        }
         crate::telemetry::note_editor(
             if self.pages.shown.as_deref() == Some("store") {
                 pm_telemetry::Surface::Store
@@ -5975,7 +6011,7 @@ impl Controller {
         // Under a sheet, one that no field took goes nowhere.
         if cmd.name.starts_with("context")
             && (self.host.borrow().system(&cmd.name)
-                || self.host.borrow().window.attachedSheet().is_some())
+                || crate::alert::sheet_shown(&self.host.borrow().window))
         {
             return true;
         }
@@ -6924,7 +6960,7 @@ impl Controller {
                 self.open_settings("project", window, cx);
             }
             // A sheet is answered before another is asked for.
-            "projectHistory" | "share" | "reviewLink" | "sync" | "newBranch" if self.host.borrow().window.attachedSheet().is_some() => {}
+            "projectHistory" | "share" | "reviewLink" | "sync" | "newBranch" if crate::alert::sheet_shown(&self.host.borrow().window) => {}
             "projectHistory" => self.project_history(cx),
             "share" => self.share_project(cx),
             "reviewLink" => crate::review::sending::open(self, None, window, cx),

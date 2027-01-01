@@ -489,7 +489,12 @@ fn want(uses: &mut Uses, content: TextContent, chars: &BTreeSet<char>, layer: &s
         layers: BTreeSet::new(),
         from,
     });
-    shown.from = shown.from.min(from);
+    // A canvas that actually drew in a setting's font confirms the name.
+    if cfg!(target_os = "linux") && shown.from == Said::Setting && from == Said::Drawing {
+        shown.from = Said::Drawing;
+    } else {
+        shown.from = shown.from.min(from);
+    }
     shown.chars.extend(chars);
     if !layer.is_empty() && shown.layers.len() < MAX_NAMED {
         shown.layers.insert(layer.to_owned());
@@ -793,20 +798,23 @@ impl ProjectFontHost {
                 .filter(|name| Some(*name) != want.font.as_deref())
                 .filter_map(|name| Some((name, faces.family(name, &desc)?)))
                 .collect();
-            if let Some(font) = &want.font
-                && own.is_none()
-                && varied.is_none()
-            {
-                let known = before.faces().any(|(family, _, face)| answers_to(face, family, font));
-                if shown.from != Said::Text && !known {
+            #[cfg(target_os = "linux")]
+            let substitution = font.substitution(&shown.content, faces)?;
+            #[cfg(not(target_os = "linux"))]
+            let substitution = want.font.as_deref().filter(|_| own.is_none() && varied.is_none())
+                .map(|name| (name, after.first().map_or(PREFERRED, |(name, _)| *name)));
+            if let Some((asked, drawn)) = substitution {
+                let known = before.faces().any(|(name, _, face)| answers_to(face, name, asked));
+                let drawing = cfg!(target_os = "linux") && shown.from == Said::Drawing;
+                if shown.from != Said::Text && !known && !drawing {
                     continue;
                 }
                 found.missing.push(FontNotice {
-                    family: font.clone(),
+                    family: asked.into(),
                     style: named_style(desc.weight, desc.italic),
                     problem: Problem::Missing,
                     layers: shown.layers.iter().cloned().collect(),
-                    drawn: after.first().map_or(PREFERRED, |(name, _)| name).into(),
+                    drawn: drawn.into(),
                 });
             }
             let cascade: Vec<FaceId> =
@@ -848,7 +856,65 @@ impl ProjectFontHost {
                     drawn_by.entry(id).or_default().push(ch);
                 }
             }
+            #[cfg(target_os = "linux")]
+            let missing_primary = reply.faces.family(asked_name, &desc).is_none();
+            #[cfg(target_os = "linux")]
+            if missing_primary {
+                // A fallback can itself be a carried file. Inter's coverage
+                // cannot tell us which characters the missing face lacked.
+                for (family, style, file) in before.files() {
+                    if file.descriptors.fallback.iter().any(|f| {
+                        f.weight == weight && f.italic == italic
+                            && f.characters.chars().any(|c| shown.chars.contains(&c))
+                    }) {
+                        found.lock.insert_beside(family, style, file.clone());
+                    }
+                }
+            }
             for (id, characters) in drawn_by {
+                #[cfg(target_os = "linux")]
+                let characters = {
+                    // Apple's script and emoji fallbacks travel by name only.
+                    // Keep their record. A Linux substitute is for display.
+                    let mut remaining = characters;
+                    if missing_primary && asked_name.eq_ignore_ascii_case("Apple Color Emoji")
+                        && let Some(notice) = found.missing.iter_mut().find(|n| n.family == asked_name)
+                        && let Some((family, _, _)) = Descriptors::of(reply.faces.face(id))
+                    {
+                        notice.drawn = family;
+                    }
+                    let mut report = |name: &str, style: &str| {
+                        let info = reply.faces.face(id);
+                        found.missing.push(FontNotice {
+                            family: name.into(), style: style.into(),
+                            problem: Problem::Missing,
+                            drawn: Descriptors::of(info).map(|d| d.0)
+                                .unwrap_or_else(|| info.postscript_name.clone()),
+                            layers: shown.layers.iter().cloned().collect(),
+                        });
+                    };
+                    for (name, style, face) in before.faces() {
+                        let LockedFace::System { fallback, .. } = face else { continue };
+                        let old = remaining.len();
+                        remaining.retain(|ch| !fallback.iter().any(|f| {
+                            f.weight == weight && f.italic == italic && f.characters.contains(ch)
+                                && (f.of == of || missing_primary)
+                        }));
+                        if remaining.len() != old {
+                            report(name, style);
+                        }
+                    }
+                    // A Mac-only title can predate font records entirely.
+                    if missing_primary && Cut::of(asked_name).is_some()
+                        && remaining.chars().any(|c| pm_text::blink::chars::is_emoji_emoji_default(c as u32))
+                    {
+                        report("Apple Color Emoji", "AppleColorEmoji");
+                    }
+                    if remaining.is_empty() || missing_primary {
+                        continue;
+                    }
+                    remaining
+                };
                 let use_ = Use::Fallback { of: &of, weight, italic, characters };
                 self.face(&reply, id, use_, carried.as_deref(), shown, &mut found);
             }
@@ -1022,6 +1088,22 @@ impl Found {
         };
         let layers = |family: &str| self.layers.get(family).into_iter().flatten().cloned().collect();
         for (family, style, before) in project.lock.faces() {
+            #[cfg(target_os = "linux")]
+            if matches!(before, LockedFace::System { .. })
+                && !matches!(lock.get(family, style), Some(LockedFace::System { .. }))
+            {
+                // This host cannot verify Apple's version or its fallback
+                // table. Leave it intact even for a style not drawn here.
+                if instead_of_apples(&mut lock, family, style) {
+                    notices.push(FontNotice {
+                        family: family.into(), style: style.into(),
+                        problem: Problem::Different, layers: layers(family),
+                        drawn: family.into(),
+                    });
+                }
+                lock.insert(family, style, before.clone());
+                continue;
+            }
             match (before, lock.get(family, style)) {
                 (
                     LockedFace::System { system: made_with, .. },
@@ -1426,9 +1508,11 @@ impl ProjectFontHost {
                 held.get(sha256).map(|b| b.as_slice().to_vec())
             });
         }
-        // Apple's fonts alone are nothing to carry: such a file stays as it
-        // would be without any of this.
-        let member = (lock.has_files() || undo.has_files()).then(|| whole_member(&lock, &undo));
+        // On Linux even a system-only lock can be an existing record
+        // from a Mac. Preserve the metadata without attaching any bytes.
+        let keep = lock.has_files() || undo.has_files()
+            || (cfg!(target_os = "linux") && !lock.is_empty());
+        let member = keep.then(|| whole_member(&lock, &undo));
         pm_kernel::project_fonts::CarriedFonts {
             files: if member.is_some() { bytes } else { BTreeMap::new() },
             member,
@@ -1598,6 +1682,103 @@ mod tests {
         let (lock, report) = here.settle(&made);
         assert_eq!(lock.get("Studio", "Regular"), Some(&file('a')));
         assert_eq!(report.fonts.len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reports_substitutions_and_preserves_the_mac_lock() {
+        use pm_text::host::{FontService, serve};
+        let broker = FontBroker::new();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = {
+            let broker = broker.clone();
+            std::thread::spawn(move || {
+                let mut fonts = FontService::new().unwrap();
+                while recv.recv() == Ok(true) {
+                    serve(&mut fonts, broker.take_asks());
+                }
+            })
+        };
+        let wake = send.clone();
+        broker.set_wake(Arc::new(move || wake.send(true).unwrap()));
+        let profile = tempfile::tempdir().unwrap();
+        let host = ProjectFontHost::new(broker, profile.path());
+        let title = |family: Option<&str>, text: &str| {
+            let mut data = serde_json::json!({"text":text,"size":48,"weight":400});
+            if let Some(font) = family {
+                data["font"] = font.into();
+            }
+            let layer = serde_json::json!({"type":"text","name":"Title","d":data});
+            let root = serde_json::json!({"layers":[layer,layer]});
+            Document::new(Some(pm_model::json::parse(&root.to_string()).unwrap()), 1)
+        };
+        for name in [Some("Missing from this machine"), None, Some(PREFERRED)] {
+            host.register(1, FontsLock::default(), &|_| None);
+            let saved = host.lock(1, &title(name, "Title")).unwrap();
+            assert_eq!(saved.report.fonts.len(), 1);
+            let notice = &saved.report.fonts[0];
+            assert_eq!(notice.family, name.unwrap_or(PREFERRED));
+            assert_eq!(notice.drawn, "Inter");
+            assert_eq!(notice.layers, ["Title"]);
+            assert!(saved.files.is_empty());
+        }
+        let saved = host.lock(1, &title(Some("Apple Color Emoji"), "🌍")).unwrap();
+        assert_eq!(saved.report.fonts.len(), 1);
+        assert_eq!(saved.report.fonts[0].drawn, "Noto Color Emoji");
+        let mut mac = FontsLock::default();
+        mac.insert(PREFERRED, "400", system("13.0"));
+        let mut emoji = system("14.0");
+        if let LockedFace::System { fallback, postscript_name, .. } = &mut emoji {
+            *postscript_name = "AppleColorEmoji".into();
+            fallback.push(Fallback {
+                of: "SFProDisplay-Regular".into(), weight: 400., italic: false,
+                characters: "🌍".into(), synthetic_bold: false, synthetic_italic: false,
+            });
+        }
+        mac.insert("Apple Color Emoji", "AppleColorEmoji", emoji);
+        let original = mac.to_value();
+        let (opened, unreadable) = FontsLock::from_value(&original);
+        assert!(unreadable.is_empty());
+        host.register(1, opened, &|_| None);
+        let saved = host.lock(1, &title(Some(PREFERRED), "World 🌍")).unwrap();
+        assert_eq!(serde_json::to_vec(&saved.lock.to_value()).unwrap(),
+            serde_json::to_vec(&original).unwrap());
+        assert!(saved.files.is_empty());
+        assert_eq!(saved.report.fonts.len(), 2);
+        assert!(saved.report.fonts.iter().any(|n| n.family == "Apple Color Emoji"
+            && n.drawn == "Noto Color Emoji"));
+        #[cfg(feature = "kernel")]
+        {
+            let written = host.carry(1, saved, false);
+            assert_eq!(written.member, Some(as_member(&original)));
+            assert_eq!(written.lock, written.member);
+            assert!(written.files.is_empty());
+        }
+        host.close(1);
+        host.register(2, FontsLock::default(), &|_| None);
+        let linux = title(Some("Inter"), "Title");
+        let saved = host.lock(2, &linux).unwrap();
+        assert!(saved.report.fonts.is_empty());
+        assert_eq!(saved.files.len(), 1);
+        let read = |_: &str| Some(saved.files[0].bytes.as_slice().to_vec());
+        assert!(host.register(3, saved.lock.clone(), &read).is_empty());
+        assert_eq!(host.lock(3, &linux).unwrap().lock, saved.lock);
+
+        // Keep the original fallback even when Inter itself covers its text.
+        let (_, _, file) = saved.lock.files().next().unwrap();
+        let mut fallback = file.clone();
+        fallback.descriptors.asked.clear();
+        fallback.descriptors.fall_back(Fallback {
+            of: "SFProDisplay-Regular".into(), weight: 400., italic: false,
+            characters: "W".into(), synthetic_bold: false, synthetic_italic: false,
+        });
+        mac.insert("Inter", "Regular", LockedFace::File(fallback));
+        assert!(host.register(4, mac.clone(), &read).is_empty());
+        let saved = host.lock(4, &title(None, "World 🌍")).unwrap();
+        assert_eq!(saved.lock, mac);
+        assert_eq!(saved.files.len(), 1);
+        send.send(false).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

@@ -3882,7 +3882,7 @@ impl Panels {
         self
     }
     pub fn ids(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = PANELS.to_vec();
+        let mut ids: Vec<&str> = PANELS.into_iter().filter(|id| is_here(id)).collect();
         for (id, _) in &self.contributed {
             if !ids.contains(&id.as_str()) {
                 ids.push(id);
@@ -3891,7 +3891,7 @@ impl Panels {
         ids
     }
     pub fn contains(&self, id: &str) -> bool {
-        PANELS.contains(&id) || self.contributed.iter().any(|(p, _)| p == id)
+        (PANELS.contains(&id) && is_here(id)) || self.contributed.iter().any(|(p, _)| p == id)
     }
     /// A contribution's title wins over a built-in's of the same id.
     pub fn title<'a>(&'a self, id: &'a str) -> &'a str {
@@ -3980,6 +3980,11 @@ pub const PANELS: [&str; 20] = {
     }
     ids
 };
+/// Whether this system has the built-in panel yet: the agent is the Mac's. A
+/// layout that names it keeps its place, as an extension's panel does.
+fn is_here(id: &str) -> bool {
+    cfg!(target_os = "macos") || id != "agent"
+}
 /// What panel `id` says with nothing to show.
 pub fn empty_state(id: &str) -> EmptyState {
     BUILTINS.iter().find(|row| row.0 == id).map_or(NOTHING, |row| row.2)
