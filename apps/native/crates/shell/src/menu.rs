@@ -372,6 +372,14 @@ pub fn new3d() -> Vec<Item> {
 /// record one), for a context menu's row of the same command to show it
 /// too. `None` when the menu bar has no row for it or the row has no key.
 pub fn chord_for(command: &str) -> Option<String> {
+    // Context menus share the drawn menu's collision-free assignments.
+    #[cfg(not(target_os = "macos"))]
+    if let Some(binding) = crate::keymap::platform_assignments(crate::keymap::current())
+        .into_iter()
+        .find(|b| b.command == command && b.args.is_empty())
+    {
+        return Some(binding.chord);
+    }
     menus()
         .into_iter()
         .flat_map(|(_, items)| items)
@@ -1112,6 +1120,11 @@ mod chord_tests {
         assert_eq!(key, "d");
         assert_ne!(flags, 0);
         assert_eq!(super::chord_for("noSuchCommand"), None);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            super::glyphs(&super::chord_for("timeline.adjacentKeyframe:prev").unwrap()),
+            "Ctrl+Page Up"
+        );
     }
 }
 
