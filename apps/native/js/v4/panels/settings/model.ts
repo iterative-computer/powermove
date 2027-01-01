@@ -424,7 +424,7 @@ export class SettingsModel {
   get availableSections() {
     if (this.publication.drawn)
       return sections.filter((s) =>
-        s === "account" || s === "general" || s === "playback" || s === "agents" ||
+        s === "account" || s === "general" || s === "playback" || s === "agents" || s === "extensions" ||
         ((s === "providers" || s === "workspaces") &&
           (this.publication.rows ?? []).some((r) => r.section === s)) ||
         (s === "shortcuts" && !!this.publication.shortcuts) ||
@@ -455,7 +455,7 @@ export class SettingsModel {
   }
   extensionCategory(extension: Extension): ExtensionGroup {
     if (extension.away) return AWAY;
-    return extensionSection(extension.type) === "interface" || this.extensionType === "All Types"
+    return this.sectionOf(extension.type) === "interface" || this.extensionType === "All Types"
       ? extension.type : this.extensionType;
   }
   get searchingExtensions() {
@@ -557,12 +557,16 @@ export class SettingsModel {
       (type): type is ExtensionGroup => type !== "All Types" && this.extensionGroups.has(type),
     );
   }
+  /** The drawn window has no Interface page yet: all of them are on one. */
+  private sectionOf(type: ExtensionGroup) {
+    return this.publication.drawn ? "extensions" : extensionSection(type);
+  }
   /** The page an extension is on. One workspace's list on Panels & Effects
    * has all of them. */
   pageOf(type: ExtensionGroup) {
     return this.active === "extensions" && this.extensionPlace !== ALL_PLACES && !this.query.trim()
       ? "extensions"
-      : extensionSection(type);
+      : this.sectionOf(type);
   }
   extensionList(category: string) {
     const rows = this.extensionGroups.get(category) ?? [];
@@ -780,30 +784,27 @@ export class SettingsModel {
         matches.sections.add("transcription");
         matches.count++;
       }
-    if (this.publication.drawn) {
-      // Only index pages the window can show. A hidden result would
-      // otherwise suppress the empty state.
-      this.indexShortcuts(query, matches);
-      this.matches = matches;
-      return;
-    }
-    for (const mod of this.publication.interfaceMods?.mods ?? []) {
+    // Only pages the window can show are indexed: a hidden result would
+    // suppress the empty state.
+    const drawn = this.publication.drawn;
+    const mods = drawn ? undefined : this.publication.interfaceMods;
+    for (const mod of mods?.mods ?? []) {
       const text = `${mod.name} ${mod.subtitle} ${mod.id} ${mod.kind}`.toLocaleLowerCase();
       if (!query || text.includes(query)) {
         matches.sections.add("interface");
         matches.count++;
       }
     }
-    const tweaks = this.publication.interfaceMods?.tweaks ?? [];
-    if (query && ("interface powermove tweaks keep open extension panels".includes(query) ||
+    const tweaks = mods?.tweaks ?? [];
+    if (!drawn && query && ("interface powermove tweaks keep open extension panels".includes(query) ||
       tweaks.some(t => (t.name + " " + t.subtitle).toLocaleLowerCase().includes(query)))) {
       matches.sections.add("interface");
       matches.count++;
     }
     const installed = this.publication.extensions.filter((item) => item.source !== "Built in");
-    const packages = installed.filter((item) => extensionSection(item.type) === "extensions");
+    const packages = installed.filter((item) => this.sectionOf(item.type) === "extensions");
     this.extensionTypeOptions = extensionTypes.filter((type) =>
-      type === "All Types" || (extensionSection(type) === "extensions" &&
+      type === "All Types" || (this.sectionOf(type) === "extensions" &&
         packages.some((extension) => provides(extension, type))),
     );
     if (!this.extensionTypeOptions.includes(this.extensionType)) this.extensionType = "All Types";
@@ -816,7 +817,7 @@ export class SettingsModel {
     const filtered: Extension[] = [];
     const counts = { all: packages.length, enabled: 0, off: 0, attention: 0 };
     for (const extension of installed) {
-      const section = extensionSection(extension.type);
+      const section = this.sectionOf(extension.type);
       if (section === "extensions") {
         if (!extension.away) counts[extension.enabled ? "enabled" : "off"]++;
         if (extension.attention) counts.attention++;
@@ -935,7 +936,7 @@ export class SettingsModel {
    * filter hides. */
   openExtension(id: string) {
     const extension = this.publication.extensions.find((item) => item.id === id);
-    this.show(extension ? extensionSection(extension.type) : "extensions");
+    this.show(extension ? this.sectionOf(extension.type) : "extensions");
     this.awaitedExtension = undefined;
     if (!extension) {
       this.awaitedExtension = id;

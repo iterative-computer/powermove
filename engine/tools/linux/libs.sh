@@ -8,7 +8,8 @@
 # What the footage reader opens comes from strangers, so FFmpeg is built with
 # the containers and decoders Powermove supports (required-components.tsv) and
 # the `file` protocol, and nothing else: of the parsers those that go with them.
-# H.264 and HEVC use NVENC or Vulkan Video. OpenH264 also runs on the CPU.
+# H.264 and HEVC use NVENC or Vulkan Video. H.264 on the processor is Cisco's
+# OpenH264, which the app fetches: none of it is built or shipped (openh264.c).
 #
 #   libs.sh <out> <work>     out/ffmpeg, out/media and out/oidn, for
 #                            PM_FFMPEG_DIR, PM_MEDIA_NATIVE_DIR and OIDN_DIR;
@@ -33,7 +34,7 @@ OIDN=("oidn-$ARCH")
 COMPONENTS="$ENGINE/third_party/ffmpeg/required-components.tsv"
 
 [[ "$(uname -s)" == Linux ]] || { echo "builds on Linux only" >&2; exit 1; }
-STAMP="$( { cat "$FFMPEG_LOCK" "$MEDIA_LOCK" "$LINUX_LOCK" "$COMPONENTS" "${BASH_SOURCE[0]}"; echo "$ARCH ${PM_LOSSLESS:-}${PM_PROGRAMS:+ programs}"; } | sha256sum | cut -d' ' -f1)"
+STAMP="$( { cat "$FFMPEG_LOCK" "$MEDIA_LOCK" "$LINUX_LOCK" "$COMPONENTS" "$HERE/openh264.c" "${BASH_SOURCE[0]}"; echo "$ARCH ${PM_LOSSLESS:-}${PM_PROGRAMS:+ programs}"; } | sha256sum | cut -d' ' -f1)"
 if [[ "$(cat "$OUT/stamp" 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
 
 rm -rf "$WORK/src" "$WORK/build" "$WORK/prefix" "$WORK/log" "$OUT"
@@ -107,8 +108,14 @@ build_jpeg() {
   cmake --build "$WORK/build/jpeg" --target turbojpeg-static -j "$JOBS"
 }
 build_openh264() {
-  cd "$WORK/src/openh264"
-  CFLAGS="$FLAGS" make -j"$JOBS" PREFIX="$P" install-static
+  local from="$WORK/src/openh264" version
+  version="$(awk '$1 == "openh264" { print $2 }' "$LINUX_LOCK")"
+  mkdir -p "$P/include/wels" "$P/lib/pkgconfig"
+  cp "$from"/codec/api/wels/*.h "$P/include/wels/"
+  "$CC" $FLAGS -Wall -Werror -I"$P/include" -c "$HERE/openh264.c" -o "$WORK/build/openh264.o"
+  ar rcs "$P/lib/libopenh264.a" "$WORK/build/openh264.o"
+  sed -e "s;@prefix@;$P;" -e "s;@libdir@;$P/lib;" -e "s;@VERSION@;$version;" -e 's;@LIBS.*@;;' \
+    "$from/openh264.pc.in" >"$P/lib/pkgconfig/openh264.pc"
 }
 build_ffmpeg() {
   export CPATH="$WORK/src/vulkan-headers/include"
