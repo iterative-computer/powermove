@@ -12302,7 +12302,14 @@ fn paint_with_controls(
             // the same padding on the right as on the left.
             let mut cut = None;
             if op.detail["truncate"] == "tail" {
-                let room = (b.width - (t.metrics.inset - t.metrics.inner_radius) as f64).max(0.) as f32;
+                // "Offline" and "Missing effect" have a box of their own, cut
+                // to the Mac's font: in Inter, a wider one, they need it all.
+                let spare = match op.id.split(':').next() {
+                    Some("clip-offline") if !cfg!(target_os = "macos") => 0.,
+                    Some("clip-missing-effect") if !cfg!(target_os = "macos") => -t.space.xs,
+                    _ => t.metrics.inset - t.metrics.inner_radius,
+                };
+                let room = (b.width - spare as f64).max(0.) as f32;
                 if f32::from(line.width) > room {
                     let x = |i: usize| {
                         line.platform_layout
