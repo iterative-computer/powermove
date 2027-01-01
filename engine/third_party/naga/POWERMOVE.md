@@ -5,7 +5,17 @@ Upstream: crates.io `naga` 30.0.1 (gfx-rs/wgpu, `naga/`), MIT OR Apache-2.0
 workspaces that build the engine, `engine/Cargo.toml` and
 `apps/native/Cargo.toml`, like `third_party/wgpu`.
 
-The only change: on Metal, a ray query that only wants the nearest (or any)
+Two changes, both for Metal.
+
+A loop is written `while(loop_on)` instead of `while(true)`, where `loop_on` is a
+`true` read once, before the loop, from a `volatile` variable. Metal's compiler
+(macOS 27.0, M4 Max) gets some loops wrong when it can count their turns: one in
+twelve of our random loops with a `continue` or `break` on a setting gave another
+number than the same loop worked out in Rust, and none of 120,000 programs did
+written this way. Typical 4K effects run within 4% of the time they took.
+`pm-gpu`'s `loops` test holds some of them.
+
+Also, a ray query that only wants the nearest (or any)
 opaque triangle is written as one `intersector::intersect` call. Upstream writes
 every query as an `intersection_query`, which Metal must be able to stop at each
 candidate and resume. For Studio's 3D that made every ray dearer than it had to be.
