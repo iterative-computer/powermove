@@ -115,27 +115,60 @@ pub fn preview_probe(_: &Path) -> Option<(u32, u32, u8)> {
     None
 }
 
-/// Two when the picture has more than one frame: the renderer refuses those.
+/// Count every frame and keep its own duration. Only the current decoded
+/// picture is needed, even for a long animation.
+fn timing<'a>(decoder: impl AnimationDecoder<'a>) -> Result<Option<Animation>> {
+    let loops = match decoder.loop_count() {
+        image::metadata::LoopCount::Infinite => 0,
+        image::metadata::LoopCount::Finite(n) => n.get(),
+    };
+    let mut delays = Vec::new();
+    for frame in decoder.into_frames() {
+        let delay = frame.map_err(|e| MediaError::Image(e.to_string()))?.delay();
+        let (n, d) = delay.numer_denom_ms();
+        delays.push(if n == 0 {
+            0.1
+        } else {
+            f64::from(n) / f64::from(d) / 1000.
+        });
+    }
+    Ok((delays.len() > 1).then_some(Animation {
+        frames: delays.len(),
+        delays,
+        loop_count: Some(loops),
+    }))
+}
+
 pub fn animation(path: &Path) -> Result<Option<Animation>> {
     let open = || File::open(path).map(BufReader::new);
     let broken = |e: image::ImageError| MediaError::Image(e.to_string());
     let mut head = [0u8; 512];
     let n = File::open(path)?.read(&mut head)?;
-    let moves = match super::sniff(&head[..n]) {
-        ImageFormat::Gif => {
-            let decoder = image::codecs::gif::GifDecoder::new(open()?).map_err(broken)?;
-            decoder.into_frames().take(2).count() > 1
+    match super::sniff(&head[..n]) {
+        ImageFormat::Gif => timing(image::codecs::gif::GifDecoder::new(open()?).map_err(broken)?),
+        ImageFormat::Png => {
+            let png = image::codecs::png::PngDecoder::new(open()?).map_err(broken)?;
+            if png.is_apng().map_err(broken)? {
+                return timing(png.apng().map_err(broken)?);
+            }
+            Ok(None)
         }
-        ImageFormat::Png => image::codecs::png::PngDecoder::new(open()?)
-            .and_then(|d| d.is_apng())
-            .map_err(broken)?,
-        ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(open()?)
-            .map_err(broken)?
-            .has_animation(),
-        ImageFormat::Avif => super::avif_moves(&head[..n]),
-        _ => false,
-    };
-    Ok(moves.then(|| Animation { frames: 2, delays: vec![0.1; 2], loop_count: None }))
+        ImageFormat::WebP => {
+            let webp = image::codecs::webp::WebPDecoder::new(open()?).map_err(broken)?;
+            if webp.has_animation() {
+                return timing(webp);
+            }
+            Ok(None)
+        }
+        // No sequence decoder for AVIF. Still reject an animation where a
+        // single picture is required.
+        ImageFormat::Avif if super::avif_moves(&head[..n]) => Ok(Some(Animation {
+            frames: 2,
+            delays: vec![0.1; 2],
+            loop_count: None,
+        })),
+        _ => Ok(None),
+    }
 }
 
 pub fn pixel_size(path: &Path) -> Result<(u32, u32)> {
