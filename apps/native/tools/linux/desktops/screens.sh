@@ -59,7 +59,8 @@ step "Settings goes to the first, the editor stays"
 key Control_L comma
 until_so "no Settings window" look Settings
 want "Open Projects In"
-pull 300 24 -1000 60
+until_so "it isn't over the editor, on the second" eval 'over Settings Promo && ((X >= edge))'
+pull 300 24 -1100 60
 until_so "Settings isn't on the first" eval 'look Settings && ((X < edge))'
 want "Open Projects In"
 pic settings
