@@ -4,6 +4,7 @@
 //! Signed out there is no [`Scope`] and Home lists everything, as it always
 //! has.
 use super::model::{Row, Snapshot, Summary};
+use crate::surfaces::HERE;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -56,10 +57,10 @@ impl Whereabouts {
     pub fn text(&self) -> Option<String> {
         match self {
             Self::Unsaid => None,
-            Self::OnlyHere => Some("Only on this Mac".into()),
-            Self::NotHere => Some("Not on this Mac".into()),
+            Self::OnlyHere => Some(format!("Only on {HERE}")),
+            Self::NotHere => Some(format!("Not on {HERE}")),
             Self::From { workspace, here: true } => Some(workspace.clone()),
-            Self::From { workspace, here: false } => Some(format!("{workspace} · Not on this Mac")),
+            Self::From { workspace, here: false } => Some(format!("{workspace} · Not on {HERE}")),
         }
     }
 }
@@ -283,7 +284,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let only = || some("Only on this Mac");
+        let only = || some(&format!("Only on {HERE}"));
         assert_eq!(
             listed(place("a"), &scope, &snapshot),
             [("from-before".into(), only()), ("shared-in-first".into(), None)]
@@ -291,7 +292,7 @@ mod tests {
         assert_eq!(
             listed(place("s"), &scope, &snapshot),
             [
-                ("cloud-c4".into(), some("Not on this Mac")),
+                ("cloud-c4".into(), some(&format!("Not on {HERE}"))),
                 ("new-in-studio".into(), only()),
                 ("studio".into(), None),
             ]
@@ -299,7 +300,7 @@ mod tests {
         assert_eq!(
             listed(Place::WithMe, &scope, &snapshot),
             [
-                ("cloud-c5".into(), some("Studio · Not on this Mac")),
+                ("cloud-c5".into(), some(&format!("Studio · Not on {HERE}"))),
                 ("guest".into(), some("Studio")),
             ]
         );

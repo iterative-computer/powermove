@@ -1,5 +1,5 @@
 //! Immutable presentation; values come from the kernel, dates from the host.
-use crate::alert::{Alert, Button};
+use crate::{alert::{Alert, Button}, surfaces::SHOW_FILE};
 use pm_project_history::file_title;
 use pm_services::ServiceErrorCode;
 use super::places::{self, Kept, Place, Scope, Whereabouts};
@@ -340,7 +340,7 @@ impl MenuAction {
             Self::OpenNewWindow => "Open in New Window",
             Self::Rename => "Rename…",
             Self::Duplicate => "Duplicate",
-            Self::Reveal => "Show in Finder",
+            Self::Reveal => SHOW_FILE,
             Self::Trash => "Move to Trash…",
             Self::PutBack => "Restore",
             Self::DeleteImmediately => "Delete Forever…",

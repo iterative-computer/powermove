@@ -1,8 +1,22 @@
 //! S002/S004 document alerts, design/surfaces/documents.md: closing with
 //! unsaved changes, quitting with several, and a project that can't open.
 //! `lifecycle.rs` owns the close and quit sequence.
+use super::{HERE, SHOW_FILE};
 use crate::alert::{Alert, Button, Key};
 use pm_services::ServiceErrorCode;
+
+/// What to do about a file that may not be read.
+pub const CHECK_PERMISSIONS: &str = if cfg!(target_os = "macos") {
+    "Check its sharing and permissions in Finder."
+} else {
+    "Check its permissions."
+};
+/// How to see the hidden files beside a project.
+const HIDDEN_FILES: &str = if cfg!(target_os = "macos") {
+    "in Finder, open the project’s folder and press Shift-Command-Period"
+} else {
+    "open the project’s folder and press Ctrl+H"
+};
 
 #[cfg(test)]
 #[path = "documents_tests.rs"]
@@ -79,7 +93,7 @@ pub fn service_copy(code: ServiceErrorCode, name: &str) -> (String, &'static str
         ),
         PermissionDenied => (
             format!("You don’t have permission to open “{name}”."),
-            "Check its sharing and permissions in Finder.",
+            CHECK_PERMISSIONS,
         ),
         DiskFull => (
             "There isn’t enough disk space.".into(),
@@ -172,7 +186,7 @@ impl WriteFailure {
 pub fn save_failed(name: &str, failure: WriteFailure, file_exists: bool) -> Alert<Action> {
     let mut buttons = vec![Button::new("Save As…", Action::SaveAs).default()];
     if file_exists {
-        buttons.push(Button::new("Show in Finder", Action::ShowInFinder));
+        buttons.push(Button::new(SHOW_FILE, Action::ShowInFinder));
     }
     buttons.push(Button::new("OK", Action::Ok).cancel());
     Alert::new(
@@ -194,7 +208,7 @@ pub fn other_version_kept(name: &str, file: &str, kept: &str) -> Alert<Action> {
             "While Powermove was saving, something else (a sync app or another computer) put a different version of “{file}” in its place. Your save is in “{file}”. The other version is next to it as “{kept}”. Nothing was lost; open the other version to see what it holds."
         ),
         vec![
-            Button::new("Show in Finder", Action::ShowInFinder).default(),
+            Button::new(SHOW_FILE, Action::ShowInFinder).default(),
             Button::new("OK", Action::Ok).cancel(),
         ],
     )
@@ -210,7 +224,7 @@ pub fn saved_beside(name: &str, file: &str, kept: &str) -> Alert<Action> {
         ),
         vec![
             Button::new("Save As…", Action::SaveAs).default(),
-            Button::new("Show in Finder", Action::ShowInFinder),
+            Button::new(SHOW_FILE, Action::ShowInFinder),
             Button::new("OK", Action::Ok).cancel(),
         ],
     )
@@ -300,7 +314,7 @@ pub fn kept_beside(file: &str, rows: &[(String, Option<String>)]) -> Option<Aler
     }
     if unconfirmed.is_some() {
         said.push(format!(
-            "The last time “{file}” was saved, its drive could not confirm that the save arrived, and the file there now is not that version. The version you saved is kept on this Mac."
+            "The last time “{file}” was saved, its drive could not confirm that the save arrived, and the file there now is not that version. The version you saved is kept on {HERE}."
         ));
     }
     if let Some(kept) = &changed {
@@ -343,7 +357,7 @@ pub fn kept_beside(file: &str, rows: &[(String, Option<String>)]) -> Option<Aler
         message,
         said.join(" "),
         vec![
-            Button::new("Show in Finder", Action::ShowInFinder).default(),
+            Button::new(SHOW_FILE, Action::ShowInFinder).default(),
             Button::new("OK", Action::Ok).cancel(),
         ],
     ))
@@ -404,7 +418,7 @@ pub fn version_offer(name: &str, file: &str, version: &OfferedVersion) -> Alert<
         informative,
         vec![
             Button::new("Open This One", Action::OpenThisOne).default(),
-            Button::new("Show in Finder", Action::ShowInFinder),
+            Button::new(SHOW_FILE, Action::ShowInFinder),
             Button::new("Cancel", Action::Cancel).cancel(),
         ],
     )
@@ -422,11 +436,11 @@ pub fn unidentified_leftovers(name: &str, file: &str, count: usize) -> Alert<Act
     Alert::new(
         format!("“{name}” couldn’t be opened."),
         format!(
-            "The file “{file}” is incomplete or damaged. A save of it that did not finish left {files} next to it that Powermove couldn’t identify, so nothing was put in its place. {they_are} hidden: in Finder, open the project’s folder and press Shift-Command-Period to see {them}. Nothing was moved or removed."
+            "The file “{file}” is incomplete or damaged. A save of it that did not finish left {files} next to it that Powermove couldn’t identify, so nothing was put in its place. {they_are} hidden: {HIDDEN_FILES} to see {them}. Nothing was moved or removed."
         ),
         vec![
             Button::new("OK", Action::Ok).default().cancel(),
-            Button::new("Show in Finder", Action::ShowInFinder),
+            Button::new(SHOW_FILE, Action::ShowInFinder),
         ],
     )
 }
@@ -481,14 +495,14 @@ pub fn open_error(name: &str, failure: OpenFailure, path_exists: bool) -> Alert<
             crate::access::REFUSED_DETAIL,
         ),
         OpenFailure::StillCopying => (
-            format!("“{name}” is still being copied to this Mac."),
+            format!("“{name}” is still being copied to {HERE}."),
             "Wait until the copy or sync is done, then open it again. Nothing was changed.",
         ),
     };
     // S004 makes OK the default even though Show in Finder is written first.
     let mut buttons = vec![Button::new("OK", Action::Ok).default().cancel()];
     if path_exists {
-        buttons.push(Button::new("Show in Finder", Action::ShowInFinder));
+        buttons.push(Button::new(SHOW_FILE, Action::ShowInFinder));
     }
     Alert::new(message, informative, buttons)
 }
@@ -520,7 +534,7 @@ mod write_failure_tests {
         );
         assert_eq!(
             alert.labels(),
-            ["Open This One", "Show in Finder", "Cancel"]
+            ["Open This One", SHOW_FILE, "Cancel"]
         );
         assert!(alert.buttons[0].default);
         assert!(!alert.informative.contains('/'), "names, never paths");
@@ -545,7 +559,7 @@ mod write_failure_tests {
                 .informative
                 .contains("next to it as “cut (other version 2026-11-12 14.03.22).pmv”")
         );
-        assert_eq!(alert.labels(), ["Show in Finder", "OK"]);
+        assert_eq!(alert.labels(), [SHOW_FILE, "OK"]);
         assert!(alert.buttons[0].default);
         assert!(!alert.informative.contains('/'), "names, never paths");
     }
@@ -568,7 +582,7 @@ mod write_failure_tests {
                 .informative
                 .contains("next to it as “cut (recovered 2026-11-12 14.03.22).pmv”")
         );
-        assert_eq!(alert.labels(), ["Save As…", "Show in Finder", "OK"]);
+        assert_eq!(alert.labels(), ["Save As…", SHOW_FILE, "OK"]);
         assert!(!alert.informative.contains('/'), "names, never paths");
     }
 
@@ -583,7 +597,7 @@ mod write_failure_tests {
             alert.message,
             "The last save of “cut.pmv” may not have arrived."
         );
-        assert!(alert.informative.contains("kept on this Mac"));
+        assert!(alert.informative.contains(&format!("kept on {HERE}")));
         assert!(alert.informative.ends_with("Nothing was lost."));
         let alert = kept_beside(
             "cut.pmv",
@@ -684,9 +698,9 @@ mod write_failure_tests {
         let alert = unidentified_leftovers("cut", "cut.pmv", 2);
         assert_eq!(alert.message, "“cut” couldn’t be opened.");
         assert!(alert.informative.contains("left files next to it"));
-        assert!(alert.informative.contains("Shift-Command-Period"));
+        assert!(alert.informative.contains(HIDDEN_FILES));
         assert!(alert.informative.ends_with("Nothing was moved or removed."));
-        assert_eq!(alert.labels(), ["OK", "Show in Finder"]);
+        assert_eq!(alert.labels(), ["OK", SHOW_FILE]);
         assert!(
             unidentified_leftovers("cut", "cut.pmv", 1)
                 .informative
@@ -732,7 +746,7 @@ mod write_failure_tests {
         );
         assert_eq!(
             alert.labels(),
-            ["Open This One", "Show in Finder", "Cancel"]
+            ["Open This One", SHOW_FILE, "Cancel"]
         );
     }
 
@@ -752,7 +766,7 @@ mod write_failure_tests {
         assert_eq!(alert.message, "Another version of “cut.pmv” was kept.");
         assert!(alert.informative.contains("Your save is in “cut.pmv”."));
         assert!(alert.informative.ends_with("Nothing was lost."));
-        assert_eq!(alert.labels(), ["Show in Finder", "OK"]);
+        assert_eq!(alert.labels(), [SHOW_FILE, "OK"]);
         // A save was cut short between moving the file aside and installing.
         let alert = kept_beside(
             "cut.pmv",
@@ -824,7 +838,7 @@ mod write_failure_tests {
             assert_eq!(WriteFailure::of(detail), failure, "{detail}");
             let alert = save_failed("cut", failure, true);
             assert_eq!(alert.message, "“cut” couldn’t be saved.");
-            assert_eq!(alert.labels(), ["Save As…", "Show in Finder", "OK"]);
+            assert_eq!(alert.labels(), ["Save As…", SHOW_FILE, "OK"]);
             assert!(alert.buttons[0].default);
             // Nothing of the diagnostic reaches the sheet.
             for raw in ["os error", "Storage(", "Some(", "Err(", "/x/", "/Volumes/"] {
