@@ -167,7 +167,6 @@ fn relay_worker(
     relay: &Relay,
 ) {
     let receiver = CloseMailbox(mailbox);
-    let mut confirmed = false;
     while !control.closing.load(Ordering::Acquire) {
         let Ok(Some(command)) = mailbox.receive(None) else {
             break;
@@ -199,26 +198,12 @@ fn relay_worker(
                     .and_then(|source| helper.eval(source))
                     .and_then(|ticket| answer(ticket, &helper, control))
                     .and_then(|mut evaluation| {
-                        // The helper said at its handshake whether its sandbox
-                        // holds; without one it runs nothing more.
-                        if !confirmed {
-                            let confined = helper.status().confinement.get("seatbelt")
-                                == Some(&Value::Bool(true));
-                            if !confined {
-                                return Err(Error::Invalid(
-                                    "Store confinement was not established",
-                                ));
-                            }
-                            confirmed = true;
-                        }
                         evaluation.generation = relay.ours(&evaluation.generation);
                         Ok(evaluation)
                     });
-                if result.is_err() && !confirmed {
-                    helper.close();
-                }
                 complete(reply, result);
-                if helper.status().closed {
+                // One that never ran tells every task why.
+                if helper.status().closed && helper.refusal().is_none() {
                     if !control.closing.load(Ordering::Acquire) {
                         let generation = Generation {
                             realm: relay.name.clone(),

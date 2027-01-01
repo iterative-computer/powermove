@@ -203,18 +203,14 @@ pub(crate) fn open(
                     } else {
                         Kind::Panel
                     };
-                    let destination = profile.clone();
+                    let profile = profile.clone();
                     match executor
-                        .spawn(async move { create(&destination, &name, kind) })
+                        .spawn(async move { create(&profile, &name, kind) })
                         .await
                     {
-                        Ok(_id) => {
+                        Ok(_) => {
                             sheet.close();
-                            #[cfg(target_os = "macos")]
                             pm_compat_runner::host::rescan_all();
-                            // Only the source files are available without a sandbox.
-                            #[cfg(not(target_os = "macos"))]
-                            crate::platform::reveal(&profile.join("extensions").join(_id));
                             cx.update(created);
                             return;
                         }

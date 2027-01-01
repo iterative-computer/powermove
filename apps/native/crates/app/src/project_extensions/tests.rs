@@ -327,8 +327,8 @@ fn project_extensions_open_old_builtin_3d_bundles_without_warning() {
     assert!(prepare(&builtin).frame().is_some());
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
-#[cfg_attr(not(target_os = "macos"), ignore = "a project's extensions never run here yet, so nothing is asked")]
 fn project_extensions_each_choice_dismisses_the_sheet(cx: &mut gpui::TestAppContext) {
     let parent = cx.add_window(|_, _| gpui::EmptyView).into();
     let mut app = cx.update(|cx| cx.to_async());
@@ -366,6 +366,39 @@ fn project_extensions_each_choice_dismisses_the_sheet(cx: &mut gpui::TestAppCont
     }
 }
 
+/// The question Powermove draws itself: its buttons in reading order, and
+/// neither Return nor Escape ever trusts.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn project_extensions_each_choice_dismisses_the_sheet(cx: &mut gpui::TestAppContext) {
+    cx.update(crate::sheets::layer::install);
+    let parent = cx.add_window(|_, _| gpui::EmptyView).into();
+    let mut app = cx.update(|cx| cx.to_async());
+    let open = Open {
+        bundle: Bundle::default(),
+        trusted: vec![],
+        required: vec![sample_entry("toy", "Toy", "1.0", 0)],
+        excluded: BTreeSet::new(),
+        warnings: vec![],
+    };
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+    for (keys, choice) in [
+        ("enter", Choice::Without),
+        ("escape", Choice::Without),
+        ("tab enter", Choice::Library),
+        ("tab tab enter", Choice::Project),
+        ("tab tab tab enter", Choice::Without),
+    ] {
+        let reply = sheet(open.frame().unwrap(), tokens.clone(), parent, &mut app).unwrap();
+        cx.run_until_parked();
+        assert!(crate::alert::sheet_shown(&parent.into()), "{keys}");
+        gpui::VisualTestContext::from_window(parent, cx).simulate_keystrokes(keys);
+        cx.run_until_parked();
+        assert_eq!(reply.try_recv().unwrap(), choice, "{keys}");
+        assert!(!crate::alert::sheet_shown(&parent.into()), "{keys} left the question open");
+    }
+}
+
 #[test]
 fn the_sheet_says_what_an_extension_in_a_project_can_do() {
     let open = |source: &str| {
@@ -383,7 +416,7 @@ fn the_sheet_says_what_an_extension_in_a_project_can_do() {
         .unwrap()
     };
     let local = open("local");
-    assert!(local.line.contains("can read your files and run programs on this Mac"));
+    assert!(local.line.contains(&format!("can read your files and run programs on this {COMPUTER}")));
     assert_eq!(local.rows[0].detail.as_deref(), Some("Unknown author · Local extension"));
     // A Store extension runs with the Store's limits in a project too.
     assert!(!open("store").line.contains("run programs"));
