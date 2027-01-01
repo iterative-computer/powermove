@@ -3636,7 +3636,7 @@ impl Controller {
         let open_id = match &source {
             SessionSource::Library { project, .. } => project.clone(),
             SessionSource::File(p) => stable_id(p),
-            SessionSource::New(_) => pm_kernel::new_id("app"),
+            SessionSource::New(_) | SessionSource::Created(_) => pm_kernel::new_id("app"),
         };
         let name = name.unwrap_or_else(|| match &source {
             SessionSource::File(path) => path
@@ -3647,7 +3647,7 @@ impl Controller {
                 .iter()
                 .find(|(id, _)| id == project)
                 .map_or("Untitled".into(), |(_, name)| name.clone()),
-            SessionSource::New(_) => "Untitled".into(),
+            SessionSource::New(_) | SessionSource::Created(_) => "Untitled".into(),
         });
         let path = match &source {
             SessionSource::File(path) => Some(path.clone()),

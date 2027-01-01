@@ -1283,16 +1283,15 @@ impl Automation {
         pm_kernel::model::set_new_project_output(&mut value, output, peak)
             .map_err(Error::invalid)?;
         if let Some(host) = self.app() {
-            host.open(id.clone(), SessionSource::New(model(&value)))?;
+            host.open(id.clone(), SessionSource::Created(model(&value)))?;
         } else {
             let reply = self.shell(ShellCall::Open {
                 id: id.clone(),
-                source: SessionSource::New(model(&value)),
+                source: SessionSource::Created(model(&value)),
                 electron_profile: None,
             })?;
             self.adopt(reply)?;
         }
-        self.save_library(&id)?;
         let mut result = json!({"projectId":id,"name":name,"width":w,"height":h,"fps":fps,"duration":dur,"output":output.id()});
         if output.hdr() {
             result["masteringPeak"] = json!(peak);

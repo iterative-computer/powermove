@@ -132,7 +132,7 @@ row's input schema, description and name match v1.2.0.
 | Name | Schema identical | Body | Backing / remaining adapter |
 |---|---|---|---|
 | `list_projects` | Yes | Implemented | Kernel shell Recent / native library |
-| `create_project` | Yes | Implemented | Kernel shell Open(New), Save; synthetic empty project |
+| `create_project` | Yes | Implemented | Kernel shell Open(Created), which saves it once; synthetic empty project |
 | `open_project` | Yes | Implemented | Kernel shell Open(Library), recovery and locks |
 | `start_session` | Yes | Implemented | Connection state, pinned document identity, isolated workspace |
 | `publish_extensions` | Yes | Pending | V8/Svelte compiler exists; missing complete API pack, source scanner, isolated activation validation and atomic source promotion/reload coordinator |
