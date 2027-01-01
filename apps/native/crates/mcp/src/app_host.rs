@@ -1035,6 +1035,12 @@ impl Host {
             slot.recovering = None;
         }
     }
+    /// The window whose question about `project` is still to be answered.
+    pub fn window_recovering(&self, project: &str) -> Option<u64> {
+        let windows = self.windows.lock().unwrap();
+        let asks = |slot: &Slot| slot.recovering.as_ref().is_some_and(|r| r.project.as_deref() == Some(project));
+        windows.slots.iter().find(|(_, slot)| asks(slot)).map(|(window, _)| *window)
+    }
     /// Returns the recovery conflict error if `project` (or, when `None`, the
     /// active target window) is currently waiting on a human recovery decision.
     /// Unrelated open projects/windows return `None` so independent workspaces

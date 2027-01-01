@@ -5011,6 +5011,8 @@ impl Controller {
     /// Opens the restored project `id` in this window, unless it has one or
     /// is opening one already, or a quit has begun.
     fn open_restored(&mut self, id: &str, name: &str, front: bool, cx: &mut Context<Self>) {
+        // Its turn has come: nothing waits to be reopened here any more.
+        self.host.borrow_mut().restored_project = None;
         if self.session.is_some() || self.opening || crate::lifecycle::quitting(cx) {
             if !self.opening {
                 self.mcp.window_ready(self.window_key);
@@ -5045,6 +5047,12 @@ impl Controller {
             && self.session.is_none()
             && !self.opening
             && !(!pm_shell::restore_arranging() && pm_shell::window_shown(&host.window))
+    }
+    /// Whether the saved session's `project` is still to be opened here.
+    pub(crate) fn will_reopen(&self, project: &str) -> bool {
+        let host = self.host.borrow();
+        let restored = host.restored_project.as_ref().is_some_and(|(id, _)| id == project);
+        restored && self.session.is_none() && !self.opening
     }
     /// Tells the viewer whether its window can be seen: a tab behind
     /// another (or a minimized window) draws nothing until it is shown.

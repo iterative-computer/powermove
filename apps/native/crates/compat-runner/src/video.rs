@@ -9,14 +9,18 @@ use std::path::Path;
 pub struct Video {
     #[cfg(target_os = "macos")]
     generator: objc2::rc::Retained<objc2_av_foundation::AVAssetImageGenerator>,
+    #[cfg(not(target_os = "macos"))]
+    clip: crate::pixels::Clip,
     pub duration: f64,
     pub width: u32,
     pub height: u32,
 }
+#[cfg(target_os = "macos")]
 // SAFETY: the generator is only used under the host's lock, one call at a
 // time; AVFoundation objects may be used from any one thread at a time.
 unsafe impl Send for Video {}
 
+#[cfg(target_os = "macos")]
 fn unreadable() -> Error {
     Error::Host("The video cannot be decoded.".into())
 }
@@ -88,18 +92,32 @@ impl Video {
 
 #[cfg(not(target_os = "macos"))]
 impl Video {
-    pub fn open(_: &Path) -> Result<Self> {
-        Err(unreadable())
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::read(path, None)
     }
-    pub fn open_within(_: &Path, _: u32) -> Result<Self> {
-        Err(unreadable())
+    /// Its frames come no larger than `side`.
+    pub fn open_within(path: &Path, side: u32) -> Result<Self> {
+        Self::read(path, Some(side))
     }
-    pub fn frame(&self, _: f64) -> Result<ImageData> {
-        Err(unreadable())
+    fn read(path: &Path, side: Option<u32>) -> Result<Self> {
+        let clip = crate::pixels::Clip::open(path, side)
+            .map_err(|why| Error::Host(format!("The video cannot be decoded: {why}")))?;
+        if clip.duration <= 0. {
+            return Err(Error::Host("The video cannot be decoded (it has no duration).".into()));
+        }
+        let (width, height) = clip.size;
+        let duration = clip.duration;
+        Ok(Self { clip, duration, width, height })
+    }
+    pub fn frame(&self, seconds: f64) -> Result<ImageData> {
+        let at = seconds.clamp(0., self.duration);
+        self.clip.frame(at).map_err(|why| {
+            Error::Host(format!("The video's frame at {at} s cannot be decoded: {why}"))
+        })
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     #[test]
     fn a_clip_opens_with_its_duration_size_and_frames() {

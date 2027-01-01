@@ -342,16 +342,15 @@ fn trash_item(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("Could not move to Trash: {e}"))?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if path.is_dir() {
-            fs::remove_dir_all(path).map_err(|e| e.to_string())
-        } else {
-            fs::remove_file(path).map_err(|e| e.to_string())
-        }
-    }
+    #[cfg(target_os = "linux")]
+    crate::file_coordination::trash_item(path).map_err(|e| format!("Could not move to the trash: {e}"))
 }
 
+#[cfg(not(target_os = "macos"))]
+fn run_fetch(input: &Value) -> Result<Value, String> {
+    fetch_within(input, pm_compat_runner::net::Reach::Open)
+}
+#[cfg(target_os = "macos")]
 fn run_fetch(input: &Value) -> Result<Value, String> {
     let url = input["url"].as_str().ok_or("net.fetch needs a url")?;
     let parsed = url::Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
@@ -470,7 +469,9 @@ fn fetch_reply(status: u16, status_text: &str, headers: Map<String, Value>, body
 /// redirect hop, never this Mac, its network or a link-local address, and the
 /// 16 MiB cap kept while the body arrives.
 pub fn run_public_fetch(input: &Value) -> Result<Value, String> {
-    use pm_compat_runner::net::{Reach, send};
+    fetch_within(input, pm_compat_runner::net::Reach::Public)
+}
+fn fetch_within(input: &Value, reach: pm_compat_runner::net::Reach) -> Result<Value, String> {
     let url = input["url"].as_str().ok_or("net.fetch needs a url")?;
     let timeout_ms = input["timeoutMs"]
         .as_u64()
@@ -491,7 +492,7 @@ pub fn run_public_fetch(input: &Value) -> Result<Value, String> {
             .as_bytes()
             .to_vec(),
     };
-    let response = send(
+    let response = pm_compat_runner::net::send(
         pm_runtime_v8::FetchRequest {
             url: url.to_owned(),
             method: input["method"]
@@ -503,7 +504,7 @@ pub fn run_public_fetch(input: &Value) -> Result<Value, String> {
             max_response_bytes: MAX_READ_BYTES,
             deadline: std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms),
         },
-        Reach::Public,
+        reach,
     )
     .map_err(|error| match error {
         pm_runtime_v8::Error::Host(message) => message,
@@ -808,10 +809,25 @@ mod tests {
         assert!(!server.join().unwrap(), "a refused fetch connected");
     }
 
+    /// A person's own extension reaches this computer's servers too.
+    #[test]
+    fn a_local_extensions_net_fetch_reaches_this_computer() {
+        let (port, server) = serve_once();
+        let reply = run_worker_op(
+            tempfile::tempdir().unwrap().path(),
+            "my-ext",
+            None,
+            "ext.net.fetch",
+            &json!({ "url": format!("http://127.0.0.1:{port}/") }),
+        )
+        .unwrap();
+        assert_eq!((&reply["status"], &reply["text"], &reply["ok"]), (&json!(200), &json!("pong"), &json!(true)));
+        assert!(server.join().unwrap());
+    }
+
     /// The web's `fetch()`: a local extension reaches this Mac; a Store one
     /// (`confined`) does not.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "an extension loads nothing from the network here yet")]
     fn store_and_local_web_fetch_take_their_own_reach() {
         let request = |url: String| pm_runtime_v8::FetchRequest {
             url,

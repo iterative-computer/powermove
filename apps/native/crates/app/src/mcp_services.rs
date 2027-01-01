@@ -390,6 +390,8 @@ impl pm_mcp::store::StoreRead for StoreHttp {
         url.query_pairs_mut()
             .extend_pairs(request.query)
             .append_pair("api", &pm_services::store::EXTENSION_API.to_string());
+        pm_compat_runner::store_install::open_here(pm_compat_runner::store_install::origin())
+            .map_err(|closed| failed(&closed.to_string()))?;
         // Never leaves the Store's origin, even by redirect. Transport errors
         // can carry hosts and system detail: none crosses MCP.
         let response = pm_compat_runner::net::get_within(
@@ -1115,18 +1117,12 @@ impl EngineJobs {
                     .and_then(std::sync::Weak::upgrade)
                     .map(|host| host.extension_exclusions(published.snapshot.doc_id))
                     .unwrap_or_default();
-                let (roots, scope) = crate::extensions::loadable(
-                    &self.profile,
-                    pm_compat_runner::host::ProjectScope {
-                        excluded,
-                        ..Default::default()
-                    },
-                );
+                let scope = pm_compat_runner::host::ProjectScope { excluded, ..Default::default() };
                 let host = Arc::new(pm_compat_runner::host::ExtensionHost::start_scoped(
                     pm_compat_runner::host::HostConfig {
                         kernel: self.kernel.clone(),
                         project: published.project.clone(),
-                        roots,
+                        roots: crate::extensions::roots(&self.profile),
                         cache: self.profile.join("extensions-build"),
                         owner: None,
                         text: Some(crate::extension_fonts::canvas_text(

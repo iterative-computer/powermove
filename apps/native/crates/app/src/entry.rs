@@ -513,15 +513,24 @@ impl EntryHook for Hook<'_> {
             .collect();
         // Projects open and close one at a time, and an open that meets
         // another is dropped: the file stays in the queue until then.
-        let busy = live.iter().any(|(e, _)| e.read(cx).mcp.operation_in_progress());
+        // So it does while a window finds out whether it reopens this one.
+        let busy = live.iter().any(|(e, _)| {
+            let v = e.read(cx);
+            v.mcp.operation_in_progress() || (v.reopening && v.will_reopen(&id))
+        });
         if busy || std::mem::replace(&mut self.opened, true) {
             return Err(ServiceError::message(ServiceErrorCode::Unavailable, "another project is opening"));
         }
         // Already open: that window comes forward (only if the app is active).
-        if let Some((editor, _)) = live
-            .iter()
-            .find(|(e, _)| e.read(cx).session.as_ref().is_some_and(|s| s.project == id))
-        {
+        // So does the one that asks whether to recover it, or whose turn to
+        // reopen it is still to come: opened a second time, the answer to the
+        // first question would count for nothing.
+        let shows = |v: &Controller| {
+            v.session.as_ref().is_some_and(|s| s.project == id)
+                || v.will_reopen(&id)
+                || v.mcp.window_recovering(&id) == Some(v.window_key)
+        };
+        if let Some((editor, _)) = live.iter().find(|(e, _)| shows(e.read(cx))) {
             come_forward(editor, cx);
             return Ok(());
         }
