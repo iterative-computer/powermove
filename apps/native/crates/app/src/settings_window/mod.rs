@@ -458,6 +458,16 @@ impl Controller {
             let _ = other.update(cx, |v, cx| v.close_settings(cx));
         }
     }
+    /// The first page and sidebar are installed during open_window, before
+    /// the window has a handle here. Its first draw already includes both.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn refresh_settings_window(&self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.builtins.windows.get("settings").copied() {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.refresh());
+            });
+        }
+    }
     /// The sidebar, search field and back/forward as the page now is
     /// (`settings.sidebar` from the panel).
     pub(crate) fn settings_sidebar(&mut self, input: &Value, cx: &mut Context<Self>) {
@@ -487,7 +497,7 @@ impl Controller {
         chrome.show(&sections, active);
         chrome.set_search(input["query"].as_str().unwrap_or_default());
         #[cfg(not(target_os = "macos"))]
-        cx.notify();
+        self.refresh_settings_window(cx);
         if !active.is_empty() {
             self.builtins.settings_history.visit(active);
             // Come to from another page: who is in a workspace and what it

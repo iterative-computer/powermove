@@ -53,6 +53,7 @@ look() { # [title]
   read -r X Y W H STATE < <(awk -v u="$UNIT" '{ for (i = 1; i < 5; i++) printf "%d ", $i / u + 0.5; $1 = $2 = $3 = $4 = ""; print }' <<<"$line")
 }
 sized() { look && (($(math "abs($W - $1)") <= ${3:-3} && $(math "abs($H - $2)") <= ${3:-3})); }
+rests() { look && local was="$X $Y $W $H" && sleep 1.5 && look && [[ $was = "$X $Y $W $H" ]]; }
 stands() { look && (($(math "abs($X - $1)") <= 8 && $(math "abs($Y - $2)") <= 8)); }
 # The app's words, each with its place.
 find_words() { # <regex> [x0 y0 x1 y1]
