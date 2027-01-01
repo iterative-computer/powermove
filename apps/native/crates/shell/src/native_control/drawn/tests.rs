@@ -242,3 +242,15 @@ fn a_colour_is_pulled_and_escape_still_closes_its_picker(cx: &mut TestAppContext
     cx.simulate_keystrokes("escape");
     assert!(!open(cx));
 }
+
+#[gpui::test]
+fn a_large_button_has_room_for_its_title(cx: &mut TestAppContext) {
+    let (stage, cx) = stage(cx, Kind::Push, Value::Null, json!([]), |_| {});
+    stage.update(cx, |stage, cx| {
+        stage.control.update(cx, |c, _| {
+            let regular = c.width();
+            assert!(c.large(0.) > regular, "its words are larger");
+            assert_eq!(c.large(300.), 300.);
+        })
+    });
+}

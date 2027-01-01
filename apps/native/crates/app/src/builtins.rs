@@ -2612,7 +2612,12 @@ impl Controller {
         if id == "export" {
             // One ground with the form its settings are in, as Settings has.
             let mut t = crate::settings_window::base_tokens(&host.tokens);
-            t.colors.panel = pm_shell::settings_window::page_colour(t.scheme);
+            t.colors.panel = if cfg!(target_os = "macos") {
+                pm_shell::settings_window::page_colour(t.scheme)
+            } else {
+                // Every sheet's.
+                t.colors.panel_secondary
+            };
             return t;
         }
         if windowed { pm_shell::theme::window_tokens(&host.tokens) } else { host.tokens.clone() }

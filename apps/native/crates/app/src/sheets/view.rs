@@ -378,12 +378,14 @@ impl SheetView {
             .min_h(px(if quiet { t.metrics.row } else { l.row as f32 }))
             .px(pad)
             .py(gap)
-            .bg(rgb(t.colors.fill))
-            .when(first, |d| d.rounded_t(radius))
-            .when(last, |d| d.rounded_b(radius))
+            .bg(rgb(t.colors.panel))
+            .border_x_1()
+            .border_color(rgb(t.colors.hairline))
+            .when(first, |d| d.border_t_1().rounded_t(radius))
+            .when(last, |d| d.border_b_1().rounded_b(radius))
             .when(!first, |d| {
                 let rule = div().absolute().top_0().left(pad).right(pad).h(px(t.metrics.border));
-                d.child(rule.bg(rgb(t.colors.separator)))
+                d.child(rule.bg(rgb(t.colors.hairline)))
             })
             .child(words)
             .when(!own, |d| d.child(controls))
@@ -433,7 +435,9 @@ impl SheetView {
                         .when(at > 0, |d| d.mt(px(gap)))
                         .h(px(lines as f32 * line + 2. * t.space.md))
                         .rounded(px(t.metrics.group_radius))
-                        .bg(rgb(t.colors.fill))
+                        .bg(rgb(t.colors.panel))
+                        .border_1()
+                        .border_color(rgb(t.colors.hairline))
                         .p(px(t.space.md))
                         .child(field.clone())
                         .into_any_element()
@@ -449,10 +453,7 @@ impl SheetView {
             let mut row = div().flex().gap(px(t.space.md));
             for id in ids {
                 if let Some(Shows::Control(button)) = self.held.get(id).map(|held| &held.view) {
-                    button.update(cx, |button, _| {
-                        let width = button.width().max(least);
-                        button.wide(width);
-                    });
+                    button.update(cx, |button, _| button.large(least));
                     row = row.child(button.clone());
                 }
             }

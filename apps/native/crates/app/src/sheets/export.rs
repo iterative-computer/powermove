@@ -103,25 +103,32 @@ impl Render for ExportCard {
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
         }
-        let room = window.viewport_size();
+        let wide = f32::from(window.viewport_size().width);
+        let owner = self.owner.entity_id();
+        let open = SHOWN.with_borrow(|all| all.iter().any(|shown| shown.0 == owner));
         let (tokens, fits, body) = self.owner.update(cx, |v, cx| {
             let t = v.surface_tokens(PANEL);
             let m = t.metrics;
             let edge = 2. * t.space.lg;
-            let tall = v.builtins.views.get(PANEL).map_or(0., |view| view.read(cx).natural_body_height());
+            let view = v.builtins.views.get(PANEL).map(|view| view.read(cx));
+            let tall = view.map_or(0., |view| view.sheet_height.get().0);
             let tall = if tall > 0.5 { tall } else { m.settings_height };
-            let height = tall.min(f32::from(room.height) - edge);
+            let height = tall.min(super::room(window, &t));
             let bounds = pm_shell::layout::Rect {
                 x: 0.,
                 y: 0.,
-                w: m.sheet_width_wide.min(f32::from(room.width) - edge),
+                w: m.sheet_width_wide.min(wide - edge),
                 h: height + m.header,
             };
-            let body = v.builtin_panel(PANEL, bounds, window, cx);
+            // Closed, the panel has nothing more to draw: nor has its card.
+            let body = open.then(|| v.builtin_panel(PANEL, bounds, window, cx)).flatten();
             (t, size(px(bounds.w), px(height)), body)
         });
         self.tokens = tokens;
         let t = &self.tokens;
+        if !open {
+            return div().into_any_element();
+        }
         div()
             .id("export-sheet")
             .track_focus(&self.focus)
@@ -140,5 +147,6 @@ impl Render for ExportCard {
             .bg(rgb(t.colors.panel))
             .elevated(t, Elevation::Sheet)
             .children(body)
+            .into_any_element()
     }
 }

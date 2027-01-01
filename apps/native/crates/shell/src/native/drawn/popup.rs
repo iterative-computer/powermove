@@ -545,7 +545,8 @@ thread_local! {
     static WINDOWS: RefCell<HashMap<WindowId, Route>> = RefCell::new(HashMap::new());
 }
 
-pub(crate) fn is_open(window: &Window) -> bool {
+/// A menu is open in this window.
+pub fn is_open(window: &Window) -> bool {
     WINDOWS.with_borrow(|map| {
         map.get(&window.window_handle().window_id())
             .is_some_and(|route| route.open.get().is_some())
