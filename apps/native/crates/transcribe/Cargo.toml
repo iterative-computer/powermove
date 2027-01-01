@@ -14,10 +14,3 @@ realfft = "3.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-# Accelerate's matrix multiply, for the word times (align.rs).
-matrixmultiply = "0.3"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-rayon = "1"
