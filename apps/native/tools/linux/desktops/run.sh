@@ -7,13 +7,12 @@
 # everywhere.sh is what to run before a release: check.sh, which goes through the
 # window, its menus and its tabs step by step and looks at each, and screens.sh,
 # on every desktop. session.sh says what a script has at hand, steps.sh how it
-# looks. PM_DESKTOPS is the folder the
-# desktops live in, several gigabytes each: only Docker's small base images go
-# where Docker keeps its own. PM_LINUX_MOUNT names more folders to hand in
-# (separated by colons), PM_ENV more variables (separated by spaces).
-# PM_SCREEN is the screen's size, PM_SCALE its scale, PM_SCREENS=2 makes two (not on X11), PM_WM the window manager
-# on X11 (xfwm4, kwin_x11, mutter or openbox), PM_TIME the seconds it may take
-# (90). Everything is drawn in software, off the net. Only KWin 6 wants a
+# looks. PM_DESKTOPS is the folder the desktops live in, several gigabytes each:
+# only Docker's small base images go where Docker keeps its own. PM_LINUX_MOUNT
+# names more folders to hand in (separated by colons), PM_ENV more variables
+# (separated by spaces). PM_SCREEN is the screen's size, PM_SCALE its scale,
+# PM_SCREENS=2 makes two (not on X11), PM_WM the window manager on X11 (xfwm4,
+# kwin_x11, mutter or openbox), PM_TIME the seconds it may take (90). Everything is drawn in software, off the net. Only KWin 6 wants a
 # graphics card, or it quits: PM_CARD=1 hands in NVIDIA's.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

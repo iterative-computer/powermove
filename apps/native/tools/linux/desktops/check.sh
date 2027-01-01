@@ -21,7 +21,10 @@ part_window() {
   step "make it smaller at its corner"
   look; w=$W h=$H
   pull -1 -1 -60 -40
-  until_so "it has another size" sized $((w - 60)) $((h - 40))
+  # Less than it was pulled: a busy window manager begins late.
+  until_so "it is as large as before" eval 'look && ((W < w - 20 && H < h - 15))'
+  sleep 1
+  look; w=$W h=$H
   painted
 
   step "double click on its title, and again"
@@ -30,13 +33,13 @@ part_window() {
   painted
   pic filled
   twice 300 26
-  until_so "it isn't as it was" sized $((w - 60)) $((h - 40))
+  until_so "it isn't as it was" sized $w $h
 
   step "the whole screen, and back"
   key F11
   until_so "it isn't on the whole screen" sized $wide_points $high_points
   key F11
-  until_so "it isn't as it was" sized $((w - 60)) $((h - 40))
+  until_so "it isn't as it was" sized $w $h
 
   # Xfce and Openbox put no window to the side.
   if [[ ! ${PM_WM:-} =~ ^(xfwm4|openbox)$ ]]; then
@@ -46,7 +49,7 @@ part_window() {
     pull 300 26 $((-X - 300)) $((high_points / 2 - Y - 26))
     until_so "it isn't half the screen" eval 'look && ((X <= 80 && W < wide_points * 6 / 10 && H >= high_points - 90))'
     pull 300 26 200 120
-    until_so "it isn't as it was" sized $((w - 60)) $((h - 40))
+    until_so "it isn't as it was" sized $w $h
   fi
 
 

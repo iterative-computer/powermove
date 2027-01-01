@@ -2,8 +2,7 @@
 #
 #   PM_SCREENS=2 PM_APP=... PM_PROJECT=... PM_OUT=... run.sh ubuntu gnome screens.sh
 #
-# PM_FIRST and PM_SECOND are the scales, 1 and 1.5; GNOME takes
-# the nearest that gives whole points.
+# PM_FIRST and PM_SECOND are the scales, 1 and 1.5.
 source "$here/steps.sh"
 first=${PM_FIRST:-1} second=${PM_SECOND:-1.5}
 "$PM_APP/install-desktop" >"$OUT/install.log" 2>&1

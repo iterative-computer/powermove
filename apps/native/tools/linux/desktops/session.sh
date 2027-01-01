@@ -90,7 +90,7 @@ gnome)
   setting() { gsettings set org.gnome.desktop.interface color-scheme "$([[ $1 = dark ]] && echo prefer-dark || echo default)"; }
   buttons() { gsettings set org.gnome.desktop.wm.preferences button-layout "$1:$2"; }
   # The made-up mouse and keyboard end with the screens they were made for.
-  scale() { python3 "$here/scale.py" "$@" >/dev/null; sleep 1; [[ -z ${hands_up:-} ]] || until_there hands; }
+  scale() { python3 "$here/scale.py" "$@" 2>&1 || return 1; sleep 1; [[ -z ${hands_up:-} ]] || until_there hands; }
   screens() { scale "$@"; }
   # Starts in the overview when it has no window.
   says() { evaluate "$1" | grep -q "true, .$2"; }
@@ -114,7 +114,7 @@ kde)
   write --file kdeglobals --group KDE --key AnimationDurationFactor 0
   for effect in blur contrast; do write --file kwinrc --group Plugins --key "${effect}Enabled" false; done
   card=(); [[ -z ${PM_CARD:-} ]] || card=(env -u LIBGL_ALWAYS_SOFTWARE)
-  QT_FORCE_STDERR_LOGGING=1 "${card[@]}" kwin_wayland --virtual --no-lockscreen --width "$wide" --height "$high" --scale "${PM_SCALE:-1}" --output-count "${PM_SCREENS:-1}" --socket wayland-0 >"$log/shell.log" 2>&1 &
+  QT_FORCE_STDERR_LOGGING=1 "${card[@]}" kwin_wayland --virtual --no-lockscreen --width "$wide" --height "$high" --output-count "${PM_SCREENS:-1}" --socket wayland-0 >"$log/shell.log" 2>&1 &
   running+=($!)
   until_there test -S "$XDG_RUNTIME_DIR/wayland-0"
   until_there gdbus call --session -d org.kde.KWin -o /KWin -m org.freedesktop.DBus.Peer.Ping
@@ -125,7 +125,9 @@ kde)
   place() { python3 "$here/kwin_windows.py" "$@" >/dev/null 2>&1; }
   setting() { "plasma-apply-colorscheme" "$([[ $1 = dark ]] && echo BreezeDark || echo BreezeLight)" >/dev/null; }
   buttons() { kde_buttons "$@"; }
-  scale() { kscreen-doctor "output.1.scale.$1" >/dev/null 2>&1; }
+  # Asked until KWin says it has it: its services may still be starting.
+  scaled() { timeout 5 kscreen-doctor "output.1.scale.$1"; timeout 5 kscreen-doctor -o | sed 's/\x1b\[[0-9;]*m//g' | grep -m1 "Scale:" | grep -qE "Scale: $1( |$)"; }
+  scale() { until_there scaled "$1"; sleep 1; }
   screens() {
     local left
     left=$(python3 -c "print(round($wide / $1))")
@@ -134,6 +136,8 @@ kde)
     fi >/dev/null 2>&1
     sleep 1
   }
+  # KWin 6 takes none at its start.
+  [[ -z ${PM_SCALE:-} ]] || scale "$PM_SCALE"
   ;;
 x11)
   Xvfb :9 -screen 0 "${wide}x${high}x24" -dpi 96 >"$log/x.log" 2>&1 &

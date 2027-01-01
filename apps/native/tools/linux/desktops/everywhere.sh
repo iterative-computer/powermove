@@ -20,7 +20,7 @@ one() { # <system> <desktop[-window manager]> <scale> <part>
   [[ $name =~ $only ]] || return 0
   export PM_OUT=$out/$name PM_LOG=$out/$name PM_SCALE=$3
   [[ $2 != *-* ]] || export PM_WM=${2#*-}
-  PM_SCREEN=$(python3 -c "print(f'{round(1800 * $3)}x{round(1125 * $3)}')")
+  PM_SCREEN=$(python3 -c "print(f'{round(1800 * $3)}x{round(1120 * $3)}')")
   export PM_SCREEN
   # KWin 6 draws on a card or not at all.
   [[ $1-$2 != fedora-kde ]] || export PM_CARD=1
