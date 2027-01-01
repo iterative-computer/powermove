@@ -65,6 +65,7 @@ pub mod session;
 mod panel_stage;
 pub mod window_capture;
 pub mod settings_window;
+pub mod side_window;
 pub mod icons;
 pub mod spinner;
 pub mod symbol;
