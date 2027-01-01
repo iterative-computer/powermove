@@ -170,10 +170,12 @@ impl SettingsChrome {
         } else {
             s.sidebar
         };
-        let search = self.search(t, window, cx);
-        if window.focused(cx).is_none() {
+        // The shared window frame can already hold focus. Give the sidebar
+        // the keyboard on its first draw, then respect focus within the form.
+        if self.search.borrow().is_none() || window.focused(cx).is_none() {
             window.focus(&self.navigation, cx);
         }
+        let search = self.search(t, window, cx);
         let kit = self.motion.update(cx, |motion, cx| {
             motion.frame(window);
             Kit::new(t, motion, |m| m, window, cx)

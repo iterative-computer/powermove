@@ -428,19 +428,21 @@ impl SvgDocument {
                 ))
             })?
             .max(EMBEDDED_LEVELS);
+        #[cfg(not(target_os = "macos"))]
+        let failed = Arc::new(OnceLock::new());
+        #[cfg(not(target_os = "macos"))]
+        let selector = DESKTOP_FONTS.get().map(|select| select(failed.clone()));
         let tree = on_stack(STACK + levels * STACK_PER_LEVEL, || {
             let mut options = options(levels);
             options.style_sheet = stylesheet;
             #[cfg(not(target_os = "macos"))]
-            let failed = Arc::new(OnceLock::new());
-            #[cfg(not(target_os = "macos"))]
-            if let Some(select) = DESKTOP_FONTS.get() {
+            if let Some(select) = selector {
                 options.font_family = "Inter".into();
-                options.font_resolver.select_font = select(failed.clone());
+                options.font_resolver.select_font = select;
             } else {
                 let failed = failed.clone();
                 options.font_resolver.select_font = Box::new(move |_, _| {
-                    let _ = failed.set("its text needs the Mac's fonts".into());
+                    let _ = failed.set("convert SVG text to outlines before rendering without fonts".into());
                     None
                 });
             }

@@ -57,6 +57,10 @@ impl crate::text::TextFonts for EngineFonts {
         use pm_text::font::FontResolver;
         self.measure.compat().resolver_mut().em_advance(face, size)
     }
+    #[cfg(target_os = "linux")]
+    fn svg_fonts(&mut self) -> Option<Arc<pm_text::project_fonts::FontSet>> {
+        self.measure.compat().resolver().project_fonts()
+    }
     fn generation(&self) -> u64 {
         self.generation
     }
@@ -90,10 +94,7 @@ impl std::fmt::Debug for RenderFonts {
 impl RenderFonts {
     pub fn new(broker: FontBroker) -> Self {
         #[cfg(target_os = "linux")]
-        if !pm_text::registry::BUNDLED_FONTS.is_empty() {
-            pm_media::image::svg::set_desktop_fonts(svg_fonts::selector);
-            pm_vector::render::svg::set_desktop_fonts(svg_fonts::selector);
-        }
+        install_svg_fonts();
         RenderFonts {
             broker,
             health: FontHealth::default(),
@@ -127,6 +128,13 @@ impl RenderFonts {
     /// The next frames are of no open project.
     pub fn leave_project(&mut self) {
         self.broker = self.broker.for_none();
+    }
+
+    /// Resolve SVG images outside a render pass with this project's fonts.
+    #[cfg(target_os = "linux")]
+    pub fn with_svg_fonts<T>(&self, read: impl FnOnce() -> T) -> T {
+        let _scope = svg_fonts::enter(self.broker.project_fonts());
+        read()
     }
 
     /// The registry generation (includes the project's own fonts).
@@ -166,13 +174,57 @@ impl RenderFonts {
     }
 }
 
-/// Only the app and its rendering child construct a live RenderFonts.
-/// A sent folder must never acquire a worker's local fonts.
+/// Desktop SVG imports can precede the first renderer (including in MCP).
+/// A replay-only worker has no bundled fonts and must require outlines.
 #[cfg(target_os = "linux")]
-mod svg_fonts {
+pub fn install_svg_fonts() {
+    if !pm_text::registry::BUNDLED_FONTS.is_empty() {
+        pm_media::image::svg::set_desktop_fonts(svg_fonts::selector);
+        pm_vector::render::svg::set_desktop_fonts(svg_fonts::selector);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl crate::text::TextContext {
+    pub(crate) fn svg_scope(&mut self) -> impl Drop + use<> {
+        svg_fonts::enter(self.fonts.as_mut().and_then(|fonts| fonts.svg_fonts()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod svg_fonts {
+    use pm_text::project_fonts::FontSet;
+    use std::cell::RefCell;
     use pm_media::image::svg::usvg::{self, fontdb};
     use pm_text::system_fonts;
     use std::sync::{Arc, Mutex, OnceLock};
+
+    // Render and export threads can be drawing different projects. Capture
+    // their faces before either SVG reader moves the parse to a larger stack.
+    thread_local! {
+        static PROJECT: RefCell<Option<Arc<FontSet>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn enter(project: Option<Arc<FontSet>>) -> impl Drop {
+        struct Restore(Option<Arc<FontSet>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PROJECT.set(self.0.take());
+            }
+        }
+        Restore(PROJECT.replace(project))
+    }
+
+    pub(crate) fn version() -> (u64, u64) {
+        let project = PROJECT.with_borrow(|p| p.as_deref().map_or(0, FontSet::version));
+        (system_fonts::epoch(), project)
+    }
+
+    fn defaults(db: &mut fontdb::Database) {
+        db.set_sans_serif_family("Inter");
+        db.set_serif_family("Inter");
+        db.set_monospace_family("JetBrains Mono");
+    }
 
     fn database() -> Arc<fontdb::Database> {
         static DB: Mutex<Option<(u64, Arc<fontdb::Database>)>> = Mutex::new(None);
@@ -195,19 +247,42 @@ mod svg_fonts {
                 let _ = db.load_font_file(path);
             }
         }
-        db.set_sans_serif_family("Inter");
-        db.set_serif_family("Inter");
-        db.set_monospace_family("JetBrains Mono");
+        defaults(&mut db);
         let db = Arc::new(db);
         *cache = Some((epoch, db.clone()));
         db
     }
 
+    fn for_project(project: Option<&FontSet>) -> Arc<fontdb::Database> {
+        let base = database();
+        let Some(project) = project else { return base };
+        // Only the locked face of a collection belongs to this project.
+        // Use its project name, ahead of any local family of the same name.
+        let mut db = fontdb::Database::new();
+        for face in project.faces() {
+            let mut file = fontdb::Database::new();
+            file.load_font_source(fontdb::Source::Binary(face.data.shared()));
+            if let Some(info) = file.faces().find(|f| f.index == face.file.face_index) {
+                let mut info = info.clone();
+                for (family, _) in &mut info.families {
+                    family.clone_from(&face.family);
+                }
+                db.push_face_info(info);
+            }
+        }
+        for info in base.faces() {
+            db.push_face_info(info.clone());
+        }
+        defaults(&mut db);
+        Arc::new(db)
+    }
+
     pub(super) fn selector(failed: Arc<OnceLock<String>>) -> usvg::FontSelectionFn<'static> {
+        let project = PROJECT.with_borrow(Clone::clone);
         let select = usvg::FontResolver::default_font_selector();
         Box::new(move |font, db| {
             if db.is_empty() {
-                *db = database();
+                *db = for_project(project.as_deref());
             }
             // usvg silently adds a serif fallback after the authored list.
             // Respect explicit CSS alternatives, but fail a missing list.

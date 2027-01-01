@@ -21,10 +21,10 @@ part_window() {
   step "make it smaller at its corner"
   look; w=$W h=$H
   pull -1 -1 -60 -40
-  # Less than it was pulled: a busy window manager begins late.
-  until_so "it is as large as before" eval 'look && ((W < w - 20 && H < h - 15))'
-  sleep 1
-  look; w=$W h=$H
+  # Not to the point: a busy window manager begins late.
+  until_so "it has another size" sized $((w - 60)) $((h - 40)) 20
+  until_so "it doesn't come to rest" rests
+  w=$W h=$H
   painted
 
   step "double click on its title, and again"

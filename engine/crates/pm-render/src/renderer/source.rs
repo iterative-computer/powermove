@@ -285,6 +285,8 @@ impl Renderer {
                 "A source SVG interpretation cannot be applied to authored SVG paint".into(),
             );
         }
+        #[cfg(target_os = "linux")]
+        let _svg_fonts = self.text.svg_scope();
         let (doc, stamp) = crate::vector::svg::document(path)?;
         let (sw, sh) = doc.size();
         let (w, h) = (f64::from(output.width), f64::from(output.height));
