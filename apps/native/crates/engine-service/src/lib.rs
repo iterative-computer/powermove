@@ -8062,6 +8062,25 @@ mod worker_tests {
         assert!(v.capture_next().is_err());
     }
 
+    /// The same as below without a Mac's layer: also what follows when the
+    /// card has no memory left.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_lost_card_is_opened_again_and_the_viewer_draws_on() {
+        let _whole_engine = REBUILDS.lock().unwrap_or_else(|e| e.into_inner());
+        let (_shaders, service) = rebuilding_service("lost-card-test");
+        let v = shapes_viewer(&service, None);
+        v.capture_next().unwrap();
+        let before = drawn(&v).frame.unwrap().pixels.unwrap();
+        service.shared.lose_device.store(true, std::sync::atomic::Ordering::Release);
+        service.shared.wake.try_send(()).ok();
+        wait_for(&v, "the rebuild", |s| s.device_losses == 1);
+        v.capture_next().unwrap();
+        let after = drawn(&v);
+        assert_eq!((after.error, after.restarts), (None, 0));
+        assert_eq!(after.frame.unwrap().pixels.unwrap(), before);
+    }
+
     /// A removed or reset GPU: the worker rebuilds its device, points the
     /// viewer's layer and the service's device at it, and the viewer draws
     /// again without anyone reopening it.

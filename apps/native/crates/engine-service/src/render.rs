@@ -1383,6 +1383,15 @@ impl Engine {
             let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         });
     }
+    /// What the card said against the frame just drawn, if anything.
+    fn refused(&self) -> Option<anyhow::Error> {
+        let error = self.failed.lock().unwrap().take()?;
+        Some(if error == crate::settle::RAN_OUT {
+            anyhow!(error)
+        } else {
+            anyhow!("The GPU refused this frame: {error}")
+        })
+    }
     pub fn lost(&self) -> bool {
         self.lost.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -1438,15 +1447,24 @@ impl Engine {
         });
         // wgpu's default handler panics, which would stop every viewer. A
         // validation or out-of-memory error fails the frame; an internal
-        // error rebuilds.
+        // error rebuilds, and so does a card without memory away from the
+        // Mac: what could not be made is missing in every later frame.
         let failed = Arc::<std::sync::Mutex<Option<String>>>::default();
         let (flag, wake, frame) = (lost.clone(), waker.clone(), failed.clone());
         gpu.device
             .on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
                 eprintln!("Viewer GPU error: {error}");
                 match error {
+                    wgpu::Error::OutOfMemory { .. } if !cfg!(target_os = "macos") => {
+                        *frame.lock().unwrap() = Some(crate::settle::RAN_OUT.into());
+                        crate::settle::ran_out();
+                        lose(&flag, &wake);
+                    }
                     wgpu::Error::Validation { .. } | wgpu::Error::OutOfMemory { .. } => {
-                        *frame.lock().unwrap() = Some(error.to_string());
+                        let mut frame = frame.lock().unwrap();
+                        if frame.as_deref() != Some(crate::settle::RAN_OUT) {
+                            *frame = Some(error.to_string());
+                        }
                     }
                     wgpu::Error::Internal { .. } => lose(&flag, &wake),
                 }
@@ -2506,8 +2524,8 @@ impl Engine {
         );
         self.renderer.set_draw_reuse(true);
         let f = f?;
-        if let Some(error) = self.failed.lock().unwrap().take() {
-            bail!("The GPU refused this frame: {error}");
+        if let Some(error) = self.refused() {
+            return Err(error);
         }
         if !f.failures.is_empty() {
             bail!("export layer failures: {:?}", f.failures);
@@ -2796,8 +2814,8 @@ impl Engine {
             let surface = self.cache_surface_for(size, playing)?;
             if let Some((_, pixels)) = disk {
                 self.upload(&surface, size, &pixels);
-                if let Some(error) = self.failed.lock().unwrap().take() {
-                    bail!("The GPU refused this frame: {error}");
+                if let Some(error) = self.refused() {
+                    return Err(error);
                 }
                 let mut t = trace.lock().unwrap();
                 t.cache_hit = true;
@@ -2925,8 +2943,8 @@ impl Engine {
                 let rendered = rendered?;
                 self.check_frame_interrupt()?;
                 self.renderer.trim_submitted_frame_caches();
-                if let Some(error) = self.failed.lock().unwrap().take() {
-                    bail!("The GPU refused this frame: {error}");
+                if let Some(error) = self.refused() {
+                    return Err(error);
                 }
                 if let Some(error) = self.fonts.as_ref().and_then(|f| f.after_render()) {
                     return Err(FontsPending(error.to_string()).into());
@@ -3397,8 +3415,8 @@ impl Engine {
             && now.is_some_and(|now| self.is_current(&done, now));
         let end = match done.outcome {
             Outcome::Drawn { failures, exact } => {
-                if let Some(error) = self.failed.lock().unwrap().take() {
-                    Settled::Failed(anyhow!("The GPU refused this frame: {error}"))
+                if let Some(error) = self.refused() {
+                    Settled::Failed(error)
                 } else if exact && current && self.reads_observed(&done.scene, &done.reads) {
                     let is_whole = done.key.crop.is_none()
                         || composition_size(&done.scene) == Some(done.surface.size);

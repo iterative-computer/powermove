@@ -251,19 +251,32 @@ impl Shared {
 /// What a person reads when the graphics card had no memory left.
 pub(crate) const RAN_OUT: &str = "The graphics card ran out of memory. Close other programs that use it or choose a smaller size, then try again.";
 
-/// Why a thread that draws ended. wgpu panics when the card has no memory
-/// left: from then on 3D asks for more than it had.
+/// When it last had none. What breaks soon after breaks because of it.
+static RAN_OUT_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The card has no memory left: from now on 3D asks for more than it had.
+pub(crate) fn ran_out() {
+    *RAN_OUT_AT.lock().unwrap() = Some(Instant::now());
+    pm_studio3d_engine::allowed::ran_out();
+}
+
+/// Why a thread that draws ended. Without a handler for its errors wgpu
+/// panics when the card has no memory left, and so does who reads a buffer
+/// that could not be made.
 pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     let why = panic
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_default();
-    if cfg!(target_os = "macos") || !why.starts_with("wgpu error: Out of Memory") {
+    if cfg!(target_os = "macos") {
         return why;
     }
-    pm_studio3d_engine::allowed::ran_out();
-    RAN_OUT.into()
+    if why.starts_with("wgpu error: Out of Memory") {
+        ran_out();
+    }
+    let lately = |at: Instant| at.elapsed() < Duration::from_secs(60);
+    if RAN_OUT_AT.lock().unwrap().is_some_and(lately) { RAN_OUT.into() } else { why }
 }
 
 pub(crate) struct Settler {
