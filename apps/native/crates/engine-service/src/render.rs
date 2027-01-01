@@ -5501,9 +5501,19 @@ mod viewer_output_tests {
     /// three times SDR white, as its gain map describes, and its 18 % grey
     /// stays 18 %; an SDR project's view shows the same still within white.
     /// Read back from the picture the view presents.
-    #[cfg_attr(not(target_os = "macos"), ignore = "a HEIC gain map is read on the Mac only")]
+    #[cfg_attr(not(target_os = "macos"), ignore = "Linux reads the SDR base without applying the HEIC gain map")]
     #[test]
     fn a_gain_map_still_shows_its_light_above_white_in_the_edr_view() {
+        gain_map_views(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gain_map_heic_opens_with_the_colours_of_its_sdr_base() {
+        gain_map_views(false);
+    }
+
+    fn gain_map_views(hdr_available: bool) {
         let still = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../../engine/fixtures/hdr-stills/still-gainmap.heic");
         let scene = |color: &str| {
@@ -5576,15 +5586,27 @@ mod viewer_output_tests {
         let [grey, bright] = shown(&mut engine, &hdr, Mastering::Edr);
         eprintln!("MEASURE EDR view: grey {grey} bright {bright} (1.0 = SDR white)");
         assert!((grey - 0.18).abs() < 0.01, "18 % grey: {grey}");
-        assert!(
-            (bright - 3.0).abs() < 0.03 * 3.0,
-            "three times white: {bright}"
-        );
+        if hdr_available {
+            assert!(
+                (bright - 3.0).abs() < 0.03 * 3.0,
+                "three times white: {bright}"
+            );
+        } else {
+            assert!((bright - 0.8).abs() < 0.02, "SDR base: {bright}");
+        }
         let sdr = scene("");
         let [grey, bright] = shown(&mut engine, &sdr, Mastering::LinearP3);
         eprintln!("MEASURE SDR view: grey {grey} bright {bright}");
         assert!((grey - 0.18).abs() < 0.01, "18 % grey: {grey}");
         assert!(bright <= 1.002, "within white: {bright}");
+        // This test owns its engine directly. Let the device workers
+        // finish before the driver unloads, as EngineService does.
+        #[cfg(target_os = "linux")]
+        {
+            let threads = engine.threads.clone();
+            drop(engine);
+            threads.wait(Duration::from_secs(10));
+        }
     }
     /// The range overlay tints what the delivery cannot hold: white pushed a
     /// stop in an SDR project is over SDR white (magenta); the same light in

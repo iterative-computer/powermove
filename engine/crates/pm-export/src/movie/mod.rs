@@ -1,4 +1,4 @@
-//! MOV and MP4 off the Mac: H.264 and HEVC from an NVIDIA card's encoder
+//! MOV and MP4 off the Mac: H.264 and HEVC from FFmpeg
 //! (`encoder`), sound and container from FFmpeg (`mux`), then the check every
 //! export's file gets (`verify`) over what FFmpeg reads back on the processor
 //! (`reader`), and the atomic move.
@@ -9,6 +9,8 @@
 //! [`CardLacks`](crate::CardLacks).
 
 mod encoder;
+
+pub use encoder::prepare_openh264;
 mod mux;
 mod reader;
 #[cfg(test)]
@@ -31,6 +33,8 @@ pub struct MovieSink {
     // Drop order: the muxer closes its file before `output` removes it.
     encoder: encoder::Encoder,
     muxer: mux::Muxer,
+    // Sound sent before the first picture must survive a change of encoder.
+    leading_audio: Option<Vec<f32>>,
     output: AtomicOutput,
     spec: ExportSpec,
     evidence: Evidence,
@@ -59,17 +63,21 @@ impl MovieSink {
             return Err(Error::MacOnly(what));
         }
         pm_media::ff::init();
+        Self::with_encoder(spec, encoder::Encoder::new(spec)?)
+    }
+
+    fn with_encoder(spec: &ExportSpec, encoder: encoder::Encoder) -> Result<Self, Error> {
         let output = match spec.overwrite {
             Overwrite::InPlace => {
                 AtomicOutput::in_place(&spec.destination, spec.container.extension(), spec.mode)?
             }
             _ => AtomicOutput::new(&spec.destination, spec.overwrite, spec.mode)?,
         };
-        let encoder = encoder::Encoder::new(spec)?;
         let muxer = mux::Muxer::new(output.temp_path(), spec, encoder.parameters())?;
         Ok(Self {
             encoder,
             muxer,
+            leading_audio: Some(Vec::new()),
             output,
             spec: spec.clone(),
             evidence: Evidence::default(),
@@ -80,7 +88,7 @@ impl MovieSink {
 
     fn complete(mut self, cancel: &AtomicBool) -> Result<Delivered, Error> {
         let muxer = &mut self.muxer;
-        self.encoder.finish(|packet, unit| muxer.video(packet, unit))?;
+        self.encoder.finish(|packet, unit| muxer.video(packet, unit)).map_err(stopped)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -97,7 +105,7 @@ impl MovieSink {
         if !problems.is_empty() {
             return Err(Error::Verify(problems.join("; ")));
         }
-        report.hardware_encoder = Some(encoder::ON_A_CARD);
+        report.hardware_encoder = Some(self.encoder.hardware());
         report.content_light = light;
         report.bytes = std::fs::metadata(temp).map_or(0, |m| m.len());
         // The check looks at `cancel` only while it decodes.
@@ -140,6 +148,13 @@ fn examine(
     Ok((report, problems))
 }
 
+fn stopped(error: Error) -> Error {
+    match error {
+        Error::Encode(_) => Error::VideoStopped,
+        other => other,
+    }
+}
+
 impl Sink for MovieSink {
     type Output = Delivered;
 
@@ -150,12 +165,30 @@ impl Sink for MovieSink {
             all.peak = all.peak.max(frame.peak);
             all.average = all.average.max(frame.average);
         }
-        let muxer = &mut self.muxer;
-        self.encoder
-            .encode(index, input, |packet, unit| muxer.video(packet, unit))
+        loop {
+            let muxer = &mut self.muxer;
+            match self.encoder.encode(index, input, |packet, unit| muxer.video(packet, unit)) {
+                Ok(()) => break,
+                Err(Error::Encode(_)) if index == 0 && self.encoder.retry(&self.spec)? => {
+                    muxer.close()?;
+                    *muxer = mux::Muxer::new(
+                        self.output.temp_path(), &self.spec, self.encoder.parameters(),
+                    )?;
+                }
+                Err(error) => return Err(stopped(error)),
+            }
+        }
+        if let Some(audio) = self.leading_audio.take() && !audio.is_empty() {
+            self.muxer.sound(&audio)?;
+        }
+        Ok(())
     }
 
     fn audio(&mut self, interleaved: &[f32]) -> Result<(), Error> {
+        if let Some(audio) = &mut self.leading_audio {
+            audio.extend_from_slice(interleaved);
+            return Ok(());
+        }
         self.muxer.sound(interleaved)
     }
 

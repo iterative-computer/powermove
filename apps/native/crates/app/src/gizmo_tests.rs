@@ -6585,7 +6585,6 @@ fn a_comment_given_up_leaves_no_files(cx: &mut TestAppContext) {
 /// The whole recording without a microphone or a window: a drawn camera and
 /// a silent voice.
 #[gpui::test]
-#[cfg_attr(not(target_os = "macos"), ignore = "no comment is recorded here yet")]
 fn a_recording_over_the_viewer_goes_with_its_comment(cx: &mut TestAppContext) {
     use crate::comment_recording::{Recorder as Take, Shot};
     let Some((ffmpeg, _)) = crate::pro_media::ffmpeg() else {
@@ -6595,12 +6594,7 @@ fn a_recording_over_the_viewer_goes_with_its_comment(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let _kept = drop_comment(&mut s, cx);
     let parts = tempfile::tempdir().unwrap();
-    let made = std::process::Command::new(&ffmpeg)
-        .args(["-v", "error", "-f", "s16le", "-ar", "44100", "-ac", "1", "-t", "3", "-i", "/dev/zero", "-c:a", "aac"])
-        .arg(parts.path().join("voice.m4a"))
-        .status()
-        .unwrap();
-    assert!(made.success());
+    crate::comment_recording::test_voice(&ffmpeg, parts.path());
     let area = pm_shell::window_capture::Area { x: 0., y: 0., w: 320., h: 180. };
     let take = Take::film(ffmpeg, Shot { window: 0, area }, parts, None, |s| {
         Some(image::RgbaImage::from_pixel(s.area.w as u32, s.area.h as u32, image::Rgba([9, 90, 200, 255])))

@@ -369,3 +369,22 @@ mod tests {
         );
     }
 }
+
+/// The editor's own faces for pictures made away from a window.
+#[cfg(target_os = "linux")]
+pub(crate) fn interface_text_system() -> Arc<gpui_parley::ParleyTextSystem> {
+    use gpui::PlatformTextSystem;
+    static TEXT: std::sync::OnceLock<Arc<gpui_parley::ParleyTextSystem>> =
+        std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        let text = gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
+            .with_automatic_optical_sizing();
+        let _ = text.add_fonts(
+            pm_text::registry::interface_fonts()
+                .map(Into::into)
+                .collect(),
+        );
+        Arc::new(text)
+    })
+    .clone()
+}

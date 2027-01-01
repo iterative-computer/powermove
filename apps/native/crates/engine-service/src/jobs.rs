@@ -1335,8 +1335,17 @@ fn warm(renderer: &mut pm_render::Renderer) -> Result<()> {
     ensure!(drawn.failures.is_empty(), "{:?}", drawn.failures);
     Ok(())
 }
+/// The app supplies the profile and downloader. The standalone engine
+/// doesn't install codecs.
+pub type PrepareEncoder =
+    Box<dyn Fn(&AtomicBool, &dyn Fn(u64)) -> Result<(), pm_export::Error> + Send + Sync>;
+
 pub fn run_child() -> Result<()> {
-    let ended = child();
+    run_child_with_encoder(None)
+}
+
+pub fn run_child_with_encoder(prepare: Option<PrepareEncoder>) -> Result<()> {
+    let ended = child(prepare);
     #[cfg(not(target_os = "macos"))]
     leave(match ended {
         Ok(()) => 0,
@@ -1348,7 +1357,7 @@ pub fn run_child() -> Result<()> {
     #[cfg(target_os = "macos")]
     ended
 }
-fn child() -> Result<()> {
+fn child(_prepare: Option<PrepareEncoder>) -> Result<()> {
     end_with_parent();
     crate::preparing::watch(None);
     pm_studio3d_engine::allowed::ask_first();
@@ -1461,6 +1470,20 @@ fn child() -> Result<()> {
         Ok(())
     };
     emit(status(&request.job, JobState::Running, 0., None, None))?;
+    #[cfg(target_os = "linux")]
+    if let Some(prepare) = _prepare {
+        let job = request.job.clone();
+        let cancelled = cancel.clone();
+        pm_export::movie::prepare_openh264(move || {
+            prepare(&cancelled, &|percent| {
+                // No frames have been rendered yet. Keep the frame count
+                // at zero while reporting download progress to the sheet.
+                let mut update = status(&job, JobState::Running, 0., None, None);
+                update.notes.push(format!("Downloading the H.264 encoder · {percent}%"));
+                let _ = emit(update);
+            })
+        });
+    }
     // This windowless host serves the broker below when an ask wakes it. A
     // registered wake admits requests; without it layout fails immediately
     // and can lose text glyphs.

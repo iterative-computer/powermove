@@ -110,7 +110,12 @@ pub fn check(path: &Path, still: &StillImage) -> Result<(), Feature> {
     // ImageIO's BT.2100 reading keeps PQ and HLG (`pm_media::image::
     // imageio`); a file saying so whose decode does not carry it is not
     // drawn as SDR.
-    if header.hdr_signal && !still.color.cicp.is_some_and(|c| matches!(c[1], 16 | 18)) {
+    // In a gain-map HEIC, the PQ property can belong to the alternate
+    // alone. FFmpeg decoded the primary item with its own transfer.
+    let base = still.format == ImageFormat::Heif
+        && still.backend == pm_media::image::ImageBackend::Ffmpeg
+        && still.color.gain_map;
+    if header.hdr_signal && !base && !still.color.cicp.is_some_and(|c| matches!(c[1], 16 | 18)) {
         return unsupported("HEIF PQ/HLG stills whose decode does not keep the transfer");
     }
     if let Some(t) = &header.transform
