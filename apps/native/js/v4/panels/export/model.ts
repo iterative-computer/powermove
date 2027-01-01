@@ -147,6 +147,8 @@ export interface Asking {
   };
 }
 export interface ExportSnapshot {
+  /** The system it runs on, where that isn't macOS. */
+  system?: "linux";
   queue?: QueueJob[];
   ask?: Asking;
   /** Where a review link could go; absent with nothing to send. */
@@ -191,7 +193,14 @@ export interface ExportSnapshot {
   capabilities: Record<
     Format,
     /** `never`: no computer of this kind makes it, so the menu leaves it out. */
-    { available: boolean; never?: boolean; reason?: string; detail?: string }
+    {
+      available: boolean;
+      never?: boolean;
+      /** The codec an MP4 can be made in where the chosen one can't. */
+      codec?: Codec;
+      reason?: string;
+      detail?: string;
+    }
   >;
   run: Run;
 }
@@ -797,8 +806,7 @@ export class ExportModel {
     if (this.locked || this.disposed) return;
     const next = { ...this.options, [key]: value };
     if (!validOptions(next)) throw new TypeError("Invalid export option");
-    if (key === "format" && !this.current.capabilities[next.format].available)
-      return;
+    if (key === "format" && !this.makes(next)) return;
     if (key === "audio" && !this.current.project?.hasAudio) return;
     this.options = next;
     if (key === "scale") this.sizeDraft = undefined;
@@ -809,12 +817,17 @@ export class ExportModel {
   /** The Format row's choice, which says an MP4's codec too. */
   setFormat(choice: string) {
     if (choice === "hevc") {
-      this.set("format", "mp4");
       this.set("codec", "hevc");
+      this.set("format", "mp4");
     } else {
-      this.set("format", choice as Format);
       if (choice === "mp4") this.set("codec", "h264");
+      this.set("format", choice as Format);
     }
+  }
+  /** Whether this computer makes a video of `options`, as far as is known. */
+  makes({ format, codec }: { format: Format; codec?: Codec }) {
+    const c = this.current.capabilities[format];
+    return c.available || (!!c.codec && c.codec === (codec ?? "h264"));
   }
   chooseKind(kind: Kind) {
     if (this.locked || this.disposed) return;
@@ -936,8 +949,7 @@ export class ExportModel {
     const options = own
       ? { ...this.options, ...own.set }
       : saved && withDefaults(structuredClone(saved.options));
-    if (!options || !this.current.capabilities[options.format].available)
-      return;
+    if (!options || !this.makes(options)) return;
     if (this.linking && !this.plays(options)) return;
     this.options = options;
     this.sizeDraft = undefined;

@@ -6849,9 +6849,14 @@ impl SurfaceView {
                 children.push(switch.into_any_element());
             } else if let Ok(form) = view.clone().downcast::<crate::export_form::Place>() {
                 // As tall as its rows, up to what its panel gives it and
-                // what the screen has beside the sheet's other parts.
+                // what the screen, or off the Mac the window the sheet stands
+                // over, has beside the sheet's other parts.
                 let m = &self.table.tokens.metrics;
-                let screen = window.display(cx).map_or(f32::MAX, |on| f32::from(on.bounds().size.height));
+                let screen = if cfg!(target_os = "macos") {
+                    window.display(cx).map_or(f32::MAX, |on| f32::from(on.bounds().size.height))
+                } else {
+                    f32::from(window.viewport_size().height)
+                };
                 tall = Some(form.read(cx).tall.min((screen - m.sheet_body_max / 2. - m.toolbar).max(m.form_row)));
                 children.push(form.into_any_element());
             } else {
@@ -6882,7 +6887,12 @@ impl SurfaceView {
         if self.fitted_sheet(node, window) {
             // The sheet is its window's height: its actions stay on the bottom
             // edge while the body between gives way.
-            element = element.h(window.viewport_size().height);
+            element = if cfg!(target_os = "macos") {
+                element.h(window.viewport_size().height)
+            } else {
+                // Its card's own ground and corners (`sheets::export`).
+                element.bg(transparent_black())
+            };
         }
         let in_fitted_sheet = node
             .parent
@@ -6956,11 +6966,13 @@ impl SurfaceView {
             .child(rows)
             .into_any_element()
     }
-    /// A sheet shown in its own window (Export) is the whole window.
+    /// A sheet shown in its own window (Export) is the whole window; off the
+    /// Mac it is the whole of its card over the editor (`sheets::export`).
     fn own_sheet(&self, node: &NodeView, window: &Window) -> bool {
         node.component == Some(Component::SheetAnchor)
             && self.prepared.panel.export_surface
-            && window.viewport_size().width <= px(self.table.tokens.metrics.sheet_width_wide + 1.)
+            && (!cfg!(target_os = "macos")
+                || window.viewport_size().width <= px(self.table.tokens.metrics.sheet_width_wide + 1.))
     }
     /// An own-window sheet that names its body: the window follows the body's
     /// height on a spring instead of jumping to it.
@@ -6983,6 +6995,10 @@ impl SurfaceView {
         // A capped scroll region and the rows that stand over it.
         let tallest = t.metrics.sheet_body_max + 2. * t.metrics.form_row;
         let (wanted, values) = (self.sheet_fit.clone(), self.motion.values.clone());
+        // Off the Mac the body itself is on the spring: its card is as tall as
+        // what is in it.
+        let drawn = !cfg!(target_os = "macos");
+        let height = values.borrow().get(&id).filter(|_| drawn).map(|value| value.get());
         let content = div().flex_none().relative().child(element).child(
             canvas(
                 {
@@ -6995,8 +7011,11 @@ impl SurfaceView {
             .inset_0(),
         );
         div()
-            .flex_1()
-            .min_h(px(0.))
+            .map(|d| match height {
+                Some(height) => d.flex_none().h(px(height)),
+                None if drawn => d.flex_none(),
+                None => d.flex_1().min_h(px(0.)),
+            })
             .overflow_hidden()
             .relative()
             .child(content)
@@ -7006,7 +7025,11 @@ impl SurfaceView {
                         if wanted.get() < 1. {
                             return;
                         }
-                        let viewport = f32::from(window.viewport_size().height);
+                        let viewport = if drawn {
+                            f32::from(bounds.size.height)
+                        } else {
+                            f32::from(window.viewport_size().height)
+                        };
                         let target =
                             (viewport - f32::from(bounds.size.height) + wanted.get()).round();
                         let height = match values.borrow_mut().entry(id) {
@@ -7028,7 +7051,7 @@ impl SurfaceView {
                                 target
                             }
                         };
-                        if (height - viewport).abs() > 0.5 {
+                        if !drawn && (height - viewport).abs() > 0.5 {
                             // The most the sheet grows to: its body's cap.
                             let fixed = viewport - f32::from(bounds.size.height);
                             pm_shell::resize_from_top(window, height, fixed + tallest, cx);
@@ -7104,6 +7127,9 @@ impl SurfaceView {
         let origin = self.origin.get();
         // In its own sheet window (Export) the sheet is the whole window.
         let own_window = self.own_sheet(node, window);
+        if own_window && !cfg!(target_os = "macos") {
+            return element;
+        }
         let position = if node.component == Some(Component::SheetAnchor) {
             let width = window.viewport_size().width;
             if own_window {
@@ -8699,6 +8725,8 @@ impl Render for SurfaceView {
             // measured without what they stretched past their floor.
             let fillers: Vec<(Id, ScrollHandle, f32)> = scrolls
                 .iter()
+                // A sheet over the editor is as tall as its content.
+                .filter(|_| cfg!(target_os = "macos") || !self.prepared.panel.export_surface)
                 .filter_map(|(id, handle)| {
                     let node = self.prepared.node(*id)?;
                     (node.scroll_y && !node.hidden && !self.left_out(*id))

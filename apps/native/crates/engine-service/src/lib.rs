@@ -28,6 +28,7 @@ mod settle;
 pub use scopes::ScopeResult;
 pub mod studio;
 pub mod surface;
+mod threads;
 mod picker_sample;
 pub use surface::{SurfaceQueryKind, SurfaceReply};
 pub mod trace;
@@ -2115,6 +2116,8 @@ impl Viewer {
 pub struct EngineService {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(not(target_os = "macos"))]
+    threads: threads::Threads,
     compat: Arc<compat::CompatStores>,
     layer_rasters: Option<Arc<compat::LayerRasters>>,
 }
@@ -2273,6 +2276,8 @@ impl EngineService {
             }
         }));
         engine.set_compat(Some(compat.clone()));
+        #[cfg(not(target_os = "macos"))]
+        let threads = engine.threads.clone();
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name("pm-engine-service".into())
@@ -2293,6 +2298,8 @@ impl EngineService {
         Ok(Self {
             shared,
             thread: Some(thread),
+            #[cfg(not(target_os = "macos"))]
+            threads,
             compat,
             layer_rasters: None,
         })
@@ -2529,6 +2536,9 @@ impl Drop for EngineService {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // A program of its own being made can outlast any wait.
+        #[cfg(not(target_os = "macos"))]
+        self.threads.wait(Duration::from_secs(5));
     }
 }
 struct Runtime {
@@ -4391,9 +4401,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 engine.release_project_memory();
                 settling = None;
-                // Queues and encoders can retain their high-water storage
-                // even after the renderer's caches have emptied.
-                if last_view_closed || project_gpu_peak >= PROJECT_GPU_RENEWAL_BYTES
+                // Metal's queues and encoders can retain their high-water
+                // storage even after the renderer's caches have emptied. A
+                // Vulkan device is kept: NVIDIA's driver can wait for ever
+                // in destroying one while another device makes a pipeline.
+                if (cfg!(target_os = "macos") && last_view_closed)
+                    || project_gpu_peak >= PROJECT_GPU_RENEWAL_BYTES
                     || engine.display.allocated_bytes() >= PROJECT_GPU_RENEWAL_BYTES
                 {
                     match pm_gpu::autoreleasepool(|| {

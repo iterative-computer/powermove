@@ -1,45 +1,100 @@
 //! The alert Powermove draws itself, over the window it is about.
-use super::*;
+use super::{view::Question, *};
+use crate::sheets::layer;
 use pm_shell::OsWindowRef;
+use std::rc::Rc;
 
 /// What `sheet_with` hands its caller: a question while it is asked.
 #[derive(Clone)]
-pub struct Asked;
+pub struct Asked(Rc<dyn Fn()>);
 impl Asked {
     /// Takes the question away; it answers `None`.
-    pub fn end(&self) {}
+    pub fn end(&self) {
+        (self.0)();
+    }
 }
 impl<A: Clone + 'static> Alert<A> {
-    /// Shows the alert over `window`.
+    /// Shows the alert over `window`, or over the sheet it already has.
     pub fn sheet(&self, window: &OsWindowRef) -> async_channel::Receiver<Option<A>> {
         self.sheet_with(window, |_| {})
     }
     /// A background event can ask only after its editor is in front.
-    pub fn background_sheet(self, window: &OsWindowRef, _: &gpui::App) -> async_channel::Receiver<Option<A>> {
-        self.sheet(window)
+    pub fn background_sheet(self, window: &OsWindowRef, cx: &gpui::App) -> async_channel::Receiver<Option<A>> {
+        if can_attach_background_sheet(window, cx) {
+            return self.sheet(window);
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        let window = *window;
+        cx.spawn(async move |cx| {
+            while !tx.is_closed() && cx.update(|cx| cx.windows().contains(&window.handle())) {
+                if cx.update(|cx| can_attach_background_sheet(&window, cx)) {
+                    let answer = self.sheet(&window).recv().await.ok().flatten();
+                    let _ = tx.try_send(answer);
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            }
+        })
+        .detach();
+        rx
     }
     /// As `sheet`, telling `asked` how to take the question away.
-    pub fn sheet_with(&self, _: &OsWindowRef, asked: impl FnOnce(&Asked)) -> async_channel::Receiver<Option<A>> {
+    pub fn sheet_with(&self, window: &OsWindowRef, asked: impl FnOnce(&Asked)) -> async_channel::Receiver<Option<A>> {
         let (tx, rx) = async_channel::bounded(1);
-        asked(&Asked);
-        let _ = tx.try_send(None);
+        let buttons = keyed(&self.buttons);
+        let actions: Vec<A> = buttons.iter().map(|button| button.action.clone()).collect();
+        let buttons = buttons.into_iter().enumerate().map(|(at, button)| Button {
+            label: button.label,
+            action: at,
+            default: button.default,
+            key: button.key,
+            destructive: button.destructive,
+        });
+        let buttons = buttons.collect();
+        let (message, informative) = (self.message.clone(), self.informative.clone());
+        let id = Rc::new(std::cell::Cell::new(0));
+        let (dismissed, chosen) = (tx.clone(), id.clone());
+        let choose = move |at: usize| {
+            let _ = tx.try_send(actions.get(at).cloned());
+            layer::leave(chosen.get());
+        };
+        id.set(layer::stand(
+            window,
+            self.notice,
+            move || {
+                let _ = dismissed.try_send(None);
+            },
+            move |window, cx| Question::new(message, informative, buttons, choose, window, cx),
+        ));
+        let id = id.clone();
+        asked(&Asked(Rc::new(move || layer::dismissed(id.get()))));
         rx
     }
 }
 /// Whether a question that nobody asked for may be shown on `window` now.
-pub fn can_attach_background_sheet(_: &OsWindowRef) -> bool {
-    background_sheet_allowed(false, false, false, false)
+pub fn can_attach_background_sheet(window: &OsWindowRef, cx: &gpui::App) -> bool {
+    let front = cx.active_window() == Some(window.handle());
+    background_sheet_allowed(front, front, true, layer::shown(window))
 }
 /// Whether a sheet or a question stands over `window`.
-pub fn sheet_shown(_: &OsWindowRef) -> bool {
-    false
+pub fn sheet_shown(window: &OsWindowRef) -> bool {
+    layer::shown(window)
 }
 /// Takes away `window`'s sheet, as if dismissed.
-pub fn end_sheet(_: &OsWindowRef) {}
+pub fn end_sheet(window: &OsWindowRef) {
+    layer::dismiss(window, false);
+}
 /// Ends `window`'s sheet when it is an alert that asks nothing, as if
 /// dismissed; returns whether the window is now free of sheets.
-pub fn dismiss_notice(_: &OsWindowRef) -> bool {
-    true
+pub fn dismiss_notice(window: &OsWindowRef) -> bool {
+    layer::dismiss(window, true)
 }
 /// A one-button alert over the window in front.
-pub fn note(_message: &str, _informative: &str) {}
+pub fn note(message: &str, informative: &str) {
+    let alert = Alert::new(message, informative, vec![Button::new("OK", ()).default()]).notice();
+    layer::later(move |cx| {
+        if let Some(window) = cx.active_window() {
+            alert.sheet(&window.into());
+        }
+    });
+}

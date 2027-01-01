@@ -2613,7 +2613,7 @@ impl Controller {
     /// The tokens a panel draws with: the editor's, or in a window of its own
     /// (Export) the ones every other window has. The Agent popover is the
     /// editor's.
-    fn surface_tokens(&self, id: &str) -> pm_design::Tokens {
+    pub(crate) fn surface_tokens(&self, id: &str) -> pm_design::Tokens {
         let host = self.host.borrow();
         let windowed = id != "agent"
             && (self.builtins.windows.contains_key(id) || self.builtins.opening_windows.contains(id));
@@ -4381,6 +4381,20 @@ impl Controller {
             if !current {
                 return;
             }
+            // Off the Mac the Export sheet stands over the editor itself.
+            #[cfg(not(target_os = "macos"))]
+            if let Some(editor) = parent
+                && id == "export"
+            {
+                let _ = this.update(cx, |v, cx| {
+                    v.builtins.opening_windows.remove(&id);
+                    v.builtins.windows.insert(id.clone(), editor);
+                    crate::sheets::export::open(cx.entity(), &v.host.borrow().window);
+                    v.update_builtins(cx);
+                    cx.notify();
+                });
+                return;
+            }
             let dialog = kind == WindowKind::Dialog;
             let mut options = WindowOptions::new().kind(kind);
             options.parent = parent;
@@ -4589,6 +4603,12 @@ impl Controller {
     /// Closes the Export sheet. The sheet has no close button of its own.
     pub(crate) fn close_export_sheet(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.builtins.windows.remove("export") {
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = handle;
+                crate::sheets::export::close(cx.entity_id());
+            }
+            #[cfg(target_os = "macos")]
             let _ = handle.update(cx, |_, w, _| w.remove_window());
         }
     }

@@ -904,32 +904,39 @@ impl Kit {
         let d = self.active(d, k, |s| s.bg(active));
         if resolved.hover_fill.is_some() { d } else { self.wash(d, k, resolved.radius_or(size.radius)) }
     }
-    /// A few exclusive choices as one well (language §9), `height` high: the
-    /// chosen one is a step brighter, concentric inside it, and the brighter
-    /// step glides to the next choice. With widths of their own the segments
-    /// stand side by side; without, they share the room the well is given.
+    /// A few exclusive choices as one well (language §9), `height` high with
+    /// corners of `radius`: the chosen one is a step brighter, concentric
+    /// inside it, and the brighter step glides to the next choice. With widths
+    /// of their own the segments stand side by side; without, they share the
+    /// room the well is given.
     pub fn choices(
         &self,
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
         options: &[Choice],
         chosen: Option<usize>,
-        height: f32,
+        (height, radius): (f32, f32),
         resolved: &ResolvedControlStyle,
     ) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let (c, m) = (&t.colors, &t.metrics);
         let pad = choice_gap(t);
-        let radius = resolved.radius_or(if height < m.control { m.inner_radius } else { m.control_radius });
+        let radius = resolved.radius_or(radius);
         let inner = t.radius.nested(radius, pad);
         let n = options.len().max(1) as f32;
+        // A capsule is a panel's mode switch: all its words are in full ink,
+        // and a hairline holds the chosen step.
+        let capsule = radius >= height / 2.;
         let widths: Option<Vec<f32>> = options.iter().map(|o| o.width).collect();
         // Where the brighter step is: it glides from choice to choice.
         let step = chosen.filter(|i| *i < options.len()).map(|i| {
             let lit = div()
                 .h_full()
                 .rounded(px(inner))
-                .bg(resolved.selected_fill.map_or(ink(c.text, t.translucency.selected), rgb));
+                .bg(resolved.selected_fill.map_or(ink(c.text, t.translucency.selected), rgb))
+                .when(capsule, |d| {
+                    d.shadow(vec![shadow(ink(c.text, t.translucency.selected), 0., 0., t.metrics.border / 2., true)])
+                });
             let glide = |part: &str, to: f32| {
                 self.animate(key(&format!("{id}.{part}")), to, Some(Preset::Layout))
             };
@@ -980,7 +987,7 @@ impl Kit {
                 } else if selected {
                     resolved.selected_text().unwrap_or(c.text)
                 } else {
-                    resolved.text().unwrap_or(c.secondary)
+                    resolved.text().unwrap_or(if capsule { c.text } else { c.secondary })
                 };
                 let tip = option.tip.clone().or(option.symbol.is_some().then(|| option.label.clone()));
                 let d = div()
@@ -1285,19 +1292,22 @@ impl Kit {
     pub fn slider(&self, id: impl Into<SharedString>, value: f32) -> Stateful<Div> {
         let id = id.into();
         let resolved = self.resolve_control("slider", "panel", "kit.slider", id.as_ref());
-        self.slider_with_resolved(id, value, &resolved)
+        self.slider_with_resolved(id, value, &resolved, None)
     }
+    /// With `control` it is a panel's own control: a knob of that colour, its
+    /// edge always drawn, on a thicker track.
     pub(crate) fn slider_with_resolved(
         &self,
         id: SharedString,
         value: f32,
         resolved: &ResolvedControlStyle,
+        control: Option<u32>,
     ) -> Stateful<Div> {
         let (t, c, k) = (&self.t, &self.t.colors, key(&id));
         let (knob, value) = (SLIDER_KNOB, value.clamp(0., 1.));
         let mut track = div()
             .w_full()
-            .h(px(4.))
+            .h(px(if control.is_some() { 8. } else { 4. }))
             .rounded_full()
             .bg(resolved.fill.map_or(ink(c.text, 0.14), rgb));
         let travelled = resolved.accent.or(resolved.active_fill).or(resolved.selected_fill);
@@ -1306,13 +1316,14 @@ impl Kit {
             .w(relative(value))
             .rounded_full()
             .bg(travelled.map_or(ink(c.text, 0.62 + self.lift(k)), rgb));
+        let edged = control.is_some() || !t.aqua();
         let mut knob_el = div()
             .absolute()
             .left(relative(value))
             .ml(px(-knob * value))
             .size(px(knob))
             .rounded_full()
-            .bg(rgb(if let Some(tc) = resolved.text_color {
+            .bg(rgb(if let Some(tc) = control.or(resolved.text_color) {
                 tc
             } else if t.aqua() || t.scheme == pm_design::Scheme::Dark {
                 c.text
@@ -1320,10 +1331,10 @@ impl Kit {
                 c.raised
             }))
             // The editor's knob has no line: its ink parts it from the track.
-            .when(!t.aqua(), |d| d.shadow(control_edge(t)))
+            .when(edged, |d| d.shadow(control_edge(t)))
             .when(self.is_pressed(k), |d| {
                 let halo = shadow(ink(c.text, t.translucency.pressed), 0., 0., 4., false);
-                let edge = if t.aqua() { vec![] } else { control_edge(t) };
+                let edge = if edged { control_edge(t) } else { vec![] };
                 d.shadow([vec![halo], edge].concat())
             });
         if resolved.explicit_radius {

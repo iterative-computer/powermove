@@ -52,6 +52,23 @@ pub trait Key: Send + Sync {
     fn sign(&self, message: &[u8], reason: &str) -> Result<[u8; 64], NoKey>;
 }
 
+/// Off the Mac, where no key is kept yet: whatever needs a person's yes is
+/// refused.
+#[cfg(not(target_os = "macos"))]
+pub struct Absent;
+#[cfg(not(target_os = "macos"))]
+impl Key for Absent {
+    fn public(&self) -> Result<[u8; 65], NoKey> {
+        Err(NoKey::Unavailable)
+    }
+    fn exists(&self) -> bool {
+        false
+    }
+    fn sign(&self, _: &[u8], _: &str) -> Result<[u8; 64], NoKey> {
+        Err(NoKey::Unavailable)
+    }
+}
+
 /// One account's two keys on this Mac, let in together: whoever approves the
 /// Mac compares one [`Keys::fingerprint`] of both.
 #[derive(Clone)]
@@ -377,6 +394,9 @@ impl std::fmt::Display for NoYes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Key(NoKey::Refused) => "Nothing was approved.",
+            Self::Key(NoKey::Unavailable) if cfg!(not(target_os = "macos")) => {
+                "This needs your approval, and Powermove can’t ask for that on this computer yet. Do it on a Mac."
+            }
             Self::Key(NoKey::Unavailable) => "This Mac can’t approve things for your account.",
             Self::Key(NoKey::Gone) => "This Mac has to be approved again.",
             Self::NotApproved { .. } => "This Mac can’t approve things for your account yet.",
@@ -511,6 +531,39 @@ mod tests {
         }
     }
     const MAC: &str = "0b7d9ad2-58a5-4b9c-8f1a-0123456789ab";
+
+    /// `pretend.rs` doesn't compile without debug assertions, and what people
+    /// get is built without them.
+    #[test]
+    fn a_shipped_app_has_no_pretend_key() {
+        let manifest = include_str!("../../../Cargo.toml");
+        let profiles = || manifest.split("\n[").filter(|one| one.starts_with("profile."));
+        let named = |name: &str| profiles().any(|one| one.starts_with(&format!("profile.{name}]")));
+        assert!(named("dist") && !named("release"), "what the app is shipped with has changed");
+        let shipped = profiles().filter(|one| ["profile.dist", "profile.release"].iter().any(|p| one.starts_with(p)));
+        for one in shipped {
+            assert!(!one.contains("debug-assertions"), "{one}");
+        }
+        assert!(include_str!("person/pretend.rs").contains("#[cfg(not(debug_assertions))]\ncompile_error!"));
+    }
+
+    /// Nothing is agreed to without a key, and the person reads why.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn off_the_mac_a_yes_is_refused_in_plain_words() {
+        let keys = Keys { person: Arc::new(Absent), sync: Arc::new(Absent) };
+        let server = Server { public: [[0; 65]; 2], lie: None };
+        let cloud = Cloud::new(Arc::new(server));
+        let person = Person { cloud: &cloud, account: "me", keys: &keys };
+        let action = Action::AcceptInvite { invite: Uuid::new(MAC).unwrap() };
+        // No Mac of the account is this computer, so the app adds it first.
+        assert!(matches!(person.yes(&action, "join"), Err(NoYes::NotApproved { mac: None, .. })));
+        let why = person.add("Computer").unwrap_err();
+        assert_eq!(
+            why.to_string(),
+            "This needs your approval, and Powermove can’t ask for that on this computer yet. Do it on a Mac."
+        );
+    }
 
     #[test]
     fn a_yes_signs_what_was_shown_and_nothing_else() {

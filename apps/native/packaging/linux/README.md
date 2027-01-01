@@ -13,7 +13,9 @@ python3 package.py /path/to/powermove-native /path/to/pm-glsl-compiler out
 The folder and tarball contain the same files. Extract the folder anywhere,
 then run `Powermove/bin/powermove-native`. A desktop session supplies
 the GPU driver and xdg-desktop-portal with a file chooser backend. OIDN
-loads its CUDA device only on machines with that driver.
+loads its CUDA device only on machines with that driver. When there is no
+system Fontconfig configuration, the launcher points it to a packaged copy
+of Inter. An explicit `FONTCONFIG_FILE` takes precedence.
 
 To register the app, run `Powermove/install-desktop` from the folder's final
 location. It needs Python 3 and shared-mime-info. Run it again after moving

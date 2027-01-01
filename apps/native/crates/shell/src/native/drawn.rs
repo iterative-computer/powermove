@@ -59,7 +59,7 @@ thread_local! {
 }
 /// The shadow's room around a window that floats, and how far into it and into
 /// the window its edges can be taken to resize it.
-const MARGIN: f32 = 32.;
+const MARGIN: f32 = 40.;
 const REACH: [f32; 2] = [10., 4.];
 /// Along an edge from a corner, where the corner is meant.
 const CORNER: f32 = 18.;
@@ -272,6 +272,21 @@ impl Host {
             let ink = host.ink.get() as f32;
             (host.tokens.ground().0, host.overlay.clone(), chrome, host.tokens.clone(), host.aside(), ink)
         };
+        // Home stays alive behind a project. Its focused control can leave
+        // the tree while the window still has its handle and keys go nowhere.
+        window.use_keyed_state("editor-focus-fallback", cx, |window, cx| {
+            let back = back.clone();
+            cx.on_focus_lost(window, move |_, window, cx| {
+                if !window.has_active_prompt() {
+                    // An explicit blur ends editing. Focusing a field's wrapper
+                    // opens it again. Only restore an ancestor for a stale handle.
+                    let target = window.focused(cx)
+                        .and_then(|_| window.focus_lost_restore_target(cx))
+                        .unwrap_or_else(|| back.clone());
+                    window.focus(&target, cx);
+                }
+            })
+        });
         if window.focused(cx).is_none() {
             let back = back.clone();
             window.defer(cx, move |window, cx| {
@@ -316,7 +331,7 @@ impl Host {
         let surround = host.borrow().viewer_rect.get().filter(|_| !aside);
         let inside = rounded(div())
             .absolute()
-            .size_full()
+            .inset_0()
             .overflow_hidden()
             .children(surround.map(|r| {
                 div()
@@ -345,7 +360,7 @@ impl Host {
                     cx.stop_propagation();
                 }
             })
-            .child(rounded(div()).absolute().size_full().bg(rgb(ground)).when(
+            .child(rounded(div()).absolute().inset_0().bg(rgb(ground)).when(
                 tiling != Tiling::tiled(),
                 |d| d.shadow(window_shadow(&tokens, window.is_window_active())),
             ))
@@ -877,7 +892,7 @@ fn window_shadow(t: &Tokens, active: bool) -> Vec<BoxShadow> {
     let dark = t.scheme == pm_design::Scheme::Dark;
     let line = if dark { 0.5 } else { 0.14 };
     let (near, far) = if active { (0.16, 0.24) } else { (0.1, 0.1) };
-    vec![shade(line, 0., 0., 1.), shade(near, 2., 6., 0.), shade(far, 8., 24., -2.)]
+    vec![shade(line, 0., 0., 1.), shade(near, 2., 6., 0.), shade(far, 8., 20., -2.)]
 }
 /// The edges and corners the window is resized by, half in it and half in the
 /// shadow's room. None on a side the desktop holds.

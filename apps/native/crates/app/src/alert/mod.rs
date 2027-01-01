@@ -8,6 +8,8 @@ pub use mac::*;
 #[cfg(not(target_os = "macos"))]
 mod drawn;
 #[cfg(not(target_os = "macos"))]
+mod view;
+#[cfg(not(target_os = "macos"))]
 pub use drawn::*;
 
 /// The key that presses a button, besides Return on the default one.

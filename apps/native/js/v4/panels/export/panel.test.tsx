@@ -115,6 +115,24 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
     ],
   ],
   [
+    "a size H.264 ends below and HEVC doesn't",
+    (s) => {
+      s.capabilities.mp4 = {
+        available: false,
+        codec: "hevc",
+        reason: "Too large for H.264",
+      };
+    },
+    [
+      '~ ComboBox "Preset" = "Share (H.264)" (Settings to start from.): Share (H.264) (disabled) | Small File (HEVC) | Edit and Grade (ProRes 422 HQ) | Transparent (ProRes 4444) | — | Save as Preset…',
+      '~ ComboBox "Format" = "MP4 · H.264" (HEVC is 10-bit and smaller than H.264 at the same quality.): MP4 · H.264 (disabled) | MP4 · HEVC | QuickTime · ProRes | WebM · VP9',
+      '- Status "300 frames · 10 s · 1920×1080"',
+      '+ Status "Too large for H.264"',
+      '~ Button "Add to Queue" disabled',
+      '~ Button "Export" disabled',
+    ],
+  ],
+  [
     "a format no computer of this kind writes",
     (s) => {
       s.capabilities.prores = {
@@ -1492,5 +1510,26 @@ test("a video on its way leaves the sheet free and keeps no place in line", asyn
   expect(lines.filter((l) => l.startsWith('Button "Cancel'))).toHaveLength(2);
   expect(lines).toContain('Button "Render Pending" disabled (Render pending jobs)');
   expect(lines.some((l) => l.includes("Move up"))).toBe(false);
+  await f.root.dispose();
+});
+test("a format this kind of computer never makes is left out, unless it is the chosen one", async () => {
+  const seed = initial();
+  seed.capabilities.prores = { available: false, reason: "ProRes is made on a Mac.", never: true };
+  const shown = async (format: "mp4" | "prores") => {
+    const f = await mounted({ ...seed, options: { ...seed.options, format } });
+    const options = named(f.root, "export.format").props.options as { v: string }[];
+    await f.root.dispose();
+    return options.some((option) => option.v === "prores");
+  };
+  expect(await shown("mp4")).toBe(false);
+  expect(await shown("prores")).toBe(true);
+});
+test("off the Mac nothing speaks of a Mac", async () => {
+  const seed = { ...initial(), system: "linux" as const };
+  seed.run = { phase: "done", path: "/tmp/film.mp4" };
+  const f = await mounted(seed);
+  const said = JSON.stringify([...f.root.host.nodes.values()].map((n) => n.props));
+  expect(said).toContain("Show in Files");
+  expect(said).not.toMatch(/\bMac\b|in Finder|Touch ID/);
   await f.root.dispose();
 });

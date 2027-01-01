@@ -46,7 +46,7 @@ mod entry;
 mod effect_lab;
 mod error_log;
 mod export_coordinator;
-#[cfg_attr(not(target_os = "macos"), path = "export_form_absent.rs")]
+#[cfg_attr(not(target_os = "macos"), path = "export_form_drawn.rs")]
 mod export_form;
 mod extension_exports;
 mod render_queue;
@@ -951,6 +951,12 @@ fn main() -> Result<()> {
     })
     .join()
     .map_err(|_| anyhow::anyhow!("Engine shutdown panicked"))?;
+    // All is written and released. The card's driver takes itself down in the
+    // exit handlers, under threads that still draw: none of them runs.
+    #[cfg(target_os = "linux")]
+    if result.is_ok() {
+        quit_limit::stop_jobs_and_exit(0);
+    }
     result
 }
 

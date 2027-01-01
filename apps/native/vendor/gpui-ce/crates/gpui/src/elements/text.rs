@@ -875,6 +875,24 @@ impl TextLayout {
         (options, truncation)
     }
 
+    /// What fades out the end of a line `width` wide that runs past `bounds`.
+    pub(crate) fn fade_mask(
+        fade: Option<Pixels>,
+        width: Pixels,
+        bounds: Bounds<Pixels>,
+    ) -> Option<ContentMask<Pixels>> {
+        // Half a point of rounding is not text running past its room.
+        let depth = fade.filter(|_| width > bounds.size.width + px(0.5))?;
+        Some(ContentMask {
+            bounds,
+            fade_out: Edges {
+                right: depth.min(bounds.size.width / 2.),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
     /// Conditionally applies truncation to some text and outputs how the text should be displayed.
     pub fn apply_truncation<'runs>(
         text: SharedString,
@@ -1059,18 +1077,8 @@ impl TextLayout {
 
         let line_height = element_state.line_height;
         if let Some(document) = &element_state.document {
-            // Half a point of rounding is not text running past its room.
-            let fade = element_state
-                .fade
-                .filter(|_| document.size(line_height).width > bounds.size.width + px(0.5))
-                .map(|depth| ContentMask {
-                    bounds,
-                    fade_out: Edges {
-                        right: depth.min(bounds.size.width / 2.),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                });
+            let fade =
+                Self::fade_mask(element_state.fade, document.size(line_height).width, bounds);
             window.with_content_mask(fade, |window| {
                 document
                     .paint_background(
