@@ -2353,9 +2353,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 value,
                 ..
             } => {
-                if state.axis_source == AxisSource::Wheel {
-                    return;
-                }
                 if state.axis_source == AxisSource::Finger {
                     state.kinetic_scroll.start_finger_scroll();
                 }
@@ -2449,8 +2446,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             wl_pointer::Event::Frame => {
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
-                    let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
+                    // A wheel gives its way in pixels beside its notches. A
+                    // source the desktop does not name gives pixels alone.
+                    let continuous = state
+                        .continuous_scroll_delta
+                        .take()
+                        .filter(|_| discrete.is_none());
                     if let Some(continuous) = continuous {
                         let touch_phase = state.kinetic_scroll.touch_phase();
                         if state.axis_source == AxisSource::Finger {
