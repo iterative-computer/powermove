@@ -19,6 +19,8 @@ use std::{
 };
 
 mod colour;
+#[cfg(test)]
+mod tests;
 
 /// What a control is asked by a call that has no context.
 enum Act {
