@@ -3,7 +3,7 @@
 //! one. GPUI puts it round every window that brings none
 //! (`App::set_window_frame`).
 use super::{
-    MARGIN, edges,
+    MARGIN, REACH, edges,
     tabs::Inks,
     title_bar::{GAP, SIDE, button_kind, height, press_button},
     window_corners, window_shadow, window_tiling,
@@ -20,6 +20,7 @@ pub fn frame(app_id: &str) -> WindowFrame {
     WindowFrame {
         app_id: app_id.to_owned(),
         margin: px(MARGIN),
+        reach: px(REACH[0]),
         build: |titlebar, window, cx| {
             let frame = cx.new(|cx| {
                 cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();

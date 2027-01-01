@@ -1148,8 +1148,12 @@ impl WaylandWindowStatePtr {
         // Another wl_surface commit may have carried this callback while a retry
         // timer owned the render-loop wakeup.
         self.state.borrow_mut().pending_frame_callback = None;
+        // Not drawn here, in the middle of reading events: presenting reads on,
+        // and two windows slower than the screen would bring each other's next
+        // callback for ever, with no turn for anything else.
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
-            self.frame();
+            self.frame_loop.set(FrameLoop::Scheduled);
+            self.frame_ping.ping();
         }
     }
 
@@ -1353,7 +1357,9 @@ impl WaylandWindowStatePtr {
                 height,
                 states,
             } => {
-                let size = if width == 0 || height == 0 {
+                // GNOME asks for less than nothing when a window under its top
+                // bar is resized.
+                let size = if width <= 0 || height <= 0 {
                     None
                 } else {
                     Some(size(px(width as f32), px(height as f32)))
@@ -2425,6 +2431,21 @@ impl PlatformWindow for WaylandWindow {
             state.client_inset = Some(inset);
             update_window(state);
             self.0.request_redraw();
+        }
+    }
+
+    fn set_pointer_bounds(&self, bounds: Option<Bounds<Pixels>>) {
+        let state = self.borrow();
+        let region = bounds.map(|bounds| {
+            let region = state.globals.compositor.create_region(&state.globals.qh, ());
+            let [x, y] = [bounds.left(), bounds.top()].map(|at| f32::from(at).floor() as i32);
+            let [right, bottom] = [bounds.right(), bounds.bottom()].map(|at| f32::from(at).ceil() as i32);
+            region.add(x, y, right - x, bottom - y);
+            region
+        });
+        state.surface.set_input_region(region.as_ref());
+        if let Some(region) = region {
+            region.destroy();
         }
     }
 

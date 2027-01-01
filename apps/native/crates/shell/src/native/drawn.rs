@@ -241,7 +241,7 @@ impl Host {
             pointer: Cell::default(),
         }));
         if matches!(window.window_decorations(), Decorations::Client { .. }) {
-            window.set_outer_margin(px(MARGIN));
+            window.set_outer_margin(px(MARGIN), px(REACH[0]));
         }
         host.borrow().follow(window);
         let one = Open { window: handle, host: Rc::downgrade(&host), id, sender, active, app: cx.to_async() };

@@ -979,12 +979,16 @@ impl Controller {
     /// isn't opening one (launch with nothing to reopen, the last project
     /// closed).
     pub(crate) fn home_shown(&self) -> bool {
-        self.home
-            || (self.session.is_none()
-                && !self.opening
-                && !self.reopening
-                && self.opening_name.is_none()
-                && !self.recovery_pending)
+        self.home || self.vacant()
+    }
+    /// Whether the window has no project and isn't opening one, nor about to
+    /// reopen the one it had.
+    pub(crate) fn vacant(&self) -> bool {
+        self.session.is_none()
+            && !self.opening
+            && !self.reopening
+            && self.opening_name.is_none()
+            && !self.recovery_pending
     }
     /// The workspace the person is in: the open project's, or Home's where
     /// Home is what they look at or the project isn't in one.

@@ -1045,6 +1045,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         WindowControls::default()
     }
     fn set_client_inset(&self, _inset: Pixels) {}
+    /// Powermove: where on its surface the window takes the pointer, from its
+    /// next frame on; what lies around it is for the windows behind. All of
+    /// it without one.
+    fn set_pointer_bounds(&self, _bounds: Option<Bounds<Pixels>>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     /// Returns the GPU context for this window's renderer.

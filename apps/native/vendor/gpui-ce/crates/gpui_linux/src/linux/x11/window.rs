@@ -21,6 +21,7 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
+        shape::{self, ConnectionExt as _},
         sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
@@ -2011,6 +2012,27 @@ impl PlatformWindow for X11Window {
                 self.make_room(stood, insets);
             }
         }
+    }
+
+    fn set_pointer_bounds(&self, bounds: Option<Bounds<Pixels>>) {
+        let scale = self.0.state.borrow().scale_factor;
+        let (xcb, window) = (&self.0.xcb, self.0.x_window);
+        let (set, input) = (shape::SO::SET, shape::SK::INPUT);
+        let shaped = match bounds {
+            Some(bounds) => {
+                let [x, y] = [bounds.left(), bounds.top()].map(|at| (f32::from(at) * scale).floor());
+                let [right, bottom] = [bounds.right(), bounds.bottom()].map(|at| (f32::from(at) * scale).ceil());
+                let area = xproto::Rectangle {
+                    x: x as i16,
+                    y: y as i16,
+                    width: (right - x) as u16,
+                    height: (bottom - y) as u16,
+                };
+                xcb.shape_rectangles(set, input, xproto::ClipOrdering::UNSORTED, window, 0, 0, &[area])
+            }
+            None => xcb.shape_mask(set, input, window, 0, 0, x11rb::NONE),
+        };
+        check_reply(|| "X11 input shape failed.", shaped).log_err();
     }
 
     fn request_decorations(&self, decorations: gpui::WindowDecorations) {
