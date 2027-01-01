@@ -159,6 +159,7 @@ fn viewer_surface_query_returns_layer_point_normal_and_rejects_stale_frames() {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: None,
             rate: pm_time::Rate::FPS_30,
             end: None,
@@ -3568,6 +3569,7 @@ fn four_worker_views_keep_their_camera_tier_and_pick_state_independent() {
                         headroom: 1.,
                         crop: None,
                     },
+                    #[cfg(target_os = "macos")]
                     layer: None,
                     rate: pm_time::Rate::FPS_30,
                     end: None,
@@ -3952,7 +3954,9 @@ fn viewer_export_estimates_measure_the_shot_without_edits() {
     let viewer = service.viewer(ViewerConfig {
         snapshot, composition: "test".into(), media: Default::default(),
         output: Output { width: 64, height: 64, display: 1, headroom: 1., crop: None },
-        layer: None, rate: pm_time::Rate::FPS_30, end: None, audio: false,
+        #[cfg(target_os = "macos")]
+        layer: None,
+        rate: pm_time::Rate::FPS_30, end: None, audio: false,
     }).unwrap();
     let stamp = viewer.stamp().unwrap();
     let size = Size::new(1920, 1080);
@@ -4258,6 +4262,7 @@ fn an_orbit_settles_without_another_input_or_intermediate_refinement() {
         composition: "test".into(),
         media: Default::default(),
         output: Output { width: 32, height: 32, display: 1, headroom: 1., crop: None },
+        #[cfg(target_os = "macos")]
         layer: None,
         rate: pm_time::Rate::FPS_30,
         end: None,
@@ -4310,6 +4315,7 @@ fn viewer_refine_progress_reaches_status_and_is_hidden_after_view_changes() {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: None,
             rate: pm_time::Rate::FPS_30,
             end: None,
@@ -4941,6 +4947,7 @@ fn a_paused_3d_frame_in_auto_ends_as_full_draws_it() {
                 composition: "test".into(),
                 media: Default::default(),
                 output: Output { width: SIZE.0, height: SIZE.1, display: 1, headroom: 1., crop: None },
+                #[cfg(target_os = "macos")]
                 layer: None,
                 rate: pm_time::Rate::FPS_30,
                 end: None,
