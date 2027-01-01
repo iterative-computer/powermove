@@ -36,6 +36,8 @@ objc2-core-foundation = "0.3.2"
 # The cloud's renderer draws on Vulkan. Every crate shares this feature.
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+# Pictures shared with the window's device (share.rs): wgpu's own version.
+ash = { version = "0.38", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # The refresh-rate probe's display link (examples/refresh_probe.rs).

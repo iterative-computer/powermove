@@ -740,6 +740,7 @@ fn viewer_frame(
                 headroom,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: None,
             rate: pm_time::Rate::FPS_30,
             end: Some(3 * TICKS_PER_SECOND),

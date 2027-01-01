@@ -1376,7 +1376,7 @@ mod tests {
                 files: false,
                 directories: true,
                 multiple: true,
-                prompt: None,
+                ..Default::default()
             })
         });
         assert!(cx.did_prompt_for_paths());
@@ -1402,7 +1402,7 @@ mod tests {
                 files: true,
                 directories: false,
                 multiple: false,
-                prompt: None,
+                ..Default::default()
             })
         });
 

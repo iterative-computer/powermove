@@ -52,8 +52,12 @@ pub struct Trace {
     /// grant (an over-budget frame; kept while it drew).
     pub images_over: Option<(u64, u64)>,
 }
+/// Host seconds, on the clock of the display and of the audio host times.
 pub fn now() -> f64 {
-    objc2_quartz_core::CACurrentMediaTime()
+    #[cfg(target_os = "macos")]
+    return objc2_quartz_core::CACurrentMediaTime();
+    #[cfg(not(target_os = "macos"))]
+    return pm_audio::clock::host_now_us() as f64 / 1e6;
 }
 
 /// Where the viewer diagnostic trace goes, read once: `PM_ENGINE_TRACE`, or
@@ -62,23 +66,26 @@ pub fn now() -> f64 {
 /// app never reads the default.
 pub fn path() -> Option<&'static std::ffi::OsStr> {
     static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        std::env::var_os("PM_ENGINE_TRACE").or_else(|| {
-            let bundle = objc2_foundation::NSBundle::mainBundle().bundleIdentifier()?;
-            if !bundle.to_string().starts_with("com.powermove.native.dev.") {
-                return None;
-            }
-            let key = objc2_foundation::NSString::from_str("PMEngineTrace");
-            // The app's own domain only, never an inherited (global) default.
-            objc2_foundation::NSUserDefaults::standardUserDefaults()
-                .persistentDomainForName(&bundle)?
-                .objectForKey(&key)?
-                .downcast::<objc2_foundation::NSString>()
-                .ok()
-                .map(|path| path.to_string().into())
-        })
-    })
-    .as_deref()
+    PATH.get_or_init(|| std::env::var_os("PM_ENGINE_TRACE").or_else(bundle_path)).as_deref()
+}
+#[cfg(target_os = "macos")]
+fn bundle_path() -> Option<std::ffi::OsString> {
+    let bundle = objc2_foundation::NSBundle::mainBundle().bundleIdentifier()?;
+    if !bundle.to_string().starts_with("com.powermove.native.dev.") {
+        return None;
+    }
+    let key = objc2_foundation::NSString::from_str("PMEngineTrace");
+    // The app's own domain only, never an inherited (global) default.
+    objc2_foundation::NSUserDefaults::standardUserDefaults()
+        .persistentDomainForName(&bundle)?
+        .objectForKey(&key)?
+        .downcast::<objc2_foundation::NSString>()
+        .ok()
+        .map(|path| path.to_string().into())
+}
+#[cfg(not(target_os = "macos"))]
+fn bundle_path() -> Option<std::ffi::OsString> {
+    None
 }
 /// Whether viewer frames are traced. Untraced, callers skip input stamps
 /// (event timestamps and [`crate::Viewer::input_event`]) altogether.
@@ -88,13 +95,13 @@ pub fn enabled() -> bool {
 
 /// This thread's CPU time in milliseconds.
 pub fn thread_cpu_ms() -> f64 {
-    unsafe extern "C" {
-        fn clock_gettime_nsec_np(clock: u32) -> u64;
-    }
-    /// `CLOCK_THREAD_CPUTIME_ID` on Darwin.
-    const THREAD_CPUTIME: u32 = 16;
-    // SAFETY: a libSystem call with a valid clock id; it only reads the clock.
-    unsafe { clock_gettime_nsec_np(THREAD_CPUTIME) as f64 / 1e6 }
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid clock id; it only writes `time`.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    time.tv_sec as f64 * 1e3 + time.tv_nsec as f64 / 1e6
 }
 
 /// Opt-in diagnostic writer. It never blocks the presenter and streams NDJSON

@@ -1,5 +1,6 @@
 //! Powermove P-TEXT. Real AppKit editors; never translate marked text into GPUI input.
 //! Geometry is staged during GPUI paint and applied in the composition transaction.
+pub use gpui::text_entry::{NumberReader, TextEvent, TextKind};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send,
     rc::Retained,
@@ -22,62 +23,8 @@ mod selection;
 /// `NativeTextSlot::set_escape_cancels`.
 pub const ESCAPE_CANCELS: isize = 0x504d_4543;
 const INPUT_TRAIT_NO: isize = 1;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextKind {
-    Primary,
-    Multiline,
-    DenseText,
-    DenseNumber,
-    /// A form's text field (Settings): AppKit's own bordered, rounded field,
-    /// shown at all times, as System Settings has it.
-    Form,
-    /// A form's number field: as `Form`, the value right-aligned in tabular
-    /// digits; it may carry a stepper (`NativeTextSlot::set_stepper`).
-    FormNumber,
-    /// On-canvas text: an invisible `NSTextView` owns typing, IME, dictation,
-    /// emoji and spelling while the host draws the text, caret and selection
-    /// from its own layout. Clicks pass through to the host; blurring reports
-    /// `Blurred` instead of committing, so the host decides.
-    Canvas,
-    /// A message composer: a multiline text view where Return submits and
-    /// Shift- or Option-Return starts a new line (IME, spelling, dictation
-    /// and emoji are AppKit's own).
-    Composer,
-}
-impl TextKind {
-    fn dense(self) -> bool {
-        matches!(self, Self::DenseText | Self::DenseNumber)
-    }
-    pub fn number(self) -> bool {
-        matches!(self, Self::DenseNumber | Self::FormNumber)
-    }
-    fn form(self) -> bool {
-        matches!(self, Self::Form | Self::FormNumber)
-    }
-}
 /// A form number field's stepper: its width beside the field, and the gap.
 const STEPPER: (f64, f64) = (13., 4.);
-#[derive(Clone, Debug, PartialEq)]
-pub enum TextEvent {
-    Changed(String),
-    Committed(String),
-    Cancelled,
-    /// Canvas only: the selected UTF-16 range changed.
-    Selection {
-        start: usize,
-        end: usize,
-    },
-    /// Canvas only: an editing chord the host handles (`commit`, `bold`,
-    /// `italic`, `larger`, `smaller`, `larger10`, `smaller10`, `alignLeft`,
-    /// `alignCenter`, `alignRight`, `up`, `down`, `shiftUp`, `shiftDown`).
-    /// A plain multiline field sends `tab` / `backtab`: focus moves on.
-    /// A composer sends `escape`.
-    Key(&'static str),
-    /// Canvas only: the editor lost first responder.
-    Blurred,
-    /// Return in a composer, with the text as typed.
-    Submitted(String),
-}
 enum Editor {
     Field(Retained<NSTextField>),
     Multiline(Retained<NSTextView>),
@@ -103,8 +50,6 @@ impl Editor {
         }
     }
 }
-/// See `NativeTextSlot::set_number_reader`.
-pub type NumberReader = Rc<dyn Fn(&str, &str) -> Option<String>>;
 struct State {
     kind: TextKind,
     editor: Editor,

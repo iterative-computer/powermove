@@ -83,6 +83,7 @@ fn config(s: Snapshot, media: MediaCatalog, output: Output) -> ViewerConfig {
         snapshot: s,
         media,
         output,
+        #[cfg(target_os = "macos")]
         layer: None,
         rate: pm_time::Rate::FPS_30,
         end: Some(3 * TICKS_PER_SECOND),
