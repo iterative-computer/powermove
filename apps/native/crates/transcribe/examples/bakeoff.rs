@@ -44,7 +44,8 @@ fn peak_rss_mb() -> f64 {
     // SAFETY: getrusage fills a zeroed struct.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    usage.ru_maxrss as f64 / (1024. * 1024.) // bytes on macOS
+    // Linux reports KiB, macOS bytes.
+    usage.ru_maxrss as f64 / if cfg!(target_os = "linux") { 1024. } else { 1024. * 1024. }
 }
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -92,6 +93,7 @@ fn main() {
     println!(
         "{}",
         serde_json::json!({
+            "backend": engine.0.backend().expect("model backend"),
             "seconds": seconds,
             "load_s": load_s,
             "run_s": run_s,
