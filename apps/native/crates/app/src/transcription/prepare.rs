@@ -1,16 +1,17 @@
-//! Vulkan builds pipelines lazily. Exercise the model in a separate process:
-//! a real request need never queue behind compilation, and even a shader
-//! compiler which ignores cancellation can be stopped for playback. Exiting
-//! releases all its device memory. Only the driver's normal cache persists.
-use super::{Runtime, runtime_dir, store};
+//! Warm Vulkan on a separate model in the editor. An already open Vulkan
+//! process doesn't see new disk cache entries from another process.
+use super::{runtime, store};
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Mutex, OnceLock, atomic::AtomicBool},
-    time::{Duration, Instant},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
-pub(crate) const FLAG: &str = "--prepare-speech";
+static STOP: AtomicBool = AtomicBool::new(false);
+static PROBE: Mutex<()> = Mutex::new(());
 static MODELS: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
 
 /// Opening the captions panel or a project with captions is a hint. Don't
@@ -26,7 +27,7 @@ pub(crate) fn likely() {
     });
 }
 
-/// Always return immediately. Until both processes succeed, use the CPU.
+/// Always return immediately. Until the probe succeeds, use the CPU.
 pub(super) fn request(file: &Path) -> bool {
     let Some(service) = crate::transcripts::get() else {
         return false;
@@ -41,79 +42,57 @@ pub(super) fn request(file: &Path) -> bool {
     let _ = std::thread::Builder::new()
         .name("pm-prepare-speech".into())
         .spawn(move || {
-            // Don't load multiple models together during a batch download.
-            static ONE: Mutex<()> = Mutex::new(());
-            let _one = ONE.lock().unwrap();
-            if prepare(&file, || service.busy()).unwrap_or(false)
-                && let Some((_, ready)) = MODELS
-                    .lock()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|(path, _)| *path == file)
-            {
-                *ready = true;
+            // On Linux nice applies to the calling thread alone.
+            // SAFETY: no pointers or borrowed data.
+            unsafe { libc::nice(10) };
+            while !STOP.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if !file.is_file() {
+                    return;
+                }
+                let _one = PROBE.lock().unwrap();
+                if STOP.load(Ordering::Relaxed) || service.busy() {
+                    continue;
+                }
+                let cancel = AtomicBool::new(false);
+                let ready = std::thread::scope(|scope| {
+                    let task = scope.spawn(|| probe(&file, &cancel));
+                    while !task.is_finished() {
+                        if STOP.load(Ordering::Relaxed) || service.busy() {
+                            cancel.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    matches!(task.join(), Ok(Ok(())))
+                });
+                if cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if ready
+                    && let Some((_, ready)) = MODELS
+                        .lock()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|(path, _)| *path == file)
+                {
+                    *ready = true;
+                }
+                break;
             }
         });
     false
 }
 
-fn prepare(file: &Path, busy: impl Fn() -> bool) -> std::io::Result<bool> {
-    let Some(profile) = store().and_then(|s| s.root().parent()?.parent()) else {
-        return Ok(false);
-    };
-    for mode in ["compile", "check"] {
-        'idle: loop {
-            std::thread::sleep(Duration::from_millis(500));
-            if !file.is_file() {
-                return Ok(false);
-            }
-            if busy() {
-                continue;
-            }
-            let mut child = Command::new(std::env::current_exe()?)
-                .arg(FLAG)
-                .arg(file)
-                .arg(mode)
-                .arg("--profile")
-                .arg(profile)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-            let start = Instant::now();
-            loop {
-                if let Some(status) = child.try_wait()? {
-                    if !status.success() {
-                        return Ok(false);
-                    }
-                    break;
-                }
-                let timeout = start.elapsed() > Duration::from_secs(120);
-                if busy() || timeout {
-                    let _ = child.kill();
-                    child.wait()?;
-                    if timeout {
-                        return Ok(false);
-                    }
-                    continue 'idle;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            break;
-        }
-    }
-    Ok(true)
+/// Drop the probe model before the GPU library tears down its device.
+pub(super) fn stop() {
+    STOP.store(true, Ordering::Relaxed);
+    drop(PROBE.lock());
 }
 
-/// Only in the helper. Transcribe.cpp has no shader-readiness query. Try
-/// three encoder sizes, then check that another process finds the cache.
-pub(crate) fn probe(file: &Path, check: bool) -> anyhow::Result<()> {
-    // SAFETY: no borrowed data. Lower only this helper's priority and
-    // ensure the driver stops if the editor exits in the middle of a run.
-    unsafe {
-        libc::nice(10);
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-    }
+/// Transcribe.cpp has no readiness query. Exercise three encoder sizes
+/// at idle. Drop weights and scratch buffers as soon as they finish.
+fn probe(file: &Path, cancel: &AtomicBool) -> anyhow::Result<()> {
     // NVIDIA won't create the parent of its own cache directory.
     if let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
         .filter(|p| !p.is_empty())
@@ -122,18 +101,16 @@ pub(crate) fn probe(file: &Path, check: bool) -> anyhow::Result<()> {
     {
         std::fs::create_dir_all(cache)?;
     }
-    let dir = runtime_dir().ok_or_else(|| anyhow::anyhow!("Missing speech runtime"))?;
-    let runtime = Runtime::load(&dir)?;
+    let runtime = runtime().map_err(|_| anyhow::anyhow!("Missing speech runtime"))?;
     let mut model = runtime.model(file, 1)?;
     anyhow::ensure!(
         model.backend()?.starts_with("Vulkan"),
         "No Vulkan speech backend"
     );
-    let cancel = AtomicBool::new(false);
-    let started = Instant::now();
     for n in [64_000, 104_000, 392_000] {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Interrupted");
         let samples: Vec<f32> = (0..n).map(|i| ((i % 64) as f32 - 32.) / 512.).collect();
-        match model.run(&samples, None, &cancel) {
+        match model.run(&samples, None, cancel) {
             Ok(_) | Err(pm_transcribe::runtime::Error::Partial(_)) => {}
             Err(e) => return Err(e.into()),
         }
@@ -141,10 +118,6 @@ pub(crate) fn probe(file: &Path, check: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         model.backend()?.starts_with("Vulkan"),
         "Speech fell back to CPU"
-    );
-    anyhow::ensure!(
-        !check || started.elapsed() < Duration::from_secs(3),
-        "Shader cache was cold"
     );
     Ok(())
 }

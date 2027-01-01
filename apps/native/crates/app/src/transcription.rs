@@ -205,20 +205,19 @@ struct Loaded {
     model: Model<'static>,
 }
 /// The worker: the runtime once per process, the last model kept loaded.
+static WORKER: OnceLock<Mutex<mpsc::Sender<Ask>>> = OnceLock::new();
 fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
-    static WORKER: OnceLock<Mutex<mpsc::Sender<Ask>>> = OnceLock::new();
     WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Ask>();
         std::thread::Builder::new()
             .name("pm-transcription".into())
             .spawn(move || {
-                let mut runtime: Option<&'static Runtime> = None;
                 let mut loaded: Option<Loaded> = None;
                 while let Ok(ask) = rx.recv() {
                     match ask {
                         Ask::Job(mut job) => {
                             job.begun.store(true, Ordering::Release);
-                            let result = run(&mut runtime, &mut loaded, &mut job);
+                            let result = run(&mut loaded, &mut job);
                             let _ = job.reply.send(result);
                         }
                         Ask::Release(done) => {
@@ -239,8 +238,11 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
 /// loaded model on the worker, waiting at most two seconds for a job that
 /// is still running.
 extern "C" fn release_at_exit() {
+    #[cfg(target_os = "linux")]
+    prepare::stop();
+    let Some(worker) = WORKER.get() else { return };
     let (done, freed) = mpsc::channel();
-    let asked = worker()
+    let asked = worker
         .try_lock()
         .is_ok_and(|w| w.send(Ask::Release(done)).is_ok());
     if asked {
@@ -255,14 +257,11 @@ fn threads() -> usize {
     }
     std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 6)
 }
-fn run(
-    runtime: &mut Option<&'static Runtime>,
-    loaded: &mut Option<Loaded>,
-    job: &mut Job,
-) -> Result<pipeline::Heard, Failure> {
-    if job.cancel.load(Ordering::Relaxed) {
-        return Err(Failure::Cancelled);
-    }
+/// Backend discovery must finish once before any thread loads a model.
+/// The idle probe and a real request never share a model or session.
+fn runtime() -> Result<&'static Runtime, Failure> {
+    static INSTANCE: Mutex<Option<&'static Runtime>> = Mutex::new(None);
+    let mut runtime = INSTANCE.lock().unwrap();
     if runtime.is_none() {
         let dir = runtime_dir().ok_or_else(|| {
             Failure::Failed(
@@ -274,7 +273,16 @@ fn run(
         // SAFETY: registers a plain function with no captured state.
         unsafe { libc::atexit(release_at_exit) };
     }
-    let runtime = runtime.expect("loaded above");
+    Ok(runtime.expect("loaded above"))
+}
+fn run(
+    loaded: &mut Option<Loaded>,
+    job: &mut Job,
+) -> Result<pipeline::Heard, Failure> {
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err(Failure::Cancelled);
+    }
+    let runtime = runtime()?;
     #[cfg(target_os = "linux")]
     let cpu_only = !prepare::request(&job.file);
     #[cfg(not(target_os = "linux"))]
