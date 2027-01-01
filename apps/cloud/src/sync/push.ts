@@ -174,7 +174,8 @@ export class Move extends Lines {
     const kept = new Set(driveMedia.map(({ sha256 }) => sha256));
     if (!this.guest) await takeMedia(tx, access, this.userId, named.filter((sha256) => !kept.has(sha256)), 'removed');
     const wanted = new Set(named);
-    await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role) select ${projectId}::uuid, r.sha256, r.size, 'drive', ${this.userId}, ${as}
+    // A guest's commit is already granted by keep(), so grant() won't visit it to mark its drive files.
+    await tx.execute(sql`insert into project_media (project_id, sha256, size, state, by, role, guests) select ${projectId}::uuid, r.sha256, r.size, 'drive', ${this.userId}, ${as}, ${this.guest}
       from ${rows([...new Map(driveMedia.filter(({ sha256 }) => wanted.has(sha256)).map((file) => [file.sha256, file])).values()], 'sha256 text, size bigint')} on conflict do nothing`);
     for (const { sha256 } of rowsOf<{ sha256: string }>(await tx.execute(sql`select n.sha256 from jsonb_array_elements_text(${JSON.stringify(named)}::jsonb) n(sha256) where not exists (select 1 from project_media m where m.project_id = ${projectId}::uuid and m.sha256 = n.sha256 ${this.guest ? sql`and ${guestsKnow}` : sql``})`))) this.absent.media.add(sha256);
     this.refuseMissing();

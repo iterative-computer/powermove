@@ -793,7 +793,7 @@ impl Backend {
         {
             vm.chrome.effective_quality = scale;
         }
-        // A client's video is looked at: its size, time and zoom are none of
+        // A watcher's video is looked at: its size, time and zoom are none of
         // the open composition's.
         let look = self.native.facts["look"].clone();
         let looks = look.is_object();
@@ -2382,12 +2382,12 @@ impl Backend {
                 "preset",
                 "presetName",
                 "includeExtensions",
-                "linkClient",
+                "person",
+                "link",
                 "linkTitle",
                 "linkPassword",
                 "linkEnds",
                 "linkDownload",
-                "linkPart",
                 "linkDone"
             ]))?;
             let fresh =
@@ -3829,7 +3829,7 @@ impl Backend {
                 self.native.platform.push((command.into(), args.clone()));
                 self.export_snapshot()?
             }
-            // To a client by a link: the host freezes the edit and sends it.
+            // To a watcher by a link: the host freezes the edit and sends it.
             "export.send" | "export.send.press" => {
                 self.native.platform.push((command.into(), args.clone()));
                 self.export_snapshot()?

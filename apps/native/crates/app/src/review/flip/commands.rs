@@ -1,4 +1,4 @@
-//! What a command does while the client's video is looked at: it is about that
+//! What a command does while the watcher's video is looked at: it is about that
 //! video, it is about the window and goes on as ever, or it would change the
 //! edit, which nobody sees now. The last kind does nothing and says why, and
 //! so does every command this doesn't know: a new one that edits is refused
@@ -194,13 +194,12 @@ fn shuttle(v: &mut Controller, cmd: &Command, cx: &mut Context<Controller>) -> b
     handled
 }
 
-/// Something would have changed the edit: this is what the client saw, and
+/// Something would have changed the edit: this is what the watcher saw, and
 /// there is the way back. Said once for each turn.
 pub(crate) fn told(v: &mut Controller, cx: &mut Context<Controller>) {
     let Some(on) = v.flip.on.as_mut().filter(|on| !on.said) else { return };
     on.said = true;
-    let client = &on.review.client;
-    let message = format!("This is what {} saw", if client.chars().count() > 40 { "your client" } else { client });
+    let message = format!("This is V{}, as it was sent", on.video.number);
     say(v, message, cx);
 }
 /// Says it over the window's foot, with the way back.

@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import { sha256Hex } from '@powermove/registry/git';
 import { rowsOf } from '../src/db/list';
 import { projectGuests, projects, subscriptions, workspaceMembers, workspaces } from '../src/db/schema';
+import { sweepStorage } from '../src/sweep';
 import { runGc } from '../src/gc';
 import type { Data } from '../src/db/client';
 import { withData } from './db';
@@ -386,4 +387,41 @@ test('an extension a guest was given in one project is for a member to say yes t
   await expose(s.owner, last, [s.guest.id, third.id].sort(), [{ id: fire, tree: f1.tree }]);
   expect((await pushed(third, last, both.commit, all, { also: s1.objects })).status).toBe(200);
   expect((await s.owner.ask('GET', `/v2/projects/${last}/exposure`)).body.extensions).toMatchObject([{ id: spark }]);
+}));
+
+test('restoring a project picks up library changes made while it was deleted', () => withData(async (data) => {
+  const s = await shared(data), path = `/v2/projects/${s.film}`;
+  expect((await s.owner.ask('DELETE', path)).status).toBe(204);
+  const next = await lineOf(source('glow', 'two'), [s.v1.commit]);
+  const other = await commitOf(lock({ [glow]: { id: 'glow', tree: next.tree } }));
+  expect((await pushed(s.owner, s.other, null, other, { also: next.objects, extensions: [line(glow, 'glow', s.v1.commit, next.commit)] })).status).toBe(200);
+  expect((await s.owner.ask('POST', `${path}/restore`)).status).toBe(200);
+  for (const who of [s.member, s.guest]) {
+    expect((await refs(who, s.film)).extensions).toMatchObject([{ commit: next.commit, waiting: false }]);
+    expect(await reads(who, s.film, next.tree)).toBe(true);
+  }
+}));
+
+test('a clip uploaded before a move and pushed after it survives cleanup of an older copy', () => withData(async (data) => {
+  const s = await studio(data), clip = bytesOf('clip'), sha256 = await sha256Hex(clip);
+  const [team] = await data.db.insert(workspaces).values({ name: 'Second studio' }).returning();
+  await data.db.insert(workspaceMembers).values({ workspaceId: team!.id, userId: s.owner.id, role: 'owner' });
+  await data.db.insert(subscriptions).values({ id: 'second', userId: s.owner.id, workspaceId: team!.id, stripeCustomerId: 'second', stripePriceId: 'price', plan: 'aero', status: 'active', currentPeriodStart: new Date(), currentPeriodEnd: new Date(Date.now() + 86400000), stripeUpdatedAt: new Date() });
+  const move = async (workspaceId: string) => expect((await s.owner.ask('POST', `/v2/projects/${s.film}/move`, { workspaceId })).status).toBe(200);
+  const send = async (project: string) => expect((await s.owner.ask('POST', `/v2/projects/${project}/media`, await mediaForm([clip]))).body.stored).toEqual([sha256]);
+  await move(team!.id);
+  const film = await commitOf({ 'assets/a.json': JSON.stringify({ kind: 'asset', id: 'a', sha256 }) });
+  await send(s.other);
+  expect((await pushed(s.owner, s.other, null, film)).status).toBe(200);
+  expect((await s.owner.ask('POST', `/v2/projects/${s.other}/finish`)).body.removed).toEqual([sha256]);
+  await send(s.film);
+  await move(s.workspace);
+  expect((await pushed(s.owner, s.film, null, film)).status).toBe(200);
+  await data.db.execute(sql`update workspace_media set removed_at = removed_at - interval '31 days', leased_until = leased_until - interval '31 days'`);
+  await data.db.execute(sql`update media_blobs set last_seen_at = last_seen_at - interval '31 days'`);
+  await sweepStorage(data, s.env);
+  const [file] = (await s.member.ask('POST', `/v2/projects/${s.film}/downloads`, { media: [sha256] })).body.media;
+  const response = await s.member.request('GET', file.url);
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe('clip');
 }));

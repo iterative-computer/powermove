@@ -104,7 +104,7 @@ pub fn refused(command: &str) -> Option<Option<&'static str>> {
         | "nextTab" | "previousTab" | "checkForUpdates" | "help" | "palette" | "fieldMenu"
         | "agent" | "importNewProjectMedia" | "bringWorkspace" | "bringSignIns" | "panelLibrary" | "welcomeIntro"
         | "contactSupport" | "reviewLink" => None,
-        // A client's comments, and the editor's word on them, are the person's.
+        // A watcher's comments, and the editor's word on them, are the person's.
         _ if command.starts_with("review.") => None,
         "open" | "openRecent" => Some("open_project"),
         "projects" => Some("list_projects"),
