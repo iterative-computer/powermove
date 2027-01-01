@@ -1388,6 +1388,9 @@ impl Controller {
                 }
                 .to_owned(),
             );
+            if v.popout.is_some() {
+                on.insert("viewer.popout".to_owned());
+            }
             if v.skimming.on {
                 on.insert("toggleSkimming".to_owned());
             }
