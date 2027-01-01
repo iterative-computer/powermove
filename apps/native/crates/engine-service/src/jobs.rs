@@ -505,6 +505,9 @@ enum ChildMessage {
     },
     /// A render cache fill's frame, before the progress that counts it.
     Frame(crate::render_cache::FrameReport),
+    /// Whether 3D waits for its programs, for long enough to say so
+    /// ([`crate::preparing`]).
+    Preparing { now: bool },
     /// What the job's font registry answered since the last such message
     /// (every face it handed out with them), to be compared with the app's
     /// answers to the same questions; the job waits for
@@ -871,6 +874,7 @@ pub struct ExportHandle {
     asks: Arc<std::sync::atomic::AtomicU64>,
     /// A render cache fill's frame reports not taken yet.
     frames: Arc<Mutex<Vec<crate::render_cache::FrameReport>>>,
+    preparing: Arc<AtomicBool>,
 }
 impl ExportHandle {
     /// Only queue callers opt into live app foreground QoS; ordinary exports
@@ -942,6 +946,8 @@ impl ExportHandle {
         let asked = asks.clone();
         let frames: Arc<Mutex<Vec<crate::render_cache::FrameReport>>> = Arc::default();
         let reports = frames.clone();
+        let preparing = Arc::new(AtomicBool::new(false));
+        let prepares = preparing.clone();
         let reader = std::thread::spawn(move || {
             // Dropped with the reader: the job is over, and what its
             // overrides pinned goes.
@@ -975,6 +981,7 @@ impl ExportHandle {
                     }
                     Ok(ChildMessage::Status(s)) => events.set(*s),
                     Ok(ChildMessage::Frame(report)) => reports.lock().unwrap().push(report),
+                    Ok(ChildMessage::Preparing { now }) => prepares.store(now, Ordering::Release),
                     Ok(ChildMessage::Faces { id: ask, answers }) => {
                         let agree = faces_agree(&answers, app_fonts.as_ref(), faces_of);
                         if let Err(why) = &agree {
@@ -1063,6 +1070,7 @@ impl ExportHandle {
             submissions,
             asks,
             frames,
+            preparing,
         })
     }
     /// A render cache fill's frame reports since the last call, in order.
@@ -1071,6 +1079,10 @@ impl ExportHandle {
     }
     pub fn status(&self) -> JobStatus {
         self.status.now.lock().unwrap().clone()
+    }
+    /// Whether its 3D waits for the card's driver ([`crate::preparing`]).
+    pub fn preparing(&self) -> bool {
+        self.preparing.load(Ordering::Acquire)
     }
     /// The first status that differs from `seen`, waited for.
     pub fn next_status(&self, seen: &JobStatus) -> JobStatus {
@@ -1327,6 +1339,7 @@ pub fn run_child() -> Result<()> {
 }
 fn child() -> Result<()> {
     end_with_parent();
+    crate::preparing::watch(None);
     if let Some(ledger) = std::env::var_os(EXPORT_LEDGER_ENV) {
         pm_export::atomic::set_ledger(Some(ledger.into()));
     }
@@ -1917,6 +1930,7 @@ fn child() -> Result<()> {
     });
     // A drawing thread that is gone drops the work, which ends the wait.
     let _ = draw.send(work);
+    let mut preparing = false;
     while !finished.load(Ordering::Acquire) {
         // A turn at least every 50 ms: CoreText posts its font change
         // notification on this thread's run loop, which nothing else runs.
@@ -1924,6 +1938,11 @@ fn child() -> Result<()> {
             == Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         {
             break;
+        }
+        if preparing != crate::preparing::is_long() {
+            preparing = !preparing;
+            let told = ChildMessage::Preparing { now: preparing };
+            let _ = send(&mut std::io::stdout().lock(), &told);
         }
         pm_text::system_fonts::pump();
         if let Some(turns) = &turns {

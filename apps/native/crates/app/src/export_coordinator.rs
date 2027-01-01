@@ -1284,13 +1284,11 @@ async fn execute_inner(
                 .ok_or("Export worker lost")?
                 .cancel();
         }
-        let status = job
-            .handle
-            .lock()
-            .unwrap()
-            .as_ref()
-            .ok_or("Export worker lost")?
-            .status();
+        let (status, prepares) = {
+            let handle = job.handle.lock().unwrap();
+            let handle = handle.as_ref().ok_or("Export worker lost")?;
+            (handle.status(), handle.preparing())
+        };
         if matches!(
             status.state,
             JobState::Done | JobState::Failed | JobState::Cancelled
@@ -1354,7 +1352,8 @@ async fn execute_inner(
             // without the offline clips (the file's notes name them).
             let without = without_offline.then_some("without the offline clips");
             let waiting = waiting.as_ref().and_then(|w| w.lock().unwrap().clone());
-            let extra = [waiting.as_deref(), without]
+            let prepares = prepares.then_some("preparing 3D…");
+            let extra = [prepares, waiting.as_deref(), without]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()

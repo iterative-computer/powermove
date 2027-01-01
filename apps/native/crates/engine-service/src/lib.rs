@@ -28,6 +28,7 @@ mod settle;
 pub use scopes::ScopeResult;
 #[cfg(not(target_os = "macos"))]
 mod pipelines;
+pub mod preparing;
 pub mod studio;
 pub mod surface;
 mod threads;
@@ -2329,6 +2330,7 @@ impl EngineService {
     pub fn notifications(&self) -> async_channel::Receiver<()> {
         let (tx, rx) = async_channel::bounded(1);
         let _ = tx.try_send(());
+        preparing::watch(Some(tx.clone()));
         self.shared.state.lock().unwrap().subscribers.push(tx);
         rx
     }
