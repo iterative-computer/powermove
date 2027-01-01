@@ -66,6 +66,11 @@ impl Drop for Encoder {
 }
 
 impl Encoder {
+    #[cfg(test)]
+    pub(super) fn backend(&self) -> Backend {
+        self.backend
+    }
+
     pub fn new(spec: &ExportSpec, prepare: Option<&Prepare>) -> Result<Self, Error> {
         if cfg!(feature = "lossless") {
             return Self::open(spec, Backend::Ffv1);
