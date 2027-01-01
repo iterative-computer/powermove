@@ -425,6 +425,10 @@ impl Accounts {
         self.keys.lock().unwrap().pending_openai = Some(key);
         self.start(Provider::Chatgpt, Job::ConnectKey);
     }
+    /// Whether a key of the person's own can be kept here.
+    pub fn keeps_keys(&self) -> bool {
+        self.environment.provider_keys()
+    }
     pub fn anthropic(&self) -> KeyState {
         self.keys.lock().unwrap().anthropic.clone()
     }

@@ -672,7 +672,7 @@ mod tests {
             let child = view.iter().find(|m| m.label == name).unwrap();
             assert!(child.children.iter().any(|i| i.command == command));
         }
-        assert!(!view.iter().any(|i| i.command == "agent"));
+        assert!(view.iter().any(|i| i.command == "agent"));
         assert!(!window.iter().any(|i| i.command == "store"));
     }
 

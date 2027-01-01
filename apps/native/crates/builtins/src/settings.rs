@@ -419,6 +419,9 @@ impl Backend {
                 ));
             }
             rows.push(r);
+            if !cfg!(target_os = "macos") && !accounts.keeps_keys() {
+                return rows;
+            }
             let key = accounts.anthropic();
             let used = "Used by Claude Code while signed out of Claude.";
             rows.push(match &key.masked {
@@ -463,6 +466,11 @@ impl Backend {
         let cloud = &self.native.facts["cloud"];
         if !cloud.is_object() {
             return vec![];
+        }
+        if let Some(away) = pm_agents::inference::AWAY {
+            let mut r = row("powermove", GROUP, "Powermove Account");
+            r["detail"] = json!(away);
+            return vec![r];
         }
         let accounts = self.native.agent_link.accounts();
         let standing = accounts.as_ref().map(|a| a.aero());
