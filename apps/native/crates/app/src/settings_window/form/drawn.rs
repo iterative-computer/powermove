@@ -407,9 +407,11 @@ impl Draw<'_, '_> {
                     self.window,
                     cx,
                 );
+                // The command title yields room to its keys. Let the shared
+                // button fade the title when the remaining space runs out.
                 if style == "nameButton" {
                     control.set_tab_index(-1);
-                    control.stretch();
+                    control.fill = true;
                 }
                 control
             });
