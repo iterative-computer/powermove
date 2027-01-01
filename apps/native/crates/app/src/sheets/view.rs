@@ -14,6 +14,9 @@ use pm_shell::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, rc::Rc};
 
+/// The ring round a chosen picture; as much is between them.
+const RING: f32 = 2.;
+
 /// The control that shows a part, and which of its settings it shows.
 struct Held {
     view: Shows,
@@ -24,6 +27,8 @@ struct Held {
 enum Shows {
     Field(Entity<TextField>),
     Control(Entity<NativeControl>),
+    /// Drawn from the model; it has the keyboard as one.
+    Pictures(FocusHandle),
 }
 pub struct SheetView {
     model: Shared,
@@ -62,6 +67,9 @@ impl SheetView {
             motion: Motion::default(),
             send,
         };
+        // Who asked for the keyboard before the sheet stood: the sheet itself
+        // takes it once it does.
+        let first = first.or_else(|| view.model.write(|m| m.enter.take()));
         view.sync(window, cx);
         if let Some(first) = first {
             cx.defer_in(window, move |view, window, cx| view.enter(&first, window, cx));
@@ -104,6 +112,7 @@ impl SheetView {
                     let (value, options) = said(&part.control);
                     control.update(cx, |control, cx| control.update(&value, &options, !part.enabled, cx));
                 }
+                Shows::Pictures(_) => {}
             }
         }
         if let Some(id) = self.model.write(|m| m.enter.take()) {
@@ -117,6 +126,7 @@ impl SheetView {
             Control::Text { value, .. } => (TextKind::Form, value),
             Control::Number(value) => (TextKind::FormNumber, value),
             Control::Editor { value, .. } => (TextKind::Multiline, value),
+            Control::Pictures { .. } => return Shows::Pictures(cx.focus_handle()),
             _ => return Shows::Control(self.control(id, part, window, cx)),
         };
         let field = cx.new(|cx| {
@@ -183,7 +193,7 @@ impl SheetView {
                 label = title;
                 Kind::Push
             }
-            Control::Text { .. } | Control::Number(_) | Control::Editor { .. } => unreachable!(),
+            Control::Text { .. } | Control::Number(_) | Control::Editor { .. } | Control::Pictures { .. } => unreachable!(),
         };
         let control = cx.new(|cx| {
             let spec = ControlSpec {
@@ -255,6 +265,7 @@ impl SheetView {
                         }
                     }
                     Item::Editor(id) => order.push(id.clone()),
+                    Item::Pictures { under, beside, .. } => order.extend([beside.clone(), under.clone()]),
                     _ => {}
                 }
             }
@@ -272,7 +283,7 @@ impl SheetView {
         let Some(held) = self.held.get(id) else { return };
         match &held.view {
             Shows::Field(field) => field.update(cx, |field, cx| field.begin_editing_selecting_all(cx)),
-            Shows::Control(_) => held.focus(cx).focus(window, cx),
+            Shows::Control(_) | Shows::Pictures(_) => held.focus(cx).focus(window, cx),
         }
     }
     /// Scrolls to the row of `id`, with the one past it clear of the fade.
@@ -285,6 +296,7 @@ impl SheetView {
                         || matches!(&row.unit, Some(Unit::Button(button)) if button == id)
                 }
                 Item::Editor(editor) => editor == id,
+                Item::Pictures { under, beside, .. } => under == id || beside == id,
                 Item::Line { .. } | Item::Reader { .. } => false,
             })?;
             Some(if back { place.saturating_sub(1) } else { (place + 1).min(shown.count() - 1) })
@@ -361,6 +373,8 @@ impl SheetView {
                     }
                     control.clone().into_any_element()
                 }
+                // It has a place of its own, no row.
+                Shows::Pictures(_) => div().into_any_element(),
             });
         }
         if let Some(fact) = &row.fact {
@@ -480,6 +494,50 @@ impl SheetView {
                     .child(beside.words.clone()),
             )
     }
+    /// The pictures of the choice `id`, a ring round the chosen one.
+    fn pictures(&self, id: &str, side: f32, m: &Model, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let t = &self.tokens;
+        let (part, held) = (m.parts.get(id)?, self.held.get(id)?);
+        let Control::Pictures { all, across, chosen } = &part.control else { return None };
+        let (gap, room) = (t.space.sm, 2. * RING);
+        let at = |n: usize| [n % across, n / across].map(|n| n as f32 * (side + gap));
+        let rows = all.len().div_ceil(*across);
+        let key = |way: &str| pm_shell::kit::key(&format!("{id}.{way}"));
+        let ring = chosen.map(|n| {
+            let [x, y] = at(n);
+            let goes = |way, to| animate(&self.motion.values, key(way), to, t.spring(Preset::Layout));
+            div()
+                .absolute()
+                .left(px(goes("x", x) - room))
+                .top(px(goes("y", y) - room))
+                .size(px(side + 2. * room))
+                .rounded(px(pm_shell::avatar::corner(side.into()) as f32 + room))
+                .border(px(RING))
+                .border_color(rgb(t.colors.text))
+        });
+        let each = all.iter().enumerate().map(|(n, (name, of))| {
+            let ([x, y], answer) = (at(n), format!("{id}:{name}"));
+            div()
+                .id(SharedString::from(answer.clone()))
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .role(Role::RadioButton)
+                .aria_label(name.clone())
+                .aria_toggled(if *chosen == Some(n) { Toggled::True } else { Toggled::False })
+                .child(pm_shell::avatar::element(of, side))
+                .on_click(cx.listener(move |this, _, _, _| (this.send)(answer.clone())))
+        });
+        let grid = div().id(SharedString::from(id.to_owned())).role(Role::RadioGroup).aria_label(part.label.clone()).track_focus(&held.focus(cx));
+        Some(
+            grid.relative()
+                .flex_none()
+                .w(px(at(across - 1)[0] + side))
+                .h(px(rows.max(1) as f32 * (side + gap) - gap))
+                .children(ring)
+                .children(each.collect::<Vec<_>>()),
+        )
+    }
     fn body(&self, m: &Model, width: f32, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (t, l) = (&self.tokens, &m.layout);
         let (gap, pad) = (l.gap as f32, l.pad as f32);
@@ -532,6 +590,32 @@ impl SheetView {
                         .children(text.iter().map(|(text, colour)| {
                             div().whitespace_nowrap().h(px(line)).text_color(rgb(*colour)).child(text.clone())
                         }))
+                        .into_any_element()
+                }
+                Item::Pictures { large, under, beside, side, apart } => {
+                    // As wide as the choice under it.
+                    let across = match m.parts.get(under).map(|part| &part.control) {
+                        Some(Control::Pictures { across, .. }) => *across as f32,
+                        _ => continue,
+                    };
+                    let wide = across * (side + t.space.sm) - t.space.sm;
+                    let under = self.pictures(under, *side, m, cx);
+                    div()
+                        .flex_none()
+                        .when(at > 0, |d| d.mt(px(pad)))
+                        .pb(px(2. * RING))
+                        .flex()
+                        .justify_center()
+                        .gap(px(*apart))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(t.space.sm))
+                                .children(large.as_ref().map(|of| pm_shell::avatar::element(of, wide)))
+                                .children(under),
+                        )
+                        .children(self.pictures(beside, *side, m, cx))
                         .into_any_element()
                 }
                 Item::Editor(id) => {
@@ -611,6 +695,7 @@ impl Held {
         match &self.view {
             Shows::Field(field) => field.focus_handle(cx),
             Shows::Control(control) => control.focus_handle(cx),
+            Shows::Pictures(focus) => focus.clone(),
         }
     }
 }
@@ -666,6 +751,19 @@ impl Card for SheetView {
                 }
                 true
             }
+            "up" | "down" | "left" | "right" if !m.modified() && matches!(control, Some(Control::Pictures { .. })) => {
+                let (Some(Control::Pictures { all, across, chosen }), Some(id)) = (control, focused) else { return false };
+                let way = match key.key.as_str() {
+                    "up" => '\u{f700}',
+                    "down" => '\u{f701}',
+                    "left" => '\u{f702}',
+                    _ => '\u{f703}',
+                };
+                if let Some((name, _)) = crate::collab::arrows::step(chosen, way, across, all.len()).and_then(|to| all.get(to)) {
+                    (self.send)(format!("{id}:{name}"));
+                }
+                true
+            }
             "escape" if !m.modified() => {
                 if let Some(id) = self.model.read(|m| m.answer(true).map(str::to_owned)) {
                     (self.send)(id);
@@ -710,7 +808,7 @@ impl Render for SheetView {
             let choice = m.title_control.as_ref().and_then(|id| self.held.get(id));
             let choice = choice.and_then(|held| match &held.view {
                 Shows::Control(control) => Some(control.clone()),
-                Shows::Field(_) => None,
+                Shows::Field(_) | Shows::Pictures(_) => None,
             });
             div()
                 .id("sheet")
@@ -755,6 +853,9 @@ impl Render for SheetView {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
+                                // What stands round a control at its edge isn't cut off.
+                                .mx(px(-2. * RING))
+                                .px(px(2. * RING))
                                 .overflow_y_scroll()
                                 .track_scroll(&self.scroll)
                                 .scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE))

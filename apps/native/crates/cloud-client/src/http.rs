@@ -2,7 +2,7 @@
 //! [`Transport`] over its one HTTP path; tests over theirs.
 use crate::wire::sync::SyncRefusal;
 use serde_json::Value;
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 /// Bytes of one request that moved so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -10,13 +10,14 @@ pub struct Moved {
     pub sent: u64,
     pub received: u64,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Body {
     pub kind: Option<String>,
     pub bytes: Vec<u8>,
 }
-/// One request to the cloud's own origin.
-#[derive(Clone, Debug)]
+/// One request to the cloud's own origin. What it carries may be secret, so
+/// `Debug` says only what it is and how much of it there is.
+#[derive(Clone)]
 pub struct Request {
     pub method: &'static str,
     /// From the origin: starts with `/`.
@@ -31,12 +32,23 @@ pub struct Request {
     pub limit: usize,
     pub timeout: Duration,
 }
-#[derive(Clone, Debug, Default)]
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<_> = self.headers.iter().map(|(name, _)| name).collect();
+        write!(f, "{} {} ({} bytes, {headers:?})", self.method, self.path, self.body.bytes.len())
+    }
+}
+#[derive(Clone, Default)]
 pub struct Reply {
     pub status: u16,
     /// `Retry-After`, in seconds.
     pub retry_after: Option<u64>,
     pub body: Vec<u8>,
+}
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({} bytes)", self.status, self.body.len())
+    }
 }
 /// Why there is no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,4 +200,19 @@ pub(crate) fn refusal(reply: &Reply) -> Refusal {
         retry_after: reply.retry_after,
         sync: serde_json::from_value(error.clone()).ok().map(Box::new),
     }
+}
+
+#[test]
+fn what_is_secret_is_not_in_what_is_written_down() {
+    let asked = Request {
+        method: "POST",
+        path: "/v1/sync".into(),
+        body: Body { kind: None, bytes: b"kiwi-body".to_vec() },
+        headers: vec![("X-Powermove-Person", "kiwi-yes".into())],
+        signed_in: true,
+        limit: 1,
+        timeout: Duration::ZERO,
+    };
+    let said = format!("{asked:?} {:?}", Reply { body: b"kiwi-token".to_vec(), ..Default::default() });
+    assert!(said.contains("X-Powermove-Person") && !said.contains("kiwi"), "{said}");
 }

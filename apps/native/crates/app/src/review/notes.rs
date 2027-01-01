@@ -694,7 +694,7 @@ fn stroke(strokes: &[Vec<Point<Pixels>>], there: f32, from: Point<Pixels>, line:
         let own = long(stroke);
         if let [tap] = stroke.as_slice() {
             let r = line * 1.6 * (left / own).min(1.);
-            window.paint_quad(quad(Bounds::centered_at(from + *tap, size(px(2. * r), px(2. * r))), px(r), ink, px(0.), ink, Default::default()));
+            window.paint_quad(PaintQuad::new(Bounds::centered_at(from + *tap, size(px(2. * r), px(2. * r)))).corner_radii(px(r)).background(ink));
             left -= own;
             continue;
         }

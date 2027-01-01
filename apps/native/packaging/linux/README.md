@@ -121,6 +121,11 @@ which polkit asks for. It knows Powermove's questions from
 refused. The account's sign-in and its key are in the desktop's keyring, and
 without one there is no signing in.
 
+While that keyring is open, any program that runs as the same person, an agent's
+shell among them, can read both, and with the key it can give the yes without
+polkit's question. A Mac's key stays in its Secure Enclave, where no program can
+read it; Linux has nothing like it that programs may use on every computer.
+
 `Powermove/control` names what the app calls or reads outside its folder, in
 the form of a Debian package's control file: curl, the system's certificates
 and the desktop portal. `install-desktop` says which of the first two are
@@ -141,7 +146,7 @@ Code keeps its commands to the project with `bubblewrap` and `socat`, which the
 system has to have and `control` recommends; Codex brings its own copy of `bubblewrap`. Ubuntu 24.04
 also stops both from using it until AppArmor has a profile for it. Without that
 Codex runs no command in Project access, and Claude Code starts only with Full
-access. Aero needs a Powermove account, which Linux doesn't have yet.
+access. Aero works with a Powermove account.
 
 For a local test on a newer build system, `--local` produces only a
 `Powermove-local` folder. That folder may require a newer glibc.

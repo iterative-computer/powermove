@@ -202,7 +202,6 @@ impl Controller {
                 crate::cloud::open_sign_in(window, cx)
             }
             "cloudSignOut" => crate::cloud::sign_out(cx),
-            #[cfg(target_os = "macos")]
             "accountPicture" => self.account_picture(cx),
             // Settings › Transcription's Buy Aerolite: Checkout for the plan offered.
             "cloudSubscribeOffered" => crate::cloud::subscribe_offered(cx),
