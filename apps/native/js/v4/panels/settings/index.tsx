@@ -1762,7 +1762,10 @@ function SectionContent({
               ? "Add Powermove’s MCP server to external agent apps so they can control Powermove. To sign in for Powermove’s built-in Agent, use Providers."
               : undefined
           }
-          untitled={rows.find((row) => row.group === group)?.label === group}
+          untitled={
+            (model.publication.drawn && group === copy.title) ||
+            rows.find((row) => row.group === group)?.label === group
+          }
         >
           {keysCard(
             rows.filter((row) => row.group === group),

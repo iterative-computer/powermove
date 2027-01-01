@@ -939,6 +939,21 @@ const keys = {
     conflicts: [],
   },
 };
+test("Playback has one title in its window and in search", async () => {
+  const { model } = fixture({ drawn: true });
+  model.show("playback");
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={model} bindings={bindings} />);
+  const titles = () => root.inspect().nodes.filter((node) => node.text === "Playback");
+  // The window already names the page. In search the panel names it.
+  expect(titles()).toHaveLength(0);
+  expect(root.inspect().nodes.some((node) => node.props.id === "settings.row.preview-memory")).toBe(true);
+  await model.search("preview memory");
+  await root.flush();
+  expect(titles()).toHaveLength(1);
+  root.dispose();
+  model.dispose();
+});
 test("a command opened by ID is visible even after filtering Shortcuts", async () => {
   const { model, effects } = fixture({ ...keys, drawn: true });
   model.show("shortcuts");
