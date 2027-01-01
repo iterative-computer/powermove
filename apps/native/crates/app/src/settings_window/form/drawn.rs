@@ -263,13 +263,19 @@ impl Draw<'_, '_> {
             self.form.reveal = None;
         }
 
+        // A text with no words takes no room, and no rule.
+        let blank = |id: &Id| {
+            self.surface.node(*id).is_some_and(|n| n.r#type == "text" && n.text.is_empty() && n.children.is_empty())
+        };
+        let children: Vec<Id> = node.children.iter().copied().filter(|id| !blank(id)).collect();
+
         if component == Some(Component::FormGroup) {
             view = view
                 .rounded(px(s.group_radius))
                 .bg(rgb(c.panel))
                 .border_1()
                 .border_color(rgb(c.hairline));
-            for (i, &child) in node.children.iter().enumerate() {
+            for (i, &child) in children.iter().enumerate() {
                 if i != 0 {
                     view = view.child(
                         div()
@@ -289,7 +295,7 @@ impl Draw<'_, '_> {
                 .gap(px(t.space.md))
                 .when(self.narrow, |d| d.flex_col())
                 .when(!self.narrow, |d| d.items_center());
-            for (i, &child) in node.children.iter().take(2).enumerate() {
+            for (i, &child) in children.iter().take(2).enumerate() {
                 line = line.child(
                     div()
                         .min_w_0()
@@ -304,7 +310,7 @@ impl Draw<'_, '_> {
                 .px(px(s.row_inset))
                 .py(px(s.row_padding))
                 .child(line);
-            for &child in node.children.iter().skip(2) {
+            for &child in children.iter().skip(2) {
                 view = view.child(self.node(child));
             }
         } else if node.r#type == "text" || !node.text.is_empty() || style == "error" {
@@ -341,7 +347,7 @@ impl Draw<'_, '_> {
                     .flex_wrap(),
                 _ => view.gap(px(t.space.xs)),
             };
-            for &child in &node.children {
+            for &child in &children {
                 view = view.child(self.node(child));
             }
         }
