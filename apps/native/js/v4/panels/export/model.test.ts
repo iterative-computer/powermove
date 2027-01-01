@@ -219,7 +219,7 @@ test("preset save is guarded, acknowledged, app-wide and never includes destinat
   await f.model.choosePreset("fixture-preset-1");
   expect(f.model.options.format).toBe("mp4");
 });
-test("both export shortcuts, Return preset-only, and Escape or command-period cancels the progress", async () => {
+test("both export shortcuts, Return preset-only, and Escape hides progress", async () => {
   const f = fixture();
   expect(await f.model.key("e", true)).toBe(true);
   expect(f.model.open).toBe(true);
@@ -240,9 +240,10 @@ test("both export shortcuts, Return preset-only, and Escape or command-period ca
   await f.model.key("Enter");
   expect(f.model.state.run.phase).toBe("preparing");
   expect(await f.model.key("Escape")).toBe(true);
-  expect(commands(f)).toContain("export.cancel");
+  expect(commands(f).at(-1)).toBe("export.dismiss");
+  expect(commands(f)).not.toContain("export.cancel");
 });
-test("command-period cancels the progress too", async () => {
+test("command-period cancels the export", async () => {
   const f = fixture();
   await f.model.show();
   await f.model.key("Enter");
@@ -347,13 +348,13 @@ test("progress uses actual frames and measured ETA thresholds", () => {
       .eta,
   ).toBe("About 89 s left");
 });
-test("checking the written file is its own phase, with its own progress", () => {
+test("checking the written file keeps the render complete", () => {
   expect(
     progress({ phase: "checking", frame: 75, total: 300, elapsed: 30 }),
   ).toEqual({
-    leading: "Checking the file · frame 75 of 300",
-    value: 0.25,
-    ax: "Checking the file, 25 percent, frame 75 of 300",
+    leading: "Frame 75 of 300",
+    value: 1,
+    ax: "Rendered, checking frame 75 of 300",
   });
   expect(
     isProgress({ phase: "checking", frame: 0, total: 300, elapsed: 1 }),
@@ -626,4 +627,35 @@ test("destination projection rejects malformed paths and picker states", () => {
   expect(() =>
     snapshot({ ...initial(), destinationChoosing: "yes" }),
   ).toThrow();
+});
+
+test("Return hides an active render without issuing a second begin or a cancel", async () => {
+  const f = fixture();
+  await f.model.show();
+  await f.model.start();
+  expect(await f.model.key("Enter")).toBe(true);
+  expect(f.model.open).toBe(false);
+  expect(commands(f).slice(-2)).toEqual(["export.begin", "export.dismiss"]);
+  expect(f.model.state.run.phase).toBe("preparing");
+});
+
+test("edits and choosing Custom detach the selected preset without deleting it", async () => {
+  const f = fixture();
+  await f.model.show();
+  f.model.namePreset("Delivery");
+  await f.model.savePreset();
+  const preset = f.model.chosenPreset;
+  expect(preset).not.toBe("");
+  for (const edit of [
+    () => f.model.set("quality", "social"),
+    () => f.model.chooseKind("images"),
+    () => f.model.customSize("width", 1280),
+    () => f.model.choosePreset(""),
+  ]) {
+    await f.model.choosePreset(preset);
+    expect(f.model.chosenPreset).toBe(preset);
+    await edit();
+    expect(f.model.chosenPreset).toBe("");
+    expect(f.model.state.presets).toHaveLength(1);
+  }
 });

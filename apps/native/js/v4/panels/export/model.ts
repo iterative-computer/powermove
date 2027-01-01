@@ -63,7 +63,13 @@ export type Options = {
 };
 /** Presets saved before profile, codec and depth existed keep today's output. */
 const withDefaults = (o: Options): Options => ({ ...fieldDefaults, ...o });
-export type Run =
+// Immutable delivery facts, not the editor's current draft or a different window's job.
+export type Run = {
+  path?: string;
+  format?: Format;
+  output?: { width: number; height: number; fps: number };
+  preview?: string;
+} & (
   | {
       phase:
         | "idle"
@@ -79,7 +85,6 @@ export type Run =
       elapsed: number;
       eta?: number;
       extra?: string;
-      preview?: string;
     }
   /** Every frame is encoded; the written file is checked against what was
    * rendered, frame by frame, before it is kept. */
@@ -88,12 +93,17 @@ export type Run =
       frame: number;
       total: number;
       elapsed: number;
-      preview?: string;
     }
-  | { phase: "done"; path: string }
+  | {
+      phase: "done";
+      path: string;
+      bytes?: number;
+      notes?: string[];
+    }
   /** `offline`: refused because clips are offline; Export Without Them applies. */
   | { phase: "failed"; message: string; offline?: boolean }
-  | { phase: "cancelled" };
+  | { phase: "cancelled" }
+);
 export type QueueJob = {
   id: number;
   name: string;
@@ -101,7 +111,13 @@ export type QueueJob = {
   profile?: string;
   finishedAt?: number;
   path: string;
-  status: "Pending" | "Rendering" | "Interrupted" | "Done" | "Failed" | "Cancelled";
+  status:
+    | "Pending"
+    | "Rendering"
+    | "Interrupted"
+    | "Done"
+    | "Failed"
+    | "Cancelled";
   progress: number;
   error: string;
 };
@@ -145,6 +161,7 @@ export interface ExportSnapshot {
     };
     /** Host planner uses engine tick/rate/range semantics, including still timecode. */
     summary: string;
+    frames?: number | null;
     note?: string;
   };
   options: Options;
@@ -168,7 +185,7 @@ function validOptions(x: unknown): x is Options {
       (v) => typeof v === "number" && Number.isFinite(v) && v > 0,
     ) &&
     ["work", "all"].includes(x.range as string) &&
-    ["draft", "high", "max"].includes(x.quality as string) &&
+    ["draft", "social", "high", "max"].includes(x.quality as string) &&
     ["none", "srt", "vtt"].includes(x.captionsSidecar as string) &&
     [x.mblur, x.audio, x.alpha, x.captionsBurn].every(
       (v) => typeof v === "boolean",
@@ -292,7 +309,23 @@ export function snapshot(value: unknown): ExportSnapshot {
         typeof r.elapsed !== "number" ||
         r.elapsed < 0 ||
         (r.eta !== undefined && (typeof r.eta !== "number" || r.eta < 0)))) ||
-    (r.phase === "done" && typeof r.path !== "string") ||
+    (r.phase === "done" &&
+      (typeof r.path !== "string" ||
+        (r.bytes !== undefined &&
+          (typeof r.bytes !== "number" ||
+            !Number.isFinite(r.bytes) ||
+            r.bytes < 0)) ||
+        (r.notes !== undefined &&
+          (!Array.isArray(r.notes) ||
+            !r.notes.every((note) => typeof note === "string"))))) ||
+    (r.path !== undefined && typeof r.path !== "string") ||
+    (r.format !== undefined && !formats.some((f) => f.v === r.format)) ||
+    (r.output !== undefined &&
+      (!object(r.output) ||
+        ![r.output.width, r.output.height, r.output.fps].every(
+          (n) => typeof n === "number" && Number.isFinite(n) && n > 0,
+        ))) ||
+    (r.preview !== undefined && typeof r.preview !== "string") ||
     (r.phase === "failed" &&
       (typeof r.message !== "string" ||
         (r.offline !== undefined && typeof r.offline !== "boolean")))
@@ -331,14 +364,13 @@ export function progress(run: Run): {
         ax: `${pct} percent, frame ${run.frame} of ${run.total}`,
       };
     }
-    case "checking": {
-      const pct = Math.round((run.frame / run.total) * 100);
+    case "checking":
+      // The render is complete. Verification counts frames, not another render.
       return {
-        leading: `Checking the file · frame ${run.frame} of ${run.total}`,
-        value: run.frame / run.total,
-        ax: `Checking the file, ${pct} percent, frame ${run.frame} of ${run.total}`,
+        leading: `Frame ${run.frame} of ${run.total}`,
+        value: 1,
+        ax: `Rendered, checking frame ${run.frame} of ${run.total}`,
       };
-    }
     case "finishing":
       return { leading: "Finishing…", value: 1 };
     case "cancelling":
@@ -440,7 +472,10 @@ export class ExportModel {
   }
   get activeQueueJobs() {
     return (this.current.queue ?? []).filter(
-      (job) => job.status === "Pending" || job.status === "Rendering" || job.status === "Interrupted",
+      (job) =>
+        job.status === "Pending" ||
+        job.status === "Rendering" ||
+        job.status === "Interrupted",
     );
   }
   get locked() {
@@ -503,6 +538,7 @@ export class ExportModel {
     if (this.current.project?.id !== next.project?.id) {
       this.open = false;
       this.queueOpen = false;
+      this.chosenPreset = "";
       this.draftVersion++;
       replaceDraft = true;
     }
@@ -549,6 +585,7 @@ export class ExportModel {
     }
     if (["done", "cancelled"].includes(this.current.run.phase))
       this.accept((await this.command("export.reset")).value, true);
+    this.queueOpen = false;
     delete this.options.includeExtensions;
     this.open = true;
     // Closed, the sheet is not planned on every edit (PM-376): it plans as it
@@ -564,6 +601,7 @@ export class ExportModel {
     if (key === "format" && !this.current.capabilities[next.format].available)
       return;
     if (key === "audio" && !this.current.project?.hasAudio) return;
+    this.chosenPreset = "";
     this.options = next;
     if (key === "scale") this.sizeDraft = undefined;
     this.remembered[this.kind] = this.options.format;
@@ -574,6 +612,7 @@ export class ExportModel {
   }
   chooseKind(kind: Kind) {
     if (this.locked || this.disposed) return;
+    this.chosenPreset = "";
     // Changing kind must still expose an unavailable remembered format, with
     // its reason and a disabled default action; never choose a fallback codec.
     this.options = { ...this.options, format: this.remembered[kind] };
@@ -584,6 +623,7 @@ export class ExportModel {
   }
   customSize(axis: "width" | "height", value: number) {
     if (this.locked || this.disposed || !this.current.project) return;
+    this.chosenPreset = "";
     if (!Number.isFinite(value)) {
       this.error = sizeError;
       this.changed();
@@ -668,6 +708,11 @@ export class ExportModel {
   }
   async choosePreset(id: string) {
     if (this.locked) return;
+    if (!id) {
+      this.chosenPreset = "";
+      this.changed();
+      return;
+    }
     const preset = this.current.presets.find((p) => p.id === id);
     if (!preset || !this.current.capabilities[preset.options.format].available)
       return;
@@ -756,7 +801,7 @@ export class ExportModel {
         this.current.run.phase,
       )
     ) {
-      this.current.run = { phase: "cancelling" };
+      this.current.run = { ...this.current.run, phase: "cancelling" };
       this.changed();
       this.accept((await this.command("export.cancel")).value);
     }
@@ -830,6 +875,14 @@ export class ExportModel {
       return true;
     }
     if (!this.open) return false;
+    if (
+      !this.queueOpen &&
+      this.current.run.phase === "done" &&
+      (key === "Enter" || key === "Escape")
+    ) {
+      await this.dismissCompleted();
+      return true;
+    }
     if (this.queueOpen) {
       if (key === "Escape") {
         this.backToSettings();
@@ -850,13 +903,16 @@ export class ExportModel {
       await this.closeFailure();
       return true;
     }
-    // A running export's sheet: Escape is its Cancel, as Command-period is.
-    if (
-      (key === "Escape" || (meta && key === ".")) &&
-      isProgress(this.current.run)
-    ) {
-      await this.cancel();
-      return true;
+    // Hide never cancels work. Cancellation is explicit or Command-period.
+    if (isProgress(this.current.run) && this.current.run.phase !== "failed") {
+      if (meta && key === ".") {
+        await this.cancel();
+        return true;
+      }
+      if (key === "Escape" || key === "Enter") {
+        await this.dismiss();
+        return true;
+      }
     }
     if (key === "Enter" && !isProgress(this.current.run)) {
       await this.start();

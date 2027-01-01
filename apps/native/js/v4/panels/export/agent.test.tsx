@@ -50,7 +50,21 @@ for (const options of [
     revision: commit.baseRevision + 1,
   }));
   await root.render(<ExportSheet model={f.model} anchor={0} />);
-  for (const { props } of root.inspect().nodes) {
+  const primary = root.inspect().nodes;
+  const more = primary.find((n) => n.props.id === "export.rendering")!;
+  const id = more.id;
+  await root.dispatch(
+    {
+      revision: root.inspect().revision,
+      target: id,
+      preventDefault: true,
+      deliveries: [{ id, capture: false }],
+    },
+    "click",
+    {},
+  );
+  await root.flush();
+  for (const { props } of [...primary, ...root.inspect().nodes]) {
     const key = String(props.id ?? "").match(/^export\.(\w+)$/)?.[1];
     if (!key || !CONTROLS.includes(props["data-pm-component"] as string))
       continue;

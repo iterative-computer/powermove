@@ -470,13 +470,13 @@ impl ProjectLibrary {
             return;
         };
         let mtm = objc2::MainThreadMarker::new().unwrap();
-        let sheet = new_project_sheet(&form, &self.tokens, mtm);
+        let (sheet, views) = new_project_sheet(&form, &self.tokens, mtm);
         let open = OpenSheet::present((sheet, Default::default()), &window, Some("name"));
         let actions = open.actions.clone();
         *self.sheet.borrow_mut() = Some(open);
         cx.spawn(async move |this, cx| {
             while let Ok(action) = actions.recv().await {
-                let done = this.update(cx, |v, cx| v.new_project_action(&action, cx));
+                let done = this.update(cx, |v, cx| v.new_project_action(&action, &views, cx));
                 if !matches!(done, Ok(false)) {
                     break;
                 }
@@ -485,65 +485,22 @@ impl ProjectLibrary {
         .detach();
     }
     /// Reads the sheet back into the form. Returns true once the sheet has ended.
-    fn new_project_action(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+    fn new_project_action(
+        &mut self,
+        action: &str,
+        views: &crate::library_surface::appkit::ProjectViews,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let sheet = self.sheet.clone();
         let sheet = sheet.borrow();
         let Some(open) = sheet.as_ref() else {
             return true;
         };
         if let Some(form) = self.controller.form.as_mut() {
-            form.name = open.text("name");
-            form.fps = open.text("fps");
-            form.duration = open.text("duration");
-            if let Some(colour) = open.changed_colour("background") {
-                form.background = colour;
-            }
-            let (width, height) = (open.text("width"), open.text("height"));
-            match action {
-                // The end of a size edit: a locked aspect moves the other side.
-                "width" | "height" => {
-                    let is_width = action == "width";
-                    let draft = if is_width { width } else { height };
-                    let current = if is_width { &form.width } else { &form.height };
-                    if draft != *current {
-                        let _ = form.edit_dimension(is_width, draft);
-                    }
-                    open.set_text("width", &form.width);
-                    open.set_text("height", &form.height);
-                }
-                "link" => {
-                    form.linked = form.linked.map(|linked| !linked);
-                    if let Some(link) = open.sheet.buttons.get("link") {
-                        crate::library_surface::appkit::show_link(link, form);
-                    }
-                }
-                "output" | "masteringPeak" => {
-                    let picked = open.popup("output").zip(open.popup("masteringPeak"));
-                    if let Some((output, peak)) = picked {
-                        let _ = form.choose_output(output, peak);
-                    }
-                    open.sheet.show_row("masteringPeak", form.output.hdr());
-                }
-                "resolution" => {
-                    let _ =
-                        form.choose_preset(open.popup("resolution").filter(|i| *i < PRESET_COUNT));
-                    open.set_text("width", &form.width);
-                    open.set_text("height", &form.height);
-                }
-                // Mid-edit, a locked size waits for the edit to end; an unlocked
-                // one is taken as typed so Create tracks it. Create takes what
-                // the fields show, even if Return beat the end of an edit.
-                _ if (form.linked != Some(true) || action == "create")
-                    && (width != form.width || height != form.height) =>
-                {
-                    let _ = form.edit_size(width, height);
-                }
-                _ => {}
-            }
-            open.enable("create", form.can_create());
+            views.update(open, form, action);
         }
         match action {
-            "cancel" => {
+            "cancel" | "close" => {
                 drop(sheet);
                 self.controller.escape();
                 if let Some(open) = self.sheet.borrow_mut().take() {
@@ -803,7 +760,6 @@ impl ProjectLibrary {
         }
     }
 }
-const PRESET_COUNT: usize = pm_builtins::RESOLUTIONS.len();
 /// Space either side of Home's sheet content: the title, the controls and
 /// the cards share this one inset.
 pub(crate) const INSET: f32 = 24.;
