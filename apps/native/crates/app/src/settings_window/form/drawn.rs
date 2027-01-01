@@ -236,7 +236,10 @@ impl Draw<'_, '_> {
         let c = &t.colors;
         if let Some(kind) = kind {
             let (control, focus) = if matches!(kind, Kind::Search) {
-                self.field(node, value.as_str().unwrap_or_default())
+                // An input echoed by the panel need not change its value prop.
+                // Keep the observed filter when Tab moves to a command.
+                let filter = node.input.as_ref().map(|input| input.displayed.as_str());
+                self.field(node, filter.or_else(|| value.as_str()).unwrap_or_default())
             } else {
                 self.control(node, kind, &value, options)
             };

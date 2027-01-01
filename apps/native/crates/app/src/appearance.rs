@@ -34,7 +34,7 @@ thread_local! {
 
 /// Applies the profile's appearance if it changed. Called at launch and on
 /// every state change; a development override (`--appearance`) wins.
-pub fn follow(state: &StateSnapshot, cx: &gpui::App) {
+pub fn follow(state: &StateSnapshot, cx: &mut gpui::App) {
     if std::env::var_os("PM_NATIVE_APPEARANCE").is_some() {
         return;
     }
@@ -48,11 +48,15 @@ pub fn follow(state: &StateSnapshot, cx: &gpui::App) {
         apply_later(mode);
     }
     #[cfg(not(target_os = "macos"))]
-    cx.set_window_appearance(match mode {
-        Mode::System => None,
-        Mode::Light => Some(gpui::WindowAppearance::Light),
-        Mode::Dark => Some(gpui::WindowAppearance::Dark),
-    });
+    {
+        // GPUI only overrides the native window appearance on the Mac.
+        cx.set_global(pm_shell::theme::ProfileScheme(match mode {
+            Mode::System => None,
+            Mode::Light => Some(pm_design::Scheme::Light),
+            Mode::Dark => Some(pm_design::Scheme::Dark),
+        }));
+        cx.refresh_windows();
+    }
 }
 
 #[cfg(target_os = "macos")]

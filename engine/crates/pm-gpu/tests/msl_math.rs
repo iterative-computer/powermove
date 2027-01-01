@@ -2,7 +2,7 @@
 //! math keeps IEEE semantics that fast math drops. A fragment computes
 //! `isnan(0 / 0)` from uniforms the compiler cannot see; safe math must
 //! report NaN.
-#![cfg(feature = "glsl")]
+#![cfg(all(feature = "glsl", target_os = "macos"))]
 
 use pm_gpu::glsl::naga;
 use pm_gpu::msl::{self, MathMode, Slot};

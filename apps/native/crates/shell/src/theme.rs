@@ -18,6 +18,12 @@ use pm_design::{
 use serde_json::Value;
 use std::{cell::RefCell, sync::Arc};
 
+/// The profile's appearance for drawn windows. None follows the desktop.
+#[cfg(not(target_os = "macos"))]
+pub struct ProfileScheme(pub Option<Scheme>);
+#[cfg(not(target_os = "macos"))]
+impl gpui::Global for ProfileScheme {}
+
 /// Field name (`"colors.accent"`) → value, in the order the theme gave them.
 pub type Patch = Vec<(String, f64)>;
 
