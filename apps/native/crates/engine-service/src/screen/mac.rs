@@ -1,14 +1,12 @@
 //! The engine's picture on a Core Animation layer: Metal's own present pass,
 //! timed by the layer's drawables.
-use super::Drawn;
+use super::{Drawn, Submission};
 use crate::policy::Output;
 use crate::render::Readback;
 use crate::trace::{Trace, now};
 use anyhow::{Result, anyhow, bail};
 use foreign_types::ForeignTypeRef;
 use pm_gpu::Gpu;
-use pm_protocol::snapshot::CompatNeed;
-use pm_render::LayerFailure;
 use std::sync::Arc;
 
 pub use metal::MetalLayer as Layer;
@@ -18,8 +16,6 @@ pub use pm_gpu::bridge_out::surface::ExportedSurface as Surface;
 pub(crate) type Ended = metal::MTLCommandBufferStatus;
 #[cfg(test)]
 pub(crate) const FAILED: Ended = metal::MTLCommandBufferStatus::Error;
-#[cfg(test)]
-pub(crate) type CompletionHook = Arc<dyn Fn(Ended) + Send + Sync>;
 
 /// What tells one layer from another.
 pub(crate) fn id(layer: &Layer) -> usize {
@@ -435,28 +431,6 @@ impl Present {
         })
     }
 }
-pub struct Submission {
-    pub drawable: Option<metal::MetalDrawable>,
-    pub trace: Arc<std::sync::Mutex<Trace>>,
-    pub command: metal::CommandBuffer,
-    pub surface: Arc<Surface>,
-    pub readback: Option<metal::Buffer>,
-    /// Tests: the presented picture of a capture whose readback skipped the
-    /// presentation's SDR clip.
-    #[cfg(test)]
-    pub presented: Option<metal::Buffer>,
-    #[cfg(test)]
-    pub before_completed: Option<CompletionHook>,
-    pub width: u32,
-    pub height: u32,
-    /// Layers left out of this frame, with why.
-    pub failures: Arc<[LayerFailure]>,
-    /// Video drew a nearest decoded frame, or a raster override layer its
-    /// nearest answer; the exact one is on its way.
-    pub stand_ins: bool,
-    /// The override layers drawn from a nearest answer (or not at all).
-    pub compat_late: Vec<CompatNeed>,
-}
 impl Submission {
     /// Whether a layer takes it at the display's own pace.
     pub(crate) fn on_layer(&self) -> bool {
@@ -477,14 +451,6 @@ impl Submission {
                 self.width as usize * self.height as usize * 8,
             )
         }
-    }
-    pub fn commit(&self) {
-        self.submit(None);
-    }
-    pub fn submit(&self, due: Option<f64>) {
-        // Metal's present convenience methods may create autoreleased helpers.
-        // Drain these every frame as well as the encoding pool above.
-        self.submit_notifying(due, None);
     }
     pub fn submit_notifying(&self, due: Option<f64>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.submit_synced(due, wake, false);

@@ -6,7 +6,9 @@
 //!
 //! Two threads per engine follow the card: one waits for the engine's queue
 //! and counts the frames drawn, the other presents them in order.
-use super::Drawn;
+use super::{Drawn, Submission};
+#[cfg(test)]
+use super::CompletionHook;
 use crate::policy::{Output, Stamp};
 use crate::render::Readback;
 use crate::trace::{Trace, now};
@@ -18,9 +20,7 @@ use pm_gpu::{
 use pm_protocol::{
     common::{Size, Ticks},
     interop::{SurfaceFormat, SurfaceRequest},
-    snapshot::CompatNeed,
 };
-use pm_render::LayerFailure;
 use std::{
     collections::VecDeque,
     sync::{
@@ -35,8 +35,6 @@ use std::{
 pub(crate) type Ended = bool;
 #[cfg(test)]
 pub(crate) const FAILED: Ended = false;
-#[cfg(test)]
-pub(crate) type CompletionHook = Arc<dyn Fn(Ended) + Send + Sync>;
 
 /// A timed picture shows in the window's frame this near its time (seconds):
 /// the two clocks tick together, but never to the microsecond.
@@ -794,7 +792,7 @@ impl Show {
 }
 
 /// How a submitted frame ends.
-struct Done {
+pub(super) struct Done {
     due: Option<f64>,
     trace: Arc<Mutex<Trace>>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -827,29 +825,7 @@ impl Done {
         }
     }
 }
-type Work = Box<dyn FnOnce(Done) + Send>;
-pub struct Submission {
-    pub trace: Arc<Mutex<Trace>>,
-    pub surface: Arc<Surface>,
-    /// The picture's half floats, there once it is complete.
-    pub readback: Option<Arc<OnceLock<Vec<u8>>>>,
-    /// Tests: the presented picture of a capture whose readback skipped the
-    /// presentation's SDR clip.
-    presented: Arc<OnceLock<Vec<u8>>>,
-    #[cfg(test)]
-    pub before_completed: Option<CompletionHook>,
-    pub width: u32,
-    pub height: u32,
-    /// Layers left out of this frame, with why.
-    pub failures: Arc<[LayerFailure]>,
-    /// Video drew a nearest decoded frame, or a raster override layer its
-    /// nearest answer; the exact one is on its way.
-    pub stand_ins: bool,
-    /// The override layers drawn from a nearest answer (or not at all).
-    pub compat_late: Vec<CompatNeed>,
-    work: Mutex<Option<Work>>,
-    ended: Arc<(Mutex<Option<bool>>, Condvar)>,
-}
+pub(super) type Work = Box<dyn FnOnce(Done) + Send>;
 impl Submission {
     fn new(
         picture: Drawn,
@@ -886,12 +862,6 @@ impl Submission {
     #[cfg(test)]
     pub(crate) fn presented_back(&self) -> Option<&[u8]> {
         self.presented.get().map(Vec::as_slice)
-    }
-    pub fn commit(&self) {
-        self.submit(None);
-    }
-    pub fn submit(&self, due: Option<f64>) {
-        self.submit_notifying(due, None);
     }
     pub fn submit_notifying(&self, due: Option<f64>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
         let Some(work) = self.work.lock().unwrap().take() else {
