@@ -84,12 +84,13 @@ pub(crate) fn watch(news: Option<async_channel::Sender<()>>) {
         }
     });
 }
-/// pm-studio's tracer in its forms, by their labels. Its other programs take
-/// a fraction of a second.
+/// What is made while a 3D picture is drawn, and the tracer in its forms, by
+/// their labels, which other threads make too.
 fn of_3d(label: &str) -> bool {
-    ["trace ", "main", "studio native"]
-        .iter()
-        .any(|name| label.starts_with(name))
+    pm_studio3d_engine::drawing::here()
+        || ["trace ", "main", "studio native"]
+            .iter()
+            .any(|name| label.starts_with(name))
 }
 
 #[cfg(test)]

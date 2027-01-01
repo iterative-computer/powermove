@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use std::{
     cell::RefCell,
     num::NonZeroU64,
@@ -27,14 +28,61 @@ use super::{
 const INITIAL_FILTER_UNIFORM_CAPACITY: u64 = 16;
 const INITIAL_SURFACE_UNIFORM_CAPACITY: u64 = 8;
 
+type PipelineKey = (wgpu::TextureFormat, wgpu::CompositeAlphaMode, u32);
+
+/// Windows on one device can use the same layouts and pipelines. Only
+/// the target format, alpha mode and path sample count vary by window.
+/// When a device is lost its replacement starts with an empty cache.
+pub(crate) struct DevicePipelines {
+    layouts: Arc<WgpuBindGroupLayouts>,
+    tier: crate::RendererTier,
+    dual_source_blending: bool,
+    sets: Mutex<FxHashMap<PipelineKey, Arc<WgpuPipelines>>>,
+}
+
+impl DevicePipelines {
+    fn new(context: &WgpuContext) -> Self {
+        let tier = context.renderer_tier();
+        Self {
+            layouts: Arc::new(WgpuBindGroupLayouts::new(&context.device, tier)),
+            tier,
+            dual_source_blending: context.supports_dual_source_blending(),
+            sets: Mutex::default(),
+        }
+    }
+
+    pub(super) fn get(
+        &self,
+        device: &wgpu::Device,
+        config: &wgpu::SurfaceConfiguration,
+        samples: u32,
+    ) -> Arc<WgpuPipelines> {
+        let key = (config.format, config.alpha_mode, samples);
+        let mut sets = self.sets.lock().unwrap();
+        sets.entry(key)
+            .or_insert_with(|| {
+                Arc::new(WgpuPipelines::new(
+                    device,
+                    &self.layouts,
+                    config.format,
+                    config.alpha_mode,
+                    samples,
+                    self.dual_source_blending,
+                    self.tier,
+                ))
+            })
+            .clone()
+    }
+}
+
 /// Device-owned state that is replaced atomically during GPU recovery.
 pub(super) struct WgpuResources {
     pub(super) device: Arc<wgpu::Device>,
     pub(super) queue: Arc<wgpu::Queue>,
-    pub(super) renderer_tier: crate::RendererTier,
+    pub(super) device_pipelines: Arc<DevicePipelines>,
     pub(super) surface: Option<wgpu::Surface<'static>>,
-    pub(super) pipelines: WgpuPipelines,
-    pub(super) bind_group_layouts: WgpuBindGroupLayouts,
+    pub(super) pipelines: Arc<WgpuPipelines>,
+    pub(super) bind_group_layouts: Arc<WgpuBindGroupLayouts>,
     pub(super) atlas_sampler: wgpu::Sampler,
     pub(super) surface_sampler: wgpu::Sampler,
     pub(super) surface_uniforms: DynamicUniformBuffer<SurfaceUniforms>,
@@ -94,21 +142,16 @@ impl WgpuResources {
         surface: Option<wgpu::Surface<'static>>,
         surface_config: &wgpu::SurfaceConfiguration,
         rendering: &RenderingParameters,
-        dual_source_blending: bool,
     ) -> anyhow::Result<(Self, ResourceMetadata)> {
         let device = Arc::clone(&context.device);
         let queue = Arc::clone(&context.queue);
         let renderer_tier = context.renderer_tier();
-        let bind_group_layouts = WgpuBindGroupLayouts::new(&device, renderer_tier);
-        let pipelines = WgpuPipelines::new(
-            &device,
-            &bind_group_layouts,
-            surface_config.format,
-            surface_config.alpha_mode,
-            rendering.path_sample_count,
-            dual_source_blending,
-            renderer_tier,
-        );
+        let device_pipelines = context
+            .pipelines
+            .get_or_init(|| Arc::new(DevicePipelines::new(context)))
+            .clone();
+        let bind_group_layouts = device_pipelines.layouts.clone();
+        let pipelines = device_pipelines.get(&device, surface_config, rendering.path_sample_count);
         let linear_sampler = |label| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),
@@ -175,7 +218,7 @@ impl WgpuResources {
         };
         let resources = Self {
             instances: InstanceBufferArena::new(&device, &bind_group_layouts, renderer_tier),
-            renderer_tier,
+            device_pipelines,
             device,
             queue,
             surface,

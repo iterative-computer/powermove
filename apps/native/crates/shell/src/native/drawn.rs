@@ -20,11 +20,13 @@ mod menu_bar;
 mod palette;
 pub(crate) mod popup;
 pub(crate) mod preferences;
+mod side_window;
 mod tabs;
 mod title_bar;
 mod toolbar;
 mod viewer_slot;
 pub(crate) use popup::show_choices;
+pub(crate) use side_window::frame as side_window_frame;
 pub use popup::{PopupAt, is_open as menu_open, menu_overlay, popup, show_popup, show_popup_with_icons};
 pub use preferences::{set_viewer_preference, viewer_preference};
 pub use viewer_slot::ViewerPlace;
@@ -69,11 +71,17 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
 }
+/// The window has the keyboard, as far as it last drew. A tab behind another
+/// draws no more and may still think so.
+fn in_front(window: AnyWindowHandle, active: &Cell<bool>) -> bool {
+    let number = tabs::number(window);
+    active.get() && tabs::group_of(number).front == number
+}
 /// The editor windows that are still there, the one in front first.
 fn open<T>(of: impl Fn(&Open) -> Option<T>) -> Vec<T> {
     OPEN.with_borrow_mut(|open| {
         open.retain(|one| one.host.strong_count() > 0);
-        let (front, rest): (Vec<_>, Vec<_>) = open.iter().partition(|one| one.active.get());
+        let (front, rest): (Vec<_>, Vec<_>) = open.iter().partition(|one| in_front(one.window, &one.active));
         front.into_iter().chain(rest).filter_map(of).collect()
     })
 }
@@ -122,7 +130,7 @@ pub struct Host {
     pub native_panels: Rc<RefCell<Vec<(String, Rect)>>>,
     pub native_panel_clips: Rc<RefCell<Vec<(String, Rect)>>>,
     pub native_panel_fades: Rc<RefCell<Vec<(String, [f64; 2])>>>,
-    staged_native_panels: RefCell<Option<NativePanelGeometry>>,
+    pub(super) staged_native_panels: RefCell<Option<NativePanelGeometry>>,
     /// Restyles the window's web panels.
     pub native_style: Option<Rc<dyn Fn(&Tokens, &crate::theme::Look)>>,
     pub native_pending: Option<Rc<dyn Fn() -> bool>>,
@@ -146,14 +154,14 @@ pub struct Host {
     ink: Cell<f64>,
     controls: ControlStyleRegistry,
     /// The document's name and state line (`document_subtitle`).
-    document: RefCell<(String, String)>,
+    pub(super) document: RefCell<(String, String)>,
     edited: Cell<bool>,
     file: RefCell<Option<String>>,
     attention: Cell<bool>,
     home: Cell<bool>,
-    pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
-    agent_status: AgentStatus,
-    agent_presence_generation: u64,
+    pub(super) pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
+    pub(super) agent_status: AgentStatus,
+    pub(super) agent_presence_generation: Cell<u64>,
     id: Rc<Cell<u64>>,
     active: Rc<Cell<bool>>,
     /// The window as GPUI last had it (`follow`).
@@ -222,7 +230,7 @@ impl Host {
             home: Cell::default(),
             pages: RefCell::default(),
             agent_status: AgentStatus::default(),
-            agent_presence_generation: 0,
+            agent_presence_generation: Cell::new(0),
             id: id.clone(),
             active: active.clone(),
             bounds: Cell::default(),
@@ -299,7 +307,7 @@ impl Host {
         // Without a place of its own it would stand below the content.
         let layer = |view: AnyView| div().absolute().inset_0().child(view);
         let tiling = window_tiling(window);
-        let corners = window_corners(&tokens, tiling);
+        let corners = window_corners(&tokens, tiling, window);
         let rounded = |mut d: Div| {
             d.style().corner_radii = CornersRefinement {
                 top_left: Some(corners.top_left.into()),
@@ -624,52 +632,11 @@ impl Host {
     pub fn agent_effect_frames(&self) -> u64 {
         0
     }
-    pub fn set_agent_status(&mut self, mut status: AgentStatus) {
-        if !status.working
-            && status.undo_document == self.agent_status.undo_document
-            && self.agent_status.undo_feedback.is_some()
-        {
-            status.undo_feedback = self.agent_status.undo_feedback;
-            status.undo_available = self.agent_status.undo_available;
-        }
-        self.apply_agent_status(status);
-    }
-    pub fn begin_agent_undo(&mut self, document: Option<u64>) -> Option<u64> {
-        if self.agent_status.working || self.agent_status.undo_feedback == Some(AgentStatus::UNDOING) {
-            return None;
-        }
-        let mut status = self.agent_status.clone();
-        status.undo_document = document;
-        status.undo_feedback = Some(AgentStatus::UNDOING);
-        self.apply_agent_status(status);
-        Some(self.agent_presence_generation)
-    }
-    pub fn agent_undo_pending(&self, document: Option<u64>, version: u64) -> bool {
-        self.agent_presence_generation == version
-            && self.agent_status.undo_document == document
-            && self.agent_status.undo_feedback == Some(AgentStatus::UNDOING)
-    }
-    pub fn finish_agent_undo(
-        &mut self,
-        document: Option<u64>,
-        version: u64,
-        title: &'static str,
-        retry: bool,
-    ) -> bool {
-        if !self.agent_undo_pending(document, version) {
-            return false;
-        }
-        let mut status = self.agent_status.clone();
-        status.undo_feedback = Some(title);
-        status.undo_available = retry;
-        self.apply_agent_status(status);
-        true
-    }
-    fn apply_agent_status(&mut self, status: AgentStatus) {
+    pub(super) fn apply_agent_status(&mut self, status: AgentStatus) {
         if status == self.agent_status {
             return;
         }
-        self.agent_presence_generation += 1;
+        self.agent_presence_generation.set(self.agent_presence_generation.get() + 1);
         self.agent_status = status;
         self.changed();
     }
@@ -687,12 +654,6 @@ impl Host {
     }
     pub fn set_home_title(&self) {
         self.set_document_metadata("Home", "", false, None);
-    }
-    /// The project name the window shows, if it shows one (not Home, nor
-    /// the untitled window before a project).
-    pub fn shown_project_name(&self) -> Option<String> {
-        let title = self.document.borrow().0.clone();
-        (!title.is_empty() && title != "Untitled" && title != "Home").then_some(title)
     }
     /// Marks this window's tab while its project asks something.
     pub fn set_attention(&self, on: bool) {
@@ -752,14 +713,6 @@ impl Host {
             self.changed();
         }
     }
-    /// The width of the sidebar column under Home or the page showing.
-    pub fn sidebar_width(&self) -> f32 {
-        if self.pages.borrow().1.is_some() {
-            self.tokens.metrics.settings_sidebar
-        } else {
-            self.tokens.metrics.sidebar
-        }
-    }
     pub fn update_tokens(&mut self, tokens: Tokens) {
         if let Some(update) = &self.native_style {
             update(&tokens, &self.look);
@@ -783,7 +736,7 @@ impl Host {
         self.fullscreen.get()
     }
     pub fn is_key(&self) -> bool {
-        self.active.get()
+        in_front(self.window.handle(), &self.active)
     }
     pub fn set_window_id(&self, id: u64) {
         self.id.set(id);
@@ -899,27 +852,9 @@ impl Host {
         self.commenting.get()
     }
 
-    // Native panels.
-
-    pub(crate) fn stage_native_panels(&self, geometry: &NativePanelGeometry) {
-        let changed = geometry.bodies != *self.native_panels.borrow()
-            || geometry.clips != *self.native_panel_clips.borrow()
-            || geometry.fades != *self.native_panel_fades.borrow();
-        self.staged_native_panels.replace(changed.then(|| geometry.clone()));
-    }
-    /// Commit staged native panel geometry and run `native_present`; whether
-    /// anything moved.
-    pub fn sync_native_panels(&mut self) -> bool {
-        let panels = self.staged_native_panels.get_mut().take();
-        let panels_moved = panels.is_some();
-        if let Some(panels) = panels {
-            self.native_panels.replace(panels.bodies);
-            self.native_panel_clips.replace(panels.clips);
-            self.native_panel_fades.replace(panels.fades);
-        }
+    pub(super) fn present_native_panels(&self) -> bool {
         let [w, h] = self.size().map(f64::from);
-        let native = self.native_present.as_ref().is_some_and(|present| present(w, h));
-        panels_moved || native
+        self.native_present.as_ref().is_some_and(|present| present(w, h))
     }
 
     // Design reviews of the Mac's views.
@@ -949,7 +884,11 @@ fn window_tiling(window: &Window) -> Tiling {
         _ => Tiling::tiled(),
     }
 }
-fn window_corners(t: &Tokens, tiling: Tiling) -> Corners<Pixels> {
+/// Square where nothing can be seen through them: without room for a shadow.
+fn window_corners(t: &Tokens, tiling: Tiling, window: &Window) -> Corners<Pixels> {
+    if window.outer_margin() == Edges::default() {
+        return Corners::default();
+    }
     // Concentric with the panels, a dock's gap inside it.
     let radius = px(t.metrics.panel_radius + t.metrics.dock_gap);
     let corner = |a: bool, b: bool| if a || b { Pixels::ZERO } else { radius };
@@ -964,7 +903,7 @@ fn window_corners(t: &Tokens, tiling: Tiling) -> Corners<Pixels> {
 /// room for a shadow is not drawn rounded.
 pub fn over_window<E: Styled>(mut over: E, t: &Tokens, window: &Window) -> E {
     if window.outer_margin() != Edges::default() {
-        let corners = window_corners(t, window_tiling(window));
+        let corners = window_corners(t, window_tiling(window), window);
         over.style().corner_radii = CornersRefinement {
             top_left: Some(corners.top_left.into()),
             top_right: Some(corners.top_right.into()),
@@ -1121,7 +1060,7 @@ pub fn send_menu_command(name: &str) {
         args: parts.map(serde_json::Value::from).collect(),
         token: None,
     };
-    if let Some(sender) = open(|one| one.active.get().then(|| one.sender.clone())).first() {
+    if let Some(sender) = open(|one| in_front(one.window, &one.active).then(|| one.sender.clone())).first() {
         let _ = sender.try_send(command);
     }
 }
@@ -1184,7 +1123,7 @@ pub fn apply_tabs_mode(tabs: bool) {
 pub fn editor_window_tabbing(_window: &OsWindowRef) {}
 /// The session id of the editor window in front, if one is.
 pub fn front_window_id() -> Option<u64> {
-    open(|one| one.active.get().then(|| one.id.get())).first().copied()
+    open(|one| in_front(one.window, &one.active).then(|| one.id.get())).first().copied()
 }
 /// The session ids of the editor windows open now.
 pub fn live_window_ids() -> Vec<u64> {

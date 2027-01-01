@@ -313,23 +313,7 @@ impl Form {
         }
         let (tx, rx) = async_channel::bounded(1);
         let reload = FormControl::new(
-            &ControlSpec {
-                kind: Kind::Push,
-                label: "Reload",
-                identifier: "reload-settings",
-                value: &Value::Null,
-                options: vec![],
-                disabled: false,
-                default: false,
-                destructive: false,
-                inline: false,
-                quiet: false,
-                pull: false,
-                tint: None,
-                symbol: None,
-                glass: false,
-                well: false,
-            },
+            &reload_settings(),
             tokens,
             tx,
         );

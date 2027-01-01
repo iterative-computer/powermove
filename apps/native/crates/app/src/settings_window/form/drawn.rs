@@ -8,14 +8,13 @@ use pm_shell::{
     native_control::{ControlSpec, NativeControl},
     text::{TextEvent, TextField, TextKind},
 };
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 
 mod rows;
 
 #[derive(Default)]
 pub(crate) struct Form {
     of: Page,
-    height: Rc<Cell<f32>>,
     pub(super) publication: Option<Publication>,
     changed: bool,
     controls: HashMap<Id, Entity<NativeControl>>,
@@ -34,11 +33,6 @@ impl Form {
             of,
             ..Self::default()
         }
-    }
-
-    /// The height of the cards together, even when only part of them fits.
-    pub(crate) fn height(&self) -> f32 {
-        self.height.get()
     }
 
     pub(crate) fn reset(&mut self) {
@@ -118,51 +112,28 @@ impl Form {
         }
         let s = t.settings;
         let of = self.of;
-        let height = self.height.clone();
         let mut page = div()
             .id(of.root())
-            .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .gap(px(s.section_gap))
             .when(of == Page::Settings, |page| {
-                page.px(px(s.page_inset))
+                page.flex_1()
+                    .px(px(s.page_inset))
                     .pt(px(s.page_top))
                     .pb(px(s.page_bottom))
             })
             .track_scroll(&self.scroll)
             .overflow_y_scroll()
-            .scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE))
-            .on_prepaint(move |info, window, _| {
-                let measured = f32::from(info.content_size.height).ceil();
-                if height.replace(measured) != measured && of == Page::Export {
-                    window.on_next_frame(|window, _| window.refresh());
-                }
-            });
+            .scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE));
         if let Some((message, retry)) = &self.status {
             page = page.child(message.clone());
             if *retry {
                 let reload = self.controls.entry(0).or_insert_with(|| {
                     let control = cx.new(|cx| {
                         NativeControl::new(
-                            ControlSpec {
-                                kind: Kind::Push,
-                                label: "Reload",
-                                identifier: "reload-settings",
-                                value: &Value::Null,
-                                options: vec![],
-                                disabled: false,
-                                default: false,
-                                destructive: false,
-                                inline: false,
-                                quiet: false,
-                                pull: false,
-                                tint: None,
-                                symbol: None,
-                                glass: false,
-                                well: false,
-                            },
+                            reload_settings(),
                             t,
                             window,
                             cx,
@@ -278,7 +249,7 @@ impl Draw<'_, '_> {
                     view = view.child(
                         div()
                             .mx(px(s.row_inset))
-                            .h(px(t.space.hair))
+                            .h(px(t.metrics.border))
                             .bg(rgb(c.hairline)),
                     );
                 }

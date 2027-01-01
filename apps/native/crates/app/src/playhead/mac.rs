@@ -408,9 +408,9 @@ pub struct AudioMeter {
     root: Retained<AnyObject>,
     /// Per-channel sublayers: [green, yellow, red, hold, clip_latch].
     channels: [[Retained<AnyObject>; 5]; 2],
-    meters: [pm_services::surface_backing::mixer::Meter; 2],
-    sampled: Option<Instant>,
-    reset_gen: u64,
+    pub(super) meters: [pm_services::surface_backing::mixer::Meter; 2],
+    pub(super) sampled: Option<Instant>,
+    pub(super) reset_gen: u64,
     visible: bool,
 }
 impl AudioMeter {
@@ -464,30 +464,12 @@ impl AudioMeter {
         playing: bool,
         reset_gen: u64,
     ) {
-        if self.reset_gen != reset_gen {
-            self.reset_gen = reset_gen;
-            for m in &mut self.meters {
-                m.clear_clip();
-            }
-        }
+        self.reset_clips(reset_gen);
         let Some((panel_x, panel_y)) = place else {
             self.hide();
             return;
         };
-        let now = Instant::now();
-        let dt = self
-            .sampled
-            .replace(now)
-            .map_or(0., |at| now.duration_since(at).as_secs_f64().min(0.25));
-        let active_peaks = peaks.filter(|p| playing || p[0].abs() > 0. || p[1].abs() > 0.);
-        for (i, meter) in self.meters.iter_mut().enumerate() {
-            if let Some(p) = active_peaks {
-                let _ = meter.step(p[i], 0., dt);
-            } else {
-                meter.peak_db = -120.;
-                let _ = meter.step(0., 0., dt);
-            }
-        }
+        self.sample(peaks, playing);
         let lit = playing
             || self
                 .meters

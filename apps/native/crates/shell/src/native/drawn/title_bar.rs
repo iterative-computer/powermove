@@ -24,11 +24,11 @@ use std::{
 
 /// Between two single glyphs, between two tools of one set, and between what
 /// belongs apart.
-const GAP: f32 = 6.;
+pub(super) const GAP: f32 = 6.;
 const GROUP_GAP: f32 = 5.;
 const SPACE_GAP: f32 = 8.;
 /// From the window's side to the first bare glyph.
-const SIDE: f32 = 12.;
+pub(super) const SIDE: f32 = 12.;
 /// A capsule stands this far round the buttons in it.
 const INSET: f32 = 4.;
 /// How wide a tool is in its set.
@@ -649,35 +649,17 @@ impl Chrome {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let can = window.window_controls();
-        let full = window.is_fullscreen();
         side.iter()
             .flatten()
             .filter_map(|button| {
-                let (id, glyph, points, tip): (&'static str, _, _, _) = match button {
-                    WindowButton::Minimize if can.minimize && !full => {
-                        ("shell.window.minimize", "minus", 14., "Minimize")
-                    }
-                    WindowButton::Maximize if full => {
-                        ("shell.window.fullscreen", "window.restore", 14., "Leave Full Screen")
-                    }
-                    WindowButton::Maximize if can.maximize && window.is_maximized() => {
-                        ("shell.window.maximize", "window.restore", 14., "Restore")
-                    }
-                    WindowButton::Maximize if can.maximize => {
-                        ("shell.window.maximize", "window.maximize", 14., "Maximize")
-                    }
-                    WindowButton::Close => ("shell.window.close", "xmark", 14., "Close"),
-                    _ => return None,
-                };
+                let (id, glyph, tip) = button_kind(*button, window)?;
                 let button = *button;
                 Some(
-                    self.glyph_button(id, glyph, points, tip, kit, inks, t, window, cx)
-                        .on_click(cx.listener(move |this, _, window, cx| match button {
-                            WindowButton::Minimize => window.minimize_window(),
-                            WindowButton::Maximize if window.is_fullscreen() => window.toggle_fullscreen(),
-                            WindowButton::Maximize => window.zoom_window(),
-                            WindowButton::Close => this.close_window(cx),
+                    self.glyph_button(id, glyph, 14., tip, kit, inks, t, window, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !press_button(button, window) {
+                                this.close_window(cx);
+                            }
                         }))
                         .into_any_element(),
                 )
@@ -692,6 +674,35 @@ impl Chrome {
         let own = host.borrow().number();
         cx.defer(move |_| tabs::route(own, "closeWindow"));
     }
+}
+
+/// What one of the desktop's buttons is now, its id, glyph and name, if this
+/// window has it.
+pub(super) fn button_kind(
+    button: WindowButton,
+    window: &Window,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let (can, full) = (window.window_controls(), window.is_fullscreen());
+    Some(match button {
+        WindowButton::Minimize if can.minimize && !full => ("shell.window.minimize", "minus", "Minimize"),
+        WindowButton::Maximize if full => ("shell.window.fullscreen", "window.restore", "Leave Full Screen"),
+        WindowButton::Maximize if can.maximize && window.is_maximized() => {
+            ("shell.window.maximize", "window.restore", "Restore")
+        }
+        WindowButton::Maximize if can.maximize => ("shell.window.maximize", "window.maximize", "Maximize"),
+        WindowButton::Close => ("shell.window.close", "xmark", "Close"),
+        _ => return None,
+    })
+}
+/// Does what `button` is for. What closing means is the window's own.
+pub(super) fn press_button(button: WindowButton, window: &Window) -> bool {
+    match button {
+        WindowButton::Minimize => window.minimize_window(),
+        WindowButton::Maximize if window.is_fullscreen() => window.toggle_fullscreen(),
+        WindowButton::Maximize => window.zoom_window(),
+        WindowButton::Close => return false,
+    }
+    true
 }
 
 /// A button that is its menu says so, when it has no words.
@@ -909,15 +920,7 @@ impl Render for Chrome {
 impl Chrome {
     /// How many of `side`'s buttons there are to draw.
     fn window_buttons_on(&self, side: &[Option<WindowButton>], window: &Window) -> usize {
-        let (can, full) = (window.window_controls(), window.is_fullscreen());
-        side.iter()
-            .flatten()
-            .filter(|button| match button {
-                WindowButton::Minimize => can.minimize && !full,
-                WindowButton::Maximize => can.maximize || full,
-                WindowButton::Close => true,
-            })
-            .count()
+        side.iter().flatten().filter(|button| button_kind(**button, window).is_some()).count()
     }
     /// What stays in the bar with `room` for it, and what goes into its menu.
     fn fold(&self, zones: Zones, room: f32, t: &Tokens, window: &Window) -> (Zones, Vec<Item>) {
@@ -991,7 +994,7 @@ impl Chrome {
                     cx.stop_propagation();
                     this.held = e.click_count == 1;
                     if e.click_count == 2 && !window.is_fullscreen() {
-                        window.titlebar_double_click();
+                        window.zoom_window();
                     }
                 }),
             )

@@ -1800,3 +1800,116 @@ fn three_video_instances_reuse_converted_targets_and_retire_after_a_cut() {
     assert!(media.video_seen.is_empty());
     assert_eq!(media.service.usage().sessions, 0);
 }
+
+/// A plain pass gives every byte the whole one does, for each way an identity
+/// reading is stored, and for the sizes a picture is read at.
+#[test]
+fn a_plain_source_pass_reads_what_the_whole_one_does() {
+    let gpu = pm_gpu::Gpu::new("plain source").unwrap();
+    let whole = Pipelines::new(&gpu.device);
+    let mut plain = Pipelines::new(&gpu.device);
+    plain.plain_sources = true;
+    let mut state = 7u32;
+    let mut plane = |width: u32, height: u32, format: wgpu::TextureFormat| {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let texture = Target::new(&gpu.device, "plain", width, height, format, usage).texture;
+        let bpp = format.block_copy_size(None).unwrap();
+        let mut bytes = Vec::with_capacity((width * height * bpp) as usize);
+        while bytes.len() < (width * height * bpp) as usize {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            if format == wgpu::TextureFormat::Rgba16Float {
+                // Below zero to above white, and alpha through its floor.
+                let value = (state >> 16) as f32 / 65535. * 1.3 - 0.1;
+                bytes.extend_from_slice(&f32_to_half(value).to_le_bytes());
+            } else {
+                bytes.push((state >> 24) as u8);
+            }
+        }
+        gpu.queue.write_texture(
+            texture.as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * bpp),
+                rows_per_image: None,
+            },
+            texture.size(),
+        );
+        texture
+    };
+    let (w, h) = (64, 40);
+    let rgba8 = plane(w, h, wgpu::TextureFormat::Rgba8Unorm);
+    let half = plane(w, h, wgpu::TextureFormat::Rgba16Float);
+    let y = plane(w, h, wgpu::TextureFormat::R8Unorm);
+    let uv = plane(w / 2, h / 2, wgpu::TextureFormat::Rg8Unorm);
+    let cb = plane(w / 2, h / 2, wgpu::TextureFormat::R8Unorm);
+    let cr = plane(w / 2, h / 2, wgpu::TextureFormat::R8Unorm);
+    let alphas = [
+        AlphaMode::Opaque,
+        AlphaMode::Straight,
+        AlphaMode::Premultiplied,
+        AlphaMode::PremultipliedWithColor { matte: [0.2, 0.5, 0.9] },
+    ];
+    let mut compared = 0;
+    // As `decoded` tells them apart: RGB, and YCbCr as it is decoded.
+    for (kind, luma, chroma, cr) in [
+        (0, &rgba8, None, None),
+        (0, &half, None, None),
+        (1, &y, Some(&uv), None),
+        (3, &y, Some(&uv), None),
+        (4, &y, Some(&cb), Some(&cr)),
+    ] {
+        for alpha in alphas {
+            if kind != 0 && !matches!(alpha, AlphaMode::Opaque) {
+                continue;
+            }
+            for precision in [Precision::Unorm8, Precision::Float16, Precision::Float32] {
+                let color = SourceColor {
+                    unorm8: kind == 0 && precision != Precision::Float32,
+                    transfer: Transfer::DisplayE,
+                    primaries: Primaries::Bt709,
+                    matrix: MatrixCoefficients::Bt709,
+                    siting: ChromaSiting::Left,
+                    alpha,
+                    tone_map: None,
+                    chromaticities: None,
+                    power: None,
+                };
+                let info = chroma.map(|_| (Factors { x: 2, y: 2 }, w / 2, h / 2));
+                let mut p = source_uniform(&color, WorkingEncoding::Standard, precision, info);
+                p.a[0] = kind;
+                p.codes = [255., 16., 219., 128.];
+                p.chroma_divisor[0] = 224.;
+                // Its own size, halves, and an average, a part and more of it.
+                for (out_w, out_h) in [(w, h), (w / 2, h / 2), (23, 15), (w, h / 2), (90, 50)] {
+                    let read = |pipelines: &Pipelines| {
+                        let format = working_format(precision);
+                        let usage = pm_gpu::target::working_usage();
+                        let out = Target::new(&gpu.device, "plain", out_w, out_h, format, usage);
+                        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                        dispatch_source(
+                            &gpu.device,
+                            &gpu.queue,
+                            pipelines,
+                            &mut encoder,
+                            &mut crate::exec::UniformPool::default(),
+                            &out,
+                            luma,
+                            chroma,
+                            cr,
+                            &p,
+                        );
+                        gpu.queue.submit([encoder.finish()]);
+                        read_raw(&gpu.device, &gpu.queue, &out.texture).unwrap()
+                    };
+                    assert!(
+                        read(&whole) == read(&plain),
+                        "kind {kind} {alpha:?} {precision:?} {out_w}x{out_h}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{}: {compared} readings are the same", gpu.info.name);
+}

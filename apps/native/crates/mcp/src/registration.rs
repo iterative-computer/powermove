@@ -656,30 +656,19 @@ fn publish(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Result<Option<Pa
     let src = std::ffi::CString::new(temp.as_str()).unwrap();
     let dest = std::ffi::CString::new(target).unwrap();
     #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::renameat2(
-            parent.as_raw_fd(),
-            src.as_ptr(),
-            parent.as_raw_fd(),
-            dest.as_ptr(),
-            if before.is_some() {
-                libc::RENAME_EXCHANGE
-            } else {
-                libc::RENAME_NOREPLACE
-            },
-        )
-    };
+    use libc::{RENAME_EXCHANGE as SWAP, RENAME_NOREPLACE as EXCLUSIVE, renameat2 as rename_at};
     #[cfg(target_os = "macos")]
+    use libc::{RENAME_EXCL as EXCLUSIVE, RENAME_SWAP as SWAP, renameatx_np as rename_at};
     let result = unsafe {
-        libc::renameatx_np(
+        rename_at(
             parent.as_raw_fd(),
             src.as_ptr(),
             parent.as_raw_fd(),
             dest.as_ptr(),
             if before.is_some() {
-                libc::RENAME_SWAP
+                SWAP
             } else {
-                libc::RENAME_EXCL
+                EXCLUSIVE
             },
         )
     };

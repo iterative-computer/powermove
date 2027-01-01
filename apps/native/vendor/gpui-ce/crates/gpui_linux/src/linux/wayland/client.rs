@@ -89,9 +89,9 @@ use super::{
 };
 
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, LinuxClient, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
+    Clicks, LinuxClient, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
     SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
+    keystroke_from_xkb, keystroke_underlying_dead_key,
     modifiers_from_xkb, new_xkb_context, open_uri_internal, paths_from_uri_list,
     read_fd_with_timeout, reveal_path_internal, uri_list_from_paths,
     wayland::{
@@ -351,7 +351,7 @@ pub(crate) struct WaylandClientState {
     compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
-    click: ClickState,
+    clicks: Clicks,
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
@@ -404,13 +404,6 @@ fn file_uri_list(paths: &FileDragPaths) -> String {
     uri_list_from_paths(paths.entries().iter().map(|(path, _)| path))
 }
 
-pub struct ClickState {
-    last_mouse_button: Option<MouseButton>,
-    last_click: Instant,
-    last_location: Point<Pixels>,
-    current_count: usize,
-}
-
 pub(crate) struct KeyRepeat {
     characters_per_second: u32,
     delay: Duration,
@@ -430,7 +423,7 @@ pub(crate) enum PendingActivation {
 }
 
 impl WaylandClientState {
-    fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
+    pub(super) fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
         let Some(startup_activation_token) = self.startup_activation_token.take() else {
             return;
         };
@@ -954,12 +947,7 @@ impl WaylandClient {
                 position: Point::default(),
             },
             external_drag: None,
-            click: ClickState {
-                last_click: Instant::now(),
-                last_mouse_button: None,
-                last_location: Point::default(),
-                current_count: 0,
-            },
+            clicks: Clicks::default(),
             repeat: KeyRepeat {
                 characters_per_second: 16,
                 delay: Duration::from_millis(500),
@@ -1115,8 +1103,11 @@ impl LinuxClient for WaylandClient {
             target_output,
         )?;
 
-        if window.0.toplevel().is_some() {
-            state.consume_startup_activation_token(&window.0.surface());
+        if window.0.is_window() {
+            // One that is still hidden takes it when it shows.
+            if window.0.toplevel().is_some() {
+                state.consume_startup_activation_token(&window.0.surface());
+            }
             window.0.regenerate_icons(&state.icon_sizes);
         }
         state.windows.insert(surface_id, window.0.clone());
@@ -2256,9 +2247,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
             wl_pointer::Event::Button {
                 serial,
+                time,
                 button,
                 state: WEnum::Value(button_state),
-                ..
             } => {
                 // Record presses only. Requests referencing this serial (popup grabs,
                 // interactive moves) are declined when given a release serial.
@@ -2289,35 +2280,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 state = client.borrow_mut();
                             }
                         }
-                        let click_elapsed = state.click.last_click.elapsed();
-
-                        if click_elapsed < DOUBLE_CLICK_INTERVAL
-                            && state
-                                .click
-                                .last_mouse_button
-                                .is_some_and(|prev_button| prev_button == button)
-                            && is_within_click_distance(
-                                state.click.last_location,
-                                state.mouse_location.unwrap(),
-                            )
-                        {
-                            state.click.current_count += 1;
-                        } else {
-                            state.click.current_count = 1;
-                        }
-
-                        state.click.last_click = Instant::now();
-                        state.click.last_mouse_button = Some(button);
-                        state.click.last_location = state.mouse_location.unwrap();
+                        let position = state.mouse_location.unwrap();
+                        let click_count = state.clicks.press(button, position, time);
 
                         state.button_pressed = Some(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseDown(MouseDownEvent {
                                 button,
-                                position: state.mouse_location.unwrap(),
+                                position,
                                 modifiers: state.modifiers,
-                                click_count: state.click.current_count,
+                                click_count,
                                 first_mouse: state.enter_token.take().is_some(),
                             });
                             drop(state);
@@ -2332,7 +2305,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 button,
                                 position: state.mouse_location.unwrap(),
                                 modifiers: state.modifiers,
-                                click_count: state.click.current_count,
+                                click_count: state.clicks.count,
                             });
                             drop(state);
                             window.handle_input(input);
@@ -2353,9 +2326,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 value,
                 ..
             } => {
-                if state.axis_source == AxisSource::Wheel {
-                    return;
-                }
                 if state.axis_source == AxisSource::Finger {
                     state.kinetic_scroll.start_finger_scroll();
                 }
@@ -2449,8 +2419,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             wl_pointer::Event::Frame => {
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
-                    let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
+                    // A wheel gives its way in pixels beside its notches. A
+                    // source the desktop does not name gives pixels alone.
+                    let continuous = state
+                        .continuous_scroll_delta
+                        .take()
+                        .filter(|_| discrete.is_none());
                     if let Some(continuous) = continuous {
                         let touch_phase = state.kinetic_scroll.touch_phase();
                         if state.axis_source == AxisSource::Finger {
@@ -2668,6 +2643,12 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ObjectId>
     }
 }
 
+/// Says that the files dragged over a window may be dropped there.
+fn accept_files(offer: &wl_data_offer::WlDataOffer, serial: u32) {
+    offer.accept(serial, Some(FILE_LIST_MIME_TYPE.to_string()));
+    offer.set_actions(DndAction::Copy, DndAction::Copy);
+}
+
 impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2716,8 +2697,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         return;
                     };
 
-                    const ACTIONS: DndAction = DndAction::Copy;
-                    data_offer.set_actions(ACTIONS, ACTIONS);
+                    accept_files(&data_offer, serial);
 
                     let pipe = Pipe::new().unwrap();
                     data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
@@ -2777,6 +2757,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 };
                 let position = Point::new(x.into(), y.into());
                 state.drag.position = position;
+                // Said again on every move, as GTK and Qt do: where the drag
+                // comes from may take its first answer back (Nautilus).
+                if let Some(data_offer) = &state.drag.data_offer {
+                    accept_files(data_offer, state.serial_tracker.get(SerialKind::DataDevice).as_raw());
+                }
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Pending { position });
                 drop(state);
@@ -2835,14 +2820,6 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
 
         if let wl_data_offer::Event::Offer { mime_type } = event {
-            // Drag and drop
-            if mime_type == FILE_LIST_MIME_TYPE {
-                let serial = state.serial_tracker.get(SerialKind::DataDevice);
-                let mime_type = mime_type.clone();
-                data_offer.accept(serial.as_raw(), Some(mime_type));
-            }
-
-            // Clipboard
             if let Some(offer) = state
                 .data_offers
                 .iter_mut()

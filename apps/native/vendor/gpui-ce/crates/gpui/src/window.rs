@@ -1469,6 +1469,9 @@ pub struct Window {
     /// Whether the client inset is kept out of the window's coordinates
     /// ([`Self::set_outer_margin`]), and what it takes on each side now.
     outer_margin: bool,
+    /// What draws the window's frame with its root in it
+    /// (`App::set_window_frame`).
+    pub(crate) frame: Option<AnyView>,
     margin: Edges<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
@@ -2365,6 +2368,7 @@ impl Window {
             prompt: None,
             client_inset: None,
             outer_margin: false,
+            frame: None,
             margin: Edges::default(),
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
@@ -3101,6 +3105,11 @@ impl Window {
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
         self.scale_factor = self.platform_window.scale_factor();
+        if self.outer_margin && let Some(margin) = self.client_inset {
+            // X11's desktop hears from us how much of it is there now: none
+            // once the window is maximized.
+            self.platform_window.set_client_inset(margin);
+        }
         self.measure();
         self.display_id = self.platform_window.display().map(|display| display.id());
         self.mouse_position = self.platform_window.mouse_position() - self.origin();
@@ -3129,7 +3138,9 @@ impl Window {
     fn measure(&mut self) {
         let size = self.platform_window.content_size();
         self.margin = match (self.outer_margin, self.platform_window.window_decorations()) {
-            (true, Decorations::Client { tiling }) if !self.platform_window.is_fullscreen() => {
+            (true, Decorations::Client { tiling })
+                if !self.platform_window.is_fullscreen() && self.platform_window.has_shadow_room() =>
+            {
                 // On whole device pixels, or everything in it would be blurred.
                 let inset = self.client_inset.unwrap_or_default();
                 let inset = px((f32::from(inset) * self.scale_factor).round() / self.scale_factor);
@@ -3424,7 +3435,13 @@ impl Window {
         self.outer_margin = true;
         self.set_client_inset(margin);
         self.measure();
+        self.mouse_position = self.platform_window.mouse_position() - self.origin();
         self.refresh();
+    }
+
+    /// The window's root, for the view that draws the frame round it.
+    pub fn framed(&self) -> Option<AnyView> {
+        self.root.clone()
     }
 
     /// The margin around the window now: none on a side that is tiled.
@@ -4085,7 +4102,8 @@ impl Window {
         let scale_factor = self.scale_factor();
         // Powermove P-DRAW-TRACE: opt-in per-frame phase times (PM_DRAW_TRACE=1).
         let trace = draw_trace_enabled().then(|| (std::time::Instant::now(), self.dirty_views.len()));
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+        let root = self.frame.as_ref().or(self.root.as_ref());
+        let mut root_element = root.unwrap().clone().into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
         self.layout_engine
             .as_mut()

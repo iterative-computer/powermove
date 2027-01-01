@@ -44,15 +44,15 @@ use super::{
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    pressed_button_from_mask, xcb_flush, xsettings,
 };
 
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, LinuxClient, capslock_from_xkb, cursor_style_to_icon_names,
-    get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
+    get_xkb_compose_state, keystroke_from_xkb,
     keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
     open_uri_internal,
-    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES, paths_from_uri_list},
+    platform::{Clicks, SCROLL_LINES, paths_from_uri_list},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
@@ -60,9 +60,9 @@ use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_x
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, DisplayId, FileDropEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay, PlatformInput,
+    Modifiers, ModifiersChangedEvent, Pixels, PlatformDisplay, PlatformInput,
     PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta, Size,
-    TouchPhase, WindowButtonLayout, WindowParams, point, px,
+    TouchPhase, WindowAppearance, WindowButtonLayout, WindowParams, point, px,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -171,10 +171,7 @@ pub struct X11ClientState {
     pub(crate) loop_handle: LoopHandle<'static, X11Client>,
     pub(crate) event_loop: Option<calloop::EventLoop<'static, X11Client>>,
 
-    pub(crate) last_click: Instant,
-    pub(crate) last_mouse_button: Option<MouseButton>,
-    pub(crate) last_location: Point<Pixels>,
-    pub(crate) current_count: usize,
+    pub(crate) clicks: Clicks,
     pub(crate) pinch_scale: f32,
 
     pub(crate) gpu_context: GpuContext,
@@ -187,6 +184,10 @@ pub struct X11ClientState {
     pub(crate) xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
+    /// Who tells the desktop's settings where no portal does.
+    settings_owner: Option<xproto::Window>,
+    /// Whether the portal told its light or dark, and its buttons: it knows better.
+    portal_told: (bool, bool),
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
@@ -306,10 +307,24 @@ impl X11ClientStatePtr {
 pub(crate) struct X11Client(pub(crate) Rc<RefCell<X11ClientState>>);
 
 impl X11Client {
+    fn set_appearance(&self, appearance: WindowAppearance) {
+        self.with_common(|common| common.appearance = appearance);
+        for window in self.0.borrow_mut().windows.values_mut() {
+            window.window.set_appearance(appearance);
+        }
+    }
+
+    fn set_button_layout(&self, layout: WindowButtonLayout) {
+        self.with_common(|common| common.button_layout = layout);
+        for window in self.0.borrow_mut().windows.values_mut() {
+            window.window.set_button_layout();
+        }
+    }
+
     pub(crate) fn new() -> anyhow::Result<Self> {
         let event_loop = EventLoop::try_new()?;
 
-        let (common, main_receiver, wake_receiver) = LinuxCommon::new(event_loop.get_signal());
+        let (mut common, main_receiver, wake_receiver) = LinuxCommon::new(event_loop.get_signal());
 
         let handle = event_loop.handle();
 
@@ -383,8 +398,16 @@ impl X11Client {
             .reply()
             .context("Failed to get XCB atoms")?;
 
+        // At once, so that the first picture has them. A portal is asked for later.
+        let settings_owner = xsettings::watch(&xcb_connection, &atoms);
+        if let Some(owner) = settings_owner {
+            let told = xsettings::read(&xcb_connection, &atoms, owner);
+            common.appearance = told.appearance.unwrap_or(common.appearance);
+            common.button_layout = told.buttons.unwrap_or(common.button_layout);
+        }
+
         let root = xcb_connection.setup().roots[0].root;
-        let compositor_present = check_compositor_present(&xcb_connection, root);
+        let compositor_present = check_compositor_present(&xcb_connection, x_root_index);
         let gtk_frame_extents_supported =
             check_gtk_frame_extents_supported(&xcb_connection, &atoms, root);
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
@@ -489,19 +512,15 @@ impl X11Client {
             .insert_source(XDPEventSource::new(&common.background_executor), {
                 move |event, _, client| match event {
                     XDPEvent::WindowAppearance(appearance) => {
-                        client.with_common(|common| common.appearance = appearance);
-                        for window in client.0.borrow_mut().windows.values_mut() {
-                            window.window.set_appearance(appearance);
-                        }
+                        client.0.borrow_mut().portal_told.0 = true;
+                        client.set_appearance(appearance);
                     }
                     XDPEvent::ButtonLayout(layout_str) => {
                         let layout = WindowButtonLayout::parse(&layout_str)
                             .log_err()
                             .unwrap_or_else(WindowButtonLayout::linux_default);
-                        client.with_common(|common| common.button_layout = layout);
-                        for window in client.0.borrow_mut().windows.values_mut() {
-                            window.window.set_button_layout();
-                        }
+                        client.0.borrow_mut().portal_told.1 = true;
+                        client.set_button_layout(layout);
                     }
                     XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                         // noop, X11 manages this for us.
@@ -520,10 +539,7 @@ impl X11Client {
             event_loop: Some(event_loop),
             loop_handle: handle,
             common,
-            last_click: Instant::now(),
-            last_mouse_button: None,
-            last_location: Point::new(px(0.0), px(0.0)),
-            current_count: 0,
+            clicks: Clicks::default(),
             pinch_scale: 1.0,
             gpu_context: Rc::new(RefCell::new(None)),
             compositor_gpu,
@@ -534,6 +550,8 @@ impl X11Client {
             xcb_connection,
             xkb_device_id,
             client_side_decorations_supported,
+            settings_owner,
+            portal_told: (false, false),
             x_root_index,
             resource_database,
             atoms,
@@ -955,6 +973,18 @@ impl X11Client {
                     .context("X11: Failed to set window bounds")
                     .log_err();
             }
+            Event::PropertyNotify(event) if self.0.borrow().settings_owner == Some(event.window) => {
+                let state = self.0.borrow();
+                let told = xsettings::read(&state.xcb_connection, &state.atoms, event.window);
+                let (appearance_told, layout_told) = state.portal_told;
+                drop(state);
+                if let Some(appearance) = told.appearance.filter(|_| !appearance_told) {
+                    self.set_appearance(appearance);
+                }
+                if let Some(layout) = told.buttons.filter(|_| !layout_told) {
+                    self.set_button_layout(layout);
+                }
+            }
             Event::PropertyNotify(event) => {
                 let window = self.get_window(event.window)?;
                 window
@@ -1160,29 +1190,13 @@ impl X11Client {
                 }
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
-                        let click_elapsed = state.last_click.elapsed();
-                        if click_elapsed < DOUBLE_CLICK_INTERVAL
-                            && state
-                                .last_mouse_button
-                                .is_some_and(|prev_button| prev_button == button)
-                            && is_within_click_distance(state.last_location, position)
-                        {
-                            state.current_count += 1;
-                        } else {
-                            state.current_count = 1;
-                        }
-
-                        state.last_click = Instant::now();
-                        state.last_mouse_button = Some(button);
-                        state.last_location = position;
-                        let current_count = state.current_count;
-
+                        let click_count = state.clicks.press(button, position, event.time);
                         drop(state);
                         window.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
                             button,
                             position,
                             modifiers,
-                            click_count: current_count,
+                            click_count,
                             first_mouse: false,
                         }));
                     }
@@ -1222,7 +1236,7 @@ impl X11Client {
                 );
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
-                        let click_count = state.current_count;
+                        let click_count = state.clicks.count;
                         drop(state);
                         window.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
                             button,
@@ -2177,73 +2191,22 @@ fn detect_compositor_gpu(
     crate::linux::compositor_gpu_hint_from_dev_t(metadata.rdev())
 }
 
-fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window) -> bool {
-    // Method 1: Check for _NET_WM_CM_S{root}
-    let atom_name = format!("_NET_WM_CM_S{}", root);
-    let atom1 = get_reply(
-        || format!("Failed to intern {atom_name}"),
-        xcb_connection.intern_atom(false, atom_name.as_bytes()),
-    );
-    let method1 = match atom1.log_with_level(Level::Debug) {
-        Some(reply) if reply.atom != x11rb::NONE => {
-            let atom = reply.atom;
-            get_reply(
-                || format!("Failed to get {atom_name} owner"),
-                xcb_connection.get_selection_owner(atom),
-            )
-            .map(|reply| reply.owner != 0)
-            .log_with_level(Level::Debug)
-            .unwrap_or(false)
-        }
-        _ => false,
-    };
-
-    // Method 2: Check for _NET_WM_CM_OWNER
-    let atom_name = "_NET_WM_CM_OWNER";
-    let atom2 = get_reply(
-        || format!("Failed to intern {atom_name}"),
-        xcb_connection.intern_atom(false, atom_name.as_bytes()),
-    );
-    let method2 = match atom2.log_with_level(Level::Debug) {
-        Some(reply) if reply.atom != x11rb::NONE => {
-            let atom = reply.atom;
-            get_reply(
-                || format!("Failed to get {atom_name}"),
-                xcb_connection.get_property(false, root, atom, xproto::AtomEnum::WINDOW, 0, 1),
-            )
-            .map(|reply| reply.value_len > 0)
-            .unwrap_or(false)
-        }
-        _ => return false,
-    };
-
-    // Method 3: Check for _NET_SUPPORTING_WM_CHECK
-    let atom_name = "_NET_SUPPORTING_WM_CHECK";
-    let atom3 = get_reply(
-        || format!("Failed to intern {atom_name}"),
-        xcb_connection.intern_atom(false, atom_name.as_bytes()),
-    );
-    let method3 = match atom3.log_with_level(Level::Debug) {
-        Some(reply) if reply.atom != x11rb::NONE => {
-            let atom = reply.atom;
-            get_reply(
-                || format!("Failed to get {atom_name}"),
-                xcb_connection.get_property(false, root, atom, xproto::AtomEnum::WINDOW, 0, 1),
-            )
-            .map(|reply| reply.value_len > 0)
-            .unwrap_or(false)
-        }
-        _ => return false,
-    };
-
-    log::debug!(
-        "Compositor detection: _NET_WM_CM_S?={}, _NET_WM_CM_OWNER={}, _NET_SUPPORTING_WM_CHECK={}",
-        method1,
-        method2,
-        method3
-    );
-
-    method1 || method2 || method3
+/// A compositor owns this selection of its screen, as GTK asks too. A window
+/// manager alone is none: what is transparent would be black.
+fn check_compositor_present(xcb_connection: &XCBConnection, screen: usize) -> bool {
+    let name = format!("_NET_WM_CM_S{screen}");
+    get_reply(
+        || format!("Failed to intern {name}"),
+        xcb_connection.intern_atom(false, name.as_bytes()),
+    )
+    .and_then(|atom| {
+        get_reply(
+            || format!("Failed to get {name} owner"),
+            xcb_connection.get_selection_owner(atom.atom),
+        )
+    })
+    .log_with_level(Level::Debug)
+    .is_some_and(|reply| reply.owner != x11rb::NONE)
 }
 
 fn check_gtk_frame_extents_supported(

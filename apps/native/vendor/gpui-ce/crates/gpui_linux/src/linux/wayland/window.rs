@@ -33,6 +33,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::{self};
 use wayland_protocols::{
     wp::fractional_scale::v1::client::wp_fractional_scale_v1,
     xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
+    xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1,
 };
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
@@ -149,12 +150,18 @@ pub struct WaylandWindowState {
     accesskit_adapter: Option<accesskit_unix::Adapter>,
     icon: Option<Arc<ImageBuffer<Rgba<u8>, Vec<u8>>>>,
     generated_icons: Vec<FileDescriptor>,
+    /// The icon as the desktop has it, for the next time the window shows.
+    toplevel_icon: Option<XdgToplevelIconV1>,
 }
 
 pub enum WaylandSurfaceState {
     Xdg(WaylandXdgSurfaceState),
     LayerShell(WaylandLayerSurfaceState),
     Popup(WaylandPopupSurfaceState),
+    /// A window that isn't shown: it gets its xdg objects when it is. GNOME
+    /// lists every `xdg_toplevel`, with a buffer or not, so a hidden window
+    /// that kept its own stood as an empty one in Alt+Tab.
+    Hidden,
 }
 
 impl WaylandSurfaceState {
@@ -261,19 +268,20 @@ impl WaylandSurfaceState {
             }));
         }
 
-        // All other WindowKinds result in a regular xdg surface
-        let xdg_surface = globals
-            .wm_base
-            .get_xdg_surface(&surface, &globals.qh, surface.id());
+        if !params.show && params.kind == WindowKind::Normal {
+            return Ok(WaylandSurfaceState::Hidden);
+        }
 
-        let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+        // All other WindowKinds result in a regular xdg surface
+        let mut xdg = WaylandXdgSurfaceState::new(surface, globals);
+        let toplevel = &xdg.toplevel;
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
 
         if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
             toplevel.set_parent(xdg_parent.as_ref());
         }
 
-        let dialog = if params.kind == WindowKind::Dialog {
+        xdg.dialog = if params.kind == WindowKind::Dialog {
             let dialog = globals.dialog.as_ref().map(|dialog| {
                 let xdg_dialog = dialog.get_xdg_dialog(&toplevel, &globals.qh, ());
                 xdg_dialog.set_modal();
@@ -293,20 +301,15 @@ impl WaylandSurfaceState {
             toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
         }
 
-        // Attempt to set up window decorations based on the requested configuration
-        let decoration = globals
-            .decoration_manager
-            .as_ref()
-            .map(|decoration_manager| {
-                decoration_manager.get_toplevel_decoration(&toplevel, &globals.qh, surface.id())
-            });
+        Ok(WaylandSurfaceState::Xdg(xdg))
+    }
 
-        Ok(WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
-            xdg_surface,
-            toplevel,
-            decoration,
-            dialog,
-        }))
+    /// An ordinary window, shown or not.
+    fn is_window(&self) -> bool {
+        matches!(
+            self,
+            WaylandSurfaceState::Xdg(_) | WaylandSurfaceState::Hidden
+        )
     }
 }
 
@@ -315,6 +318,25 @@ pub struct WaylandXdgSurfaceState {
     toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     dialog: Option<XdgDialogV1>,
+}
+
+impl WaylandXdgSurfaceState {
+    fn new(surface: &wl_surface::WlSurface, globals: &Globals) -> Self {
+        let xdg_surface = globals
+            .wm_base
+            .get_xdg_surface(surface, &globals.qh, surface.id());
+        let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
+        let decoration = globals
+            .decoration_manager
+            .as_ref()
+            .map(|manager| manager.get_toplevel_decoration(&toplevel, &globals.qh, surface.id()));
+        Self {
+            xdg_surface,
+            toplevel,
+            decoration,
+            dialog: None,
+        }
+    }
 }
 
 pub struct WaylandLayerSurfaceState {
@@ -393,6 +415,7 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.ack_configure(serial);
             }
+            WaylandSurfaceState::Hidden => {}
         }
     }
 
@@ -420,7 +443,7 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 Some(xdg_surface)
             }
-            WaylandSurfaceState::LayerShell(_) => None,
+            WaylandSurfaceState::LayerShell(_) | WaylandSurfaceState::Hidden => None,
         }
     }
 
@@ -446,6 +469,7 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.set_window_geometry(x, y, width, height);
             }
+            WaylandSurfaceState::Hidden => {}
         }
     }
 
@@ -522,9 +546,15 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Xdg(WaylandXdgSurfaceState {
                 xdg_surface,
                 toplevel,
-                decoration: _decoration,
+                decoration,
                 dialog,
             }) => {
+                // Decorations must be destroyed before the toplevel.
+                // See https://wayland.app/protocols/xdg-decoration-unstable-v1#zxdg_toplevel_decoration_v1
+                if let Some(decoration) = decoration {
+                    decoration.destroy();
+                }
+
                 // drop the dialog before toplevel so compositor can explicitly unapply it's effects
                 if let Some(dialog) = dialog {
                     dialog.destroy();
@@ -547,6 +577,7 @@ impl WaylandSurfaceState {
                 xdg_popup.destroy();
                 xdg_surface.destroy();
             }
+            WaylandSurfaceState::Hidden => {}
         }
     }
 }
@@ -635,6 +666,7 @@ impl WaylandWindowState {
             window_min_size: options.window_min_size,
             icon: options.icon,
             generated_icons: Vec::default(),
+            toplevel_icon: None,
             blur: None,
             viewport,
             globals,
@@ -691,6 +723,13 @@ impl WaylandWindowState {
                 .set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
         }
 
+        if let Some(decoration) = xdg_state.decoration.as_ref() {
+            decoration.set_mode(self.decorations.to_xdg());
+        }
+        if let (Some(manager), Some(icon)) = (&self.globals.icon_manager, &self.toplevel_icon) {
+            manager.set_icon(&xdg_state.toplevel, Some(icon));
+        }
+
         let max_texture_size = self.renderer.max_texture_size() as i32;
         xdg_state
             .toplevel
@@ -720,7 +759,11 @@ impl WaylandWindowState {
 
     pub fn primary_output_scale(&mut self) -> i32 {
         let mut scale = 1;
-        let mut current_output = self.display.take();
+        // The screen it was on counts only while the window is still there.
+        let mut current_output = self
+            .display
+            .take()
+            .filter(|(id, _)| self.outputs.is_empty() || self.outputs.contains_key(id));
         for (id, output) in self.outputs.iter() {
             if let Some((_, output_data)) = &current_output {
                 if output.scale > output_data.scale {
@@ -840,14 +883,6 @@ impl Drop for WaylandWindow {
             blur.release();
         }
 
-        // Decorations must be destroyed before the xdg state.
-        // See https://wayland.app/protocols/xdg-decoration-unstable-v1#zxdg_toplevel_decoration_v1
-        if let Some(decoration) = &state.surface_state.decoration() {
-            decoration.destroy();
-        }
-
-        // Surface state might contain xdg_toplevel/xdg_surface which can be destroyed now that
-        // decorations are gone. layer_surface has no dependencies.
         state.surface_state.destroy();
 
         // Viewport must be destroyed before the wl_surface.
@@ -955,6 +990,11 @@ impl WaylandWindowStatePtr {
 
     pub fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
         self.state.borrow().surface_state.toplevel().cloned()
+    }
+
+    /// An ordinary window, shown or not.
+    pub fn is_window(&self) -> bool {
+        self.state.borrow().surface_state.is_window()
     }
 
     /// The `xdg_surface` backing this window, if it has one. Used to anchor child popups.
@@ -1466,34 +1506,14 @@ impl WaylandWindowStatePtr {
 
                 state.outputs.insert(id, output.clone());
 
-                let scale = state.primary_output_scale();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                self.request_redraw();
+                drop(state);
+                self.follow_outputs();
             }
             wl_surface::Event::Leave { output } => {
                 state.outputs.remove(&output.id());
 
-                let scale = state.primary_output_scale();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                self.request_redraw();
+                drop(state);
+                self.follow_outputs();
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
                 // We use `WpFractionalScale` instead to set the scale if it's available
@@ -1506,6 +1526,26 @@ impl WaylandWindowStatePtr {
             }
             _ => {}
         }
+    }
+
+    /// The surface came onto a screen or left one.
+    fn follow_outputs(&self) {
+        let mut state = self.state.borrow_mut();
+        let scale = state.primary_output_scale();
+        state.update_subpixel_layout();
+        // The screens' whole numbers count only where nobody tells the window
+        // its scale: `WpFractionalScale` or `PreferredBufferScale` do. Taken
+        // beside a fractional scale, a window at 1.25 was drawn at 2.
+        let told = state.globals.fractional_scale_manager.is_some()
+            || state.surface.version() >= wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE;
+        if !told {
+            state.surface.set_buffer_scale(scale);
+        }
+        drop(state);
+        if !told {
+            self.rescale(scale as f32);
+        }
+        self.request_redraw();
     }
 
     pub fn handle_ime(&self, ime: ImeInput) {
@@ -1754,7 +1794,12 @@ impl WaylandWindowStatePtr {
             icon.add_buffer(buffer, 1);
             state.generated_icons.push(fd)
         }
-        icon_manager.set_icon(state.surface_state.toplevel().unwrap(), Some(&icon));
+        if let Some(toplevel) = state.surface_state.toplevel() {
+            icon_manager.set_icon(toplevel, Some(&icon));
+        }
+        if let Some(old) = state.toplevel_icon.replace(icon) {
+            old.destroy();
+        }
     }
 }
 
@@ -2028,18 +2073,34 @@ impl PlatformWindow for WaylandWindow {
 
         state.visible = visible;
         if visible {
+            if matches!(state.surface_state, WaylandSurfaceState::Hidden) {
+                let xdg = WaylandXdgSurfaceState::new(&state.surface, &state.globals);
+                state.surface_state = WaylandSurfaceState::Xdg(xdg);
+            }
             // Remapping an xdg surface starts with an empty commit and a fresh configure cycle.
             state.prepare_to_map();
             state.surface.commit();
+            let (client, surface) = (state.client.get_client(), state.surface.clone());
+            drop(state);
+            client
+                .borrow_mut()
+                .consume_startup_activation_token(&surface);
         } else {
-            // Attaching a null buffer unmaps an xdg surface without destroying its role objects.
+            // Attaching a null buffer unmaps an xdg surface.
             // The next map must wait for a new configure before presenting another buffer.
             state.pending_frame_callback.take();
             state.surface.attach(None, 0, 0);
             state.surface.commit();
             state.presentation = PresentationState::Unpresented;
             state.redraw_requested = true;
+            state.in_progress_configure = None;
+            state.throttled_configure = None;
             self.0.frame_loop.set(FrameLoop::Unconfigured);
+            if matches!(&state.surface_state, WaylandSurfaceState::Xdg(xdg) if xdg.dialog.is_none())
+            {
+                state.surface_state.destroy();
+                state.surface_state = WaylandSurfaceState::Hidden;
+            }
         }
     }
 
@@ -2293,6 +2354,11 @@ impl PlatformWindow for WaylandWindow {
 
     fn request_decorations(&self, decorations: WindowDecorations) {
         let mut state = self.borrow_mut();
+        if matches!(state.surface_state, WaylandSurfaceState::Hidden) {
+            // Asked for when it shows.
+            state.decorations = decorations;
+            return;
+        }
         match state.surface_state.decoration().as_ref() {
             Some(decoration) => {
                 decoration.set_mode(decorations.to_xdg());

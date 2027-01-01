@@ -7402,53 +7402,7 @@ impl Host {
         }
     }
 
-    /// Updates the co-editing chip, project tab and Agent tooltip.
-    pub fn set_agent_status(&mut self, mut status: AgentStatus) {
-        if !status.working
-            && status.undo_document == self.agent_status.undo_document
-            && self.agent_status.undo_feedback.is_some()
-        {
-            status.undo_feedback = self.agent_status.undo_feedback;
-            status.undo_available = self.agent_status.undo_available;
-        }
-        self.apply_agent_status(status);
-    }
-
-    pub fn begin_agent_undo(&mut self, document: Option<u64>) -> Option<u64> {
-        if self.agent_status.working || self.agent_status.undo_feedback == Some(AgentStatus::UNDOING) {
-            return None;
-        }
-        let mut status = self.agent_status.clone();
-        status.undo_document = document;
-        status.undo_feedback = Some(AgentStatus::UNDOING);
-        self.apply_agent_status(status);
-        Some(self.agent_presence_generation.get())
-    }
-
-    pub fn agent_undo_pending(&self, document: Option<u64>, version: u64) -> bool {
-        self.agent_presence_generation.get() == version
-            && self.agent_status.undo_document == document
-            && self.agent_status.undo_feedback == Some(AgentStatus::UNDOING)
-    }
-
-    pub fn finish_agent_undo(
-        &mut self,
-        document: Option<u64>,
-        version: u64,
-        title: &'static str,
-        retry: bool,
-    ) -> bool {
-        if !self.agent_undo_pending(document, version) {
-            return false;
-        }
-        let mut status = self.agent_status.clone();
-        status.undo_feedback = Some(title);
-        status.undo_available = retry;
-        self.apply_agent_status(status);
-        true
-    }
-
-    fn apply_agent_status(&mut self, status: AgentStatus) {
+    pub(super) fn apply_agent_status(&mut self, status: AgentStatus) {
         if status == self.agent_status {
             return;
         }
@@ -7853,9 +7807,9 @@ pub struct Host {
     title_ends: Cell<[f64; 2]>,
     /// What the toolbar's Agent item shows, and the timer that turns its
     /// working ring.
-    agent_status: AgentStatus,
+    pub(super) agent_status: AgentStatus,
     agent_timer: Option<Retained<objc2_foundation::NSTimer>>,
-    agent_presence_generation: Rc<Cell<u64>>,
+    pub(super) agent_presence_generation: Rc<Cell<u64>>,
     agent_effect_frames: Rc<Cell<u64>>,
     /// What the toolbar's task pill shows, and the timer that turns its
     /// arc while the share is unknown.
@@ -7917,7 +7871,7 @@ pub struct Host {
     pub native_panels: Rc<RefCell<Vec<(String, crate::layout::Rect)>>>,
     pub native_panel_clips: Rc<RefCell<Vec<(String, crate::layout::Rect)>>>,
     pub native_panel_fades: Rc<RefCell<Vec<(String, [f64; 2])>>>,
-    staged_native_panels: RefCell<Option<NativePanelGeometry>>,
+    pub(super) staged_native_panels: RefCell<Option<NativePanelGeometry>>,
     /// Keeps web panels in sync with resolved appearance and accessibility.
     /// Restyles the window's WebKit pages: the window's tokens and look
     /// (both appearances come from the look).
@@ -7949,7 +7903,7 @@ pub struct Host {
     definition: RefCell<Option<Retained<DefinitionTarget>>>,
     /// Title and subtitle of the toolbar's document item.
     /// The document's name and state line (`document_subtitle`).
-    document: RefCell<(String, String)>,
+    pub(super) document: RefCell<(String, String)>,
     /// The toolbar's project tabs, their width, and what they last showed.
     tabs: Retained<NSView>,
     tabs_width: Retained<NSLayoutConstraint>,
@@ -7970,7 +7924,7 @@ pub struct Host {
     agent_button_context: Cell<(bool, bool)>,
     /// The pages open in the strip (Settings, the Store: id and title) and
     /// the one showing over the project, if any (`set_pages`).
-    pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
+    pub(super) pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
     /// Home's sidebar material, under the GPUI view while Home shows.
     sidebar: RefCell<Option<Retained<NSView>>>,
 }
@@ -9017,12 +8971,6 @@ impl Host {
                 route(tab.windowNumber(), "syncTabs".into());
             }
         }
-    }
-    /// The project name the window shows, if it shows one (not Home, nor
-    /// the untitled window before a project).
-    pub fn shown_project_name(&self) -> Option<String> {
-        let title = self.document.borrow().0.clone();
-        (!title.is_empty() && title != "Untitled" && title != "Home").then_some(title)
     }
     /// Marks this window's tab while its project asks something the tab
     /// shows only once chosen (a Recover question in a tab behind); every
@@ -10164,14 +10112,6 @@ impl Host {
             _ => {}
         }
     }
-    /// The width of the sidebar column under Home or the page showing.
-    pub fn sidebar_width(&self) -> f32 {
-        if self.pages.borrow().1.is_some() {
-            self.tokens.metrics.settings_sidebar
-        } else {
-            self.tokens.metrics.sidebar
-        }
-    }
     /// Home's sidebar column, which the GPUI view leaves unpainted, gets the
     /// chrome's ground (`sidebar_material`): one tone with the title bar and
     /// the ground around the sheet.
@@ -11052,13 +10992,12 @@ impl Host {
             }
         })
     }
-    pub(crate) fn stage_native_panels(&self, geometry: &NativePanelGeometry) {
-        let changed = geometry.bodies != *self.native_panels.borrow()
-            || geometry.clips != *self.native_panel_clips.borrow()
-            || geometry.fades != *self.native_panel_fades.borrow();
-        self.staged_native_panels.replace(changed.then(|| geometry.clone()));
+    pub(super) fn present_native_panels(&self) -> bool {
+        let bounds = self.gpui.bounds().size;
+        self.native_present
+            .as_ref()
+            .is_some_and(|present| present(bounds.width, bounds.height))
     }
-
     /// Tell the compositor before touching a slot so it can acquire a
     /// drawable that will be presented with the same transaction.
     fn pending(&self) -> bool {
@@ -11188,24 +11127,6 @@ impl Host {
         );
         gpui_macos::composition::publish_accessibility(&self.gpui, order);
         (moved || native_changed).into()
-    }
-    /// Commit staged native panel geometry and run `native_present`, even when
-    /// the compositor is not presenting frames (e.g. an occluded window
-    /// answering an agent `capture_panel` or `get_panel_state` call).
-    pub fn sync_native_panels(&mut self) -> bool {
-        let panels = self.staged_native_panels.get_mut().take();
-        let panels_moved = panels.is_some();
-        if let Some(panels) = panels {
-            self.native_panels.replace(panels.bodies);
-            self.native_panel_clips.replace(panels.clips);
-            self.native_panel_fades.replace(panels.fades);
-        }
-        let bounds = self.gpui.bounds().size;
-        let native = self
-            .native_present
-            .as_ref()
-            .is_some_and(|present| present(bounds.width, bounds.height));
-        panels_moved || native
     }
     /// Where the window stands. A tab the group is not showing keeps the
     /// frame it had when it was last shown: its group's frame is the shown
@@ -11604,22 +11525,7 @@ impl Host {
                 c
             }
         }));
-        choices.extend(state.palette_effects.iter().map(|(id, name)| {
-            Choice::new(
-                format!("Effect · {name}"),
-                menu::palette_command("palette.addEffect", &[serde_json::json!(id)]),
-            )
-            .within("Effect")
-            .on_search()
-        }));
-        choices.extend(state.palette_layers.iter().map(|(id, name)| {
-            Choice::new(
-                name.clone(),
-                menu::palette_command("palette.selectLayer", &[serde_json::json!(id)]),
-            )
-            .within("Layer")
-            .on_search()
-        }));
+        super::add_palette_content(&mut choices, state);
         for (id, name, _) in &state.workspaces {
             choices.push(Choice::new(name.clone(), format!("workspace:{id}")).within("Layout"));
         }

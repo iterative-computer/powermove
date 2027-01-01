@@ -6,7 +6,9 @@
 //!
 //! Two threads per engine follow the card: one waits for the engine's queue
 //! and counts the frames drawn, the other presents them in order.
-use super::Drawn;
+use super::{Drawn, Submission};
+#[cfg(test)]
+use super::CompletionHook;
 use crate::policy::{Output, Stamp};
 use crate::render::Readback;
 use crate::trace::{Trace, now};
@@ -18,9 +20,7 @@ use pm_gpu::{
 use pm_protocol::{
     common::{Size, Ticks},
     interop::{SurfaceFormat, SurfaceRequest},
-    snapshot::CompatNeed,
 };
-use pm_render::LayerFailure;
 use std::{
     collections::VecDeque,
     sync::{
@@ -35,8 +35,6 @@ use std::{
 pub(crate) type Ended = bool;
 #[cfg(test)]
 pub(crate) const FAILED: Ended = false;
-#[cfg(test)]
-pub(crate) type CompletionHook = Arc<dyn Fn(Ended) + Send + Sync>;
 
 /// A timed picture shows in the window's frame this near its time (seconds):
 /// the two clocks tick together, but never to the microsecond.
@@ -524,7 +522,8 @@ pub(crate) struct Display {
     draws: u64,
     progress: Arc<Progress>,
     watched: mpsc::Sender<Watched>,
-    shows: mpsc::Sender<Show>,
+    shows: mpsc::Sender<Option<Show>>,
+    expected: bool,
 }
 impl Display {
     pub(crate) fn new(gpu: &Gpu, threads: &crate::threads::Threads) -> Result<Self> {
@@ -549,17 +548,24 @@ impl Display {
                 far.moved.notify_all();
             }
         })?;
-        let (shows, show) = mpsc::channel::<Show>();
+        let (shows, show) = mpsc::channel::<Option<Show>>();
         let far = progress.clone();
         threads.spawn("pm-screen", move || {
             crate::qos::set_interactive_qos();
+            // Held until a picture holds it (`expect_picture`).
+            let mut ready = None;
             for show in show {
+                let Some(show) = show else {
+                    ready = Presenter::get().ok();
+                    continue;
+                };
                 let mut state = far.state.lock().unwrap();
                 while state.drawn < show.at {
                     state = far.moved.wait(state).unwrap();
                 }
                 drop(state);
                 show.run();
+                drop(ready.take());
             }
         })?;
         Ok(Self {
@@ -569,7 +575,15 @@ impl Display {
             progress,
             watched,
             shows,
+            expected: false,
         })
+    }
+    /// A first picture is being drawn: the device that shows it and its
+    /// pipelines are made meanwhile.
+    pub(crate) fn expect_picture(&mut self) {
+        if !std::mem::replace(&mut self.expected, true) {
+            let _ = self.shows.send(None);
+        }
     }
     pub(crate) fn allocated_bytes(&self) -> u64 {
         pm_gpu::device::allocated_bytes(&self.device).unwrap_or(0)
@@ -634,14 +648,7 @@ impl Display {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         surface.shared.ready(&mut encoder);
         let index = self.queue.submit([encoder.finish()]);
-        let trace = trace.cloned();
-        let note = move |free: f64, done: f64| {
-            if let Some(trace) = &trace {
-                let mut t = trace.lock().unwrap();
-                let ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
-                t.render_gpu_ms = Some(t.render_gpu_pieces_ms + ms);
-            }
-        };
+        let note = super::frame_time(trace.cloned());
         self.watched.send((index, self.draws, Box::new(note))).ok();
         self.draws
     }
@@ -652,11 +659,7 @@ impl Display {
         let (queue, watched, trace) = (self.queue.clone(), self.watched.clone(), trace.clone());
         Box::new(move |took| {
             let submitted = now() - took.as_secs_f64();
-            let trace = trace.clone();
-            let note = move |free: f64, done: f64| {
-                trace.lock().unwrap().render_gpu_pieces_ms +=
-                    ((done - submitted.max(free)) * 1e3).max(0.);
-            };
+            let note = super::piece_time(trace.clone(), submitted);
             watched.send((queue.submit([]), 0, Box::new(note))).ok();
         })
     }
@@ -674,7 +677,7 @@ impl Drop for Display {
 pub(crate) struct Present {
     picture: Drawn,
     at: u64,
-    shows: mpsc::Sender<Show>,
+    shows: mpsc::Sender<Option<Show>>,
     layer: Option<Layer>,
     params: crate::OverlayParams,
     output: Output,
@@ -704,7 +707,7 @@ impl Present {
         let (surface, time) = (picture.surface.clone(), picture.time);
         let work = move |done: Done| {
             shows
-                .send(Show {
+                .send(Some(Show {
                     surface,
                     at,
                     layer,
@@ -713,7 +716,7 @@ impl Present {
                     read,
                     time,
                     done,
-                })
+                }))
                 .ok();
         };
         let reads = read != Readback::None;
@@ -794,7 +797,7 @@ impl Show {
 }
 
 /// How a submitted frame ends.
-struct Done {
+pub(super) struct Done {
     due: Option<f64>,
     trace: Arc<Mutex<Trace>>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -827,29 +830,7 @@ impl Done {
         }
     }
 }
-type Work = Box<dyn FnOnce(Done) + Send>;
-pub struct Submission {
-    pub trace: Arc<Mutex<Trace>>,
-    pub surface: Arc<Surface>,
-    /// The picture's half floats, there once it is complete.
-    pub readback: Option<Arc<OnceLock<Vec<u8>>>>,
-    /// Tests: the presented picture of a capture whose readback skipped the
-    /// presentation's SDR clip.
-    presented: Arc<OnceLock<Vec<u8>>>,
-    #[cfg(test)]
-    pub before_completed: Option<CompletionHook>,
-    pub width: u32,
-    pub height: u32,
-    /// Layers left out of this frame, with why.
-    pub failures: Arc<[LayerFailure]>,
-    /// Video drew a nearest decoded frame, or a raster override layer its
-    /// nearest answer; the exact one is on its way.
-    pub stand_ins: bool,
-    /// The override layers drawn from a nearest answer (or not at all).
-    pub compat_late: Vec<CompatNeed>,
-    work: Mutex<Option<Work>>,
-    ended: Arc<(Mutex<Option<bool>>, Condvar)>,
-}
+pub(super) type Work = Box<dyn FnOnce(Done) + Send>;
 impl Submission {
     fn new(
         picture: Drawn,
@@ -886,12 +867,6 @@ impl Submission {
     #[cfg(test)]
     pub(crate) fn presented_back(&self) -> Option<&[u8]> {
         self.presented.get().map(Vec::as_slice)
-    }
-    pub fn commit(&self) {
-        self.submit(None);
-    }
-    pub fn submit(&self, due: Option<f64>) {
-        self.submit_notifying(due, None);
     }
     pub fn submit_notifying(&self, due: Option<f64>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
         let Some(work) = self.work.lock().unwrap().take() else {

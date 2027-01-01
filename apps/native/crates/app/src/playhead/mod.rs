@@ -19,3 +19,33 @@ pub(crate) struct EasingOverlay {
     pub line: Option<Rect>,
 }
 
+
+impl AudioMeter {
+    fn reset_clips(&mut self, reset_gen: u64) {
+        if self.reset_gen != reset_gen {
+            self.reset_gen = reset_gen;
+            for m in &mut self.meters {
+                m.clear_clip();
+            }
+        }
+    }
+
+    fn sample(&mut self, peaks: Option<[f64; 2]>, playing: bool) {
+        use std::time::Instant;
+
+        let now = Instant::now();
+        let dt = self
+            .sampled
+            .replace(now)
+            .map_or(0., |at| now.duration_since(at).as_secs_f64().min(0.25));
+        let active_peaks = peaks.filter(|p| playing || p[0].abs() > 0. || p[1].abs() > 0.);
+        for (i, meter) in self.meters.iter_mut().enumerate() {
+            if let Some(p) = active_peaks {
+                let _ = meter.step(p[i], 0., dt);
+            } else {
+                meter.peak_db = -120.;
+                let _ = meter.step(0., 0., dt);
+            }
+        }
+    }
+}

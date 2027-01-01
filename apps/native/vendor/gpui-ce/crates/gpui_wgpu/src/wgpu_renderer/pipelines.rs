@@ -11,7 +11,14 @@ use gpui_render::{
     },
     shaders::interface as shader,
 };
-use std::num::NonZeroU64;
+use std::{
+    num::NonZeroU64,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread::JoinHandle,
+};
 
 /// Group-1 payload: a storage buffer on modern tiers, a data texture plus per-batch
 /// range uniform on downlevel.
@@ -78,11 +85,57 @@ pub(super) struct WgpuPipelines {
     pub(super) blur: WgpuRenderPipeline,
     pub(super) blur_composite: WgpuRenderPipeline,
     pub(super) smoothed_blur_composite: WgpuRenderPipeline,
+    _making: Making,
 }
 
+type Lazy<T> = LazyLock<T, Box<dyn FnOnce() -> T + Send>>;
+
+/// A pipeline that is made on another thread ([`Making`]). Whoever draws with
+/// it first waits for that, or makes it if nobody has begun.
 pub(super) struct WgpuRenderPipeline {
-    raw: wgpu::RenderPipeline,
+    raw: Arc<Lazy<wgpu::RenderPipeline>>,
     specification: shader::Pipeline,
+}
+
+/// The threads that make a renderer's pipelines. A driver that never saw them
+/// takes about a tenth of a second over each, and a window waits only for those
+/// its picture has.
+struct Making {
+    next: Arc<AtomicUsize>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Making {
+    fn start<T: Send + Sync + 'static>(pipelines: Vec<Arc<Lazy<T>>>) -> Self {
+        let pipelines: Arc<[_]> = pipelines.into();
+        let next = Arc::new(AtomicUsize::new(0));
+        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let threads = (0..threads.min(pipelines.len()))
+            .filter_map(|_| {
+                let (pipelines, next) = (pipelines.clone(), next.clone());
+                std::thread::Builder::new()
+                    .name("gpui-pipelines".into())
+                    .spawn(move || {
+                        while let Some(pipeline) = pipelines.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            LazyLock::force(pipeline);
+                        }
+                    })
+                    .ok()
+            })
+            .collect();
+        Self { next, threads }
+    }
+}
+
+/// Nothing new is begun, and what is being made is waited for: a program that
+/// ends must not take the driver from under it.
+impl Drop for Making {
+    fn drop(&mut self) {
+        self.next.store(usize::MAX / 2, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl WgpuRenderPipeline {
@@ -415,17 +468,19 @@ impl WgpuPipelines {
             shader::DataLayout::Surface => &surface_layout,
             shader::DataLayout::Blur => &blur_layout,
         };
-        let create =
-            |specification: shader::Pipeline, target: &wgpu::ColorTargetState, samples, module| {
-                create_render_pipeline(
-                    device,
-                    specification,
-                    layout_for(specification.data_layout),
-                    target,
-                    samples,
-                    module,
-                )
-            };
+        let mut making = Vec::new();
+        let mut create = |specification: shader::Pipeline,
+                          target: &wgpu::ColorTargetState,
+                          samples,
+                          module: &wgpu::ShaderModule| {
+            let (device, layout) = (device.clone(), layout_for(specification.data_layout).clone());
+            let (target, module) = (target.clone(), module.clone());
+            let raw: Arc<Lazy<_>> = Arc::new(LazyLock::new(Box::new(move || {
+                create_render_pipeline(&device, specification, &layout, &target, samples, &module)
+            })));
+            making.push(raw.clone());
+            WgpuRenderPipeline { raw, specification }
+        };
 
         Self {
             quads: create(shader::QUADS, &scene_target, 1, &shader_module),
@@ -486,6 +541,7 @@ impl WgpuPipelines {
                 1,
                 &shader_module,
             ),
+            _making: Making::start(making),
         }
     }
 }
@@ -574,8 +630,8 @@ fn create_render_pipeline(
     color_target: &wgpu::ColorTargetState,
     sample_count: u32,
     module: &wgpu::ShaderModule,
-) -> WgpuRenderPipeline {
-    let raw = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(specification.label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -604,8 +660,7 @@ fn create_render_pipeline(
         },
         multiview_mask: None,
         cache: None,
-    });
-    WgpuRenderPipeline { raw, specification }
+    })
 }
 
 fn color_target(
@@ -702,6 +757,33 @@ pub(super) fn desktop_scene_blend_state(alpha_mode: wgpu::CompositeAlphaMode) ->
 mod tests {
     use super::*;
     use crate::WgpuContext;
+
+    #[test]
+    fn pipelines_are_made_beside_the_first_frame() {
+        use std::sync::mpsc::channel;
+        let made = Arc::new(AtomicUsize::new(0));
+        let (go, wait) = channel::<()>();
+        let counting = |before: Box<dyn FnOnce() + Send>| {
+            let made = made.clone();
+            Arc::new(Lazy::new(Box::new(move || {
+                before();
+                made.fetch_add(1, Ordering::Relaxed)
+            })))
+        };
+        let slow = counting(Box::new(move || wait.recv().unwrap()));
+        let others = [(); 40].map(|()| counting(Box::new(|| ())));
+        let making = Making::start(std::iter::once(slow.clone()).chain(others.iter().cloned()).collect());
+        // The one a frame draws with is there while the slow one is made.
+        let _ = **others.last().unwrap();
+        go.send(()).unwrap();
+        drop(making);
+        // Each was made once, and what nobody had begun when its window went
+        // is still made for who asks.
+        for pipeline in others.iter().chain([&slow]) {
+            let _ = ***pipeline;
+        }
+        assert_eq!(made.load(Ordering::Relaxed), 41);
+    }
 
     #[test]
     fn generated_layouts_create_every_pipeline_and_bind_group() -> anyhow::Result<()> {

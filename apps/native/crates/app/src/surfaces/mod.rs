@@ -3,6 +3,9 @@
 //! still waits for its owner is marked here.
 pub mod sheet_layout;
 
+/// This computer, in a sentence.
+pub const HERE: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
+
 pub mod recovery;
 
 // Alerts are attached, except saving over a changed file, which needs a watcher.

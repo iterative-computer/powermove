@@ -1,11 +1,8 @@
 use super::{
-    super::{LINKS, LocalLink, is_text, opens_urls, resolve_local_link_path},
+    super::{MEDIA_REFUSED, LocalLink, local_link, opens_urls, resolve_local_link_path},
     desktop,
 };
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub fn reveal(path: &Path) {
     let path = path.to_owned();
@@ -30,18 +27,12 @@ pub fn open_document(path: &Path) -> bool {
     desktop(move |p| p.open_with_system(&path))
 }
 pub fn media_document(path: &Path) -> Result<PathBuf, &'static str> {
-    const MOVED: &str = "That file couldn’t be found. It may have moved.";
-    const REFUSED: &str = "That file isn’t an image, video or sound, so it wasn’t opened.";
-    let resolved = path.canonicalize().map_err(|_| MOVED)?;
-    let metadata = resolved.symlink_metadata().map_err(|_| MOVED)?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
-        return Err(REFUSED);
-    }
+    let resolved = super::super::media_file(path)?;
     let mime = std::process::Command::new("file")
         .args(["-b", "--mime-type", "--"])
         .arg(&resolved)
         .output()
-        .map_err(|_| REFUSED)?;
+        .map_err(|_| MEDIA_REFUSED)?;
     if mime.status.success()
         && ["image/", "video/", "audio/"]
             .iter()
@@ -49,36 +40,7 @@ pub fn media_document(path: &Path) -> Result<PathBuf, &'static str> {
     {
         Ok(resolved)
     } else {
-        Err(REFUSED)
-    }
-}
-pub(crate) fn local_link(resolved: &std::path::Path) -> LocalLink {
-    let Ok(metadata) = std::fs::symlink_metadata(resolved) else {
-        return LocalLink::Reveal;
-    };
-    if metadata.is_dir() {
-        return LocalLink::Folder;
-    }
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
-        return LocalLink::Reveal;
-    }
-    let end = resolved
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let listed = LINKS
-        .iter()
-        .find(|(_, ends)| ends.split_whitespace().any(|e| e == end))
-        .map(|(link, _)| *link);
-    match listed {
-        Some(LocalLink::Text) if !is_text(resolved) => {}
-        Some(link) => return link,
-        None => {}
-    }
-    if media_document(resolved).is_ok() {
-        LocalLink::Document
-    } else {
-        LocalLink::Reveal
+        Err(MEDIA_REFUSED)
     }
 }
 pub fn open_local_link(raw: &str) -> Result<Option<PathBuf>, &'static str> {

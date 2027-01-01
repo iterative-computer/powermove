@@ -29,6 +29,7 @@ use crate::{
     alert::{Alert, Button},
     session::Controller,
 };
+use super::{AUTO_DOWNLOAD, READY_MESSAGE, RELAUNCH_NOW, RELEASES_PAGE, current_version, storage};
 use gpui::*;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -39,7 +40,6 @@ use objc2_foundation::{NSBundle, NSString};
 use pm_kernel::state::StateSnapshot;
 use pm_services::{
     Result as ServiceResult, ServiceErrorCode,
-    storage::ServiceStorage,
     surface_backing::maintenance::{Release, ReleaseClaim, ReleaseHost, WhatsNew},
 };
 use pm_agents::approved::{Switch, Updates};
@@ -52,23 +52,15 @@ use std::{
 };
 
 const SEEN: &str = "app.whats-new.seen";
-/// Settings › General › Download Updates Automatically (a profile setting):
-/// on unless it was turned off.
-pub(crate) const AUTO_DOWNLOAD: &str = "autoDownloadUpdates";
 /// The version whose ready toast was closed: it never shows for it again.
 const DISMISSED: &str = "app.update.dismissed";
 /// The ready update's appcast notes, for What's New once it is installed.
 const NOTES: &str = "app.update.notes";
-/// The ready toast's words and its action.
-pub(crate) const READY_MESSAGE: &str = "Update installed.";
-pub(crate) const RELAUNCH_NOW: &str = "Relaunch Now";
 /// How often the ready toast looks at what the app is doing.
 const TICK: Duration = Duration::from_secs(1);
 /// After Relaunch Now, the toast stays away this long while the quit starts.
 const RELAUNCH_SETTLE: Duration = Duration::from_secs(10);
 const FIXTURE: &str = "update-feed.json";
-pub const RELEASES_PAGE: &str = "https://github.com/iterative-computer/powermove/releases";
-
 /// What the development fixture holds: the release history for What's New.
 #[derive(Clone, Default, Deserialize)]
 pub struct Feed {
@@ -97,10 +89,6 @@ fn fixture(profile: &Path) -> Option<PathBuf> {
     let path = profile.join(FIXTURE);
     (cfg!(debug_assertions) && path.is_file()).then_some(path)
 }
-/// The running app's version: the bundle's, else the crate's.
-pub fn current_version() -> String {
-    info_string("CFBundleShortVersionString").unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
-}
 pub(crate) fn info_string(key: &str) -> Option<String> {
     NSBundle::mainBundle()
         .objectForInfoDictionaryKey(&NSString::from_str(key))
@@ -110,9 +98,6 @@ pub(crate) fn info_string(key: &str) -> Option<String> {
 fn read_feed(path: &Path) -> std::result::Result<Feed, ServiceErrorCode> {
     let bytes = std::fs::read(path).map_err(|_| ServiceErrorCode::Unavailable)?;
     serde_json::from_slice(&bytes).map_err(|_| ServiceErrorCode::InvalidData)
-}
-pub(crate) fn storage(profile: &Path) -> ServiceResult<ServiceStorage> {
-    ServiceStorage::open(profile.join("updates"))
 }
 
 #[derive(Default)]

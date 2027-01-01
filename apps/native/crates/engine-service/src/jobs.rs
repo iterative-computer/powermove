@@ -749,7 +749,10 @@ fn job_renderer() -> std::result::Result<pm_render::Renderer, pm_render::RenderE
     let mut renderer = pm_render::Renderer::headless()?;
     // A card that may not draw it says so itself (`pm_studio3d_engine::allowed`).
     #[cfg(not(target_os = "macos"))]
-    renderer.set_draws_3d(true);
+    {
+        renderer.set_draws_3d(true);
+        renderer.set_plain_sources(true);
+    }
     renderer
         .effects_mut()
         .watchdog

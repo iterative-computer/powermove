@@ -32,7 +32,7 @@ use gpui::{
     WindowButtonLayout, WindowParams,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{Pixels, Point, px};
+use gpui::{MouseButton, Pixels, Point, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -40,9 +40,11 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 // Values match the defaults on GTK.
 // Taken from https://github.com/GNOME/gtk/blob/main/gtk/gtksettings.c#L320
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+/// In milliseconds of the desktop's own clock, which every press carries: a
+/// busy app that takes the second one late still sees a double click.
+const DOUBLE_CLICK_INTERVAL: u32 = 400;
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
+const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 pub(crate) const KEYRING_LABEL: &str = "gpui-ce";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -851,8 +853,34 @@ pub(super) fn reveal_path_internal(
         .detach();
 }
 
+/// Counts presses that belong together: the same button, in the same place,
+/// soon after the one before. Time is the event's own, in milliseconds, so a
+/// slow frame between two presses doesn't pull them apart.
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bool {
+#[derive(Default)]
+pub(crate) struct Clicks {
+    last: Option<(MouseButton, Point<Pixels>, u32)>,
+    pub(crate) count: usize,
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+impl Clicks {
+    /// A press at `time`, and which one in a row it is.
+    pub(crate) fn press(&mut self, button: MouseButton, place: Point<Pixels>, time: u32) -> usize {
+        let again = self.last.is_some_and(|(last_button, last_place, last)| {
+            last_button == button
+                && is_within_click_distance(last_place, place)
+                // The clock starts again at 0 after 49 days.
+                && time.wrapping_sub(last) < DOUBLE_CLICK_INTERVAL
+        });
+        self.count = if again { self.count + 1 } else { 1 };
+        self.last = Some((button, place, time));
+        self.count
+    }
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bool {
     let diff = a - b;
     diff.x.abs() <= DOUBLE_CLICK_DISTANCE && diff.y.abs() <= DOUBLE_CLICK_DISTANCE
 }
@@ -1400,6 +1428,30 @@ mod tests {
         assert_eq!(filter.pattern_filters(), ["*.mov", "*.MOV"]);
     }
 
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn presses_count_by_the_events_time() {
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        let here = Point::new(px(10.0), px(10.0));
+        let away = Point::new(px(30.0), px(10.0));
+        let mut clicks = Clicks::default();
+        // The first press of all, however early the clock.
+        assert_eq!(clicks.press(left, here, 5), 1);
+        assert_eq!(clicks.press(left, here, 404), 2);
+        assert_eq!(clicks.press(left, here, 500), 3);
+        // Too late, another place, another button.
+        assert_eq!(clicks.press(left, here, 900), 1);
+        assert_eq!(clicks.press(left, away, 950), 1);
+        assert_eq!(clicks.press(right, away, 1000), 1);
+        // A release takes the count of its press.
+        assert_eq!(clicks.press(right, away, 1100), 2);
+        assert_eq!(clicks.count, 2);
+        // The clock started again in between.
+        assert_eq!(clicks.press(left, here, u32::MAX - 50), 1);
+        assert_eq!(clicks.press(left, here, 100), 2);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
     fn test_is_within_click_distance() {
         let zero = Point::new(px(0.0), px(0.0));
