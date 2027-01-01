@@ -307,7 +307,7 @@ impl Host {
         // Without a place of its own it would stand below the content.
         let layer = |view: AnyView| div().absolute().inset_0().child(view);
         let tiling = window_tiling(window);
-        let corners = window_corners(&tokens, tiling);
+        let corners = window_corners(&tokens, tiling, window);
         let rounded = |mut d: Div| {
             d.style().corner_radii = CornersRefinement {
                 top_left: Some(corners.top_left.into()),
@@ -884,7 +884,11 @@ fn window_tiling(window: &Window) -> Tiling {
         _ => Tiling::tiled(),
     }
 }
-fn window_corners(t: &Tokens, tiling: Tiling) -> Corners<Pixels> {
+/// Square where nothing can be seen through them: without room for a shadow.
+fn window_corners(t: &Tokens, tiling: Tiling, window: &Window) -> Corners<Pixels> {
+    if window.outer_margin() == Edges::default() {
+        return Corners::default();
+    }
     // Concentric with the panels, a dock's gap inside it.
     let radius = px(t.metrics.panel_radius + t.metrics.dock_gap);
     let corner = |a: bool, b: bool| if a || b { Pixels::ZERO } else { radius };
@@ -899,7 +903,7 @@ fn window_corners(t: &Tokens, tiling: Tiling) -> Corners<Pixels> {
 /// room for a shadow is not drawn rounded.
 pub fn over_window<E: Styled>(mut over: E, t: &Tokens, window: &Window) -> E {
     if window.outer_margin() != Edges::default() {
-        let corners = window_corners(t, window_tiling(window));
+        let corners = window_corners(t, window_tiling(window), window);
         over.style().corner_radii = CornersRefinement {
             top_left: Some(corners.top_left.into()),
             top_right: Some(corners.top_right.into()),

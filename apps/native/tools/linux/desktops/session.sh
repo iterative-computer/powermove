@@ -128,7 +128,7 @@ x11)
   running+=($!)
   until_there xdpyinfo
   xsetroot -solid '#c2683a'
-  case ${PM_WM:-xfwm4} in
+  case ${PM_WM:=xfwm4} in
     xfwm4) xfsettingsd >"$log/settings.log" 2>&1 & xfwm4 --compositor=on >"$log/shell.log" 2>&1 & ;;
     kwin_x11) kwin_x11 >"$log/shell.log" 2>&1 & ;;
     mutter) mutter --x11 >"$log/shell.log" 2>&1 & ;;
@@ -136,6 +136,16 @@ x11)
   esac
   running+=($!)
   until_there wmctrl -m
+  # Plasma's services tell its dark and light and its buttons here too.
+  if [[ $PM_WM = kwin_x11 ]]; then
+    for service in kded5 plasmashell; do "$service" >"$log/$service.log" 2>&1 & running+=($!); done
+  fi
+  # As the desktops do it: the text's size, for who reads it as the scale.
+  if [[ -n ${PM_SCALE:-} ]]; then
+    dpi=$(python3 -c "print(round(96 * $PM_SCALE))")
+    [[ $PM_WM != xfwm4 ]] || xfconf-query -c xsettings -np /Xft/DPI -t int -s "$dpi"
+    echo "Xft.dpi: $dpi" | xrdb -merge
+  fi
   shot() { import -window root "$1"; }
   windows() { python3 "$here/x_windows.py"; }
   front() { wmctrl -xa "$1"; }

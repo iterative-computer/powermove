@@ -3138,7 +3138,9 @@ impl Window {
     fn measure(&mut self) {
         let size = self.platform_window.content_size();
         self.margin = match (self.outer_margin, self.platform_window.window_decorations()) {
-            (true, Decorations::Client { tiling }) if !self.platform_window.is_fullscreen() => {
+            (true, Decorations::Client { tiling })
+                if !self.platform_window.is_fullscreen() && self.platform_window.has_shadow_room() =>
+            {
                 // On whole device pixels, or everything in it would be blurred.
                 let inset = self.client_inset.unwrap_or_default();
                 let inset = px((f32::from(inset) * self.scale_factor).round() / self.scale_factor);
