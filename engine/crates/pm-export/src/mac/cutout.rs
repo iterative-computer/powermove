@@ -808,7 +808,7 @@ mod tests {
     }
 
     /// Cut out a real video: `PM_CUTOUT_IN=clip.mov PM_CUTOUT_OUT=new.mov`,
-    /// with `PM_CUTOUT_RANGE=2,4` and an `interpret` in `PM_CUTOUT_AS`.
+    /// with `PM_CUTOUT_RANGE=2,4`, `PM_CUTOUT_SUBJECT=object` and an `interpret` in `PM_CUTOUT_AS`.
     #[test]
     #[ignore = "needs a video"]
     fn cuts_out_a_video() {
@@ -818,12 +818,17 @@ mod tests {
             let (from, to) = r.split_once(',').unwrap();
             (from.parse().unwrap(), to.parse().unwrap())
         });
+        let subject = match text("PM_CUTOUT_SUBJECT").as_deref() {
+            Some("person") => Subject::Person,
+            Some("object") => Subject::Object,
+            _ => Subject::Auto,
+        };
         let mut interp = text("PM_CUTOUT_AS")
             .map(|i| Interpretation::from_json(&serde_json::from_str(&i).unwrap()).0)
             .unwrap_or_default();
         interp.clip = pm_media::clip::ClipTiming::of_asset(text("PM_CUTOUT_LEGACY").is_none().then_some(2.0));
         let made = cut_out(
-            &path("PM_CUTOUT_IN"), &path("PM_CUTOUT_OUT"), range, Subject::Auto, &interp, &|_| {}, &|| false,
+            &path("PM_CUTOUT_IN"), &path("PM_CUTOUT_OUT"), range, subject, &interp, &|_| {}, &|| false,
         );
         println!("{made:?}");
         made.unwrap();
