@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""A virtual pointer for the desktop, spoken straight over the Wayland socket.
+
+    pointer.py hold             stays connected until it is stopped
+    pointer.py wheel <notches>  turns the wheel: down, or up when negative
+
+A desktop without devices has no pointer to give to a window, and sway's own
+`seat - cursor` then moves one that no window hears of; so one is held. Sway's
+wheel buttons count a hundred-and-twentieth of a notch, so the wheel is here.
+"""
+import os
+import signal
+import socket
+import struct
+import sys
+
+DISPLAY, REGISTRY, MANAGER, POINTER, DONE = 1, 2, 3, 4, 5
+WHEEL, VERTICAL = 0, 0
+
+
+def request(target, opcode, body):
+    return struct.pack("=IHH", target, opcode, 8 + len(body)) + body
+
+
+def text(value):
+    raw = value.encode() + b"\0"
+    return struct.pack("=I", len(raw)) + raw.ljust((len(raw) + 3) & ~3, b"\0")
+
+
+wayland = socket.socket(socket.AF_UNIX)
+wayland.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"]))
+wayland.sendall(request(DISPLAY, 1, struct.pack("=I", REGISTRY)))
+
+interface = "zwlr_virtual_pointer_manager_v1"
+data = b""
+while True:
+    data += wayland.recv(65536)
+    at = data.find(interface.encode() + b"\0")
+    if at >= 0:
+        # wl_registry.global: the name's number stands before the text's length.
+        name = struct.unpack_from("=I", data, at - 8)[0]
+        break
+wayland.sendall(
+    request(REGISTRY, 0, struct.pack("=I", name) + text(interface) + struct.pack("=II", 1, MANAGER))
+    + request(MANAGER, 0, struct.pack("=II", 0, POINTER))
+)
+if sys.argv[1] == "hold":
+    signal.pause()
+
+notches = int(sys.argv[2])
+step = 1 if notches > 0 else -1
+for _ in range(abs(notches)):
+    wayland.sendall(
+        request(POINTER, 5, struct.pack("=I", WHEEL))  # axis_source
+        + request(POINTER, 7, struct.pack("=IIii", 0, VERTICAL, step * 15 * 256, step))  # axis_discrete
+        + request(POINTER, 4, b"")  # frame
+    )
+# wl_display.sync: the compositor has read it all when it answers.
+wayland.sendall(request(DISPLAY, 0, struct.pack("=I", DONE)))
+data = b""
+while struct.pack("=IHH", DONE, 0, 12) not in data:
+    data += wayland.recv(65536)

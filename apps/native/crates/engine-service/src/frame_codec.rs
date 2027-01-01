@@ -6,38 +6,17 @@
 //! A frame is cut into stripes of [`STRIPE_ROWS`] rows, each coded on its
 //! own so reads decode them in parallel: every channel's 16-bit values
 //! become the wrapping difference from the pixel to their left, split into
-//! two byte planes (low first), then LZFSE (Apple's Compression framework).
+//! two byte planes (low first), then packed: LZFSE on the Mac (Apple's
+//! Compression framework), Zstandard's fastest level elsewhere. Each has a
+//! magic of its own: a cache is never read by the other.
 //! Flat and smoothly varying areas (most of a motion graphics frame, and
 //! every transparent pixel) shrink to a few bytes; the decoded bytes are
 //! exactly the stored ones.
 
 /// Rows per independently coded stripe.
 const STRIPE_ROWS: usize = 64;
-const MAGIC: &[u8; 4] = b"PMZ4";
-/// `COMPRESSION_LZFSE` (`compression.h`).
-const LZFSE: i32 = 0x801;
 /// Stripes coded or decoded at once.
 const THREADS: usize = 4;
-
-#[link(name = "compression")]
-unsafe extern "C" {
-    fn compression_encode_buffer(
-        dst: *mut u8,
-        dst_size: usize,
-        src: *const u8,
-        src_size: usize,
-        scratch: *mut std::ffi::c_void,
-        algorithm: i32,
-    ) -> usize;
-    fn compression_decode_buffer(
-        dst: *mut u8,
-        dst_size: usize,
-        src: *const u8,
-        src_size: usize,
-        scratch: *mut std::ffi::c_void,
-        algorithm: i32,
-    ) -> usize;
-}
 
 /// Bytes of one value (a half float).
 const VALUE: usize = 2;
@@ -75,17 +54,7 @@ pub fn encode(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
                         .map(|stripe| {
                             split(stripe, row, &mut planes);
                             let mut packed = vec![0u8; planes.len()];
-                            // SAFETY: both buffers are valid for the sizes given.
-                            let n = unsafe {
-                                compression_encode_buffer(
-                                    packed.as_mut_ptr(),
-                                    packed.len(),
-                                    planes.as_ptr(),
-                                    planes.len(),
-                                    std::ptr::null_mut(),
-                                    LZFSE,
-                                )
-                            };
+                            let n = pack(&planes, &mut packed);
                             if n == 0 {
                                 (planes.clone(), false)
                             } else {
@@ -158,18 +127,7 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
                     group.iter_mut().all(|(dst, (coded, packed, raw))| {
                         let planes: &[u8] = if *packed {
                             planes.resize(*raw, 0);
-                            // SAFETY: both buffers are valid for the sizes given.
-                            let n = unsafe {
-                                compression_decode_buffer(
-                                    planes.as_mut_ptr(),
-                                    planes.len(),
-                                    coded.as_ptr(),
-                                    coded.len(),
-                                    std::ptr::null_mut(),
-                                    LZFSE,
-                                )
-                            };
-                            if n != *raw {
+                            if unpack(coded, &mut planes) != *raw {
                                 return false;
                             }
                             &planes
@@ -190,6 +148,79 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 /// A stripe's coded bytes, whether they are compressed (else the planes as
 /// they are), and its decoded length.
 type Span<'a> = (&'a [u8], bool, usize);
+
+#[cfg(target_os = "macos")]
+use lzfse::{MAGIC, pack, unpack};
+#[cfg(target_os = "macos")]
+mod lzfse {
+    pub const MAGIC: &[u8; 4] = b"PMZ4";
+    /// `COMPRESSION_LZFSE` (`compression.h`).
+    const LZFSE: i32 = 0x801;
+
+    #[link(name = "compression")]
+    unsafe extern "C" {
+        fn compression_encode_buffer(
+            dst: *mut u8,
+            dst_size: usize,
+            src: *const u8,
+            src_size: usize,
+            scratch: *mut std::ffi::c_void,
+            algorithm: i32,
+        ) -> usize;
+        fn compression_decode_buffer(
+            dst: *mut u8,
+            dst_size: usize,
+            src: *const u8,
+            src_size: usize,
+            scratch: *mut std::ffi::c_void,
+            algorithm: i32,
+        ) -> usize;
+    }
+
+    /// The length of `bytes` packed into `out`; 0 when they don't fit.
+    pub fn pack(bytes: &[u8], out: &mut [u8]) -> usize {
+        // SAFETY: both buffers are valid for the sizes given.
+        unsafe {
+            compression_encode_buffer(
+                out.as_mut_ptr(),
+                out.len(),
+                bytes.as_ptr(),
+                bytes.len(),
+                std::ptr::null_mut(),
+                LZFSE,
+            )
+        }
+    }
+    /// The length of `packed` unpacked into `out`.
+    pub fn unpack(packed: &[u8], out: &mut [u8]) -> usize {
+        // SAFETY: both buffers are valid for the sizes given.
+        unsafe {
+            compression_decode_buffer(
+                out.as_mut_ptr(),
+                out.len(),
+                packed.as_ptr(),
+                packed.len(),
+                std::ptr::null_mut(),
+                LZFSE,
+            )
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+use zstandard::{MAGIC, pack, unpack};
+#[cfg(not(target_os = "macos"))]
+mod zstandard {
+    pub const MAGIC: &[u8; 4] = b"PMS4";
+
+    /// The length of `bytes` packed into `out`; 0 when they don't fit.
+    pub fn pack(bytes: &[u8], out: &mut [u8]) -> usize {
+        zstd::bulk::compress_to_buffer(bytes, out, 1).unwrap_or(0)
+    }
+    /// The length of `packed` unpacked into `out`.
+    pub fn unpack(packed: &[u8], out: &mut [u8]) -> usize {
+        zstd::bulk::decompress_to_buffer(packed, out).unwrap_or(0)
+    }
+}
 
 /// `stripe`'s rows as left-difference byte planes, low byte first.
 fn split(stripe: &[u8], row: usize, planes: &mut Vec<u8>) {

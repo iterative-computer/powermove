@@ -22,8 +22,11 @@ fn main() {
         }
     });
     while !scenario.is_finished() {
-        let until = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.005);
-        objc2_foundation::NSRunLoop::mainRunLoop().runUntilDate(&until);
+        #[cfg(target_os = "macos")]
+        {
+            let until = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.005);
+            objc2_foundation::NSRunLoop::mainRunLoop().runUntilDate(&until);
+        }
         pm_text::host::serve(&mut fonts, broker.take_asks());
         std::thread::sleep(Duration::from_millis(1));
     }

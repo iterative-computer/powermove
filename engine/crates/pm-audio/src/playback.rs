@@ -800,9 +800,9 @@ impl Playback {
         cache: Arc<SourceCache>,
         config: PlaybackConfig,
     ) -> Result<Playback> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "output"))]
         let info = crate::device::linux::playback_info();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", feature = "output")))]
         let info = crate::device::default_output_info()?;
         // The real stream gets its actual device schedule after open.
         // Its temporary context is Mach-only, never a headless interval.
@@ -817,7 +817,7 @@ impl Playback {
             info.latency_us(),
             initial_schedule,
         )?;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "output"))]
         let stream = {
             side.consumer.transition = Some(crate::device::linux::Transition::new(
                 info.sample_rate,
@@ -827,7 +827,7 @@ impl Playback {
                 side.callback(out, channels, host_us)
             })?
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", feature = "output")))]
         let stream = OutputStream::open(move |out, channels, host_us| {
             side.callback(out, channels, host_us)
         })?;
@@ -836,9 +836,9 @@ impl Playback {
             .latency_us
             .store(stream.info.latency_us(), Ordering::Relaxed);
         let rate = stream.info.sample_rate;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "output"))]
         let watch = stream.watcher();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", feature = "output")))]
         let watch = move || crate::device::default_output_state(rate);
         let device = watch().map(|(id, _)| id);
         let schedule = crate::realtime::AudioSchedule::new(rate, stream.info.buffer_frames, device);
@@ -1339,7 +1339,7 @@ impl Playback {
 
     pub fn device(&self) -> Option<&crate::device::DeviceInfo> {
         let stream = self.stream.as_ref()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "output"))]
         if !stream.connected() {
             return None;
         }

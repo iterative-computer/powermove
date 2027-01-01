@@ -3,7 +3,7 @@
 //! worker nor the main thread ever does. The latest frame always gets its turn:
 //! one that arrives too soon waits, so a settled viewer's plot shows its picture.
 use async_channel::Sender;
-use pm_gpu::bridge_out::surface::ExportedSurface;
+use crate::screen::Surface;
 use pm_render::scopes::{ScopeConfig, ScopeFrame, ScopePass, ScopeReadback};
 use std::{
     sync::{
@@ -28,7 +28,7 @@ struct Job {
 
 /// Holds the frame until its analysis is recorded, so the pool can't reuse it.
 struct Waiting {
-    surface: Arc<ExportedSurface>,
+    surface: Arc<Surface>,
     config: ScopeConfig,
     frames: Sender<ScopeResult>,
 }
@@ -66,7 +66,7 @@ impl Tap {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        surface: &Arc<ExportedSurface>,
+        surface: &Arc<Surface>,
         config: ScopeConfig,
         frames: &Sender<ScopeResult>,
     ) {

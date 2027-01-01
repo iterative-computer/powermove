@@ -129,6 +129,7 @@ mod tests {
                     headroom: 1.,
                     crop: None,
                 },
+                #[cfg(target_os = "macos")]
                 layer: None,
                 rate: pm_time::Rate::FPS_30,
                 end: None,
