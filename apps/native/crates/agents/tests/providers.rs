@@ -584,9 +584,10 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     let accounts = Accounts::new(f.env.clone(), browser(), Arc::new(|| {}));
     accounts.refresh(Provider::Chatgpt);
     wait(&accounts, Provider::Chatgpt, State::Disconnected);
-    assert!(
+    assert_eq!(
         accounts.status(Provider::Chatgpt).importable,
-        "signed out, the owner's login is offered (its file unopened)"
+        cfg!(target_os = "macos"),
+        "signed out, the owner's login is offered on the Mac (its file unopened), elsewhere never"
     );
     accounts.connect(Provider::Chatgpt);
     wait(&accounts, Provider::Chatgpt, State::Connected);

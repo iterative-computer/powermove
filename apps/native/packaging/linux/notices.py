@@ -44,7 +44,7 @@ def media(dest, ffmpeg):
     for lock, components in [
         (folder / "sources.lock", ("ffmpeg", "zlib", "libvpx", "opus", "dav1d")),
         (ENGINE / "crates/pm-media/native/sources.lock", ("libjpeg-turbo", "openexr", "imath")),
-        (ENGINE / "tools/linux/sources.lock", ("nv-codec-headers",)),
+        (ENGINE / "tools/linux/sources.lock", ("nv-codec-headers", "vulkan-headers", "openh264")),
     ]:
         entries = {row[0]: row for line in lock.read_text().splitlines()
                    if (row := line.split()) and not line.startswith("#")}

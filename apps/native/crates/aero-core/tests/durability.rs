@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pm_aero_core::journal::{JournalWriter, SessionFolder};
+use pm_aero_core::journal::{JournalWriter, SessionFolder, StoreError};
 use pm_aero_core::{
     Error, Host, Image, Input, JournalAppend, OpenArgs, Runtime, StopReason, Tool, ToolLease, sys,
 };
@@ -77,7 +77,17 @@ impl Host for Stored {
 }
 
 fn stored_host(dir: &Path, delay: Duration, result: String) -> Arc<Stored> {
-    let folder = SessionFolder::open(dir).expect("hold the folder");
+    // The last host's relay lets go of the folder a moment after the host is
+    // gone; the app waits the same way (`aero.rs`).
+    let settle = Instant::now() + Duration::from_secs(5);
+    let folder = loop {
+        match SessionFolder::open(dir) {
+            Err(StoreError::Fenced) if Instant::now() < settle => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            opened => break opened.expect("hold the folder"),
+        }
+    };
     let writer = JournalWriter::start(folder).expect("writer");
     let (send, receive) = channel::<Relayed>();
     let relayed = writer.clone();

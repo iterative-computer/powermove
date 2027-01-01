@@ -194,6 +194,10 @@ export interface NativeFacts {
      *  can be bought (Settings › Account › Add Extra Usage…). */
     outOfCredits?: { resets: string | null; upgrade: string | null; extraUsage?: boolean } | null;
   };
+  /** The system, where it isn't a Mac. */
+  system?: string;
+  /** Why Aero can't be used on this system at all; none: it can. */
+  aeroAway?: string | null;
   /** The configured compatible model's display name for its menu heading. */
   connectedModelName?: string | null;
   /** What to tell the user when `connection` isn't "connected". */

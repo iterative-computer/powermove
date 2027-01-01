@@ -1342,7 +1342,7 @@ impl StoreWindow {
         if let Some(error) = failure {
             crate::error_log::shared(cx)
                 .borrow_mut()
-                .push("Store", error);
+                .push("Store", &pm_runtime_v8::plain_error(error));
         }
         match reply {
             Reply::Shelves(generation, result) if generation == self.shelves_generation => {
@@ -1365,7 +1365,7 @@ impl StoreWindow {
                 if let Some(error) = reply.error() {
                     crate::error_log::shared(cx)
                         .borrow_mut()
-                        .push("Store", &error.to_string());
+                        .push("Store", &pm_runtime_v8::plain_error(&error.to_string()));
                 }
                 if self.catalog.receive(reply)
                     && self.kind_filter.is_none()

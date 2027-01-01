@@ -10,11 +10,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The only target the core is built for so far.
-const CORE_TARGET: &str = "aarch64-apple-darwin";
-const ZIG_TARGET: &str = "aarch64-macos";
-/// The macOS the app supports, as Zig names it.
-const ZIG_TRIPLE: &str = "aarch64-macos.13.0";
+/// The targets the core is built for: Rust's name, the pinned Zig that builds
+/// it there, and the oldest system the app supports, as Zig names it.
+const TARGETS: [(&str, &str, &str); 3] = [
+    ("aarch64-apple-darwin", "aarch64-macos", "aarch64-macos.13.0"),
+    ("x86_64-unknown-linux-gnu", "x86_64-linux", "x86_64-linux-gnu.2.39"),
+    ("aarch64-unknown-linux-gnu", "aarch64-linux", "aarch64-linux-gnu.2.39"),
+];
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -34,11 +36,9 @@ fn main() {
     }
 
     let target = env::var("TARGET").unwrap_or_default();
-    if target != CORE_TARGET {
-        return stub(&format!(
-            "the libfx core is only built for {CORE_TARGET}, not {target}"
-        ));
-    }
+    let Some((_, zig_target, zig_triple)) = TARGETS.into_iter().find(|(rust, ..)| *rust == target) else {
+        return stub(&format!("the libfx core is not built for {target}"));
+    };
     let version = match pinned_version(&vendor.join("toolchain.toml")) {
         Some(version) => version,
         None => panic!("vendor/fx/toolchain.toml has no [zig] version"),
@@ -50,7 +50,7 @@ fn main() {
             None => return stub("neither PM_ZIG_HOME nor HOME is set"),
         },
     };
-    let zig = zig_home.join(format!("zig-{ZIG_TARGET}-{version}/zig"));
+    let zig = zig_home.join(format!("zig-{zig_target}-{version}/zig"));
     // Tracked whether or not it exists, so installing the pinned Zig into
     // the same place after a stub build rebuilds the real core (Sol's item
     // 10); see the missing case below for the folder.
@@ -87,7 +87,7 @@ fn main() {
         .current_dir(&vendor)
         .env("ZIG_GLOBAL_CACHE_DIR", zig_home.join("zig-cache"))
         .args(["build", "capi", "fake-server"])
-        .arg(format!("-Dtarget={ZIG_TRIPLE}"))
+        .arg(format!("-Dtarget={zig_triple}"))
         .arg("--cache-dir")
         .arg(out.join("zig-cache"))
         .arg("--prefix")

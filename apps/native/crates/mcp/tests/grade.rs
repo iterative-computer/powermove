@@ -489,4 +489,11 @@ fn text_content_in_other_tools_names_is_refused_with_the_right_keys() {
         ])
         .is_ok()
     );
+    // Its words as an object were stored as "[object Object]"; their channel is one.
+    let title = |words: Value| {
+        plan(vec![json!({"type":"add_layer","layerType":"text","content":{"text":words}})])
+    };
+    let refused = title(json!({"path":"/a"})).err().expect("refused").message;
+    assert_eq!(refused, "A text layer's text is its words, a string.");
+    assert!(title(json!({"v":"Live","kf":[],"expr":null})).is_ok());
 }

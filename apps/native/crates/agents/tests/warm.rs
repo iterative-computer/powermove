@@ -127,6 +127,8 @@ fn preparing_sends_no_prompt_and_each_provider_reuses_only_a_matching_session() 
     for provider in [Provider::Chatgpt, Provider::Claude] {
         let dir = Temp::new();
         let (env, mut req) = fixture(&dir, provider);
+        // A name of its own: the other tests' runs are live beside it.
+        req.run = "prepared".into();
         let log = || fs::read_to_string(req.workspace.join("log")).unwrap_or_default();
         launch::prewarm(&env, req.clone(), None, reserve(&req)).unwrap();
         wait_for(|| !log().is_empty());

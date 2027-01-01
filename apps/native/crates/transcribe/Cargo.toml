@@ -18,3 +18,6 @@ sha2 = "0.10"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # Accelerate's matrix multiply, for the word times (align.rs).
 matrixmultiply = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rayon = "1"

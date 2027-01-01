@@ -277,7 +277,7 @@ pub mod util;
 pub use backend::custom;
 
 pub use api::*;
-pub use pm_pipeline_watch::watch_pipelines;
+pub use pm_pipeline_watch::{watch_pipelines, watched};
 pub use wgt::{
     AdapterInfo, AddressMode, AllocatorReport, AstcBlock, AstcChannel, Backend, BackendOptions,
     Backends, BindGroupLayoutEntry, BindingType, BlendComponent, BlendFactor, BlendOperation,

@@ -3131,7 +3131,7 @@ pub static AUDIT_FIELDS: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// A field a command writes is shared, or kept on this Mac, by one table:
 /// this fails when the table doesn't know one it added. Projects large enough
 /// to time a command by are left out, and so is all while [`AUDIT_FIELDS`] is
-/// off.
+/// off. A test that means to write a field nobody knows calls it `unknown`.
 #[cfg(feature = "field-audit")]
 fn audit_fields(before: Option<&Node>, after: Option<&Node>) {
     if !AUDIT_FIELDS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3145,7 +3145,9 @@ fn audit_fields(before: Option<&Node>, after: Option<&Node>) {
     let (Some(old), Some(new)) = (unknown(before), unknown(after)) else {
         return;
     };
-    let added: Vec<_> = new.iter().filter(|name| !old.contains(name)).collect();
+    let added: Vec<_> = (new.iter())
+        .filter(|name| !old.contains(name) && !name.ends_with(".unknown"))
+        .collect();
     assert!(
         added.is_empty(),
         "pm_model::shared_tree::fields doesn't know {added:?}: decide where it may go"

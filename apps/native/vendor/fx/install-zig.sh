@@ -13,6 +13,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 pin="$here/toolchain.toml"
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) target=aarch64-macos ;;
+  Linux-x86_64) target=x86_64-linux ;;
+  Linux-aarch64) target=aarch64-linux ;;
   *) echo "install-zig.sh: no pinned Zig for $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
 value() { # value <section> <key>
@@ -36,7 +38,7 @@ work=$(mktemp -d "$home/.install.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 echo "Downloading $url"
 curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error -o "$work/zig.tar.xz" "$url"
-got=$(shasum -a 256 "$work/zig.tar.xz" | awk '{print $1}')
+got=$({ command -v shasum >/dev/null && shasum -a 256 "$work/zig.tar.xz" || sha256sum "$work/zig.tar.xz"; } | awk '{print $1}')
 if [ "$got" != "$sha" ]; then
   echo "install-zig.sh: sha256 mismatch: expected $sha, got $got" >&2
   exit 1

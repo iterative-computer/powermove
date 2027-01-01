@@ -695,12 +695,7 @@ impl Tools {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = crate::child::own_signals(&mut command)
+        let mut child = crate::child::own_group(&mut command)
             .spawn()
             .map_err(failed)?;
         let stdin = child.stdin.take().expect("piped");
@@ -805,13 +800,7 @@ impl Tools {
 }
 impl Drop for Tools {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        // SAFETY: signals this run's own tool server process group.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGTERM);
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::child::end(&mut self.child, Duration::ZERO);
     }
 }
 
