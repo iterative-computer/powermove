@@ -9,7 +9,7 @@
 //! * `mac` (macOS): VideoToolbox ProRes, H.264, and HEVC with session-property color
 //!   tags, AVAssetWriter MOV/MP4 with section 17 timescales and a `tmcd` track, then
 //!   [`verify`] and an [`atomic`] move into place.
-//! * `movie` (engine integration off macOS): H.264 and HEVC through NVENC, AAC and PCM,
+//! * `movie` (engine integration off macOS): H.264 and HEVC through FFmpeg, AAC and PCM,
 //!   muxed by FFmpeg, verified by decoding the whole file.
 //! * `webm` (engine integration): VP9 and VP8 (with alpha) through libvpx and Opus through libopus,
 //!   muxed by FFmpeg, verified by demuxing and decoding.
@@ -265,6 +265,12 @@ pub enum Error {
     Io(String),
     #[error("encoder: {0}")]
     Encode(String),
+    #[error("The video encoder stopped working. No file was saved.")]
+    VideoStopped,
+    #[error("H.264 export on the processor needs the OpenH264 codec.")]
+    NeedsOpenH264,
+    #[error("{0}")]
+    OpenH264(String),
     #[error("encoder: {0}")]
     EncoderBackpressure(String),
     #[error("muxer: {0}")]
@@ -308,7 +314,7 @@ pub enum CardLacks {
     Hevc,
     #[error("This computer’s graphics card doesn’t encode 10-bit HEVC")]
     TenBit,
-    #[error("This computer’s graphics card doesn’t encode pictures this large in this format")]
+    #[error("This computer can’t encode video this large in this format")]
     Size,
 }
 

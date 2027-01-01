@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, SupportedBufferSize};
 
+pub mod input;
 mod transition;
 pub(crate) use transition::Transition;
 
