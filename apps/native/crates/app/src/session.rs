@@ -350,6 +350,8 @@ pub struct Controller {
     pub captions: crate::captions_panel::State,
     /// A cut heard Before, while it plays (Review Cuts).
     pub cut_preview: crate::cut_review::Preview,
+    /// Cut Out Subject, while it runs.
+    pub cutting: Option<crate::cutout::Running>,
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
     pub agent_changes: crate::agent_changes::State,
@@ -1985,6 +1987,7 @@ impl Controller {
             shell: None,
             cloud: Default::default(),
             captions: Default::default(),
+            cutting: None,
             cut_preview: Default::default(),
             review: Default::default(),
             agent_changes: Default::default(),
@@ -6261,6 +6264,12 @@ impl Controller {
             "cancelImport" | "cancel" | "deselect" if self.importing.is_some() => {
                 if let Some(cancel) = &self.importing {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            "cutOutSubject" => self.cut_out_subject(cx),
+            "cancelCutout" => {
+                if let Some(running) = &self.cutting {
+                    running.cancel();
                 }
             }
             // A Properties row's Show in Graph Editor: the Timeline comes

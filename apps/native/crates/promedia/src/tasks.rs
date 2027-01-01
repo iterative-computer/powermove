@@ -14,6 +14,8 @@ pub enum TaskKind {
     Purge,
     /// Generate Captions: speech heard, in seconds of source audio.
     Captions,
+    /// Cut Out Subject: seconds of media looked at.
+    Cutout,
 }
 impl TaskKind {
     pub fn label(&self) -> &'static str {
@@ -25,6 +27,7 @@ impl TaskKind {
             Self::Export => "Exporting",
             Self::Purge => "Freeing Disk Space",
             Self::Captions => "Generating Captions",
+            Self::Cutout => "Cutting Out Subject",
         }
     }
     pub fn symbol(&self) -> &'static str {
@@ -36,6 +39,7 @@ impl TaskKind {
             Self::Export => "square.and.arrow.up",
             Self::Purge => "trash",
             Self::Captions => "captions.bubble",
+            Self::Cutout => "person.crop.rectangle",
         }
     }
 }
