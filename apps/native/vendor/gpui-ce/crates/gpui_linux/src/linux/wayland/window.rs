@@ -143,8 +143,8 @@ pub struct WaylandWindowState {
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
-    /// The size the window was asked for, without its shadow, until the first
-    /// configure says whether there is one.
+    /// The size a window about to show was asked for, without its shadow,
+    /// until the first configure says whether there is one.
     asked_size: Option<Size<Pixels>>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
     icon: Option<Arc<ImageBuffer<Rgba<u8>, Vec<u8>>>>,
@@ -1876,9 +1876,12 @@ impl PlatformWindow for WaylandWindow {
             window_geometry.size.height,
         );
 
-        state
-            .globals
-            .executor
+        let executor = state.globals.executor.clone();
+        drop(state);
+        if !self.0.is_configured() {
+            self.borrow_mut().asked_size = Some(window_geometry.size.map(|v| px(v as f32)));
+        }
+        executor
             .spawn(async move { state_ptr.resize(size) })
             .detach();
     }
