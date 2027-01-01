@@ -486,7 +486,14 @@ impl Controller {
                 return;
             };
             if !enqueue {
-                // The progress sheet remains visible until Hide or Done.
+                let _ = this.update(cx, |v, cx| {
+                    if v.builtins.export_job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
+                        if queue_id.is_none() {
+                            v.close_export_sheet(cx);
+                        }
+                        cx.notify();
+                    }
+                });
                 let _ = runtime.observe_export(json!({
                     "phase":"preparing", "path":destination, "format": typed.format
                 }));

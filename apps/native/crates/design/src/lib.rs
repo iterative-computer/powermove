@@ -134,9 +134,6 @@ pub struct Colors {
     pub brand_claude: u32,
     /// Pure white: marks drawn over the welcome field.
     pub white: u32,
-    pub export_ink: u32,
-    pub export_success: u32,
-    pub export_action: u32,
     /// Pure black: veils and a clear window's backing.
     pub black: u32,
 }
@@ -189,9 +186,6 @@ pub struct TypeScale {
     pub semibold_weight: f32,
     /// Heading and Display, the only semibold text.
     pub display_weight: f32,
-    pub export_label: f32,
-    pub export_name: f32,
-    pub export_title: f32,
     /// Line height multipliers. Leading is a multiplier, never a point size.
     pub dense_leading: f32,
     pub reading_leading: f32,
@@ -470,30 +464,11 @@ pub struct Metrics {
     /// Tallest a sheet's option body grows before it scrolls, so the sheet
     /// and its footer stay on screen.
     pub sheet_body_max: f32,
-    /// Compact two-line export queue rows and their inline progress indicator.
-    pub export_job_row: f32,
-    pub export_job_progress_width: f32,
-    pub export_job_progress_height: f32,
+    /// The stroke of a progress ring.
+    pub progress_ring_stroke: f32,
     /// Height of the Export progress sheet's picture of the frame last
     /// encoded: a 16:9 frame across the wide sheet's content.
     pub export_preview: f32,
-    pub export_radius: f32,
-    pub export_range: f32,
-    pub export_progress_footer: f32,
-    pub export_footer: f32,
-    pub export_action: f32,
-    pub export_row: f32,
-    pub export_queue: f32,
-    pub export_options_height: f32,
-    pub export_delivery: f32,
-    pub export_options: f32,
-    pub export_body: f32,
-    pub export_title: f32,
-    pub export_header: f32,
-    pub export_expanded: f32,
-    pub export_height: f32,
-    pub export_progress_width: f32,
-    pub export_width: f32,
     /// Agent composer grows to this many lines, then scrolls.
     pub composer_max_lines: f32,
     /// The agent composer's corner: concentric with the panel corner it
@@ -941,9 +916,6 @@ impl Colors {
             welcome_field_deep: 0xa3301a,
             brand_claude: 0xd97757,
             white: 0xffffff,
-            export_ink: 0x25150b,
-            export_success: 0x59c993,
-            export_action: 0xff701f,
             black: 0x000000,
         }
     }
@@ -1304,28 +1276,9 @@ impl Tokens {
                 sheet_inset: 20.,
                 sheet_value_column: 240.,
                 sheet_width_wide: 600.,
-                sheet_body_max: 440.,
-                export_job_row: 44.,
-                export_job_progress_width: 80.,
-                export_job_progress_height: 2.,
-                export_preview: 252.,
-                export_radius: 10.,
-                export_range: 22.,
-                export_progress_footer: 72.,
-                export_footer: 76.,
-                export_action: 36.,
-                export_row: 34.,
-                export_queue: 214.,
-                export_options_height: 338.,
-                export_delivery: 368.,
-                export_options: 360.,
-                export_body: 396.,
-                export_title: 60.,
-                export_header: 64.,
-                export_expanded: 748.,
-                export_height: 536.,
-                export_progress_width: 496.,
-                export_width: 808.,
+                sheet_body_max: 520.,
+                progress_ring_stroke: 2.,
+                export_preview: 315.,
                 composer_max_lines: 10.,
                 // Derived with the panel corners (`derive_composer_radii`).
                 composer_radius: 0.,
@@ -1422,9 +1375,6 @@ impl Tokens {
                 medium_weight: 500.,
                 semibold_weight: 500.,
                 display_weight: 600.,
-                export_label: 14.,
-                export_name: 18.,
-                export_title: 21.,
                 dense_leading: 1.3,
                 reading_leading: 1.45,
                 text_optical_size: 12.,

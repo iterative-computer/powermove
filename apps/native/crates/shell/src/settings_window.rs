@@ -148,6 +148,25 @@ pub fn form_background(group: bool) -> Retained<NSColor> {
     unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
 }
 
+/// The page's ground as a colour: what a window GPUI draws has behind a form.
+pub fn page_colour(scheme: pm_design::Scheme) -> u32 {
+    let own = pm_design::Tokens::new(scheme, crate::tokens().accessibility).colors.panel;
+    if scheme == pm_design::Scheme::Dark {
+        return own;
+    }
+    let out = std::cell::Cell::new(own);
+    let read = block2::StackBlock::new(|| {
+        if let Some(c) = form_background(false).colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) {
+            let part = |v: f64| (v.clamp(0., 1.) * 255.).round() as u32;
+            out.set(part(c.redComponent()) << 16 | part(c.greenComponent()) << 8 | part(c.blueComponent()));
+        }
+    });
+    if let Some(aqua) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }) {
+        aqua.performAsCurrentDrawingAppearance(&read);
+    }
+    out.get()
+}
+
 fn is_dark(appearance: &NSAppearance) -> bool {
     let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
     appearance

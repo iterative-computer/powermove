@@ -206,7 +206,7 @@ test("preset save is guarded, acknowledged, app-wide and never includes destinat
   f.model.namePreset("  Delivery  ");
   await f.model.savePreset();
   expect(f.model.state.presets).toHaveLength(1);
-  expect(f.model.chosenPreset).toBe("fixture-preset-1");
+  expect(f.model.preset).toBe("fixture-preset-1");
   const op = f.requests.at(-1)!.operation;
   expect(op).toMatchObject({
     type: "command",
@@ -229,11 +229,13 @@ test("both export shortcuts, Return preset-only, and Escape hides progress", asy
   expect(f.model.open).toBe(true);
   f.model.namePreset("Delivery");
   await f.model.key("Enter", false, false, true);
-  // Each opening planned the sheet; Escape ended it on the host; Return
+  // Each opening asked for the queue and planned the sheet; Escape ended it on the host; Return
   // then saved only the preset.
   expect(commands(f)).toEqual([
+    "export.queue.list",
     "export.plan",
     "export.dismiss",
+    "export.queue.list",
     "export.plan",
     "export.preset.save",
   ]);
@@ -352,7 +354,7 @@ test("checking the written file keeps the render complete", () => {
   expect(
     progress({ phase: "checking", frame: 75, total: 300, elapsed: 30 }),
   ).toEqual({
-    leading: "Frame 75 of 300",
+    leading: "Checking the file · frame 75 of 300",
     value: 1,
     ax: "Rendered, checking frame 75 of 300",
   });
@@ -639,23 +641,22 @@ test("Return hides an active render without issuing a second begin or a cancel",
   expect(f.model.state.run.phase).toBe("preparing");
 });
 
-test("edits and choosing Custom detach the selected preset without deleting it", async () => {
+test("edits detach the selected preset without deleting it", async () => {
   const f = fixture();
   await f.model.show();
   f.model.namePreset("Delivery");
   await f.model.savePreset();
-  const preset = f.model.chosenPreset;
+  const preset = f.model.preset;
   expect(preset).not.toBe("");
   for (const edit of [
     () => f.model.set("quality", "social"),
     () => f.model.chooseKind("images"),
     () => f.model.customSize("width", 1280),
-    () => f.model.choosePreset(""),
   ]) {
     await f.model.choosePreset(preset);
-    expect(f.model.chosenPreset).toBe(preset);
+    expect(f.model.preset).toBe(preset);
     await edit();
-    expect(f.model.chosenPreset).toBe("");
+    expect(f.model.preset).not.toBe(preset);
     expect(f.model.state.presets).toHaveLength(1);
   }
 });

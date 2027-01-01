@@ -201,6 +201,12 @@ impl OpenSheet {
         let popup = control.downcast::<NSPopUpButton>().ok()?;
         usize::try_from(popup.indexOfSelectedItem()).ok()
     }
+    /// The segment chosen of a segmented control, if one is.
+    pub fn chosen(&self, id: &str) -> Option<usize> {
+        let control = self.sheet.controls.get(id)?;
+        let control = control.downcast_ref::<objc2_app_kit::NSSegmentedControl>()?;
+        usize::try_from(control.selectedSegment()).ok()
+    }
     pub fn select(&self, id: &str, index: usize) {
         if let Some(popup) = self
             .sheet

@@ -19,7 +19,7 @@ types are Video, Images and Project.
 | State | Values |
 |---|---|
 | `ExportKind` | `Video` · `Images` · `Project` (remembered format per kind, v1.2.0 `remembered`) |
-| `ExportFormat` | Video: `ProRes` (`QuickTime · ProRes`), `Mp4` (`MP4 · H.264 or HEVC`), `WebM` (`WebM · VP9`); Images: `PngSequence` (`PNG sequence`), `Still` (`Still frame (PNG)`); Project: `Pmv` (`Project file (.pmv)`) |
+| `ExportFormat` | Video: `ProRes` (`QuickTime · ProRes`), `Mp4` (`MP4 · H.264 or HEVC`), `WebM` (`WebM · VP9`); Images: `PngSequence` (`PNG Sequence`), `Still` (`Still Frame (PNG)`); Project: `Pmv` (`Project file (.pmv)`) |
 | Sub-format | ProRes `profile`: 422 Proxy, 422 LT, 422, 422 HQ, 4444 (default), 4444 XQ. MP4 `codec`: H.264 (default), HEVC · 10-bit. PNG and still `depth`: 8-bit (default), 16-bit. Settings saved without these fields mean the default. |
 | `FieldSupport` | per format, v1.2.0's `exportFieldSupport` plus the sub-format row first: ProRes {profile, size, fps, range, mblur, audio, alpha; alpha only for 4444 and 4444 XQ}; MP4 {codec, size, fps, range, quality, mblur, audio}; WebM {size, fps, range, quality, mblur, audio}; PNG sequence {depth, size, fps, range, mblur, alpha}; Still {depth, size, mblur, alpha}; Project {} |
 | `scale` | `0.5` · `1` · `2` · `Custom{w, h}` (aspect kept; 16…8192 px) |
@@ -32,74 +32,54 @@ types are Video, Images and Project.
 
 ## 2. Anatomy — settings sheet
 
-Width `m.sheet_width_wide`, inset `m.sheet_inset`, content on `c.panel`
-(language §3: the system owns the glass frame, content is panel material).
+Width `m.sheet_width_wide`, inset `m.sheet_inset`. The settings are **AppKit's
+own form**, the one Settings' page is made with (`settings_window::form`): the
+same page ground, cards, rows, pop-ups, switches, scroller and edge fades. The
+panel says what each part is (`group.tsx`, `metadata.settingsLayout`);
+`export_form.rs` puts the form in the sheet. Nothing in it is drawn by us.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ Export                                                       │  t.heading
-│ [   Video   |   Images   |   Project   ]                     │  NSSegmentedControl, full width
-│ MP4, WebM or ProRes for delivery and editing.                │  t.reading c.secondary
-│ ┌ Output ──────────────────────────────────────────────────┐ │
-│ │ Format          Container and codec…   [MP4 · H.264    ⌄]│ │  sheet_value_column
-│ │ Resolution      Rendered size…         [Full · 1920×1080⌄]│ │
-│ │ Frame Rate      Frames written…        [30 fps         ⌄]│ │
-│ │ Range           Export the work area…  [Work area      ⌄]│ │
-│ │ Quality         Video bitrate…         [High · 16 Mbps ⌄]│ │
+│   Export                        [ Video | Images | Project ] │  t.heading, NSSegmentedControl
+│ ┌──────────────────────────────────────────────────────────┐ │
+│ │ Preset                            [Share (H.264)       ⌄]│ │  what to start from, and
+│ │ Save As                     Launch Film.mp4   [Choose…]  │ │  where it goes
 │ └──────────────────────────────────────────────────────────┘ │
-│ ┌ Rendering ───────────────────────────────────────────────┐ │
-│ │ Motion Blur     Render motion blur…              [  ◯ ] │ │  checkbox trailing
-│ │ Include Audio   Mix composition audio…           [  ☑ ] │ │
+│ ┌──────────────────────────────────────────────────────────┐ │
+│ │ Format                                   [MP4 · H.264  ⌄]│ │  the video
+│ │ Quality                                [High · 16 Mbps ⌄]│ │
+│ │ Resolution                           [Full · 1920×1080 ⌄]│ │
+│ │ Frame Rate                                     [30 fps ⌄]│ │
+│ │ Range                               [Whole Composition ⌄]│ │
+│ │ Include Audio                                      [ ◯ ] │ │
+│ │ More Settings                                          › │ │  opens the rows few change
 │ └──────────────────────────────────────────────────────────┘ │
-│ ┌ Presets ─────────────────────────────────────────────────┐ │
-│ │ Saved Preset    Load a set…            [Choose Preset  ⌄]│ │
-│ │ Save as Preset  Name these settings…   [name      ][Save]│ │
-│ │ Color: sRGB. ProRes uses tagged BT.709 primaries…        │ │  t.minimum c.muted
-│ └──────────────────────────────────────────────────────────┘ │
-├──────────────────────────────────────────────────────────────┤
-│ 300 frames · 10 s · 1920×1080          [Cancel] [Export Video]│  footer
+│   300 frames · 10 s · 1920×1080                              │
+│ [Queue]                     [Cancel] [Add to Queue] [Export] │
 └──────────────────────────────────────────────────────────────┘
 ```
+
+- **Preset is first**: it is what the settings start from. `Save as Preset…` is
+  its last choice and shows a name field and `Save`.
+- Edges: cards, the type control and the buttons stand on `m.sheet_inset`; the
+  title and the summary stand with the words in the cards.
+- The sheet is as tall as its settings, up to `m.sheet_body_max` for them and
+  what the screen has; only then do they scroll, under Settings' own fades.
+- No hairline over the footer and no close button: `Cancel` and Escape close.
+- ⓘ is only on rows whose name does not say what they do.
+- `Range` offers `Work Area · 2–8 s` only once the work area is narrowed.
+- Project: `Save As` and its extensions; the summary says `Every layer stays
+  editable. The project goes with its media, effects, keyframes and composition
+  settings.`
+- Queue: its rows, with a back arrow by the title and `Close` alone below.
 
 | Element | Tokens |
 |---|---|
 | Title | `t.heading` `c.text`, `Export` |
-| Kind control | `NSSegmentedControl`, regular, `selectOne`, fills the content width, segments `Video` · `Images` · `Project`; `m.inset` below the title |
-| Kind description | `t.reading` `c.secondary`, `m.gap` below the control: Video `MP4, WebM or ProRes for delivery and editing.`; Images `A single frame, or every frame as a PNG sequence.`; Project `An editable .pmv with every layer and its media.` |
-| Section card | settings group recipe (settings.md §3 *Group*): title `t.title` outside, card `c.field` (light) / `c.floating` (dark), radius `m.control_radius + m.inner_radius`, rows separated by inset hairlines. A section with no visible rows is hidden. |
-| Row | min height `m.row + m.inset`; label `t.body` `c.text`; detail `t.minimum` `c.muted` under it; control trailing in a column `m.sheet_value_column` wide (pop-ups fill it; checkboxes sit at its **trailing** edge, matching Settings switch placement — the sheet is a form, not an inspector). |
-| Custom size row | appears under Resolution when `Custom size…` is chosen: two number fields (`px`) with `×` between and a `link` glyph (aspect kept, not toggleable), 16…8192. |
-| Project kind body | instead of sections: a card with title `Keep Every Layer Editable` `t.title`, text `Save a portable Powermove project with its media, effects, keyframes and composition settings.` `t.reading` `c.secondary`, and three capsule labels (`c.panel_secondary`, `t.minimum`): `Editable layers`, `Original media`, `Animation & effects`. |
-| Colour note | `t.minimum` `c.muted` at the bottom of Presets: `Color: sRGB. ProRes uses tagged BT.709 primaries and sRGB transfer. Transparent output uses straight alpha.` |
-| Footer | hairline `c.separator` above; height `m.control + 2 × m.inset`; leading summary `t.body` tabular `c.secondary`; trailing buttons `Cancel` then the default (accent) button. |
-| Summary | Video/PNG sequence: `{frames} frames · {seconds} s · {W}×{H}`; Still: `{W}×{H} · frame at {timecode}`; Project: `{name}.pmv`. Second line (when the planner has a note) `t.minimum` `c.muted`. |
-| Default button | label by format (v1.2.0 `exportActionLabel`, Title Case): `Export Video` (ProRes/MP4/WebM), `Export Frames` (PNG sequence), `Export Frame` (still), `Save Project File` (pmv). |
-
-Option labels (exact): Resolution `Half · {w}×{h}`, `Full · {w}×{h}`,
-`2× · {w}×{h}`, `Custom size…`; Frame Rate `23.976 fps`, `24 fps`, `25 fps`,
-`29.97 fps`, `30 fps`, `50 fps`, `59.94 fps`, `60 fps`; Range `Work area`
-(`Work area · not set` when unset, still selectable — exports the whole
-composition), `Full composition`; Quality `Draft · 4 Mbps`, `High · 16 Mbps`,
-`Max · 40 Mbps`; Caption File `None`, `SubRip (.srt)`, `WebVTT (.vtt)`;
-Saved Preset `Choose Preset` + preset names.
-
-Rows (label · detail), shown per `FieldSupport`:
-
-| Section | Row | Detail |
-|---|---|---|
-| Output | `Format` | `Container and codec of the exported file.` |
-| | `Resolution` | `Rendered size relative to the composition, or any pixel size.` |
-| | `Size` (custom) | `Exact pixel size to render; keeps the composition aspect.` — the two wells are named `Width` and `Height` (AX `Width, 1920 pixels`) |
-| | `Frame Rate` | `Frames written per second of exported video.` |
-| | `Range` | `Export the work area or the whole composition.` |
-| | `Quality` | `Video bitrate used for video exports.` |
-| Rendering | `Motion Blur` | `Render motion blur for moving layers.` |
-| | `Include Audio` | `Mix composition audio into the video.` / disabled with `No audio layers in this project.` |
-| | `Transparent Background` | `Keep the background see-through, with straight alpha.` |
-| Captions (only with captions layers) | `Burn In Captions` | `Draw captions into the picture.` |
-| | `Caption File` (Video only) | `Also write a subtitle file beside the video.` / `Also write one subtitle file per captions layer beside the video.` |
-| Presets (not for Project) | `Saved Preset` | `Load a set of export settings you saved earlier.` |
-| | `Save as Preset` | `Name these settings to reuse them in any project.` — text field placeholder `Preset name` + push button `Save` (disabled while empty; Return in the field saves) |
+| Kind control | `NSSegmentedControl`, regular, on the title's line, trailing |
+| Cards, rows | Settings' (settings.md §3) |
+| Summary | `t.minimum` `c.secondary`. Video/PNG sequence: `{frames} frames · {seconds} s · {W}×{H}`; Still: `{W}×{H} · frame at {timecode}`; Project: what goes with it. |
+| Default button | `Export` |
 
 ## 3. Destination and progress
 
@@ -159,7 +139,7 @@ Rows (label · detail), shown per `FieldSupport`:
 ## 5. Keyboard and focus
 
 Initial focus: the kind control. Tab order: kind → each visible row control
-top to bottom → preset name field → Save → Cancel → default button.
+top to bottom → Queue → Cancel → default button.
 ←/→ on the kind control switches kind. Return activates the default button
 (except in the preset name field, where it saves the preset). Esc = Cancel
 (settings sheet only). ⌘. = Cancel in the progress sheet.
@@ -174,9 +154,9 @@ changes. Progress: `Export progress` progress indicator with value
 ## 7. Appearance
 
 - Sheet frame: system (glass on 26+, solid under Reduce Transparency).
-  Content `c.panel`; cards lifted (`c.field` light / `c.floating` dark).
+  Ground and cards are Settings' page's (`pm_shell::settings_window::page_colour`).
 - Preview frame sits on `c.viewer`; it is content (no tint).
-- Increase Contrast: card borders, footer hairline 2 pt.
+- Increase Contrast: card borders 2 pt.
 - Reduce Motion: no scanning animation over the preview (v1.2.0
   `export-scan` decoration is dropped in all modes).
 

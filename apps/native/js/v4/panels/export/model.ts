@@ -2,6 +2,7 @@ import { HostClient, json, type Json } from "../../src";
 import {
   actions,
   audioCodings,
+  builtIns,
   codecs,
   colorTags,
   extensions,
@@ -63,6 +64,8 @@ export type Options = {
 };
 /** Presets saved before profile, codec and depth existed keep today's output. */
 const withDefaults = (o: Options): Options => ({ ...fieldDefaults, ...o });
+const same = (a: unknown, b: unknown) =>
+  JSON.stringify(a) === JSON.stringify(b);
 // Immutable delivery facts, not the editor's current draft or a different window's job.
 export type Run = {
   path?: string;
@@ -111,13 +114,7 @@ export type QueueJob = {
   profile?: string;
   finishedAt?: number;
   path: string;
-  status:
-    | "Pending"
-    | "Rendering"
-    | "Interrupted"
-    | "Done"
-    | "Failed"
-    | "Cancelled";
+  status: "Pending" | "Rendering" | "Interrupted" | "Done" | "Failed" | "Cancelled";
   progress: number;
   error: string;
 };
@@ -196,7 +193,7 @@ function validOptions(x: unknown): x is Options {
     (x.studioRender === undefined ||
       studioRenders.some((r) => r.v === x.studioRender)) &&
     (x.profile === undefined || profiles.some((p) => p.v === x.profile)) &&
-    (x.codec === undefined || codecs.some((c) => c.v === x.codec)) &&
+    (x.codec === undefined || codecs.includes(x.codec as Codec)) &&
     (x.depth === undefined || x.depth === 8 || x.depth === 16) &&
     (x.colorTag === undefined || colorTags.some((c) => c.v === x.colorTag)) &&
     (x.timecode === undefined || typeof x.timecode === "string") &&
@@ -367,7 +364,7 @@ export function progress(run: Run): {
     case "checking":
       // The render is complete. Verification counts frames, not another render.
       return {
-        leading: `Frame ${run.frame} of ${run.total}`,
+        leading: `Checking the file · frame ${run.frame} of ${run.total}`,
         value: 1,
         ax: `Rendered, checking frame ${run.frame} of ${run.total}`,
       };
@@ -407,7 +404,11 @@ export class ExportModel {
     );
   }
   presetName = "";
-  chosenPreset = "";
+  private chosenPreset = "";
+  /** The settings are being given a name. */
+  naming = false;
+  /** The settings few people change are shown too. */
+  more = false;
   open = false;
   queueOpen = false;
   error?: string;
@@ -430,6 +431,13 @@ export class ExportModel {
   }
   get kind() {
     return kindOf(this.options.format);
+  }
+  /** The options changed: they are checked, shown and planned anew. */
+  private replan() {
+    this.draftVersion++;
+    this.readyPlanVersion = -1;
+    this.validateSize();
+    this.changed();
   }
   get destination() {
     return this.current.destination?.format === this.options.format
@@ -472,10 +480,7 @@ export class ExportModel {
   }
   get activeQueueJobs() {
     return (this.current.queue ?? []).filter(
-      (job) =>
-        job.status === "Pending" ||
-        job.status === "Rendering" ||
-        job.status === "Interrupted",
+      (job) => job.status === "Pending" || job.status === "Rendering" || job.status === "Interrupted",
     );
   }
   get locked() {
@@ -539,6 +544,7 @@ export class ExportModel {
       this.open = false;
       this.queueOpen = false;
       this.chosenPreset = "";
+      this.naming = false;
       this.draftVersion++;
       replaceDraft = true;
     }
@@ -560,6 +566,7 @@ export class ExportModel {
       ["export"],
     );
     if (this.disposed) await this.stop();
+    // Also has the formats checked before the sheet is first opened.
     else await this.command("export.queue.list");
   }
   async command(id: string, args: Json = {}) {
@@ -574,6 +581,8 @@ export class ExportModel {
   }
   async show() {
     if (!this.current.project || this.disposed) return;
+    // Exports from before a restart, and another window's, are in it too.
+    void this.command("export.queue.list").catch(() => {});
     if (
       isProgress(this.current.run) ||
       this.current.run.phase === "choosingDestination"
@@ -605,10 +614,17 @@ export class ExportModel {
     this.options = next;
     if (key === "scale") this.sizeDraft = undefined;
     this.remembered[this.kind] = this.options.format;
-    this.draftVersion++;
-    this.readyPlanVersion = -1;
-    this.validateSize();
-    this.changed();
+    this.replan();
+  }
+  /** The Format row's choice, which says an MP4's codec too. */
+  setFormat(choice: string) {
+    if (choice === "hevc") {
+      this.set("format", "mp4");
+      this.set("codec", "hevc");
+    } else {
+      this.set("format", choice as Format);
+      if (choice === "mp4") this.set("codec", "h264");
+    }
   }
   chooseKind(kind: Kind) {
     if (this.locked || this.disposed) return;
@@ -616,14 +632,10 @@ export class ExportModel {
     // Changing kind must still expose an unavailable remembered format, with
     // its reason and a disabled default action; never choose a fallback codec.
     this.options = { ...this.options, format: this.remembered[kind] };
-    this.draftVersion++;
-    this.readyPlanVersion = -1;
-    this.validateSize();
-    this.changed();
+    this.replan();
   }
   customSize(axis: "width" | "height", value: number) {
     if (this.locked || this.disposed || !this.current.project) return;
-    this.chosenPreset = "";
     if (!Number.isFinite(value)) {
       this.error = sizeError;
       this.changed();
@@ -650,10 +662,8 @@ export class ExportModel {
         width: pair.width,
         height: pair.height,
       };
-    this.draftVersion++;
-    this.readyPlanVersion = -1;
-    this.validateSize();
-    this.changed();
+    this.chosenPreset = "";
+    this.replan();
   }
   private validateSize() {
     this.error =
@@ -706,25 +716,47 @@ export class ExportModel {
       else this.changed();
     }
   }
+  /** The preset the sheet is set to: the one chosen until something is
+   * changed, or the one of ours that says the same. "" for neither. */
+  get preset(): string {
+    return (
+      this.chosenPreset ||
+      (builtIns.find(
+        (p) =>
+          p.set.format === this.options.format &&
+          Object.entries(p.set).every(([key, value]) =>
+            same(this.options[key] ?? (key === "dynamicRange" ? "sdr" : null), value),
+          ),
+      )?.id ??
+        "")
+    );
+  }
   async choosePreset(id: string) {
     if (this.locked) return;
-    if (!id) {
-      this.chosenPreset = "";
-      this.changed();
+    const own = builtIns.find((p) => p.id === id);
+    const saved = this.current.presets.find((p) => p.id === id);
+    const options = own
+      ? { ...this.options, ...own.set }
+      : saved && withDefaults(structuredClone(saved.options));
+    if (!options || !this.current.capabilities[options.format].available)
       return;
-    }
-    const preset = this.current.presets.find((p) => p.id === id);
-    if (!preset || !this.current.capabilities[preset.options.format].available)
-      return;
-    this.options = withDefaults(structuredClone(preset.options));
+    this.options = options;
     this.sizeDraft = undefined;
     this.remembered[this.kind] = this.options.format;
     this.chosenPreset = id;
-    this.draftVersion++;
-    this.readyPlanVersion = -1;
-    this.validateSize();
-    this.changed();
+    this.naming = false;
+    this.replan();
     await this.refreshPlan();
+  }
+  /** Turns the sheet to naming its settings, or back. */
+  name(on: boolean) {
+    if (this.locked) return;
+    this.naming = on;
+    this.changed();
+  }
+  showMore(on: boolean) {
+    this.more = on;
+    this.changed();
   }
   namePreset(name: string) {
     if (!this.locked) {
@@ -749,6 +781,8 @@ export class ExportModel {
           .reverse()
           .find((p) => p.name === this.presetName.trim())?.id ??
         this.chosenPreset;
+      this.naming = false;
+      this.presetName = "";
     } catch (error) {
       this.presetError = true;
       this.presetFault = error;
@@ -892,6 +926,10 @@ export class ExportModel {
     }
     if (presetField && key === "Enter") {
       await this.savePreset();
+      return true;
+    }
+    if (key === "Escape" && this.naming) {
+      this.name(false);
       return true;
     }
     if (key === "Escape" && this.current.run.phase === "idle") {
