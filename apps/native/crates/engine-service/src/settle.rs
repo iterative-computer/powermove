@@ -23,11 +23,11 @@
 //! - its picture is handed to the worker, which shows it only for the
 //!   stamp it was asked for. The preview stays up until then.
 //!
-//! Nothing waits for this thread: dropping the [`Settler`] ends it after
-//! the frame it is in. A panic while it draws is caught: the picture it was
-//! drawing fails with the panic's message, the thread ends (its renderer is
-//! in no known state), and the engine makes a settler again for the next
-//! picture ([`Settler::dead`]).
+//! Nothing waits for this thread before the service ends: dropping the
+//! [`Settler`] ends it after the frame it is in. A panic while it draws is
+//! caught: the picture it was drawing fails with the panic's message, the
+//! thread ends (its renderer is in no known state), and the engine makes a
+//! settler again for the next picture ([`Settler::dead`]).
 
 use crate::render::{FrameSpec, Scene};
 use anyhow::Result;
@@ -266,6 +266,7 @@ impl Settler {
     /// translated is translated again here.
     pub(crate) fn spawn(
         gpu: &pm_gpu::Gpu,
+        threads: &crate::threads::Threads,
         effects: pm_render::Effects,
         waker: Waker,
         budget: u64,
@@ -280,21 +281,19 @@ impl Settler {
             inflight: Mutex::default(),
         });
         let (device, queue, worker) = (gpu.device.clone(), gpu.queue.clone(), shared.clone());
-        std::thread::Builder::new()
-            .name("pm-engine-settle".into())
-            .spawn(move || {
-                let (ended, waking) = (worker.clone(), waker.clone());
-                // A panic anywhere on this thread (a picture, making the
-                // renderer, letting it go): the picture owed fails, and
-                // the thread is over.
-                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(device, queue, effects, inbox, worker, waker, budget)
-                })) {
-                    let why = panic_message(&*panic);
-                    eprintln!("a settled picture panicked: {why}");
-                    ended.end(&why, &waking);
-                }
-            })?;
+        threads.spawn("pm-engine-settle", move || {
+            let (ended, waking) = (worker.clone(), waker.clone());
+            // A panic anywhere on this thread (a picture, making the
+            // renderer, letting it go): the picture owed fails, and
+            // the thread is over.
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(device, queue, effects, inbox, worker, waker, budget)
+            })) {
+                let why = panic_message(&*panic);
+                eprintln!("a settled picture panicked: {why}");
+                ended.end(&why, &waking);
+            }
+        })?;
         Ok(Self { jobs, shared })
     }
     /// The thread ended after a panic: a settler is made again.

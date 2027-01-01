@@ -180,7 +180,9 @@ struct InlineParagraph {
     layout_id: LayoutId,
     document: Rc<InlineDocument>,
     measurement: Rc<RefCell<Option<InlineParagraphMeasurement>>>,
-    paint_origin: Point<Pixels>,
+    /// How far one unwrapped line fades where its room ends, if it does.
+    fade: Option<Pixels>,
+    paint_bounds: Bounds<Pixels>,
 }
 
 impl InlineParagraph {
@@ -332,6 +334,7 @@ impl InlineParagraphCollector<'_> {
         let measurement = Rc::new(RefCell::new(None));
 
         let text_style = self.text_style.clone();
+        let fade = text_style.fade();
         let font_size = text_style.font_size.to_pixels(self.window.rem_size());
         let line_height = self.window.pixel_snap(
             text_style
@@ -366,6 +369,13 @@ impl InlineParagraphCollector<'_> {
                 );
 
                 let bidi_scopes = measured_document.bidi_scopes();
+                // A line that fades takes the room it has, like one cut to it.
+                let fitted = |mut size: Size<Pixels>| {
+                    if let (Some(_), Some(room)) = (fade, options.alignment_width) {
+                        size.width = size.width.min(room);
+                    }
+                    size
+                };
 
                 if let Some(measurement) =
                     measurement_cache.borrow().as_ref() as Option<&InlineParagraphMeasurement>
@@ -373,7 +383,7 @@ impl InlineParagraphCollector<'_> {
                     && measurement.options == options
                     && measurement.bidi_scopes == bidi_scopes
                 {
-                    return measurement.layout.size;
+                    return fitted(measurement.layout.size);
                 }
 
                 let request = InlineLayoutRequest {
@@ -390,7 +400,7 @@ impl InlineParagraphCollector<'_> {
                 let (document, layout) =
                     measured_document.layout(request, &truncation, window.text_system());
 
-                let size = layout.size;
+                let size = fitted(layout.size);
                 measurement_cache
                     .borrow_mut()
                     .replace(InlineParagraphMeasurement {
@@ -410,7 +420,8 @@ impl InlineParagraphCollector<'_> {
             layout_id,
             document,
             measurement,
-            paint_origin: Point::default(),
+            fade,
+            paint_bounds: Bounds::default(),
         });
     }
 }
@@ -575,7 +586,7 @@ impl InlineDivFrameState {
 
     pub(super) fn record_paragraph_origins(&mut self, window: &mut Window) {
         for paragraph in &mut self.paragraphs {
-            paragraph.paint_origin = window.layout_bounds(paragraph.layout_id).origin;
+            paragraph.paint_bounds = window.layout_bounds(paragraph.layout_id);
         }
     }
 
@@ -586,11 +597,15 @@ impl InlineDivFrameState {
             };
             let layout = &measurement.layout;
 
-            layout
-                .paint_background(paragraph.paint_origin, window, cx)
-                .log_err();
+            let bounds = paragraph.paint_bounds;
+            let fade = TextLayout::fade_mask(paragraph.fade, layout.size.width, bounds);
+            window.with_content_mask(fade, |window| {
+                layout
+                    .paint_background(bounds.origin, window, cx)
+                    .log_err();
 
-            layout.paint(paragraph.paint_origin, window, cx).log_err();
+                layout.paint(bounds.origin, window, cx).log_err();
+            });
         }
     }
 }

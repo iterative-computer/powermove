@@ -13,7 +13,7 @@ use crate::{
     symbol::{Weight, symbol},
 };
 use gpui::{prelude::*, *};
-use pm_design::{Tokens, is_protected_command, tab};
+use pm_design::{Scheme, Tokens, is_protected_command, tab};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -22,25 +22,119 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Between two controls, between two buttons of one group, and where a space
-/// parts what belongs apart.
-const GAP: f32 = 4.;
+/// Between two single glyphs, between two tools of one set, and between what
+/// belongs apart.
+const GAP: f32 = 6.;
 const GROUP_GAP: f32 = 2.;
 const SPACE_GAP: f32 = 8.;
+/// From the window's side to the first bare glyph.
+const SIDE: f32 = 12.;
+/// A capsule stands this far round the buttons in it.
+const INSET: f32 = 4.;
+/// How wide a tool is in its set.
+const TOOL: f32 = 34.;
+/// What of its ground a capsule takes away or adds, a chosen tool on it, and
+/// Export in a window that is not in front.
+const CAPSULE: [f32; 2] = [0.042, 0.088];
+const CHOSEN: f32 = 0.09;
+const LOUD_BEHIND: [f32; 2] = [0.15, 0.19];
 /// Clear of the tools in the middle, on both sides.
 const CLEAR: f32 = 16.;
 /// From a button's end to its words, and from its glyph to them.
-const WORDS_PAD: f32 = 10.;
+const WORDS_PAD: f32 = 12.;
 const WORDS_GAP: f32 = 6.;
 /// The part of a button that opens its variants.
 const VARIANTS: f32 = 12.;
+const CHEVRON: f32 = 8.;
 /// The least of the project's name that always shows.
 const TITLE_MIN: f32 = 132.;
 const RING: f32 = 13.;
 
-/// How high the bar is: a control with the dock's gap above and below it.
+/// How high the bar is.
 pub(super) fn height(t: &Tokens) -> f32 {
-    t.metrics.control + 2. * t.metrics.dock_gap
+    t.metrics.toolbar
+}
+fn capsule_height(t: &Tokens) -> f32 {
+    t.metrics.control + 2. * INSET
+}
+fn of_scheme(t: &Tokens, [light, dark]: [f32; 2]) -> Rgba {
+    ink(tab::ink(t.scheme), if t.scheme == Scheme::Dark { dark } else { light })
+}
+/// A capsule's fill; on a light ground a hairline holds it together.
+fn capsule(d: Div, t: &Tokens) -> Div {
+    d.rounded(px(capsule_height(t) / 2.)).bg(of_scheme(t, CAPSULE)).when(t.scheme == Scheme::Light, |d| {
+        d.shadow(vec![BoxShadow {
+            color: ink(0x000000, 0.1).into(),
+            offset: Default::default(),
+            blur_radius: px(0.),
+            spread_radius: px(0.5),
+            inset: true,
+        }])
+    })
+}
+
+/// How a button sits in the bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Seat {
+    /// It is a capsule of its own.
+    Alone,
+    /// One of a row of single glyphs in one capsule.
+    Row,
+    /// One of a set of tools in theirs.
+    Set,
+}
+impl Seat {
+    fn height(self, t: &Tokens) -> f32 {
+        if self == Self::Alone { capsule_height(t) } else { t.metrics.control }
+    }
+}
+/// Whether `item` is a single glyph, which shares a capsule with its like.
+fn plain(item: Option<&Item>) -> bool {
+    matches!(item, Some(Item::Group { buttons, .. })
+        if matches!(&buttons[..], [b] if b.words.is_empty() && b.menu.is_empty() && b.lead == Lead::Glyph))
+}
+fn seat(items: &[Item], at: usize) -> Seat {
+    let several = matches!(&items[at], Item::Group { buttons, .. } if buttons.len() > 1);
+    let beside = plain(items.get(at + 1)) || at > 0 && plain(items.get(at - 1));
+    match (several, plain(Some(&items[at])) && beside) {
+        (true, _) => Seat::Set,
+        (_, true) => Seat::Row,
+        _ => Seat::Alone,
+    }
+}
+/// Where a part's items stand from its left, and the capsules round them.
+#[derive(Debug, Default, PartialEq)]
+struct Spread {
+    at: Vec<f32>,
+    capsules: Vec<(f32, f32)>,
+    width: f32,
+}
+fn spread(items: &[Item], widths: &[f32]) -> Spread {
+    let mut out = Spread::default();
+    let (mut x, mut from, mut first) = (0., 0., true);
+    for (i, item) in items.iter().enumerate() {
+        if *item == Item::Space {
+            out.at.push(x);
+            continue;
+        }
+        let seat = seat(items, i);
+        let joined = seat == Seat::Row && i > 0 && plain(items.get(i - 1));
+        if !std::mem::take(&mut first) {
+            x += if joined { GAP } else { SPACE_GAP };
+        }
+        if seat != Seat::Alone && !joined {
+            from = x;
+            x += INSET;
+        }
+        out.at.push(x);
+        x += widths[i];
+        if seat == Seat::Set || seat == Seat::Row && !plain(items.get(i + 1)) {
+            x += INSET;
+            out.capsules.push((from, x - from));
+        }
+    }
+    out.width = x;
+    out
 }
 
 /// A control the arrow keys reach, in the order they are drawn.
@@ -235,9 +329,9 @@ impl Chrome {
         )
     }
     /// The ring of the control the keyboard is on.
-    pub fn ring(&self, focus: &FocusHandle, t: &Tokens, window: &Window) -> Option<Div> {
+    pub fn ring(&self, focus: &FocusHandle, radius: f32, t: &Tokens, window: &Window) -> Option<Div> {
         (focus.is_focused(window) && window.last_input_was_keyboard()).then(|| {
-            div().absolute().inset_0().rounded(px(t.metrics.control_radius)).shadow(vec![BoxShadow {
+            div().absolute().inset_0().rounded(px(radius)).shadow(vec![BoxShadow {
                 color: ink(t.colors.text, 0.42).into(),
                 offset: Default::default(),
                 blur_radius: px(0.),
@@ -269,7 +363,7 @@ impl Chrome {
             });
         });
     }
-    /// One glyph in a square of the bar.
+    /// One glyph on the bar itself, round under the pointer.
     #[allow(clippy::too_many_arguments)]
     pub fn glyph_button(
         &mut self,
@@ -285,7 +379,7 @@ impl Chrome {
     ) -> Stateful<Div> {
         let id = SharedString::from(id);
         let focus = self.stop(&id, cx);
-        let hover = key(&id);
+        let (hover, radius) = (key(&id), t.metrics.control / 2.);
         let color = if kit.hovered(hover) > 0.5 { inks.text } else { inks.secondary };
         let d = div()
             .id(id.clone())
@@ -294,7 +388,7 @@ impl Chrome {
             .items_center()
             .justify_center()
             .size(px(t.metrics.control))
-            .rounded(px(t.metrics.control_radius))
+            .rounded(px(radius))
             .role(gpui::Role::Button)
             .aria_label(tip.to_owned())
             .track_focus(&focus)
@@ -302,57 +396,73 @@ impl Chrome {
             .when(self.open.as_ref() == Some(&id), |d| d.bg(ink(tab::ink(t.scheme), inks.fill)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let d = kit
-            .wash(d, hover, t.metrics.control_radius)
+            .wash(d, hover, radius)
             .child(symbol(glyph, points, Weight::Medium, color, window))
-            .children(self.ring(&focus, t, window));
+            .children(self.ring(&focus, radius, t, window));
         self.placed(d, &id)
     }
 
     // The tools.
 
-    fn width(&self, item: &Item, t: &Tokens, window: &Window) -> f32 {
+    fn width(&self, item: &Item, seat: Seat, t: &Tokens, window: &Window) -> f32 {
         match item {
-            Item::Title => 0.,
-            Item::Space => SPACE_GAP - GAP,
+            Item::Title | Item::Space => 0.,
             Item::Words(words) => wide(words, t.typography.label, t.typography.regular_weight, window).ceil(),
             Item::Group { buttons, .. } => {
-                buttons.iter().map(|b| button_width(b, t, window)).sum::<f32>()
+                buttons.iter().map(|b| button_width(b, seat, t, window)).sum::<f32>()
                     + GROUP_GAP * buttons.len().saturating_sub(1) as f32
             }
         }
     }
-    fn item(
+    fn spread(&self, items: &[Item], t: &Tokens, window: &Window) -> Spread {
+        let widths: Vec<f32> =
+            items.iter().enumerate().map(|(i, item)| self.width(item, seat(items, i), t, window)).collect();
+        spread(items, &widths)
+    }
+    /// One part of the bar from `x` on.
+    #[allow(clippy::too_many_arguments)]
+    fn part(
         &mut self,
-        item: &Item,
+        items: &[Item],
+        x: f32,
+        row: &mut Vec<(f32, AnyElement)>,
         kit: &Kit,
         inks: &Inks,
         t: &Tokens,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let row = div().flex().flex_none().items_center().h(px(t.metrics.control)).gap(px(GROUP_GAP));
-        match item {
-            Item::Title | Item::Space => row,
-            Item::Words(words) => row.child(
-                div()
+    ) {
+        let spread = self.spread(items, t, window);
+        for (from, width) in spread.capsules {
+            row.push((x + from, capsule(div(), t).w(px(width)).h(px(capsule_height(t))).into_any_element()));
+        }
+        for (i, item) in items.iter().enumerate() {
+            let element = match item {
+                Item::Title | Item::Space => continue,
+                Item::Words(words) => div()
                     .whitespace_nowrap()
                     .font_family(pm_design::TEXT_FONT)
                     .text_size(px(t.typography.label))
                     .text_color(rgb(inks.secondary))
                     .child(SharedString::from(words.clone())),
-            ),
-            Item::Group { buttons, .. } => {
-                let mut row = row;
-                for button in buttons {
-                    row = row.child(self.button(button, kit, inks, t, window, cx));
+                Item::Group { id, buttons } => {
+                    let seat = seat(items, i);
+                    let mut group = div().flex().flex_none().items_center().gap(px(GROUP_GAP));
+                    for button in buttons {
+                        group = group.child(self.button(button, seat, id == "export", kit, inks, t, window, cx));
+                    }
+                    group
                 }
-                row
-            }
+            };
+            row.push((x + spread.at[i], element.into_any_element()));
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn button(
         &mut self,
         b: &Button,
+        seat: Seat,
+        loud: bool,
         kit: &Kit,
         inks: &Inks,
         t: &Tokens,
@@ -365,10 +475,21 @@ impl Chrome {
             stop.menu = b.menu.clone();
         }
         let hover = key(&id);
-        let (radius, points) = (t.metrics.control_radius, t.metrics.symbol_toolbar);
+        let (high, points) = (seat.height(t), t.metrics.symbol_toolbar);
+        let radius = high / 2.;
+        let front = window.is_window_active();
         let lit = b.lit || self.open.as_ref() == Some(&id);
         let over = if b.enabled { kit.hovered(hover) } else { 0. };
-        let color = if lit || over > 0.5 { inks.text } else { inks.secondary };
+        let color = match loud && front {
+            true => 0xffffff,
+            false if lit || over > 0.5 => inks.text,
+            false => inks.secondary,
+        };
+        let fill = match (seat, loud) {
+            (Seat::Alone, true) if front => Some(rgb(t.colors.accent)),
+            (Seat::Alone, true) => Some(of_scheme(t, LOUD_BEHIND)),
+            _ => None,
+        };
         let variants = !b.menu.is_empty() && b.act != Act::Open;
         let lead = match b.lead {
             Lead::Ring(share) => {
@@ -388,20 +509,23 @@ impl Chrome {
             .flex_none()
             .items_center()
             .gap(px(WORDS_GAP))
-            .h(px(t.metrics.control))
-            .w(px(button_width(b, t, window)))
+            .h(px(high))
+            .w(px(button_width(b, seat, t, window)))
             .rounded(px(radius))
             .role(gpui::Role::Button)
             .aria_label(b.name.clone())
             .when(b.lit, |d| d.aria_toggled(Toggled::True))
             .track_focus(&focus)
             .tooltip(kit.tooltip(spelled(&b.tip)))
-            .when(lit, |d| d.bg(ink(tab::ink(t.scheme), inks.fill)))
+            .children((seat == Seat::Alone && fill.is_none()).then(|| capsule(div(), t).absolute().inset_0()))
+            .children(fill.map(|fill| div().absolute().inset_0().rounded(px(radius)).bg(fill)))
+            .when(lit, |d| {
+                d.child(div().absolute().inset_0().rounded(px(radius)).bg(ink(tab::ink(t.scheme), CHOSEN)))
+            })
             .when(!b.enabled, |d| d.opacity(0.4))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         d = if b.words.is_empty() {
-            let side = (t.metrics.control - points) / 2.;
-            d.pl(px(side))
+            d.pl(px((glyph_width(seat, t) - points) / 2.))
         } else {
             d.px(px(WORDS_PAD))
         };
@@ -437,6 +561,15 @@ impl Chrome {
                     .child(SharedString::from(b.words.clone())),
             )
         });
+        if opens_under(b) {
+            d = d.child(div().absolute().right(px(10.)).child(symbol(
+                "chevron.down",
+                CHEVRON,
+                Weight::Semibold,
+                color,
+                window,
+            )));
+        }
         if b.dot {
             d = d.child(
                 div()
@@ -458,13 +591,13 @@ impl Chrome {
                 .top_0()
                 .bottom_0()
                 .right_0()
-                .w(px(VARIANTS + 4.))
+                .w(px(VARIANTS + 10.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .role(gpui::Role::Button)
                 .aria_label(format!("{} Options", b.name))
-                .child(symbol("chevron.down", 7., Weight::Semibold, shade, window))
+                .child(symbol("chevron.down", CHEVRON, Weight::Semibold, shade, window))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -481,13 +614,13 @@ impl Chrome {
                     }),
                 );
         }
-        let d = d.children(self.ring(&focus, t, window));
+        let d = d.children(self.ring(&focus, radius, t, window));
         self.placed(d, &id)
     }
 
     pub fn app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = self.host.upgrade() {
-            super::menu_bar::open(&host, window, cx);
+            super::menu_bar::open_at(&host, self.place("shell.toolbar.menu"), window, cx);
         }
     }
 
@@ -547,10 +680,23 @@ impl Chrome {
     }
 }
 
-fn button_width(b: &Button, t: &Tokens, window: &Window) -> f32 {
-    let variants = if b.menu.is_empty() || b.act == Act::Open { 0. } else { VARIANTS };
+/// A button that is its menu says so, when it has no words.
+fn opens_under(b: &Button) -> bool {
+    b.act == Act::Open && b.words.is_empty()
+}
+/// The room of a button's glyph.
+fn glyph_width(seat: Seat, t: &Tokens) -> f32 {
+    if seat == Seat::Set { TOOL } else { seat.height(t) }
+}
+fn button_width(b: &Button, seat: Seat, t: &Tokens, window: &Window) -> f32 {
+    let variants = match b.menu.is_empty() {
+        true => 0.,
+        false if b.act != Act::Open => VARIANTS,
+        false if opens_under(b) => CHEVRON,
+        false => 0.,
+    };
     if b.words.is_empty() {
-        return t.metrics.control + variants;
+        return glyph_width(seat, t) + variants;
     }
     let lead = match b.lead {
         Lead::Ring(_) => RING + WORDS_GAP,
@@ -630,20 +776,19 @@ impl Render for Chrome {
         self.stops.clear();
         self.turns = false;
         self.places.borrow_mut().clear();
-        let pad = t.metrics.dock_gap;
         let control = t.metrics.control;
         let whole = f32::from(window.viewport_size().width);
         let buttons = cx.button_layout().unwrap_or_else(WindowButtonLayout::linux_default);
 
         // From the left: the desktop's buttons, the menu, Home.
-        let mut x = pad;
+        let mut x = SIDE;
         let mut row: Vec<(f32, AnyElement)> = vec![];
         for button in self.window_buttons(&buttons.left, &kit, &inks, &t, window, cx) {
             row.push((x, button));
-            x += control;
+            x += control + GAP;
         }
-        if x > pad {
-            x += SPACE_GAP;
+        if x > SIDE {
+            x += GAP;
         }
         let menu = self
             .glyph_button("shell.toolbar.menu", "window.menu", 14., "Menu (F10)", &kit, &inks, &t, window, cx)
@@ -666,16 +811,11 @@ impl Render for Chrome {
             x += control + GAP;
         }
 
-        // From the right: the desktop's buttons.
-        let mut to = whole - pad;
-        let count = {
-            let right = self.window_buttons_on(&buttons.right, window);
-            to -= right as f32 * control;
-            if right > 0 {
-                to -= SPACE_GAP;
-            }
-            right
-        };
+        // From the right: the desktop's buttons, or the last capsule as far in
+        // as the panels under it.
+        let count = self.window_buttons_on(&buttons.right, window) as f32;
+        let ends = whole - SIDE - count * control - (count - 1.) * GAP;
+        let to = if count > 0. { ends - SIDE } else { whole - t.metrics.dock_gap };
 
         // What there is room for.
         let zones = {
@@ -684,10 +824,6 @@ impl Render for Chrome {
             bar.zones(&Around { aside: host.aside(), menu: state.as_ref(), now: super::now() })
         };
         let (zones, away) = self.fold(zones, to - x - TITLE_MIN - 2. * CLEAR, &t, window);
-        let row_width = |this: &Self, items: &[Item], window: &Window| {
-            let widths: f32 = items.iter().map(|item| this.width(item, &t, window)).sum();
-            widths + GAP * items.len().saturating_sub(1) as f32
-        };
         self.shown = [&zones.leading, &zones.center, &zones.trailing]
             .into_iter()
             .flatten()
@@ -707,30 +843,20 @@ impl Render for Chrome {
         let before: Vec<Item> = after.drain(..split).collect();
         after.retain(|item| *item != Item::Title);
         let more = if away.is_empty() { 0. } else { control + GAP };
-        let center = row_width(self, &zones.center, window);
-        let trailing = row_width(self, &zones.trailing, window) + more;
-        let after_width = if after.is_empty() { 0. } else { row_width(self, &after, window) + SPACE_GAP };
+        let center = self.spread(&zones.center, &t, window).width;
+        let trailing = self.spread(&zones.trailing, &t, window).width + more;
+        let after_width = if after.is_empty() { 0. } else { self.spread(&after, &t, window).width + SPACE_GAP };
 
-        for item in &before {
-            let element = self.item(item, &kit, &inks, &t, window, cx);
-            row.push((x, element.into_any_element()));
-            x += self.width(item, &t, window) + GAP;
+        if !before.is_empty() {
+            self.part(&before, x, &mut row, &kit, &inks, &t, window, cx);
+            x += self.spread(&before, &t, window).width + SPACE_GAP;
         }
         let at = layout(whole, x, to, after_width, center, trailing);
         let (title, used) = self.title(&host, at.title, &kit, &inks, window, cx);
         row.push((x, title));
-        let mut place = |this: &mut Self, items: &[Item], mut x: f32, window: &mut Window, cx: &mut Context<Self>| {
-            for item in items {
-                let element = this.item(item, &kit, &inks, &t, window, cx);
-                row.push((x, element.into_any_element()));
-                x += this.width(item, &t, window) + GAP;
-            }
-            x
-        };
-        place(self, &after, x + used + SPACE_GAP, window, cx);
-        place(self, &zones.center, at.center, window, cx);
-        let end = place(self, &zones.trailing, at.trailing + more, window, cx);
-        debug_assert!(end <= to + GAP + 1.);
+        self.part(&after, x + used + SPACE_GAP, &mut row, &kit, &inks, &t, window, cx);
+        self.part(&zones.center, at.center, &mut row, &kit, &inks, &t, window, cx);
+        self.part(&zones.trailing, at.trailing + more, &mut row, &kit, &inks, &t, window, cx);
         if !away.is_empty() {
             let rows = toolbar::rows(&away);
             let button = self
@@ -748,10 +874,10 @@ impl Render for Chrome {
             }
             row.push((at.trailing, button.into_any_element()));
         }
-        let mut x = to + if count > 0 { SPACE_GAP } else { 0. };
+        let mut x = ends;
         for button in self.window_buttons(&buttons.right, &kit, &inks, &t, window, cx) {
             row.push((x, button));
-            x += control;
+            x += control + GAP;
         }
 
         self.handles.retain(|id, _| self.stops.iter().any(|stop| stop.id == *id));
@@ -759,7 +885,7 @@ impl Render for Chrome {
             self.last = None;
         }
         self.keep_turning(cx);
-        self.bar(row, pad, height(&t), cx).into_any_element()
+        self.bar(row, height(&t), cx).into_any_element()
     }
 }
 
@@ -782,11 +908,15 @@ impl Chrome {
         let widths: Vec<(&str, f32)> = all
             .iter()
             .map(|item| {
-                let id = match item {
-                    Item::Group { id, .. } => id.as_str(),
-                    _ => "title",
-                };
-                (id, self.width(item, t, window) + GAP)
+                // As wide as it can come to stand, its capsule and gap with it.
+                match item {
+                    Item::Group { id, buttons } => {
+                        let seat = if buttons.len() > 1 { Seat::Set } else { Seat::Alone };
+                        (id.as_str(), self.width(item, seat, t, window) + 2. * INSET + SPACE_GAP)
+                    }
+                    Item::Words(_) => ("title", self.width(item, Seat::Alone, t, window) + SPACE_GAP),
+                    _ => ("title", 0.),
+                }
             })
             .collect();
         let gone = toolbar::folded(&widths, room, t.metrics.control + GAP);
@@ -826,7 +956,7 @@ impl Chrome {
         }
     }
     /// The bar itself: what no control takes of it moves the window.
-    fn bar(&self, row: Vec<(f32, AnyElement)>, pad: f32, height: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn bar(&self, row: Vec<(f32, AnyElement)>, height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("shell.toolbar")
             .role(gpui::Role::Toolbar)
@@ -863,7 +993,7 @@ impl Chrome {
                 }),
             )
             .children(row.into_iter().map(|(x, element)| {
-                div().absolute().top(px(pad)).left(px(x.round())).child(element)
+                div().absolute().top_0().bottom_0().left(px(x.round())).flex().items_center().child(element)
             }))
             .children(self.press.is_some().then(|| self.follow_press(cx)))
     }
@@ -915,6 +1045,26 @@ mod tests {
         // The title keeps a name's width.
         let tight = layout(600., 80., 500., 0., 200., 120.);
         assert_eq!((tight.center, tight.title), (80. + TITLE_MIN + CLEAR, TITLE_MIN));
+    }
+    #[::core::prelude::v1::test]
+    fn single_glyphs_share_a_capsule_and_a_set_has_its_own() {
+        let button = |words: &str| Button { words: words.into(), ..Button::new("one", "plus", "One") };
+        let group = |buttons: Vec<Button>| Item::Group { id: "one".into(), buttons };
+        let items = [
+            group(vec![button(""), button("")]),
+            group(vec![button("Export")]),
+            group(vec![button("")]),
+            group(vec![button("")]),
+            Item::Space,
+            group(vec![button("")]),
+        ];
+        let seats: Vec<Seat> = (0..items.len()).map(|i| seat(&items, i)).collect();
+        assert_eq!(seats, [Seat::Set, Seat::Alone, Seat::Row, Seat::Row, Seat::Alone, Seat::Alone]);
+        let all = spread(&items, &[70., 80., 28., 28., 0., 36.]);
+        // 78 of tools, 80 of words, 70 of two glyphs, and one alone.
+        assert_eq!(all.at, [4., 86., 178., 212., 244., 252.]);
+        assert_eq!(all.capsules, [(0., 78.), (174., 70.)]);
+        assert_eq!(all.width, 288.);
     }
     #[::core::prelude::v1::test]
     fn without_tools_the_title_has_the_whole_room() {
