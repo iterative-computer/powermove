@@ -10,7 +10,7 @@ rm -f "${OUT:?}"/[0-9][0-9]-*.png "${OUT:?}/BROKEN.png"
 : >"$LOG"
 # A person who has never started it: nothing in the home folder.
 empty=$(mktemp -d)
-trap 'rm -rf "${empty:?}"; swaymsg -q exit' EXIT
+trap 'rm -rf "${empty:?}" "${place:-$empty}"; swaymsg -q exit' EXIT
 export HOME=$empty/home XDG_CURRENT_DESKTOP=gtk GTK_A11Y=none RUST_BACKTRACE=1
 mkdir "$HOME"
 # The bus starts the file chooser's programs: they have to find this desktop.

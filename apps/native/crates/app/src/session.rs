@@ -1475,14 +1475,13 @@ fn saved_where(path: &std::path::Path) -> String {
         .parent()
         .and_then(std::path::Path::file_name)
         .map(|n| n.to_string_lossy().into_owned());
-    if cfg!(target_os = "linux") {
-        return match folder {
-            Some(folder) => format!("Saved “{file}” in {folder}."),
-            None => format!("Saved “{file}”."),
-        };
-    }
-    let folder = folder.unwrap_or_else(|| "your Mac".into());
-    format!("Saved “{file}” in {folder}. File ▸ Show in Finder shows it.")
+    let place = match folder {
+        Some(folder) => format!(" in {folder}"),
+        None if cfg!(target_os = "macos") => " in your Mac".into(),
+        None => String::new(),
+    };
+    let menu = if cfg!(target_os = "macos") { "File" } else { "Project menu" };
+    format!("Saved “{file}”{place}. {menu} ▸ {} shows it.", pm_environment::SHOW_IN_FOLDER)
 }
 #[cfg(test)]
 mod first_save_tests {
@@ -1504,7 +1503,7 @@ mod first_save_tests {
     fn a_save_to_a_chosen_place_says_where() {
         let note = super::saved_where(std::path::Path::new("/Users/someone/Movies/Paper.pmv"));
         #[cfg(target_os = "linux")]
-        assert_eq!(note, "Saved “Paper.pmv” in Movies.");
+        assert_eq!(note, "Saved “Paper.pmv” in Movies. Project menu ▸ Show in Folder shows it.");
         #[cfg(not(target_os = "linux"))]
         assert_eq!(note, "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it.");
     }
@@ -6468,6 +6467,15 @@ impl Controller {
                     self.request_close(crate::lifecycle::Intent::Window, cx)
                 }
             },
+            #[cfg(target_os = "linux")]
+            "closeWindow" => {
+                let this = cx.entity().downgrade();
+                cx.defer(move |cx| crate::lifecycle::close_window(&this, cx));
+            }
+            // This tab, whatever it shows, and not the others of its window.
+            #[cfg(target_os = "linux")]
+            "closeOnlyTab" => self.request_close(crate::lifecycle::Intent::Window, cx),
+            #[cfg(target_os = "macos")]
             "closeWindow" => {
                 crate::gpui_system::feel::note_now("tab.close");
                 self.request_close(crate::lifecycle::Intent::Window, cx)

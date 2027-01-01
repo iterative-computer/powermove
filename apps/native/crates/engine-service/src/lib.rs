@@ -30,6 +30,7 @@ pub use scopes::ScopeResult;
 mod pipelines;
 pub mod preparing;
 pub mod studio;
+pub use pm_studio3d_engine::allowed::refusal as refusal_3d;
 pub mod surface;
 mod threads;
 mod picker_sample;
@@ -559,6 +560,8 @@ pub struct ViewerStatus {
     pub stale_rejections: u64,
     pub no_drawable: u64,
     pub audio_fallback: bool,
+    /// What plays goes to no output device. Says nothing until it plays.
+    pub audio_without_device: bool,
     pub skipped_targets: u64,
     /// Display ticks whose frame was identical to the one already on screen.
     /// The layer keeps showing it; no drawable is spent (see `run`).
@@ -609,7 +612,7 @@ impl ViewerStatus {
     /// Why this computer's card draws no 3D, where that is what left a layer
     /// out.
     pub fn refused_3d(&self) -> Option<&str> {
-        self.layer_failures.iter().find_map(|f| pm_studio3d_engine::allowed::refusal(&f.message))
+        self.layer_failures.iter().find_map(|f| refusal_3d(&f.message))
     }
 
     /// What the frame on screen leaves out, for the viewer's status line:
@@ -4741,6 +4744,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             v.desired_rate = r.transport.rate();
             v.playing.follow(v.desired_rate);
             v.status.audio_fallback = r.transport.fallback;
+            v.status.audio_without_device =
+                (r.transport.audio.as_ref()).is_some_and(|a| a.without_device());
             changed |= v.status.wants_display != r.transport.running();
             v.status.wants_display = r.transport.running();
             if let Some((_, interval)) = v.phase {

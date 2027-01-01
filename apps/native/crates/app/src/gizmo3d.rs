@@ -22,6 +22,13 @@ use std::{
 #[path = "gizmo_focus.rs"]
 mod focus;
 
+/// The longest a click waits for the engine to say what is under it, off the
+/// Mac: while Vulkan's driver makes 3D's programs, the engine answers nobody.
+const CLICK_WAITS: Option<std::time::Duration> = if cfg!(target_os = "macos") {
+    None
+} else {
+    Some(std::time::Duration::from_millis(500))
+};
 /// Points of a smoothed mouse wheel that make one notch, as the 2D viewer's.
 const NOTCH_POINTS: f32 = 40.;
 /// Lines a plain mouse wheel reports for one notch: a list goes on by as many.
@@ -2241,8 +2248,11 @@ impl GizmoSurface {
             return true;
         }
         // Lights have no surface. In camera view, flat layers use the
-        // regular picker even when a light spans the whole composition.
-        if !free && scene.items.iter().all(|i| i.is_plane || i.role == Role::Light) {
+        // regular picker even when a light spans the whole composition, and
+        // where the card draws no 3D: what isn't seen takes no click.
+        if !free
+            && (self.host.refuses_3d(cx) || scene.items.iter().all(|i| i.is_plane || i.role == Role::Light))
+        {
             return false;
         }
         let nulls = Scene {
@@ -2266,15 +2276,19 @@ impl GizmoSurface {
                 (a, b) => a.or(b),
             };
             cx.spawn(async move |this, cx| {
-                let reply = rx.recv().await;
+                let answer = async { rx.recv().await.ok()?.ok() };
+                let reply = match CLICK_WAITS {
+                    Some(most) => answer.with_timeout(most, cx.background_executor()).await.ok().flatten(),
+                    None => answer.await,
+                };
                 let _ = this.update(cx, |s, cx| {
                     let hit = match reply {
-                        Ok(Ok(reply)) => Ok(reply.hit.map(|h| {
+                        Some(reply) => Ok(reply.hit.map(|h| {
                             let dist = length(sub(h.point.map(f64::from), eye.pose.position));
                             (h.layer, dist)
                         })),
-                        // A stale frame: the box pick answers instead.
-                        _ => Err(s
+                        // A stale frame, or none yet: the box pick answers.
+                        None => Err(s
                             .studio
                             .scene
                             .as_ref()

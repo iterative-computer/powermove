@@ -202,6 +202,8 @@ fn arm(cx: &mut App, name: &'static str, bound: std::time::Duration) {
     crate::quit_limit::stage(name, bound);
 }
 fn cancel_quit(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    cx.default_global::<TabsToClose>().0.clear();
     crate::quit_limit::cancel();
     pm_shell::session::set_quitting(false);
     crate::diag::line(serde_json::json!({"quit":"cancelled"}));
@@ -1107,9 +1109,69 @@ pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
     .detach();
     let weak = entity.downgrade();
     window.on_window_should_close(cx, move |_, cx| {
+        // It asks in the window, which is being updated now.
+        #[cfg(target_os = "linux")]
+        {
+            let shown = weak.clone();
+            cx.defer(move |cx| close_window(&shown, cx));
+        }
+        #[cfg(target_os = "macos")]
         let _ = weak.update(cx, |v, cx| v.request_close(Intent::Window, cx));
         false
     });
+}
+/// The tabs still to close of a window that goes, from the end of the list.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct TabsToClose(Vec<gpui::WeakEntity<Controller>>);
+#[cfg(target_os = "linux")]
+impl gpui::Global for TabsToClose {}
+
+/// Closes the window `shown` is a tab of, with all its tabs. Those with
+/// unsaved changes come first, each with its own question; a Cancel keeps it
+/// and every tab after it. The last window's close is Quit.
+#[cfg(target_os = "linux")]
+pub(crate) fn close_window(shown: &gpui::WeakEntity<Controller>, cx: &mut App) {
+    let Some(shown) = shown.upgrade() else {
+        return;
+    };
+    let tabs = pm_shell::window_tabs(&shown.read(cx).host.borrow().window);
+    let (own, others): (Vec<_>, Vec<_>) = crate::entry::editor_windows(cx)
+        .into_iter()
+        .partition(|(_, window)| tabs.contains(window));
+    if others.is_empty() {
+        return begin_quit(cx);
+    }
+    // One of them is asking already: it comes forward, and the rest wait.
+    if let Some((asking, _)) = own.iter().find(|(tab, _)| tab.read(cx).close_pending) {
+        return asking.update(cx, |v, cx| v.request_close(Intent::Window, cx));
+    }
+    let tabs = questions_first(own, |(tab, _)| tab.read(cx).dirty());
+    cx.set_global(TabsToClose(tabs.into_iter().map(|(tab, _)| tab.downgrade()).collect()));
+    close_next_tab(cx);
+}
+#[cfg(target_os = "linux")]
+fn close_next_tab(cx: &mut App) {
+    while let Some(tab) = cx.default_global::<TabsToClose>().0.pop() {
+        if tab.update(cx, |v, cx| v.request_close(Intent::Window, cx)).is_ok() {
+            return;
+        }
+    }
+}
+/// The next one may ask in the window the `closed` tab showed in, which goes to
+/// the tab beside it only once the closed one is dropped.
+#[cfg(target_os = "linux")]
+fn close_next_tab_after(closed: std::rc::Weak<std::cell::RefCell<pm_shell::Host>>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        for _ in 0..100 {
+            if closed.strong_count() == 0 {
+                break;
+            }
+            cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+        }
+        cx.update(close_next_tab);
+    })
+    .detach();
 }
 /// The kernel archives rejected work and releases the session atomically.
 pub async fn discard_close(kernel: &KernelHandle, session: SessionHandle) -> Result<(), String> {
@@ -1319,13 +1381,16 @@ impl Controller {
                 } else if intent == Intent::Quit {
                     cancel_quit(cx);
                 }
+                #[cfg(target_os = "linux")]
+                if !finish {
+                    cx.default_global::<TabsToClose>().0.clear();
+                }
             });
         })
         .detach();
     }
     pub fn request_close(&mut self, intent: Intent, cx: &mut Context<Self>) {
-        // The desktop close button and the Close Window command both
-        // come here. On Linux the last editor also closes the application.
+        // On Linux closing the last editor also closes the application.
         #[cfg(target_os = "linux")]
         if intent == Intent::Window && crate::entry::editors(cx).len() <= 1 {
             cx.defer(begin_quit);
@@ -1838,6 +1903,11 @@ impl Controller {
                         cx.defer(move |cx| {
                             let _ = handle.update(cx, |_, w, _| w.remove_window());
                         });
+                        #[cfg(target_os = "linux")]
+                        {
+                            let closed = std::rc::Rc::downgrade(&v.host);
+                            cx.defer(move |cx| close_next_tab_after(closed, cx));
+                        }
                     }
                 }
                 Err(e) => {

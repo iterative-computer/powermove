@@ -287,6 +287,8 @@ pub struct X11WindowState {
     edge_constraints: Option<EdgeConstraints>,
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
+    /// The window still has the size it was asked for, without its shadow.
+    asked_size: bool,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
@@ -850,6 +852,7 @@ impl X11WindowState {
                 client_side_decorations_supported,
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
+                asked_size: true,
                 edge_constraints: None,
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
@@ -1067,10 +1070,31 @@ impl X11WindowStatePtr {
 
     pub fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<()> {
         let state = self.state.borrow_mut();
+        let held = |state: &X11WindowState| {
+            (
+                state.fullscreen,
+                state.maximized_vertical,
+                state.maximized_horizontal,
+                state.edge_constraints.as_ref().map(EdgeConstraints::to_tiling),
+            )
+        };
+        let before = held(&state);
         if event.atom == state.atoms._NET_WM_STATE {
             self.set_wm_properties(state)?;
         } else if event.atom == state.atoms._GTK_EDGE_CONSTRAINTS {
             self.set_edge_constraints(state)?;
+        } else {
+            return Ok(());
+        }
+        // Some window managers resize first and say why after: the room for the
+        // shadow hangs on the second.
+        let state = self.state.borrow();
+        if held(&state) != before {
+            let (size, scale) = (state.content_size(), state.scale_factor);
+            drop(state);
+            if let Some(ref mut resized) = self.callbacks.borrow_mut().resize {
+                resized(size, scale);
+            }
         }
         Ok(())
     }
@@ -1299,10 +1323,19 @@ impl X11WindowStatePtr {
             let is_resize = bounds.size.width != state.bounds.size.width
                 || bounds.size.height != state.bounds.size.height;
 
-            // If it's a resize event (only width/height changed), we ignore `bounds.origin`
-            // because it contains wrong values.
+            // A resize tells no place that can be trusted, and a maximized, tiled or
+            // restored window has another one: the server knows.
             if is_resize {
                 state.bounds.size = bounds.size;
+                if let Some(place) = get_reply(
+                    || "X11 TranslateCoordinates failed.",
+                    self.xcb.translate_coordinates(self.x_window, state.x_root_window, 0, 0),
+                )
+                .log_err()
+                {
+                    state.bounds.origin = Point::new(place.dst_x, place.dst_y)
+                        .map(|at| px(at as f32 / state.scale_factor));
+                }
             } else {
                 state.bounds = bounds;
             }
@@ -1370,6 +1403,35 @@ impl X11WindowStatePtr {
             fun();
             self.callbacks.borrow_mut().button_layout_changed = Some(fun);
         }
+    }
+}
+
+impl X11Window {
+    /// Grows the window by its shadow, so that what is seen of it has the size
+    /// and the place it was asked for.
+    fn make_room(&self, root: xproto::Window, [left, right, top, bottom]: [u32; 4]) {
+        let (xcb, window) = (&self.0.xcb, self.0.x_window);
+        let asked = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(window)).log_err();
+        let place = get_reply(
+            || "X11 TranslateCoordinates failed.",
+            xcb.translate_coordinates(window, root, 0, 0),
+        )
+        .log_err();
+        let (Some(asked), Some(place)) = (asked, place) else {
+            return;
+        };
+        check_reply(
+            || "X11 ConfigureWindow for the shadow failed.",
+            xcb.configure_window(
+                window,
+                &xproto::ConfigureWindowAux::new()
+                    .x(place.dst_x as i32 - left as i32)
+                    .y(place.dst_y as i32 - top as i32)
+                    .width(asked.width as u32 + left + right)
+                    .height(asked.height as u32 + top + bottom),
+            ),
+        )
+        .log_err();
     }
 }
 
@@ -1911,6 +1973,9 @@ impl PlatformWindow for X11Window {
 
         if state.last_insets != insets {
             state.last_insets = insets;
+            if std::mem::take(&mut state.asked_size) && insets != [0; 4] {
+                self.make_room(state.x_root_window, insets);
+            }
 
             check_reply(
                 || "X11 ChangeProperty for _GTK_FRAME_EXTENTS failed.",

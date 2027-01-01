@@ -20,11 +20,13 @@ mod menu_bar;
 mod palette;
 pub(crate) mod popup;
 pub(crate) mod preferences;
+mod side_window;
 mod tabs;
 mod title_bar;
 mod toolbar;
 mod viewer_slot;
 pub(crate) use popup::show_choices;
+pub(crate) use side_window::frame as side_window_frame;
 pub use popup::{PopupAt, is_open as menu_open, menu_overlay, popup, show_popup, show_popup_with_icons};
 pub use preferences::{set_viewer_preference, viewer_preference};
 pub use viewer_slot::ViewerPlace;
@@ -494,6 +496,10 @@ impl Host {
             attention: self.attention.get(),
             pages: self.pages.borrow().0.clone(),
         }
+    }
+    /// Home, and no project behind it.
+    fn only_home(&self) -> bool {
+        self.document.borrow().0 == "Home"
     }
     /// The desktop's own name for the window: the project it shows.
     fn say_title(&self) {
@@ -1152,9 +1158,9 @@ fn in_window(window: &OsWindowRef, act: impl FnOnce(&mut Window, &mut App) + 'st
         later(app, window.handle(), act);
     }
 }
-/// Brings `window` forward to be answered.
+/// Brings `window` forward to be answered: a tab behind another shows.
 pub fn bring_forward(window: &OsWindowRef) {
-    in_window(window, |window, _| window.activate());
+    show_in_tab_group(window);
 }
 pub fn show_in_tab_group(window: &OsWindowRef) {
     let number = tabs::number(window.handle());
@@ -1162,9 +1168,21 @@ pub fn show_in_tab_group(window: &OsWindowRef) {
 }
 /// Asks `window` to close, a tab without the others of its window.
 pub fn request_close(window: &OsWindowRef) {
-    in_window(window, |window, cx| window.request_close(cx));
+    tabs::route(tabs::number(window.handle()), "closeOnlyTab");
 }
-pub fn apply_tabs_mode(_tabs: bool) {}
+/// The windows that take turns as `window`'s tabs, itself among them.
+pub fn window_tabs(window: &OsWindowRef) -> Vec<AnyWindowHandle> {
+    tabs::group_of(tabs::number(window.handle())).tabs.into_iter().filter_map(tabs::window_of).collect()
+}
+/// Settings › General › Open Projects In: for the next project, and for the
+/// windows already open.
+pub fn apply_tabs_mode(tabs: bool) {
+    crate::set_tabs_mode(tabs);
+    if let Some((window, app)) = open(|one| Some((one.window, one.app.clone()))).first() {
+        let number = tabs::number(*window);
+        later(app, *window, move |_, cx| tabs::follow_setting(number, tabs, cx));
+    }
+}
 pub fn editor_window_tabbing(_window: &OsWindowRef) {}
 /// The session id of the editor window in front, if one is.
 pub fn front_window_id() -> Option<u64> {

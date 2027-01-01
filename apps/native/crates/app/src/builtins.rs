@@ -557,6 +557,8 @@ pub struct Host {
     /// where its back and forward go (PM-375).
     pub settings_chrome: Option<std::rc::Rc<pm_shell::settings_window::SettingsChrome>>,
     pub(crate) settings_history: crate::settings_window::History,
+    #[cfg(not(target_os = "macos"))]
+    pending_settings_sidebar: Option<Value>,
     pub(crate) settings_form: Option<crate::settings_window::form::Form>,
     /// The Export sheet's settings, in the same form.
     pub(crate) export_form: Option<crate::export_form::ExportForm>,
@@ -1356,7 +1358,10 @@ impl Controller {
             .map(|s| {
                 s.layer_failures
                     .iter()
-                    .map(|f| (f.layer.clone(), json!(f.message)))
+                    .map(|f| {
+                        let why = pm_engine_service::refusal_3d(&f.message);
+                        (f.layer.clone(), why.map_or(json!(f.message), |why| json!({"said": format!("{why}.")})))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -2397,6 +2402,13 @@ impl Controller {
             } else {
                 open.contains(&id)
             };
+            // show_builtin mounts Settings and waits for its page before
+            // opening the drawn window. Don't race it for the mount ticket.
+            if cfg!(not(target_os = "macos")) && id == "settings"
+                && self.builtins.opening_windows.contains(id)
+            {
+                continue;
+            }
             if shown && runtime.is_parked(id) {
                 self.unpark(id, cx);
             } else if !shown
@@ -2878,9 +2890,19 @@ impl Controller {
         }
         self.sync_v4_themes(&runtime, cx);
         self.sync_v4_chrome(&runtime, cx);
-        self.builtins
-            .requests
-            .extend(runtime.take_platform_requests());
+        for request in runtime.take_platform_requests() {
+            // The drawn window needs the title and sidebar on its first
+            // frame, before the editor next handles platform requests.
+            #[cfg(not(target_os = "macos"))]
+            if request.operation == "settings.sidebar"
+                && self.builtins.opening_windows.contains("settings")
+            {
+                self.builtins.pending_settings_sidebar = Some(request.input);
+                runtime.platform_reply(request.id, Ok(Value::Null));
+                continue;
+            }
+            self.builtins.requests.push_back(request);
+        }
         if !self.builtins.requests.is_empty() {
             self.host.borrow().send_command("v4.platform", vec![]);
         }
@@ -2890,6 +2912,12 @@ impl Controller {
         }
     }
     pub(crate) fn mount_settings_form(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "macos"))]
+        if self.builtins.settings_chrome.is_some()
+            && let Some(sidebar) = self.builtins.pending_settings_sidebar.take()
+        {
+            self.settings_sidebar(&sidebar, cx);
+        }
         if self.builtins.recovery_in_progress_or_failed("settings") {
             if let Some(form) = &mut self.builtins.settings_form {
                 let retry = self.builtins.memory_recovery.get("settings")
@@ -4352,6 +4380,14 @@ impl Controller {
                             if let Ok(ticket) = shown {
                                 let _ = ticket.await;
                             }
+                            // Reopening the same page need not change the
+                            // model. Ask it for its sidebar before we draw.
+                            #[cfg(not(target_os = "macos"))]
+                            if id_show == "settings"
+                                && let Ok(ticket) = told.panel_act("settings", &json!({ "tell": true }))
+                            {
+                                let _ = ticket.await;
+                            }
                         })
                         .await;
                     let _ = this.update(cx, |v, cx| {
@@ -4361,9 +4397,9 @@ impl Controller {
                     });
                 }
             };
-            // Settings' window comes up at once; its page fills in when the
-            // panel has shown (a first show can take a while).
-            if id == "settings" {
+            // AppKit keeps Settings hidden while its page mounts. A drawn
+            // window is visible from its first frame, so await its page here.
+            if cfg!(target_os = "macos") && id == "settings" {
                 cx.spawn(async move |cx| run_show(cx).await).detach();
             } else {
                 run_show(cx).await;
@@ -4426,8 +4462,9 @@ impl Controller {
             let first_draw = gpui_macos::hierarchy::DisplayPass::enter();
             let result = cx.open_window(
                 options
-                    // Settings uses AppKit chrome under its toolbar.
-                    .titlebar(settings.then(|| TitlebarOptions {
+                    // Settings uses AppKit chrome under its toolbar. Elsewhere
+                    // it draws the window's buttons itself.
+                    .titlebar((settings && cfg!(target_os = "macos")).then(|| TitlebarOptions {
                         title: Some("Settings".into()),
                         appears_transparent: false,
                         ..Default::default()
@@ -4440,6 +4477,15 @@ impl Controller {
                     if let Some(tokens) = &popover {
                         pm_shell::popover_frame(window, tokens);
                     }
+                    #[cfg(not(target_os = "macos"))]
+                    let chrome = if settings {
+                        window.set_window_title("Settings");
+                        crate::settings_window::install(owner.clone(), cx)
+                    } else {
+                        None
+                    };
+                    #[cfg(target_os = "macos")]
+                    let chrome = None;
                     cx.new(|cx| {
                         cx.observe(&owner, |_, _, cx| cx.notify()).detach();
                         let keys = PopoverKeys::new(cx);
@@ -4509,7 +4555,7 @@ impl Controller {
                             drag: None,
                             cancelled_press: false,
                             editor: parent,
-                            chrome: None,
+                            chrome,
                         }
                     })
                 },
@@ -4533,17 +4579,6 @@ impl Controller {
                         }
                         // Settings' AppKit frame goes on once GPUI hears its
                         // view's size changes (after the window is built).
-                        #[cfg(not(target_os = "macos"))]
-                        if settings {
-                            let owner = cx.entity();
-                            cx.defer(move |cx| {
-                                let chrome = crate::settings_window::install(owner, cx);
-                                let _ = handle.update(cx, |w, _, cx| {
-                                    w.chrome = chrome;
-                                    cx.notify();
-                                });
-                            });
-                        }
                         #[cfg(target_os = "macos")]
                         if settings {
                             let owner = cx.entity();
@@ -7319,6 +7354,10 @@ impl crate::gizmo::Host for ControllerDelegate {
     }
     fn outline_lock(&self, cx: &App) -> Option<crate::gizmo_layer::Lock> {
         Some(self.0.upgrade()?.read(cx).gizmo_lock.clone())
+    }
+    fn refuses_3d(&self, cx: &App) -> bool {
+        let viewer = self.0.upgrade();
+        viewer.is_some_and(|c| c.read(cx).viewer.as_ref().is_some_and(|v| v.status().refused_3d().is_some()))
     }
     fn pick_surface(
         &self,

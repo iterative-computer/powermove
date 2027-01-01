@@ -449,6 +449,15 @@ impl AudioLink {
             .is_some()
     }
 
+    /// What plays goes to no output device.
+    pub fn without_device(&self) -> bool {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device
+            .is_none()
+    }
+
     pub fn status(&self) -> AudioStatus {
         self.status
             .lock()

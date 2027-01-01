@@ -21,6 +21,8 @@ const DESC: FontDesc = FontDesc {
 fn the_bundle_has_licences_and_no_apple_faces() {
     let ui: Vec<_> = interface_fonts().collect();
     assert_eq!(&ui[2..], &BUNDLED_FONTS[2..]);
+    // The same bytes, not a second copy of 39 MB.
+    assert!(std::iter::zip(&ui[2..], &BUNDLED_FONTS[2..]).all(|(a, b)| a.as_ptr() == b.as_ptr()));
     for face in &ui[..2] {
         assert!(!BUNDLED_FONTS.contains(face));
     }
