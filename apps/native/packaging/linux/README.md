@@ -1,10 +1,18 @@
 # Linux folder
 
-Use an x86-64 Ubuntu 22.04 build environment with Python 3, binutils and
-patchelf. Install libvulkan1, libwayland-client0, libegl1 and libxext6. Build the app,
-the shader compiler and the media libraries there.
-Set `PM_FFMPEG_DIR` and `OIDN_DIR` to the library prefixes. Pass the two
-built executables and a fresh output directory.
+Powermove requires x86-64 Linux with glibc 2.39 or later (Ubuntu 24.04,
+Debian 13, Fedora 40 or newer).
+
+Use an x86-64 Ubuntu 24.04 build environment with Python 3, binutils and
+patchelf. Install libvulkan1, libwayland-client0, libwayland-server0,
+libwayland-egl1, libegl1, libgbm1, libdrm2, libxext6 and xkb-data. Build
+the app, the shader compiler and the media libraries there.
+Set `PM_FFMPEG_DIR` and `OIDN_DIR` to the library prefixes. For video
+thumbnails, filmstrips and skim previews in the Project panel, build
+`ffmpeg` and `ffprobe` under `$PM_FFMPEG_DIR/bin` with the `scale`,
+`thumbnail` and `tile` filters and raw video and PNG output.
+The packager copies both when present. Pass the app and shader compiler
+executables and a fresh output directory.
 
 ```sh
 python3 package.py /path/to/powermove-native /path/to/pm-glsl-compiler out
@@ -15,7 +23,9 @@ then run `Powermove/bin/powermove-native`. A desktop session supplies
 the GPU driver and xdg-desktop-portal with a file chooser backend. OIDN
 loads its CUDA device only on machines with that driver. When there is no
 system Fontconfig configuration, the launcher points it to a packaged copy
-of Inter. An explicit `FONTCONFIG_FILE` takes precedence.
+of Inter. The folder also includes keyboard layouts for systems without
+XKB data. Explicit `FONTCONFIG_FILE` and `XKB_CONFIG_ROOT` settings take
+precedence.
 
 To register the app, run `Powermove/install-desktop` from the folder's final
 location. It needs Python 3 and shared-mime-info. Run it again after moving

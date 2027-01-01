@@ -167,6 +167,7 @@ pub fn open(profile: PathBuf, cx: &mut App) {
     .detach();
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes synthetic review captures"]
 fn capture_utility_migration() {

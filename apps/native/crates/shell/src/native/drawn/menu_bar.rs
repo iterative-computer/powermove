@@ -294,7 +294,7 @@ impl Host {
 pub(super) struct Keys {
     resolver: Resolver,
     contributed: Vec<Binding>,
-    recording: bool,
+    pub(super) recording: bool,
     token: u64,
     events: HashMap<u64, KeyDownEvent>,
     released: HashSet<u64>,

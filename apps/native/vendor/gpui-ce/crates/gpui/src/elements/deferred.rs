@@ -310,8 +310,8 @@ mod tests {
             .update(cx, |_, window, _| {
                 let frame = &window.rendered_frame;
                 assert_eq!(frame.deferred_draws.len(), 3);
-                assert!(frame.debug_bounds.contains_key("NESTED_MENU"));
-                assert!(frame.debug_bounds.contains_key("MENU_OF_PROMPT"));
+                assert!(frame.debug_bounds.get("NESTED_MENU").is_some());
+                assert!(frame.debug_bounds.get("MENU_OF_PROMPT").is_some());
             })
             .unwrap();
     }

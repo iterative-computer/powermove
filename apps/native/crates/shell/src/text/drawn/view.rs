@@ -404,11 +404,20 @@ impl TextField {
         let t = &self.tokens;
         let scale = window.scale_factor();
         let pixel = px(1. / scale);
+        let hint = (layout.text.text.is_empty() && !self.placeholder.is_empty()).then(|| {
+            self.shape(self.placeholder.to_string(), viewport.size.width, true, window)
+        });
+        // One line that runs past its room fades there, until it is written in.
+        let end = match &hint {
+            Some(hint) => viewport.left() + hint.width(),
+            None => origin.x + layout.text.width(),
+        };
+        let mut mask = ContentMask { bounds: viewport, ..Default::default() };
+        if !self.multiline() && (hint.is_some() || !self.editing) && end > viewport.right() {
+            mask.fade_out.right = px(t.space.xl);
+        }
         window.with_content_mask(
-            Some(ContentMask {
-                bounds: viewport,
-                ..Default::default()
-            }),
+            Some(mask),
             |window| {
                 if self.editing {
                     for mut rect in layout.text.selection_bounds(s.byte_range(), line) {
@@ -420,13 +429,7 @@ impl TextField {
                 }
                 // Parley has already positioned RTL rows at the trailing edge.
                 // Paint at those offsets without applying direction a second time.
-                if layout.text.text.is_empty() && !self.placeholder.is_empty() {
-                    let hint = self.shape(
-                        self.placeholder.to_string(),
-                        viewport.size.width,
-                        true,
-                        window,
-                    );
+                if let Some(hint) = &hint {
                     let _ = hint.paint(
                         point(viewport.left(), origin.y),
                         line,

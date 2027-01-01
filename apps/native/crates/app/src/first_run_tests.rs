@@ -1322,6 +1322,7 @@ fn synthetic_runs_can_disable_original_discovery() {
 
 /// Headless pictures of the later-launch screens, for review. Run on demand:
 /// `PM_WELCOME_CAPTURE=<dir> cargo test -p pm-native-app capture_recent_work_frames -- --ignored`
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "writes PNGs; set PM_WELCOME_CAPTURE"]
 fn capture_recent_work_frames() {
@@ -2116,6 +2117,7 @@ fn onboarding_finds_a_model_hex_keeps_under_its_home() {
 /// Review pictures of onboarding steps on the stage, as the window draws
 /// them: `PM_ONBOARD_SHOTS=<folder> cargo test -p pm-native-app
 /// capture_onboarding_steps -- --ignored`.
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "writes review captures"]
 fn capture_onboarding_steps() {
@@ -2287,6 +2289,7 @@ print('held',flush=True); time.sleep(60)",
 
 /// The app's window comes as a new picture a few times a second: each frees
 /// the one before, or the last page fills the memory while it stands.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_new_picture_of_the_editor_frees_the_one_before() {
     use gpui::{AppContext, px, size};
@@ -2343,6 +2346,7 @@ fn a_new_picture_of_the_editor_frees_the_one_before() {
 /// Every page on its way to the next, there and back, described to
 /// accessibility: an id given twice (the page leaving and the one arriving
 /// have the same title and buttons) stops a development build.
+#[cfg(target_os = "macos")]
 #[test]
 fn accessibility_reads_each_page_as_it_gives_way_to_the_next() {
     use gpui::{AppContext, px, size};

@@ -1465,6 +1465,12 @@ impl Painter<'_> {
             locked(tape).keep_mask(face, coords, glyph, strike, mask.as_ref())?;
             return Ok(mask);
         }
+        // Replay asks for a mask before trying the outline. Linux draws
+        // the outline, so that negative answer belongs on the tape too.
+        #[cfg(target_os = "linux")]
+        if let Glyphs::Taped(tape) = &self.glyphs {
+            locked(tape).keep_mask(face, coords, glyph, strike, None)?;
+        }
         let _ = (style, scale);
         Ok(None)
     }
@@ -1528,7 +1534,11 @@ impl Painter<'_> {
         for run in runs {
             let device_size = f64::from(run.size) * scale;
             let [a, b, c, d, _, _] = m.as_coeffs();
-            let canvas_mask = (cfg!(all(target_os = "macos", feature = "canvas2d"))
+            // Recording and replay must agree about which glyphs ask for
+            // a mask and which weight synthetic bold uses. An eligible
+            // glyph on Linux always takes the outline fallback.
+            let canvas_mask = (cfg!(target_os = "linux")
+                || cfg!(all(target_os = "macos", feature = "canvas2d"))
                 || matches!(self.glyphs, Glyphs::Drawn(_)))
                 && self.smoothing == super::smoothing::Smoothing::Canvas2d
                 && stroke.is_none()

@@ -335,6 +335,8 @@ pub struct Lock(Arc<(Mutex<Locked>, Condvar)>);
 struct Locked {
     layer: Option<GizmoLayer>,
     waiting: VecDeque<Waiting>,
+    /// The drag step the kernel is at (`Lock::sent`).
+    sent: Option<u64>,
     /// The newest revision whose picture has finished (`retired`): a
     /// drawing of it or an earlier one is shown at once.
     finished: Option<u64>,
@@ -432,9 +434,13 @@ impl Locked {
             self.show(w.revision, &w.drawing, via);
         }
     }
+    /// Too many: a step goes that a newer one has taken the place of before
+    /// it was sent. The one the kernel is at stays: its picture comes.
     fn wait(&mut self, w: Waiting) {
         if self.waiting.len() == WAITING {
-            self.waiting.pop_front();
+            let replaced = |w: &Waiting| w.revision.is_none() && w.step != self.sent;
+            let at = self.waiting.iter().position(replaced).unwrap_or(0);
+            self.waiting.remove(at);
         }
         self.waiting.push_back(w);
     }
@@ -480,6 +486,11 @@ impl Lock {
                 });
             }
         }
+    }
+    /// Main thread: the kernel is given `step`, and the steps queued before it
+    /// with it.
+    pub fn sent(&self, step: u64) {
+        self.0.0.lock().unwrap().sent = Some(step);
     }
     /// Any thread (the kernel's answer to a drag step): the step's drawing
     /// shows `revision`. Older steps never answered (their pointer moves
@@ -543,7 +554,7 @@ impl Lock {
     /// For the viewer's present sync: holds the lock weakly, so a retired
     /// viewer's last frame never keeps the layers alive off the main thread.
     #[cfg(any(target_os = "macos", test))]
-    pub fn sync(&self) -> pm_engine_service::PresentSync {
+    pub fn sync(&self) -> Arc<dyn Fn(pm_engine_service::Stamp, pm_protocol::common::Ticks) + Send + Sync> {
         let lock: std::sync::Weak<(Mutex<Locked>, Condvar)> = Arc::downgrade(&self.0);
         Arc::new(move |stamp, time| {
             if let Some(lock) = lock.upgrade() {

@@ -44,7 +44,7 @@ impl Controller {
             .filter(|_| self.skimming.at.is_none())
             .and_then(start)
             .filter(|time| start(self.sought()) == Some(*time));
-        self.gizmo_lock.attach();
+        self.gizmo_lock.attach(self.playback_wake.as_ref());
         self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
             depicts: if at.is_some() {
                 self.gizmo_depicts
@@ -62,9 +62,6 @@ impl Controller {
             scale: 1.,
             since: std::time::Instant::now(),
         });
-        if let Some(wake) = &self.playback_wake {
-            let _ = wake.try_send(());
-        }
     }
     /// An outline waiting past `GIZMO_WAIT_AT_MOST` (a failed frame, a hidden
     /// viewer) shows anyway. The others go with their picture

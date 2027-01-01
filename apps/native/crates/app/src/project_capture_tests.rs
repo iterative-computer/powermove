@@ -387,23 +387,6 @@ fn capture_project_panel() {
     }
 }
 
-pub(crate) fn assert_project_grid_contiguous(model: &[String], first: usize, end: usize, painted: &[String]) {
-    assert!(first <= end && end <= model.len(), "painted range outside model");
-    assert_eq!(painted, &model[first..end], "painted cards must be the contiguous model slice at this scroll offset");
-}
-
-#[test]
-#[should_panic(expected = "painted cards must be the contiguous model slice")]
-fn project_grid_contiguity_rejects_a_skipped_card() {
-    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 0, 3, &["a".into(), "c".into()]);
-}
-
-#[test]
-#[should_panic(expected = "painted cards must be the contiguous model slice")]
-fn project_grid_contiguity_rejects_a_card_at_the_wrong_position() {
-    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 1, 3, &["c".into(), "b".into()]);
-}
-
 fn audit_project_grid(
     cx: &mut HeadlessAppContext,
     window: gpui::AnyWindowHandle,
@@ -460,7 +443,7 @@ fn audit_project_grid(
     assert_eq!(rows.iter().map(|(_, index, _)| *index).collect::<Vec<_>>(), (first..end).collect::<Vec<_>>(), "painted row indices must cover the viewport without gaps");
     let painted: Vec<_> = rows.iter().flat_map(|(_, _, cards)| cards.iter().map(|c| c["id"].as_str().unwrap().to_owned())).collect();
     let ids: Vec<_> = model.iter().map(|(id, _, _)| id.clone()).collect();
-    assert_project_grid_contiguous(&ids, first * columns, (end * columns).min(model.len()), &painted);
+    crate::v4_view_tests::assert_project_grid_contiguous(&ids, first * columns, (end * columns).min(model.len()), &painted);
     serde_json::json!({
         "gpui_offset": [f32::from(offset.x), f32::from(offset.y)], "scroll_offset": scroll,
         "max_offset": [f32::from(max_offset.x), f32::from(max_offset.y)],

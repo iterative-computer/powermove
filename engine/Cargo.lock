@@ -2555,6 +2555,7 @@ dependencies = [
  "pm-geom3d",
  "pm-import-fbx",
  "pm-model",
+ "pm-text",
  "roxmltree 0.21.1",
  "serde",
  "serde_json",

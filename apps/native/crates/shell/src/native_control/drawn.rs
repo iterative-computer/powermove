@@ -417,6 +417,13 @@ impl NativeControl {
     pub fn wide(&mut self, width: f32) {
         self.shaped(Shape::Large { square: true }, LARGE, Some(width));
     }
+    /// As high, as wide as its title needs but no narrower than `least`; that
+    /// width.
+    pub fn large(&mut self, least: f32) -> f32 {
+        self.asked.1 = Some(least);
+        self.shaped(Shape::Large { square: true }, LARGE, None);
+        self.width
+    }
     /// Onboarding's way on, or beside it: a capsule `height` high, as wide as
     /// given or as its title; a page's one action (`strong`) has a heavier one.
     pub fn glass_capsule(&mut self, width: Option<f32>, height: f32, strong: bool) {
@@ -585,6 +592,9 @@ impl NativeControl {
         let mut size = ButtonSize::regular(&t, self.button());
         size.height = self.face_height();
         size.flat = true;
+        if self.button() != Button::Primary {
+            size.weight = t.typography.regular_weight;
+        }
         // What is glass on a Mac floats: it stays raised.
         match self.shape {
             Shape::Regular => size.radius = t.metrics.inner_radius,
@@ -688,7 +698,9 @@ impl NativeControl {
                 };
                 let (lead, trail) = self.popup_pads(&t);
                 let pads = lead + trail;
-                let fits = words + t.space.hair + CHEVRON + pads;
+                // A plain one keeps the words well clear of the chevrons.
+                let gap = if self.inline || self.well { t.space.hair } else { t.space.xl };
+                let fits = words + gap + CHEVRON + pads;
                 if self.inline { fits } else { fits.max(m.value_column) }
             }
         };
@@ -980,6 +992,13 @@ impl NativeControl {
         }
         cx.notify();
     }
+    /// A pull is on, or a press that has slid off: the pointer is this
+    /// control's, wherever it is.
+    fn pulling(&self) -> bool {
+        self.pulled.is_some()
+            || self.hold == Some(None)
+            || self.picker.as_ref().is_some_and(|p| p.hand.is_some())
+    }
     /// The pointer moved, anywhere in the window.
     fn mouse_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let held = event.pressed_button == Some(MouseButton::Left);
@@ -1027,12 +1046,13 @@ impl NativeControl {
         self.follows.set(self.hold.is_some() || self.pulled.is_some() || self.aimed);
     }
     fn wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
-        const NOTCH: f32 = 20.;
+        // A notch, three lines, is one step, as an arrow key is.
+        const NOTCH: f32 = 18.;
         if !self.enabled() || !(self.aimed || self.focus.is_focused(window)) {
             return;
         }
         cx.stop_propagation();
-        self.wheel += f32::from(event.delta.pixel_delta(px(NOTCH)).y);
+        self.wheel += f32::from(event.delta.pixel_delta(px(NOTCH / 3.)).y);
         let steps = (self.wheel / NOTCH).trunc();
         self.wheel -= steps * NOTCH;
         let range = Range::of(&self.options);
@@ -1186,7 +1206,7 @@ impl NativeControl {
         .child(quiet_symbol(
             if self.pull { "popup.chevron" } else { "chevron.up.chevron.down" },
             CHEVRON,
-            style.quiet_text().unwrap_or(c.secondary),
+            style.quiet_text().unwrap_or(if self.well { c.secondary } else { ink }),
             window,
         ))
     }
@@ -1475,6 +1495,7 @@ impl Render for NativeControl {
             .child(self.followed(cx))
             .child(face)
             .children(self.draw_picker(&kit, cx))
+            .children(self.pulling().then(|| sheet(window)))
             .when(on && !typed, |d| {
                 d.on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             })
@@ -1483,6 +1504,19 @@ impl Render for NativeControl {
             })
             .child(kit.settle())
     }
+}
+
+/// A clear sheet over the whole window: nothing under it lights up, says its
+/// name or scrolls while a pull passes over it.
+fn sheet(window: &Window) -> AnyElement {
+    let room = window.viewport_size();
+    deferred(
+        anchored()
+            .position(Point::default())
+            .child(div().w(room.width).h(room.height).occlude()),
+    )
+    .priority(1000usize)
+    .into_any_element()
 }
 
 /// What is drawn later lies over what is drawn before: nothing to hide.

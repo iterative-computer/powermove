@@ -1,9 +1,23 @@
 #!/bin/sh
+set -eu
+libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
+version=${libc#glibc }
+if [ -n "$libc" ] && [ "$version" != "$libc" ]; then
+    major=${version%%.*}
+    minor=${version#*.}
+    if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "${minor%%.*}" -lt 39 ]; }; then
+        echo "Powermove needs glibc 2.39 or later, and this system has glibc $version." >&2
+        exit 1
+    fi
+fi
+
 # A minimal desktop may have neither a system font nor fonts.conf. Fontique
 # needs a generic family before the editor can register its embedded faces.
-set -eu
 bin=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
 if [ -z "${FONTCONFIG_FILE:-}" ] && [ ! -r /etc/fonts/fonts.conf ]; then
     export FONTCONFIG_FILE="$bin/../share/fontconfig/fonts.conf"
+fi
+if [ -z "${XKB_CONFIG_ROOT:-}" ] && [ ! -d /usr/share/X11/xkb ]; then
+    export XKB_CONFIG_ROOT="$bin/../share/X11/xkb"
 fi
 exec "$bin/powermove-native.bin" "$@"
