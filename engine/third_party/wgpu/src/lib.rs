@@ -263,6 +263,7 @@ mod macros;
 // Powermove: pm-perf counters (POWERMOVE.md).
 mod pm_counters;
 mod pm_pipeline_cache;
+mod pm_pipeline_watch;
 mod pm_queue_gate;
 pub mod util;
 
@@ -276,6 +277,7 @@ pub mod util;
 pub use backend::custom;
 
 pub use api::*;
+pub use pm_pipeline_watch::watch_pipelines;
 pub use wgt::{
     AdapterInfo, AddressMode, AllocatorReport, AstcBlock, AstcChannel, Backend, BackendOptions,
     Backends, BindGroupLayoutEntry, BindingType, BlendComponent, BlendFactor, BlendOperation,

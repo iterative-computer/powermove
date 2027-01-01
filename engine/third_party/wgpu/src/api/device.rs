@@ -270,7 +270,7 @@ impl Device {
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
         // Powermove: pm-perf counters.
         crate::pm_counters::bump(crate::pm_counters::Counter::PipelineCreations);
-        let pipeline = self.inner.create_render_pipeline(desc);
+        let pipeline = crate::pm_pipeline_watch::watched(desc.label, || self.inner.create_render_pipeline(desc));
         RenderPipeline { inner: pipeline }
     }
 
@@ -279,7 +279,7 @@ impl Device {
     pub fn create_mesh_pipeline(&self, desc: &MeshPipelineDescriptor<'_>) -> RenderPipeline {
         // Powermove: pm-perf counters.
         crate::pm_counters::bump(crate::pm_counters::Counter::PipelineCreations);
-        let pipeline = self.inner.create_mesh_pipeline(desc);
+        let pipeline = crate::pm_pipeline_watch::watched(desc.label, || self.inner.create_mesh_pipeline(desc));
         RenderPipeline { inner: pipeline }
     }
 
@@ -288,7 +288,7 @@ impl Device {
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
         // Powermove: pm-perf counters.
         crate::pm_counters::bump(crate::pm_counters::Counter::PipelineCreations);
-        let pipeline = self.inner.create_compute_pipeline(desc);
+        let pipeline = crate::pm_pipeline_watch::watched(desc.label, || self.inner.create_compute_pipeline(desc));
         ComputePipeline { inner: pipeline }
     }
 

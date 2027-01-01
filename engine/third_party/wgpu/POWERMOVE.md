@@ -8,8 +8,9 @@ wgpu source). Each workspace's `Cargo.lock` then lists `wgpu` 30.0.1 without a
 registry source or checksum and with `pm-perf` among its dependencies.
 `wgpu-core`, `wgpu-hal` and `wgpu-types` are unchanged from crates.io.
 
-Three changes: a gate around `Queue::compact_blas`, one pipeline cache for a
-whole device (the last two sections), and deterministic work counters
+Four changes: a gate around `Queue::compact_blas`, one pipeline cache for a
+whole device, word of each pipeline that is being made (the last three
+sections), and deterministic work counters
 (`pm-perf`, `docs/engine/perfbench.md`).
 
 - `src/pm_counters.rs` (new): re-exports `pm_perf`'s counters and computes a
@@ -78,3 +79,13 @@ something new to keep. Without a call nothing changes.
 field of `CoreDevice`, the three `cache:` lines and the three `count()` calls in
 `src/backend/wgpu_core.rs`, and the two methods in `src/api/device.rs`. The
 app's file is `apps/native/crates/engine-service/src/pipelines.rs`.
+
+## Word of a pipeline being made
+
+`watch_pipelines` calls a host's function when a pipeline begins to be made and
+when it is there, with its label and the time it took, so a program can say why
+it waits. Without a call nothing changes.
+
+`src/pm_pipeline_watch.rs` (new; `mod` and `pub use` in `src/lib.rs`) and the
+three `watched(..)` calls in `src/api/device.rs`. pm-gpu's `pipeline_watch` test
+holds it.
