@@ -30,6 +30,12 @@ const detail = {
   color: token("colors.muted"),
   fontSize: token("typography.minimum"),
 };
+/** AppKit's form, as tall as what is in it while the sheet has room. */
+const form = {
+  flexShrink: 1,
+  minHeight: token("metrics.row"),
+  maxHeight: token("metrics.sheet_body_max"),
+};
 
 /** A project's file name is in Save As already: what goes with it is said. */
 const PROJECT_KEEPS =
@@ -168,14 +174,15 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
   const currentName = rendering?.name ?? p.name;
   const currentProgress =
     (active && s.run.phase !== "choosingDestination") || !!rendering;
-  const queueIndicator = running ? (
+  // The queue's own page has a bar for each.
+  const queueIndicator = running && !model.queueOpen ? (
     <UI.ProgressRow
       id="export.queue.indicator"
       label="Export in progress"
       value={fraction}
       children={[]}
       metadata={
-        fraction === undefined ? {} : { pmKit: { queueProgress: "ring" } }
+        fraction === undefined ? {} : { pmKit: { progressRing: true } }
       }
       style={{
         width: token("metrics.symbol_panel"),
@@ -183,6 +190,18 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
       }}
     />
   ) : null;
+  const queue = (
+    <div
+      key="queue"
+      id="export.queue.rows"
+      role="group"
+      label="Render queue and history"
+      metadata={{ settingsLayout: "page" }}
+      style={form}
+    >
+      <RenderQueue model={model} watch={watch} />
+    </div>
+  );
   return (
     <UI.SheetAnchor
       id="export.sheet"
@@ -337,54 +356,21 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               />
             </div>
           </div>
-          <scroll
-            id="export.queue.rows"
-            label="Render queue and history"
-            // Reserve room for the section header plus up to four two-line jobs while the preview flexes.
-            metadata={{
-              scrollEdge: "colors.panel",
-              rowFloor: jobs.length ? 2 + 2 * Math.min(jobs.length, 4) : 0,
-            }}
-            style={{
-              ...stack,
-              flexShrink: 1,
-              minHeight: token("metrics.label_column"),
-              maxHeight: token("metrics.sheet_body_max"),
-              overflow: "hidden",
-            }}
-          >
-            <RenderQueue model={model} watch={watch} />
-          </scroll>
+          {queue}
         </>
       ) : model.queueOpen ? (
-        <scroll
-          id="export.queue.rows"
-          label="Render queue and history"
-          metadata={{ scrollEdge: "colors.panel" }}
-          style={{
-            ...stack,
-            flexShrink: 1,
-            minHeight: token("metrics.row"),
-            maxHeight: token("metrics.sheet_body_max"),
-            overflow: "hidden",
-          }}
-        >
-          <RenderQueue model={model} watch={watch} />
-        </scroll>
+        queue
       ) : (
         <>
           {/* AppKit's own form shows these, scrolls them and fades their
               ends, as it does Settings' page. */}
           <div
+            key="options"
             id="export.options"
             role="group"
             label="Export options"
             metadata={{ settingsLayout: "page" }}
-            style={{
-              flexShrink: 1,
-              minHeight: token("metrics.row"),
-              maxHeight: token("metrics.sheet_body_max"),
-            }}
+            style={form}
           >
             <Settings model={model} watch={watch} />
           </div>

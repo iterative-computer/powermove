@@ -229,11 +229,13 @@ test("both export shortcuts, Return preset-only, and Escape or command-period ca
   expect(f.model.open).toBe(true);
   f.model.namePreset("Delivery");
   await f.model.key("Enter", false, false, true);
-  // Each opening planned the sheet; Escape ended it on the host; Return
+  // Each opening asked for the queue and planned the sheet; Escape ended it on the host; Return
   // then saved only the preset.
   expect(commands(f)).toEqual([
+    "export.queue.list",
     "export.plan",
     "export.dismiss",
+    "export.queue.list",
     "export.plan",
     "export.preset.save",
   ]);

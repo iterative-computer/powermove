@@ -1,22 +1,7 @@
-import { useState } from "preact/hooks";
+import type { ComponentChildren } from "preact";
 import * as UI from "../../src/components";
 import { clockDate, clockTime, daysAgo } from "../../src/clock";
 import type { ExportModel, QueueJob } from "./model";
-const { token: t } = UI;
-const row = {
-  display: "flex",
-  flexDirection: "row",
-  alignItems: "center",
-} as const;
-const stack = { display: "flex", flexDirection: "column" } as const;
-const body = { color: t("colors.text"), fontSize: t("typography.body") };
-const sectionLabel = {
-  color: t("colors.secondary"),
-  fontSize: t("typography.minimum"),
-  fontWeight: t("typography.semibold_weight"),
-  fontVariantNumeric: "tabular-nums",
-};
-const caption = { color: t("colors.muted"), fontSize: t("typography.minimum") };
 const actionsByStatus = {
   Pending: ["moveUp", "moveDown", "cancel"],
   Rendering: ["cancel"],
@@ -66,15 +51,15 @@ export function jobTime(seconds?: number, now = new Date()) {
             month: "short",
             day: "numeric",
           });
-  return `${prefix} ${clockTime(at, { hour: "2-digit", minute: "2-digit", hour12: false })}`;
+  return `${prefix} ${clockTime(at, { hour: "numeric", minute: "2-digit" })}`;
 }
 const icons = {
-  moveUp: ["chevron.up", "Move up"],
-  moveDown: ["chevron.down", "Move down"],
+  moveUp: ["chevron.up", "Move Up"],
+  moveDown: ["chevron.down", "Move Down"],
   cancel: ["xmark", "Cancel"],
-  retry: ["arrow.clockwise", "Retry"],
+  retry: ["arrow.clockwise", "Try Again"],
   finder: ["magnifyingglass", "Show in Finder"],
-  remove: ["trash", "Remove"],
+  remove: ["xmark", "Remove"],
 } as const;
 function JobRow({
   job,
@@ -90,29 +75,17 @@ function JobRow({
   model: ExportModel;
   watch: (p: Promise<unknown>) => void;
 }) {
-  const [hover, setHover] = useState(false);
-  const [focus, setFocus] = useState(false);
-  const rendering = job.status === "Rendering" || job.status === "Sending";
+  const running = job.status === "Rendering" || job.status === "Sending";
   const name = job.link ?? job.name;
-  const symbol = {
-    Pending: "clock",
-    Rendering: "",
-    Sending: "",
-    Interrupted: "pause.circle",
-    Done: "checkmark.circle.fill",
-    Failed: "exclamationmark.triangle.fill",
-    Cancelled: "xmark.circle",
-  }[job.status];
-  const color =
-    job.status === "Done"
-      ? "colors.success"
-      : job.status === "Failed"
-        ? "colors.warning"
-        : "colors.muted";
+  const status = job.link ? linkStatus[job.status] : job.status;
+  const went = job.status === "Failed" || job.status === "Interrupted";
   const filename = job.path.split(/[\\/]/).filter(Boolean).at(-1) ?? job.path;
-  const details = job.link
-    ? [job.name, job.status === "Interrupted" && job.error ? job.error : linkStatus[job.status]].join(" · ")
-    : [jobFormat(job), filename].filter(Boolean).join(" · ");
+  // What it is, then how it ended where that isn't plain from its place.
+  const details = [
+    ...(job.link ? [job.name] : [jobFormat(job), filename]),
+    job.link || job.status !== "Done" && !running && job.status !== "Pending" ? status : "",
+  ].filter(Boolean).join(" · ") || status;
+  const time = jobTime(job.finishedAt);
   const actions = jobActions(job.status, !!job.link).filter(
     (action) => action !== "finder" || Boolean(job.path),
   );
@@ -120,114 +93,38 @@ function JobRow({
     <div
       id={`queue.job.${job.id}`}
       role="group"
-      label={`${name}, ${job.link ? linkStatus[job.status] : job.status}`}
-      title={job.error || job.path}
-      onPointerEnter={() => setHover(true)}
-      onPointerLeave={() => setHover(false)}
-      onFocus={() => setFocus(true)}
-      onBlur={(event) =>
-        setFocus(
-          actions.some(
-            (action) => event.value === `queue.${action}.${job.id}`,
-          ),
-        )
-      }
-      style={{
-        ...row,
-        height: t("metrics.export_job_row"),
-        minHeight: t("metrics.export_job_row"),
-        gap: t("space.md"),
-      }}
+      label={`${name}, ${status}`}
+      metadata={{ settingsLayout: "row" }}
     >
-      <div
-        style={{
-          ...row,
-          justifyContent: "center",
-          width: t("metrics.hit"),
-          minWidth: t("metrics.hit"),
-          flexShrink: 0,
-        }}
-      >
-        {rendering ? (
-          <UI.ProgressRow
-            id={`queue.ring.${job.id}`}
-            label={`${Math.round(job.progress * 100)} percent ${job.status === "Sending" ? "uploaded" : "rendered"}`}
-            value={job.progress}
-            children={[]}
-            metadata={{ pmKit: { queueProgress: "ring" } }}
-            style={{
-              width: t("metrics.symbol_panel"),
-              height: t("metrics.symbol_panel"),
-            }}
-          />
-        ) : (
-          <div
-            attr={{ symbol }}
-            label={job.status}
-            style={{
-              color: t(color),
-              symbolSize: t("metrics.symbol_panel"),
-              width: t("metrics.symbol_panel"),
-              height: t("metrics.symbol_panel"),
-            }}
-          />
-        )}
+      <div metadata={{ settingsLayout: "copy" }}>
+        <text>{name}</text>
+        <text title={job.path} metadata={{ settingsLayout: "footer" }}>{details}</text>
+        {went && job.error ? (
+          <div role="status" label={job.error} metadata={{ settingsLayout: "error" }}>
+            {job.error}
+          </div>
+        ) : null}
       </div>
-      <div style={{ ...stack, flexGrow: 1, flexShrink: 1, overflow: "hidden" }}>
-        <text
-          style={{
-            ...body,
-            whiteSpace: "nowrap",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-          }}
-        >
-          {name}
-        </text>
-        <text
-          title={job.path}
-          style={{
-            ...caption,
-            whiteSpace: "nowrap",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-          }}
-        >{job.status === "Interrupted" && !job.link ? "Interrupted" : details || job.status}</text>
-      </div>
-      {rendering ? (
-        <div style={{ ...row, gap: t("space.sm"), flexShrink: 0 }}>
+      <div metadata={{ settingsLayout: "line" }}>
+        {running ? (
           <UI.ProgressRow
             id={`queue.bar.${job.id}`}
-            label={`${name} progress`}
+            label={`${name}, ${Math.round(job.progress * 100)} percent ${job.status === "Sending" ? "uploaded" : "rendered"}`}
             value={job.progress}
-            children={[]}
-            metadata={{ pmKit: { queueProgress: "bar" } }}
-            style={{
-              width: t("metrics.export_job_progress_width"),
-              height: t("metrics.export_job_progress_height"),
-            }}
           />
+        ) : time ? (
           <text
-            style={{ ...caption, fontVariantNumeric: "tabular-nums" }}
-          >{`${Math.round(job.progress * 100)} %`}</text>
-        </div>
-      ) : (
-        <text
-          id={`queue.time.${job.id}`}
-          style={{
-            ...caption,
-            fontVariantNumeric: "tabular-nums",
-            whiteSpace: "nowrap",
-          }}
-        >
-          {jobTime(job.finishedAt)}
-        </text>
-      )}
-      <div style={{ ...row, flexShrink: 0, opacity: hover || focus || job.status === "Interrupted" ? 1 : 0 }}>
+            id={`queue.time.${job.id}`}
+            metadata={{ settingsLayout: "secondary" }}
+            style={{ whiteSpace: "nowrap" }}
+          >
+            {time}
+          </text>
+        ) : null}
         {actions.map((action) => {
           const [symbol, label] = icons[action];
           return (
-            <UI.ToolbarItem
+            <UI.PushButton
               key={action}
               id={`queue.${action}.${job.id}`}
               label={`${label} ${name}`}
@@ -236,13 +133,7 @@ function JobRow({
                 (action === "moveUp" && !canMoveUp) ||
                 (action === "moveDown" && !canMoveDown)
               }
-              attr={{ symbol }}
-              metadata={{ pmKit: { recipe: "icon_button" } }}
-              style={{
-                width: t("metrics.hit"),
-                height: t("metrics.hit"),
-                symbolSize: t("metrics.symbol_inline"),
-              }}
+              metadata={{ settingsLayout: "rowAction", symbol }}
               onClick={() =>
                 watch(
                   action === "finder"
@@ -257,6 +148,30 @@ function JobRow({
     </div>
   );
 }
+/** A card of jobs under its name, and what does something to all of them. */
+function Jobs(props: {
+  label: string;
+  action: { id: string; label: string; title: string; disabled?: boolean; run: () => void };
+  children: ComponentChildren;
+}) {
+  const { label, action } = props;
+  return (
+    <div role="group" label={label} metadata={{ settingsLayout: "group" }}>
+      <div metadata={{ settingsLayout: "headingLine" }}>
+        <text role="heading" metadata={{ settingsLayout: "heading" }}>{label}</text>
+        <UI.PushButton
+          id={action.id}
+          label={action.label}
+          title={action.title}
+          disabled={action.disabled}
+          onClick={action.run}
+        />
+      </div>
+      <UI.FormGroup label={label}>{props.children}</UI.FormGroup>
+    </div>
+  );
+}
+/** What waits, runs and is done, in the form the sheet's settings are in. */
 export function RenderQueue({
   model,
   watch,
@@ -276,41 +191,29 @@ export function RenderQueue({
     );
   if (!pending.length && !history.length)
     return (
-      <UI.EmptyState
-        id="export.queue.empty"
-        label="No exports yet"
-        explanation=""
-        compact
-      />
+      <UI.FormGroup label="Queue">
+        <div id="export.queue.empty" role="group" label="No exports yet" metadata={{ settingsLayout: "row" }}>
+          <div metadata={{ settingsLayout: "copy" }}>
+            <text>No exports yet</text>
+          </div>
+        </div>
+      </UI.FormGroup>
     );
   return (
-    <div id="export.queue" style={{ ...stack, gap: t("space.lg") }}>
+    <div id="export.queue" metadata={{ settingsLayout: "section" }}>
       {pending.length ? (
-        <div role="group" label="Queue" style={stack}>
-          <div
-            style={{
-              ...row,
-              justifyContent: "space-between",
-              height: t("metrics.hit"),
-              marginBottom: t("space.xs"),
-            }}
-          >
-            <text id="export.queue.pending-count" style={sectionLabel}>{`Queue · ${pending.length}`}</text>
-            <UI.PushButton
-              id="export.queue.render"
-              label="Render Pending"
-              title="Render pending jobs"
-              disabled={
-                !waiting.length ||
-                pending.some((j) => j.status === "Rendering" && !j.link)
-              }
-              style={{
-                fontSize: t("typography.minimum"),
-                height: t("metrics.hit"),
-              }}
-              onClick={() => watch(model.command("export.queue.render"))}
-            />
-          </div>
+        <Jobs
+          label="Up Next"
+          action={{
+            id: "export.queue.render",
+            label: "Render Pending",
+            title: "Render pending jobs",
+            disabled:
+              !waiting.length ||
+              pending.some((j) => j.status === "Rendering" && !j.link),
+            run: () => watch(model.command("export.queue.render")),
+          }}
+        >
           {pending.map((job) => (
             <JobRow
               key={job.id}
@@ -321,34 +224,22 @@ export function RenderQueue({
               canMoveDown={job.id !== lastWaiting}
             />
           ))}
-        </div>
+        </Jobs>
       ) : null}
       {history.length ? (
-        <div role="group" label="History" style={stack}>
-          <div
-            style={{
-              ...row,
-              justifyContent: "space-between",
-              height: t("metrics.hit"),
-              marginBottom: t("space.xs"),
-            }}
-          >
-            <text style={sectionLabel}>History</text>
-            <UI.ToolbarItem
-              id="export.queue.clear"
-              label="Clear"
-              title="Clear finished jobs"
-              disabled={!history.length}
-              style={{ fontSize: t("typography.minimum") }}
-              onClick={() => watch(model.queueAction(0, "clear"))}
-            >
-              Clear
-            </UI.ToolbarItem>
-          </div>
+        <Jobs
+          label="History"
+          action={{
+            id: "export.queue.clear",
+            label: "Clear",
+            title: "Clear finished jobs",
+            run: () => watch(model.queueAction(0, "clear")),
+          }}
+        >
           {history.map((job) => (
             <JobRow key={job.id} job={job} model={model} watch={watch} />
           ))}
-        </div>
+        </Jobs>
       ) : null}
     </div>
   );

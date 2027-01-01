@@ -328,7 +328,8 @@ const RUNNING = (progress: string[], cancel: string, value = "") => [
   `ProgressIndicator "Export progress"${value}`,
   ...progress.map((line) => JSON.stringify(line)),
   `Button ${cancel}`,
-  'GenericContainer "Render queue and history"',
+  'Group "Render queue and history"',
+  'Group "Queue"',
   'Group "No exports yet"',
   'Group "Export actions"',
   'Button "Queue" disabled (Show queue and history)',
@@ -590,7 +591,7 @@ test("accessibility exposes dialog, exact control labels, units and actual progr
   expect(progress.props.metadata).not.toHaveProperty("pmKit.queueProgress");
   const queueIndicator = named(g.root, "export.queue.indicator");
   expect(queueIndicator.props.metadata).toMatchObject({
-    pmKit: { queueProgress: "ring" },
+    pmKit: { progressRing: true },
   });
   expect(native.ax.find((n: any) => n.id === queueIndicator.id)).toMatchObject({
     role: "ProgressIndicator",
@@ -847,7 +848,7 @@ test("queue shows progress, pending controls, failed history and completed Finde
   await f.root.dispose();
 });
 
-test("each queue status has exactly its inline actions, revealed on hover and keyboard focus", async () => {
+test("each queue status has exactly its actions, each a symbol with its name", async () => {
   const seed = initial();
   seed.run = { phase: "rendering", frame: 42, total: 100, elapsed: 2 };
   seed.queue = (
@@ -876,10 +877,6 @@ test("each queue status has exactly its inline actions, revealed on hover and ke
   ];
   for (const [index, actions] of expected.entries()) {
     const id = index + 1;
-    const jobRow = named(f.root, `queue.job.${id}`);
-    expect(jobRow.props.style).toMatchObject({
-      height: { token: "metrics.export_job_row" },
-    });
     for (const action of ["moveUp", "moveDown", "cancel", "retry", "finder", "remove"]) {
       const node = [...f.root.host.nodes.values()].find(
         (n) => n.props.id === `queue.${action}.${id}`,
@@ -888,32 +885,9 @@ test("each queue status has exactly its inline actions, revealed on hover and ke
       if (node) {
         expect(node.props.title).toBeTruthy();
         expect(node.props.label).toContain(`Job ${id}`);
-        expect(node.parent?.props.style).toMatchObject({ opacity: 0 });
+        expect(node.props.metadata).toMatchObject({ settingsLayout: "rowAction" });
       }
     }
-    await event(f.root, jobRow.id, "pointerenter");
-    await f.root.flush();
-    expect(
-      named(f.root, `queue.${actions[0]}.${id}`).parent?.props.style,
-    ).toMatchObject({ opacity: 1 });
-    await event(f.root, jobRow.id, "pointerleave");
-    await event(f.root, jobRow.id, "focus");
-    await f.root.flush();
-    expect(
-      named(f.root, `queue.${actions[0]}.${id}`).parent?.props.style,
-    ).toMatchObject({ opacity: 1 });
-    await event(f.root, jobRow.id, "blur", {
-      value: `queue.${actions.at(-1)}.${id}`,
-    });
-    await f.root.flush();
-    expect(
-      named(f.root, `queue.${actions[0]}.${id}`).parent?.props.style,
-    ).toMatchObject({ opacity: 1 });
-    await event(f.root, jobRow.id, "blur", { value: "export.cancel" });
-    await f.root.flush();
-    expect(
-      named(f.root, `queue.${actions[0]}.${id}`).parent?.props.style,
-    ).toMatchObject({ opacity: 0 });
   }
   check(replay(f.commits));
   await f.root.dispose();
@@ -1050,7 +1024,7 @@ test("empty Queue and History sections are hidden; both empty show one compact m
     const groups = [...f.root.host.nodes.values()]
       .filter((n) => n.props.role === "group")
       .map((n) => n.props.label);
-    expect(groups.includes("Queue")).toBe(
+    expect(groups.includes("Up Next")).toBe(
       jobs.some((j) => j.status === "Pending" || j.status === "Rendering"),
     );
     expect(groups.includes("History")).toBe(
@@ -1095,7 +1069,6 @@ test("the active run shows progress and preview above the queue, then returns to
   expect(inside(f.root, "queue.job.1", "export.queue.rows")).toBe(true);
   expect(inside(f.root, "queue.job.2", "export.queue.rows")).toBe(true);
   expect(named(f.root, "export.queue.open").props.label).toBe("Queue (3)");
-  expect(named(f.root, "export.queue.pending-count").textContent).toBe("Queue · 3");
   expect(has(f.root, "export.options")).toBe(false);
   const children = named(f.root, "export.sheet").children;
   expect(children.indexOf(current)).toBeLessThan(children.indexOf(named(f.root, "export.queue.rows")));
@@ -1468,7 +1441,7 @@ test("a video on its way leaves the sheet free and keeps no place in line", asyn
   await Bun.sleep(5);
   const { lines } = read(f.commits);
   expect(lines).toContain('"Launch Film · Uploading"');
-  expect(lines).toContain('"Launch Film · The composition couldn’t be drawn."');
+  expect(lines).toContain('"Launch Film · Stopped"');
   expect(lines.filter((l) => l.startsWith('Button "Cancel'))).toHaveLength(2);
   expect(lines).toContain('Button "Render Pending" disabled (Render pending jobs)');
   expect(lines.some((l) => l.includes("Move up"))).toBe(false);

@@ -319,18 +319,6 @@ fn capture_builtin_panels() {
                     wait_export_publication(r.runtime.replace("timeline", "capture-timeline-fork", &graph).unwrap());
                 }
                 let mut first = publication(&r);
-                let hovered_job = match export_view.as_deref() {
-                    Some("rendering") => Some("queue.job.3"),
-                    Some("queue") => Some("queue.job.4"),
-                    _ if std::env::var_os("PM_PANEL_CAPTURE_QUEUE").is_some() => Some("queue.job.4"),
-                    _ => None,
-                };
-                if panel == "export" && let Some(hovered_job) = hovered_job {
-                    let target = first.surface.nodes().values().find(|n| n.props.get("id").and_then(serde_json::Value::as_str) == Some(hovered_job)).unwrap().id;
-                    let ticket = r.runtime.event("export", first.generation, first.surface.revision(), target, "pointerenter", Default::default()).unwrap();
-                    while ticket.try_take().is_none() { std::thread::sleep(std::time::Duration::from_millis(1)); }
-                    first = r.runtime.take_publications().pop().unwrap_or(first);
-                }
                 if panel == "export" && export_view.as_deref() == Some("project") {
                     let target = first.surface.nodes().values().find(|n|
                         n.props.get("role").and_then(serde_json::Value::as_str) == Some("radio")

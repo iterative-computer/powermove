@@ -149,9 +149,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.easing_preset_columns` | Equal-width columns in each Easing preset family | 3 | 3 | 3 | 3 |
 | `metrics.edge_strip` | Width of a side drop strip where no dock stands | 96 | 96 | 96 | 96 |
 | `metrics.edge_strip_bottom` | Height of the bottom drop strip where no dock stands | 56 | 56 | 56 | 56 |
-| `metrics.export_job_progress_height` | Inline export job progress stroke | 2 | 2 | 2 | 2 |
-| `metrics.export_job_progress_width` | Inline export job progress width | 80 | 80 | 80 | 80 |
-| `metrics.export_job_row` | Two-line export job row height | 44 | 44 | 44 | 44 |
+| `metrics.progress_ring_stroke` | Progress ring stroke | 2 | 2 | 2 | 2 |
 | `metrics.export_preview` | Export progress sheet's picture of the frame last encoded | 315 | 315 | 315 | 315 |
 | `metrics.fader_knob` | Mixer fader knob height | 14 | 14 | 14 | 14 |
 | `metrics.field` | Value well height inside a row | 24 | 24 | 24 | 24 |
