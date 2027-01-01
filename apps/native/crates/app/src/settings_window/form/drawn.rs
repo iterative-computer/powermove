@@ -236,7 +236,13 @@ impl Draw<'_, '_> {
             .flex_none()
             .min_w_0()
             .when_some(self.tip(node), |d, tip| d.tooltip(pm_shell::kit::tooltip(t, tip)));
-        if self.form.reveal.is_some() && self.form.reveal.as_deref() == semantic(node) {
+        // A new Wayland window lays out before the compositor configures
+        // its frame. Rows can still reflow at that point. Measure a deep
+        // link on activation, when the form has its actual width.
+        if let Some(target) = self.form.reveal.as_deref()
+            && semantic(node) == Some(target)
+            && (target.starts_with("settings.section.") || self.window.is_window_active())
+        {
             let scroll = self.form.scroll.clone();
             let anchor = ScrollAnchor::for_handle(scroll.clone());
             anchor.scroll_to(self.window, self.cx);

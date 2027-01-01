@@ -497,7 +497,7 @@ fn a_short_soundtrack_in_matroska_reports_its_own_length() {
 /// both ways. An older project hears program sample t at source time t
 /// (codec priming and a head-trimming audio edit removed, a stream's start
 /// not applied); a new one hears the sound placed against the start of the
-/// presentation (FFmpeg's command-line `ffprobe` gives the stream starts).
+/// presentation (the first decoded picture and sound timestamps).
 #[test]
 fn the_remaining_sound_classes_are_heard_as_measured() {
     let dir = temp_dir("clip-origin-classes");
@@ -522,13 +522,18 @@ fn the_remaining_sound_classes_are_heard_as_measured() {
     let start = |path: &std::path::Path, stream: &str| -> f64 {
         let out = std::process::Command::new(common::media::ffmpeg().with_file_name("ffprobe"))
             .args(["-v", "error", "-select_streams", stream, "-show_entries"])
-            .args(["stream=start_time", "-of", "csv=p=0"])
+            // Older ffprobe reports the Opus packet start, including the
+            // pre-skip, as stream.start_time. Measure the audible frame.
+            .args(["frame=pts_time", "-of", "csv=p=0"])
             .arg(path)
             .output()
             .unwrap();
+        assert!(out.status.success());
         String::from_utf8(out.stdout)
             .unwrap()
-            .trim()
+            .lines()
+            .next()
+            .unwrap()
             .parse()
             .unwrap()
     };
@@ -689,6 +694,57 @@ fn a_soundtrack_presented_before_zero_is_placed_against_the_presentation() {
     }
 }
 
+/// Older muxers write the final short AAC frame as a full SimpleBlock.
+/// Give it the authored end explicitly. The live, CRC-free fixtures below
+/// have one cluster and no segment length or cue offsets to update.
+fn end_last_aac_block(path: &std::path::Path, end_ms: usize) {
+    let probe = std::process::Command::new(common::media::ffmpeg().with_file_name("ffprobe"))
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries"])
+        .args(["packet=pts,duration,size,pos", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let packets = String::from_utf8(probe.stdout).unwrap();
+    let mut last = packets
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse::<usize>().unwrap());
+    let [pts, duration, size, pos] = std::array::from_fn(|_| last.next().unwrap());
+    let tail = end_ms - pts;
+    if duration < 21 {
+        assert!(duration.abs_diff(tail) <= 1);
+        return;
+    }
+    assert!(tail > 0 && tail < duration && duration <= 22);
+    let mut data = std::fs::read(path).unwrap();
+    // This fixture's Cluster and final SimpleBlock have two-byte EBML
+    // sizes. Check their bounds before changing either.
+    let cluster = data
+        .windows(4)
+        .position(|w| w == [0x1f, 0x43, 0xb6, 0x75])
+        .unwrap()
+        + 4;
+    let vint = |n: usize| {
+        assert!(n < 0x3fff);
+        (0x4000 | n as u16).to_be_bytes()
+    };
+    let len = data.len() - cluster - 2;
+    assert_eq!(data[cluster..cluster + 2], vint(len));
+    let block = size + 4; // track number, relative timestamp, flags
+    assert_eq!(data[pos - 3], 0xa3);
+    assert_eq!(data[pos - 2..pos], vint(block));
+    data[cluster..cluster + 2].copy_from_slice(&vint(len + 6));
+    data[pos - 3] = 0xa1; // Block
+    data[pos + 3] = 0;
+    data.splice(pos + block..pos + block, [0x9b, 0x81, tail as u8]); // BlockDuration
+    let [hi, lo] = vint(block + 6);
+    data.splice(pos - 3..pos - 3, [0xa0, hi, lo]); // BlockGroup
+    std::fs::write(path, data).unwrap();
+}
+
 /// AAC in Matroska has no edit list: the stream's end is where its last
 /// block ends (that block's duration), and what the decoder returns past it
 /// is the encoder's padding. The mix ends the sound there, and the length
@@ -711,6 +767,16 @@ fn aac_in_matroska_ends_where_its_last_block_ends() {
         .arg("-i")
         .arg(&wav)
         .args(["-c:v", "mpeg4", "-q:v", "8", "-c:a", "aac"])
+        .args([
+            "-g",
+            "100",
+            "-cluster_time_limit",
+            "5000",
+            "-live",
+            "1",
+            "-write_crc32",
+            "0",
+        ])
         .arg(&with_picture)
         .status()
         .unwrap();
@@ -720,12 +786,14 @@ fn aac_in_matroska_ends_where_its_last_block_ends() {
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
         .arg(&wav)
         .args(["-c:a", "aac"])
+        .args(["-live", "1", "-write_crc32", "0"])
         .arg(&alone)
         .status()
         .unwrap();
     assert!(status.success());
     let end = SR as f64 * 0.5;
     for (path, kind) in [(&with_picture, "video"), (&alone, "audio")] {
+        end_last_aac_block(path, 500);
         let name = path.file_name().unwrap().to_string_lossy();
         for (timing, member) in [
             (pm_media::clip::ClipTiming::Presentation, r#","timing":2"#),

@@ -4343,7 +4343,8 @@ impl Controller {
         let popover = (id == "agent").then(|| self.host.borrow().tokens.clone());
         // Export is a sheet on the window that asked for it; the Agent popover
         // sits above it as its child window (P-CHILD).
-        let parent = (kind != WindowKind::Normal).then(|| window.window_handle());
+        let asked = window.window_handle();
+        let parent = (kind != WindowKind::Normal).then_some(asked);
         // Opening GPUI renders the new root synchronously. Do it after this
         // Controller update so the window can acquire its published panel safely.
         // The panel's first publication in this window already knows where it is shown.
@@ -4466,6 +4467,9 @@ impl Controller {
             let dialog = kind == WindowKind::Dialog;
             let mut options = WindowOptions::new().kind(kind);
             options.parent = parent;
+            if id == "settings" {
+                options = pm_shell::side_window::options(options, Some(asked));
+            }
             if popover.is_some() {
                 // AppKit never drags the popover: the app moves it by its
                 // header (`popover_drag`), held in the editor, no event
@@ -4640,13 +4644,29 @@ impl Controller {
                         }
                         if settings {
                             let owner = cx.entity().downgrade();
-                            v.builtins.settings_watch = Some(crate::settings_window::watch_close(
+                            let watch = crate::settings_window::watch_close(
                                 handle.window_id(),
-                                move |cx| {
-                                    let _ = owner.update(cx, |v, cx| v.settings_closed(cx));
+                                {
+                                    let owner = owner.clone();
+                                    move |cx| {
+                                        let _ = owner.update(cx, |v, cx| v.settings_closed(cx));
+                                    }
                                 },
                                 cx,
-                            ));
+                            );
+                            // It stands over its editor and goes with it.
+                            #[cfg(not(target_os = "macos"))]
+                            let watch = gpui::Subscription::join(
+                                watch,
+                                crate::settings_window::watch_close(
+                                    asked.window_id(),
+                                    move |cx| {
+                                        let _ = owner.update(cx, |v, cx| v.close_settings(cx));
+                                    },
+                                    cx,
+                                ),
+                            );
+                            v.builtins.settings_watch = Some(watch);
                         }
                         v.builtins.windows.insert(id, handle.into());
                         // Drawn Settings has just received its facts and
