@@ -48,6 +48,14 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
         raise SystemExit("Missing OIDN devices or FFmpeg shared libraries")
     for device in devices:
         copy(device, lib / device.name)
+    # GPUI and wgpu use dlopen. A bare system may have the GPU driver
+    # without the loader, Wayland client or X libraries the driver needs.
+    cache = command("ldconfig", "-p")
+    for name in ("libvulkan.so.1", "libwayland-client.so.0", "libXext.so.6", "libEGL.so.1"):
+        source = re.search(rf"^\s*{re.escape(name)} \([^)]*x86-64[^)]*\) => (/.+)$", cache, re.M)
+        if not source:
+            raise SystemExit(f"Missing runtime library: {name}")
+        copy(Path(source[1]), lib / name)
     env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(map(str, [lib, ffmpeg / "lib", oidn / "lib"])))
     for binary in binaries + list(lib.iterdir()):
         for name, source in dependencies(binary, env):
@@ -59,7 +67,10 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
         newest = max(((int(a), int(b)) for a, b in versions), default=(0, 0))
         if newest > (2, 35) and not local:
             raise SystemExit(f"{binary.name} requires glibc {newest[0]}.{newest[1]}. Rebuild on Ubuntu 22.04.")
-        command("patchelf", "--set-rpath", "$ORIGIN" if binary.parent == lib else "$ORIGIN/../lib", binary)
+        # RPATH reaches dependencies of the driver loaded by Vulkan too.
+        # RUNPATH alone leaves the driver unable to find libXext on a bare OS.
+        rpath = "$ORIGIN" if binary.parent == lib else "$ORIGIN/../lib"
+        command("patchelf", "--force-rpath", "--set-rpath", rpath, binary)
 
     for binary in binaries + list(lib.iterdir()):
         for name, source in dependencies(binary, dict(os.environ, LD_LIBRARY_PATH="")):

@@ -30,8 +30,11 @@ fn main() {
         })
         .unwrap();
     while !scenario.is_finished() {
-        let until = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.005);
-        objc2_foundation::NSRunLoop::mainRunLoop().runUntilDate(&until);
+        #[cfg(target_os = "macos")]
+        {
+            let until = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.005);
+            objc2_foundation::NSRunLoop::mainRunLoop().runUntilDate(&until);
+        }
         pm_text::host::serve(&mut fonts, broker.take_asks());
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -255,6 +258,7 @@ fn a_font_installed_while_a_project_is_open_retires_its_rendered_frames(
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: None,
             rate: pm_time::Rate::FPS_30,
             end: Some(3 * TICKS_PER_SECOND),
