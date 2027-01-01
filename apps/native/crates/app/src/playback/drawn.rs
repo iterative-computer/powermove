@@ -149,6 +149,12 @@ impl Sight {
     fn is_of(&self, viewer: &Viewer) -> bool {
         self.viewer.as_ref().map(Viewer::identity) == Some(viewer.identity())
     }
+    /// A window on a new device can't paint the picture it had.
+    fn fits(&mut self, device: &gpui_wgpu::wgpu::Device) {
+        if self.picture.as_ref().is_some_and(|(old, _)| old.device != *device) {
+            self.picture = None;
+        }
+    }
     /// Has the picture drawn for its place from now on.
     fn place(&mut self, place: &ViewerPlace, scale: f64) -> Option<pm_engine_service::Output> {
         self.at = Some(canvas_of(place, scale));
@@ -254,6 +260,32 @@ fn over_picture(clock: i64, picture: Option<(i64, Duration)>, rate: pm_time::Rat
         .frame_start(rate.frame_of(start) + 1)
         .unwrap_or(start + 1);
     clock.clamp(start, (next - 1).max(start))
+}
+
+/// A sentence in the middle of `slot`, where its picture would be.
+fn say_in(
+    slot: Bounds<Pixels>,
+    why: &str,
+    size: f32,
+    tokens: &pm_design::Tokens,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let ty = &tokens.typography;
+    let run = gpui::TextRun {
+        len: why.len(),
+        font: gpui::font(pm_design::TEXT_FONT),
+        color: gpui::rgb_to_hsla(rgb(tokens.colors.secondary)),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+        letter_spacing: None,
+    };
+    let (tall, wide) = (px((size * ty.dense_leading).ceil()), slot.size.width.min(px(360.)) - px(32.));
+    let text = window.text_system().shape_text(why.to_owned(), px(size), &[run], Some(wide), None);
+    let Ok(text) = text else { return };
+    let room = Bounds::centered_at(slot.center(), gpui::size(wide, text.size(tall).height));
+    let _ = text.paint(room.origin, tall, gpui::TextAlign::Center, Some(room), window, cx);
 }
 
 impl Stage {
@@ -475,8 +507,11 @@ impl Stage {
     /// Takes the engine's newest picture, with the outline that belongs to
     /// it; whether one waits for what the panels draw with it.
     fn pick(&mut self, viewer: &Viewer, v: &Controller, window: &Window) -> bool {
-        let context = gpui_wgpu::WgpuContextHandle::from_window(window);
-        let Some(new) = context.and_then(|context| viewer.screen_picture(context.device())) else {
+        let Some(context) = gpui_wgpu::WgpuContextHandle::from_window(window) else {
+            return false;
+        };
+        self.own.fits(context.device());
+        let Some(new) = viewer.screen_picture(context.device()) else {
             return false;
         };
         if self
@@ -510,10 +545,12 @@ impl Stage {
     /// The same of a watcher's video, which nothing is drawn over that would
     /// have to fit it.
     fn pick_film(&mut self, viewer: &Viewer, window: &Window) {
-        let context = gpui_wgpu::WgpuContextHandle::from_window(window);
-        let new = context.and_then(|context| viewer.screen_picture(context.device()));
+        let Some(context) = gpui_wgpu::WgpuContextHandle::from_window(window) else {
+            return;
+        };
+        self.film.fits(context.device());
         let old = self.film.picture.as_ref();
-        if let Some(new) = new
+        if let Some(new) = viewer.screen_picture(context.device())
             && old.is_none_or(|(old, _)| !Arc::ptr_eq(&old.texture, &new.texture))
         {
             self.film.picture = Some((new, Instant::now()));
@@ -631,7 +668,7 @@ impl Stage {
                     }
                     Some(Small::Empty(why)) => {
                         window.paint_quad(PaintQuad::new(canvas).background(rgb(host.tokens.colors.fill_strong)));
-                        says = Some((*why, host.tokens.clone()));
+                        says = Some(*why);
                     }
                     None => sight.paint(canvas, window),
                 }
@@ -648,9 +685,13 @@ impl Stage {
                 }
             },
         );
+        let (none, tokens) = (sight.viewer.as_ref().and_then(Viewer::no_picture), host.tokens.clone());
         drop(host);
-        if let Some((why, tokens)) = says {
-            write_why(canvas, why, &tokens, window, cx);
+        let size = &tokens.typography;
+        if let Some(why) = says {
+            say_in(canvas, why, size.body, &tokens, window, cx);
+        } else if let Some(why) = none {
+            say_in(slot, why, size.minimum, &tokens, window, cx);
         }
     }
 
@@ -911,22 +952,6 @@ fn paint_part(canvas: Bounds<Pixels>, picture: &Arc<RenderImage>, part: [f64; 4]
         },
     );
 }
-/// Why there is no picture, in the middle of the empty frame.
-fn write_why(
-    canvas: Bounds<Pixels>,
-    why: &'static str,
-    t: &pm_design::Tokens,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) {
-    let ink = gpui::rgb_to_hsla(rgb(t.colors.secondary));
-    let line = playhead::figures(why, t.typography.body, 400., ink, window.text_system());
-    let high = t.metrics.hit;
-    let middle = canvas.center();
-    let at = point(middle.x - line.width() / 2., middle.y - px(high / 2.));
-    playhead::write(&line, at, high, window, cx);
-}
-
 /// The picture and its box.
 struct Under(Rc<RefCell<Stage>>);
 impl Render for Under {
