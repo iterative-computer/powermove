@@ -1627,6 +1627,11 @@ fn child() -> Result<()> {
             .clone()
             .filter(|_| std::env::var("PM_JOB_SHADER_CACHE").as_deref() != Ok("0"));
         renderer.set_program_cache_dir(shaders.clone());
+        // What the driver compiles for it, for the next one.
+        #[cfg(not(target_os = "macos"))]
+        let _kept = shaders
+            .as_deref()
+            .and_then(|dir| crate::pipelines::Kept::open_for_job(renderer.device(), dir));
         // Previews isolate failing layers, as the viewer: the card draws.
         renderer.set_isolate_layers(request.preview);
         if overriding {
