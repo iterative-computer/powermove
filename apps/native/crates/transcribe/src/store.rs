@@ -956,7 +956,10 @@ impl Store {
                     // What arrived of an earlier download is ours and not needed now.
                     let _ = std::fs::remove_file(&part);
                 } else {
-                    self.fetch_file(file, &part, received, before, cancel)?;
+                    file.download(&part, cancel, |bytes| {
+                        received.store(before + bytes, Ordering::Relaxed);
+                        (self.changed)();
+                    })?;
                     std::fs::rename(&part, &done).map_err(|e| e.to_string())?;
                 }
             }
@@ -1031,20 +1034,23 @@ impl Store {
         drop(state);
         self.rescan();
     }
-    fn fetch_file(
+}
+
+impl File {
+    /// Download a pinned file, resuming a partial copy and checking the
+    /// completed file against its size and SHA-256 before returning.
+    pub fn download(
         &self,
-        file: &File,
         part: &Path,
-        received: &AtomicU64,
-        before: u64,
         cancel: &AtomicBool,
+        progress: impl Fn(u64),
     ) -> Result<(), String> {
         for attempt in 0..2 {
             let offset = size_of(part).unwrap_or(0);
-            if offset > file.size {
+            if offset > self.size {
                 std::fs::write(part, b"").map_err(|e| e.to_string())?;
             }
-            if size_of(part).unwrap_or(0) < file.size {
+            if size_of(part).unwrap_or(0) < self.size {
                 // No config, no credentials; a quiet minute is a stall. curl
                 // writes to a pipe this process copies into `part`: when the
                 // app quits or dies, curl's next write fails and it exits, so
@@ -1063,7 +1069,7 @@ impl Store {
                     .args(["--speed-limit", "1", "--speed-time", "60", "--continue-at"])
                     .arg(offset.to_string())
                     .args(["--output", "-"])
-                    .arg(&file.url)
+                    .arg(&self.url)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -1083,8 +1089,7 @@ impl Store {
                         let _ = copier.join();
                         return Err(CANCELLED.into());
                     }
-                    received.store(before + size_of(part).unwrap_or(0), Ordering::Relaxed);
-                    (self.changed)();
+                    progress(size_of(part).unwrap_or(0));
                     if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
                         break status;
                     }
@@ -1115,9 +1120,9 @@ impl Store {
                     });
                 }
             }
-            return verify(file, part, cancel);
+            return verify(self, part, cancel);
         }
-        verify(file, part, cancel)
+        verify(self, part, cancel)
     }
 }
 fn verify(file: &File, part: &Path, cancel: &AtomicBool) -> Result<(), String> {

@@ -219,7 +219,6 @@ test("Project: the composition, the colour depth and the export defaults of the 
       'Group "Height"',
       'Group "Frame Rate"',
       'Group "Duration"',
-      'Group "Background"',
       'Group "Color Depth"',
       '"Precision per color channel. Applies to every composition in this project."',
       'Group "Export defaults"',

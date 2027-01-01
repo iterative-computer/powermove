@@ -1146,7 +1146,6 @@ function validValue(row: Row, value: Json) {
       (row.max === undefined || value <= row.max)
     );
   if (row.control === "switch") return typeof value === "boolean";
-  if (row.control === "text" || row.control === "colour")
-    return typeof value === "string";
+  if (row.control === "text") return typeof value === "string";
   return false;
 }
