@@ -67,8 +67,7 @@ impl VectorSource {
                 h.update(b"svg");
                 h.update([u8::from(*playback)]);
                 hash_bytes(&mut h, path.as_os_str().as_encoded_bytes());
-                h.update(stamp.0.to_le_bytes());
-                h.update(stamp.1.to_le_bytes());
+                svg::hash_stamp(&mut h, *stamp);
                 for v in transform.iter().chain(clip.iter().flatten()) {
                     h.update(v.to_bits().to_le_bytes());
                 }

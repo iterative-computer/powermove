@@ -58,6 +58,11 @@ pub trait TextFonts: Send {
         let _ = (face, size);
         None
     }
+    /// The project's own faces, also for text inside SVG images.
+    #[cfg(target_os = "linux")]
+    fn svg_fonts(&mut self) -> Option<Arc<pm_text::project_fonts::FontSet>> {
+        None
+    }
     /// Where the painter reads the runs' glyphs: their fonts, unless this
     /// records them or was sent them (`lines`).
     fn glyphs(&self) -> Glyphs {

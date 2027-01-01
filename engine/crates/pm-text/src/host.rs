@@ -580,6 +580,12 @@ impl BrokerResolver {
         self
     }
 
+    /// The snapshot this replay uses, even if the open project has changed.
+    #[cfg(target_os = "linux")]
+    pub fn project_fonts(&self) -> Option<Arc<FontSet>> {
+        self.project.clone()
+    }
+
     /// The broker's generation this replay is of.
     pub fn generation(&self) -> u64 {
         self.broker.generation_with(self.project.as_deref())
