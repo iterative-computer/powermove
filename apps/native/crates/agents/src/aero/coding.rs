@@ -13,7 +13,6 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::process::CommandExt,
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -201,21 +200,13 @@ pub(super) struct Outcome {
 
 struct RunningShell {
     child: Child,
-    pgid: i32,
     buf: Arc<Mutex<Vec<u8>>>,
     command: String,
 }
 
 impl RunningShell {
     fn kill_group(&mut self) {
-        if self.pgid > 0 {
-            // SAFETY: pgid is the process group created for this child via process_group(0).
-            unsafe {
-                libc::kill(-self.pgid, libc::SIGKILL);
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::child::end(&mut self.child, Duration::ZERO);
     }
 }
 
@@ -450,13 +441,11 @@ fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<O
         .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
 
-    let mut child = crate::child::own_signals(&mut cmd)
+    let mut child = crate::child::own_group(&mut cmd)
         .spawn()
         .map_err(|e| format!("Failed to start shell command: {e}"))?;
-    let pgid = child.id() as i32;
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
 
     let spawn_reader = |mut reader: Box<dyn Read + Send>, buf: Arc<Mutex<Vec<u8>>>| {
@@ -492,7 +481,6 @@ fn run_shell(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Result<O
     let timeout_ms = args["timeout_ms"].as_u64();
     let sh = RunningShell {
         child,
-        pgid,
         buf,
         command: command.to_owned(),
     };
@@ -1430,8 +1418,7 @@ fn run_mcp(args: &Value, access: Access, loaded: &crate::user_mcp::Loaded) -> Re
     cmd.args(&cmd_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
     if let Some(env_map) = spec["env"].as_object() {
         for (k, v) in env_map {
             if let Some(s) = v.as_str() {
@@ -1439,7 +1426,7 @@ fn run_mcp(args: &Value, access: Access, loaded: &crate::user_mcp::Loaded) -> Re
             }
         }
     }
-    let mut child = crate::child::own_signals(&mut cmd)
+    let mut child = crate::child::own_group(&mut cmd)
         .spawn()
         .map_err(|e| format!("Failed to start MCP server '{server_name}': {e}"))?;
     let mut stdin = child.stdin.take().ok_or("MCP server stdin unavailable")?;
@@ -1503,13 +1490,11 @@ fn run_mcp(args: &Value, access: Access, loaded: &crate::user_mcp::Loaded) -> Re
             )?
         }
         other => {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::child::end(&mut child, Duration::ZERO);
             return Err(format!("Unsupported mcp action '{other}'. Use list, tools, or call."));
         }
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    crate::child::end(&mut child, Duration::ZERO);
     if let Some(err) = reply.get("error") {
         return Err(format!("MCP server '{server_name}' error: {err}"));
     }

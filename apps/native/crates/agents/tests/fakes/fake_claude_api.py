@@ -39,13 +39,13 @@ def events(request):
     said = json.dumps(request.get("messages", []))
     # A held run has no search and no shell: its model asks for the shell all
     # the same, then calls the one tool it may.
-    if tools and "ToolSearch" not in tools and "StructuredOutput" not in tools:
+    if tools and "ToolSearch" not in tools:
         if "toolu_Bash" not in said:
             return stream(request, *tool("Bash", {"command": SHELL, "description": "Writes in and out of the workspace"}))
         if "the-tool-ran" not in said:
             return stream(request, *tool(HELD_TOOL, {}))
         return stream(request, {"type": "text", "text": ""}, {"type": "text_delta", "text": "held: the-tool-ran"}, "end_turn")
-    if "StructuredOutput" not in tools or "toolu_StructuredOutput" in said:
+    if not tools:
         block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": "Done."}, "end_turn"
     elif "Bash" in tools and "toolu_Bash" not in said:
         block, delta, stop = tool("Bash", {"command": SHELL, "description": "Writes in and out of the workspace"})
@@ -54,7 +54,7 @@ def events(request):
         name, args = (TOOL, {}) if TOOL in tools else ("ToolSearch", {"query": f"select:{TOOL}", "max_results": 1})
         block, delta, stop = tool(name, args)
     else:
-        block, delta, stop = tool("StructuredOutput", {"reply": "structured: the-tool-ran"})
+        block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": "ended: the-tool-ran"}, "end_turn"
     return stream(request, block, delta, stop)
 
 
