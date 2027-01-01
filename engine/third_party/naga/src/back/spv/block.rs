@@ -699,6 +699,31 @@ impl BlockContext<'_> {
         Ok(Some(result_id))
     }
 
+    /// `!(a > b)` of floats as one comparison that holds for a NaN too, the
+    /// same value. Powermove: NVIDIA's compiler (595.112) takes the two-step
+    /// form for true inside a branch on `a > b`, and ours have such tests.
+    fn negated_comparison(
+        &self,
+        op: crate::UnaryOperator,
+        expr: Handle<crate::Expression>,
+    ) -> Option<(spirv::Op, Handle<crate::Expression>, Handle<crate::Expression>)> {
+        let crate::Expression::Binary { op: test, left, right } = self.ir_function.expressions[expr] else {
+            return None;
+        };
+        let scalar = self.fun_info[left].ty.inner_with(&self.ir_module.types).scalar_kind();
+        if op != crate::UnaryOperator::LogicalNot || scalar != Some(crate::ScalarKind::Float) {
+            return None;
+        }
+        let op = match test {
+            crate::BinaryOperator::Less => spirv::Op::FUnordGreaterThanEqual,
+            crate::BinaryOperator::LessEqual => spirv::Op::FUnordGreaterThan,
+            crate::BinaryOperator::Greater => spirv::Op::FUnordLessThanEqual,
+            crate::BinaryOperator::GreaterEqual => spirv::Op::FUnordLessThan,
+            _ => return None,
+        };
+        Some((op, left, right))
+    }
+
     /// Cache an expression for a value.
     pub(super) fn cache_expression_value(
         &mut self,
@@ -1001,6 +1026,19 @@ impl BlockContext<'_> {
                 let id = self.gen_id();
                 let expr_id = self.cached[expr];
                 let expr_ty_inner = self.fun_info[expr].ty.inner_with(&self.ir_module.types);
+
+                // Powermove: see `negated_comparison`.
+                if let Some((spirv_op, left, right)) = self.negated_comparison(op, expr) {
+                    block.body.push(Instruction::binary(
+                        spirv_op,
+                        result_type_id,
+                        id,
+                        self.cached[left],
+                        self.cached[right],
+                    ));
+                    self.cached[expr_handle] = id;
+                    return Ok(());
+                }
 
                 let spirv_op = match op {
                     crate::UnaryOperator::Negate => match expr_ty_inner.scalar_kind() {
