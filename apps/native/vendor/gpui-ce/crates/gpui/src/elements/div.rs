@@ -5560,6 +5560,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_line_in_a_block_fades_only_where_its_room_ends(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for (width, fades) in [(40., true), (400., false)] {
+            window.draw(Point::default(), size(px(400.), px(80.)), move |_, _| {
+                let text = "longer than its room";
+                let lit = HighlightStyle {
+                    background_color: Some(hsla(0.4, 0.6, 0.5, 1.0)),
+                    ..Default::default()
+                };
+                div()
+                    .w(px(width))
+                    .whitespace_nowrap()
+                    .text_fade(px(10.))
+                    .child(StyledText::new(text).with_highlights([(0..text.len(), lit)]))
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let scale = window.scale_factor();
+                let quad = window.rendered_frame.scene.quads.last().expect("its background");
+                let mask = quad.content_mask;
+                assert_eq!(mask.fade_out.right.0 > 0., fades, "{width}");
+                if fades {
+                    assert_eq!(mask.bounds.right().0, width * scale);
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn an_inset_line_is_never_thinner_than_a_device_pixel(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.draw(Point::default(), size(px(80.), px(80.)), |_, _| {
+            let line = crate::BoxShadow {
+                color: hsla(0., 0., 0., 1.).into(),
+                offset: Point::default(),
+                blur_radius: px(0.),
+                spread_radius: px(0.1),
+                inset: true,
+            };
+            div().size(px(20.)).shadow(vec![line]).into_any_element()
+        });
+        window.update(|window, _| {
+            let line = &window.rendered_frame.scene.shadows[0];
+            assert_eq!(line.bounds, line.element_bounds.dilate(crate::ScaledPixels(-1.)));
+        });
+    }
+
+    #[gpui::test]
     fn default_block_preserves_grid_flow_and_hides_none_descendants(cx: &mut TestAppContext) {
         let hidden_prepainted = Rc::new(Cell::new(false));
         let hidden_prepaint = hidden_prepainted.clone();

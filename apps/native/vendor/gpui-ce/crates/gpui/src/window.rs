@@ -5610,7 +5610,12 @@ impl Window {
                 shadow.spread_radius
             };
 
-            let shadow_bounds = (bounds + shadow.offset).dilate(spread);
+            let mut shadow_bounds = self.cover_bounds((bounds + shadow.offset).dilate(spread));
+            // The hole of an inset line is rounded outwards, so a line thinner
+            // than a device pixel would be gone: it keeps one.
+            if inset && shadow.spread_radius > Pixels::ZERO && shadow.offset == Point::default() {
+                shadow_bounds = shadow_bounds.intersect(&element_bounds.dilate(ScaledPixels(-1.0)));
+            }
 
             let shadow_radii = if inset {
                 // Large inset spreads must not produce negative radii in the shader.
@@ -5622,7 +5627,7 @@ impl Window {
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
-                bounds: self.cover_bounds(shadow_bounds),
+                bounds: shadow_bounds,
                 content_mask,
                 corner_radii: shadow_radii.scale(scale_factor),
                 color: shadow.color,

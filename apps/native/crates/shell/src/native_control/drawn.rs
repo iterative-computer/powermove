@@ -19,6 +19,8 @@ use std::{
 };
 
 mod colour;
+#[cfg(test)]
+mod tests;
 
 /// What a control is asked by a call that has no context.
 enum Act {
@@ -549,6 +551,14 @@ impl NativeControl {
     fn measure(&self, text: &str, size: f32, weight: f32) -> f32 {
         kit::text_width(&self.text, text, size, weight, false)
     }
+    /// The room before a pop-up's title and after its chevrons.
+    fn popup_pads(&self, t: &Tokens) -> (f32, f32) {
+        match () {
+            _ if self.inline => (t.space.xs, t.space.hair),
+            _ if self.well => (t.metrics.gap, t.space.xs),
+            _ => (t.space.lg, t.space.md),
+        }
+    }
     /// The type of a pop-up's title.
     fn popup_type(&self) -> (f32, f32) {
         let t = &self.tokens.borrow().typography;
@@ -558,14 +568,26 @@ impl NativeControl {
             (t.body, t.regular_weight)
         }
     }
+    /// How high it is drawn: a button, a pop-up and segments stand a little
+    /// lower than the slot they are given.
+    fn face_height(&self) -> f32 {
+        let t = self.tokens.borrow();
+        let low = match self.kind {
+            Kind::Push => self.shape == Shape::Regular && !self.is_symbol_only(),
+            Kind::Popup | Kind::PopupTrigger => true,
+            Kind::Segmented => !self.glass && !t.aqua(),
+            _ => false,
+        };
+        if low && self.height == t.metrics.control { t.metrics.field } else { self.height }
+    }
     fn button_size(&self) -> ButtonSize {
         let t = self.tokens.borrow();
         let mut size = ButtonSize::regular(&t, self.button());
-        size.height = self.height;
-        size.radius = size.radius.min(self.height / 2.);
+        size.height = self.face_height();
+        size.flat = true;
+        // What is glass on a Mac floats: it stays raised.
         match self.shape {
-            Shape::Regular if self.well => size.radius = t.metrics.inner_radius,
-            Shape::Regular => {}
+            Shape::Regular => size.radius = t.metrics.inner_radius,
             Shape::Small => {
                 (size.radius, size.padding) = (self.height / 2., t.space.md);
                 size.text = t.typography.minimum;
@@ -575,12 +597,14 @@ impl NativeControl {
                 size.text = t.typography.title;
             }
             Shape::Capsule { strong } => {
+                size.flat = false;
                 (size.radius, size.padding) = (self.height / 2., t.space.xl);
                 size.text = if self.height > 36. { t.typography.heading } else { t.typography.title };
                 size.weight = if strong { t.typography.display_weight } else { t.typography.medium_weight };
             }
-            Shape::Circle => (size.radius, size.padding) = (self.height / 2., 0.),
-            Shape::Bar => (size.radius, size.padding) = (self.height / 2., 0.),
+            Shape::Circle | Shape::Bar => {
+                (size.radius, size.padding, size.flat) = (self.height / 2., 0., false);
+            }
         }
         size
     }
@@ -612,7 +636,10 @@ impl NativeControl {
                 None => self.measure(row_label(o), t.typography.body, t.typography.regular_weight),
             })
             .collect();
-        let room = 2. * if self.well { t.space.md } else { t.space.lg };
+        let room = 2. * match () {
+            _ if self.well => t.space.md,
+            _ => t.space.lg + t.space.hair,
+        };
         self.options
             .iter()
             .zip(titles)
@@ -631,7 +658,7 @@ impl NativeControl {
         let m = &t.metrics;
         let width = match self.kind {
             Kind::Checkbox | Kind::Radio => m.hit,
-            Kind::Switch => Kit::switch_size(&t).0,
+            Kind::Switch => kit::CONTROL_SWITCH.0,
             Kind::Slider | Kind::Search | Kind::Text => m.value_column,
             Kind::Well => colour::WIDTH,
             Kind::Push if self.is_symbol_only() || self.shape == Shape::Circle => self.height,
@@ -659,8 +686,9 @@ impl NativeControl {
                         .map(|o| self.measure(row_label(o), size, weight))
                         .fold(self.measure(&self.popup_title(), size, weight), f32::max)
                 };
-                let pads = if self.inline { t.space.xs } else { m.gap + t.space.hair };
-                let fits = words + t.space.xs + CHEVRON + 2. * pads;
+                let (lead, trail) = self.popup_pads(&t);
+                let pads = lead + trail;
+                let fits = words + t.space.hair + CHEVRON + pads;
                 if self.inline { fits } else { fits.max(m.value_column) }
             }
         };
@@ -999,12 +1027,13 @@ impl NativeControl {
         self.follows.set(self.hold.is_some() || self.pulled.is_some() || self.aimed);
     }
     fn wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
-        const NOTCH: f32 = 20.;
+        // A notch, three lines, is one step, as an arrow key is.
+        const NOTCH: f32 = 18.;
         if !self.enabled() || !(self.aimed || self.focus.is_focused(window)) {
             return;
         }
         cx.stop_propagation();
-        self.wheel += f32::from(event.delta.pixel_delta(px(NOTCH)).y);
+        self.wheel += f32::from(event.delta.pixel_delta(px(NOTCH / 3.)).y);
         let steps = (self.wheel / NOTCH).trunc();
         self.wheel -= steps * NOTCH;
         let range = Range::of(&self.options);
@@ -1056,7 +1085,8 @@ impl NativeControl {
 const MARK: f32 = 16.;
 const SMALL: f32 = 22.;
 const LARGE: f32 = 36.;
-const CHEVRON: f32 = 10.;
+/// Its glyph has a little room of its own at each side.
+const CHEVRON: f32 = 12.;
 
 /// Drawing.
 impl NativeControl {
@@ -1110,11 +1140,8 @@ impl NativeControl {
         let (t, style) = (&kit.t, self.style());
         let c = &t.colors;
         let k = kit::key(&self.id);
-        let radius = style.radius_or(if self.well || self.inline {
-            t.metrics.inner_radius
-        } else {
-            t.metrics.control_radius
-        });
+        let radius = style.radius_or(t.metrics.inner_radius);
+        let (lead, trail) = self.popup_pads(t);
         let ink = style.text().unwrap_or(if self.quiet { c.secondary } else { c.text });
         let (size, weight) = self.popup_type();
         let name = self.name.borrow().clone();
@@ -1128,17 +1155,17 @@ impl NativeControl {
             .aria_value(title.clone())
             .aria_expanded(self.menu_open)
             .w_full()
-            .h_full()
+            .h(px(self.face_height()))
             .flex()
             .items_center()
-            .gap(px(t.space.xs))
-            .pl(px(if self.inline { t.space.xs } else { t.metrics.gap }))
-            .pr(px(if self.inline { t.space.xs } else { t.metrics.gap }))
+            .gap(px(t.space.hair))
+            .pl(px(lead))
+            .pr(px(trail))
             .text_size(px(size))
             .font_weight(FontWeight(weight))
             .text_color(rgb(ink));
         // In a row the well is the row's.
-        let d = if self.inline || self.well { d.rounded(px(radius)) } else { d.value_well(t, radius) };
+        let d = d.rounded(px(radius)).when(!self.inline && !self.well, |d| d.bg(kit::plate(t, 0.)));
         let d = kit::apply_resolved_interactive(d, &style);
         let d = kit.wash(d, k, radius).when(open, |d| {
             d.child(
@@ -1158,9 +1185,9 @@ impl NativeControl {
                 .child(title),
         )
         .child(quiet_symbol(
-            if self.inline || self.pull { "chevron.down" } else { "chevron.up.chevron.down" },
+            if self.pull { "popup.chevron" } else { "chevron.up.chevron.down" },
             CHEVRON,
-            style.quiet_text().unwrap_or(if self.quiet { c.muted } else { c.secondary }),
+            style.quiet_text().unwrap_or(c.secondary),
             window,
         ))
     }
@@ -1256,7 +1283,9 @@ impl NativeControl {
             return d.aria_disabled(true);
         }
         let press = cx.weak_entity();
-        d.track_focus(&self.focus)
+        // A click leaves the keyboard where it is, so Space still plays.
+        d.capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .track_focus(&self.focus)
             .on_key_down(cx.listener(|c, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 if event.keystroke.modifiers.modified() || !c.takes(key) {
@@ -1355,34 +1384,38 @@ impl Render for NativeControl {
         let (face, corner) = match self.kind {
             Kind::Push => (self.draw_push(&kit, window), self.button_size().radius),
             Kind::Popup | Kind::PopupTrigger => {
-                let corner = if self.well || self.inline { t.metrics.inner_radius } else { t.metrics.control_radius };
-                (self.draw_popup(&kit, window), corner)
+                (self.draw_popup(&kit, window), t.metrics.inner_radius)
             }
             Kind::Checkbox | Kind::Radio => {
                 let round = matches!(self.kind, Kind::Radio);
-                let mark = kit.mark(self.id.clone(), state, round, style.clone()).relative().aria_label(name);
+                // On, it is the accent with a white mark.
+                let mut style = style.clone();
+                style.accent = style.accent.or(Some(t.colors.accent));
+                style.active_text_color = style.active_text_color.or(Some(0xffffff));
+                let mark = kit.mark(self.id.clone(), state, round, style).relative().aria_label(name);
                 (mark, if round { MARK / 2. } else { t.radius.xs })
             }
             Kind::Switch => {
-                let face = kit.switch_with_resolved(self.id.clone(), state == Toggled::True, &style);
-                (kit.track_hover(face.aria_label(name), k), Kit::switch_size(&t).1 / 2.)
+                let on = state == Toggled::True;
+                let face = kit.switch_with_resolved(self.id.clone(), on, &style, Some(t.colors.accent));
+                (kit.track_hover(face.aria_label(name), k), kit::CONTROL_SWITCH.1 / 2.)
             }
             Kind::Segmented => {
-                let height = self.height;
-                let face = kit.choices(self.id.clone(), name, &self.segments(), self.chosen(), height, &style);
-                let corner = if height < t.metrics.control { t.metrics.inner_radius } else { t.metrics.control_radius };
-                (face.w_full(), corner)
+                let height = self.face_height();
+                let size = (height, height / 2.);
+                let face = kit.choices(self.id.clone(), name, &self.segments(), self.chosen(), size, &style);
+                (face.w_full(), size.1)
             }
             Kind::Slider => {
                 let mut style = style.clone();
-                style.accent = style.accent.or(self.track);
+                style.accent = style.accent.or(self.track).or(Some(t.colors.accent));
                 let range = Range::of(&self.options);
                 let value = match &self.pulled {
                     Some(pull) => range.value(pull.at),
                     None => self.number(),
                 };
                 let face = kit
-                    .slider_with_resolved(self.id.clone(), self.fraction(), &style)
+                    .slider_with_resolved(self.id.clone(), self.fraction(), &style, Some(style.text_color.unwrap_or(0xffffff)))
                     .w_full()
                     .h_full()
                     .aria_label(name)

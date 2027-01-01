@@ -423,8 +423,15 @@ impl Render for GlassBar {
                     .w(px(at.room as f32))
                     .h(px(high as f32))
                     .line_height(px(high as f32))
-                    .when(long(self.line(&self.label)), |d| d.overflow_hidden().text_fade(px(FADE as f32)))
-                    .child(self.said[0].element(size, ink)),
+                    .map(|d| match long(self.line(&self.label)) {
+                        true => d
+                            .whitespace_nowrap()
+                            .text_fade(px(FADE as f32))
+                            .text_size(px(size))
+                            .text_color(rgb(ink))
+                            .child(self.label.clone()),
+                        false => d.child(self.said[0].element(size, ink)),
+                    }),
             )
             .when(!self.tail.0.is_empty(), |d| {
                 d.child(

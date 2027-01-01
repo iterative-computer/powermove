@@ -262,6 +262,7 @@ mod dispatch;
 mod macros;
 // Powermove: pm-perf counters (POWERMOVE.md).
 mod pm_counters;
+mod pm_pipeline_cache;
 mod pm_queue_gate;
 pub mod util;
 

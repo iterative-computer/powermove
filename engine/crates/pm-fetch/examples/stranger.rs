@@ -96,6 +96,10 @@ fn main() {
             say("frames 100\nstopped 45 - - - -");
             exit(1);
         }
+        "no memory" => {
+            say("frames 100\nstopped 46 - - - -");
+            exit(1);
+        }
         "talks" => {
             let noise = vec![b'x'; 1 << 20];
             for _ in 0..200 {

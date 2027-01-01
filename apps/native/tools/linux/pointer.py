@@ -2,11 +2,13 @@
 """A virtual pointer for the desktop, spoken straight over the Wayland socket.
 
     pointer.py hold             stays connected until it is stopped
+    pointer.py move <x> <y>     goes there, in the screen's points
     pointer.py wheel <notches>  turns the wheel: down, or up when negative
 
 A desktop without devices has no pointer to give to a window, and sway's own
 `seat - cursor` then moves one that no window hears of; so one is held. Sway's
-wheel buttons count a hundred-and-twentieth of a notch, so the wheel is here.
+wheel buttons count a hundred-and-twentieth of a notch, so the wheel is here. Nor
+does a window hear of sway's `cursor set` while a button is down.
 """
 import os
 import signal
@@ -47,7 +49,15 @@ wayland.sendall(
 if sys.argv[1] == "hold":
     signal.pause()
 
-notches = int(sys.argv[2])
+if sys.argv[1] == "move":
+    scale = float(os.environ.get("PM_SCALE") or 1)
+    screen = [int(n) for n in (os.environ.get("PM_SCREEN") or "1600x1000").split("x")]
+    place = [round(float(n) * scale) for n in sys.argv[2:4]]
+    wayland.sendall(
+        request(POINTER, 1, struct.pack("=5I", 0, *place, *screen))  # motion_absolute
+        + request(POINTER, 4, b"")  # frame
+    )
+notches = int(sys.argv[2]) if sys.argv[1] == "wheel" else 0
 step = 1 if notches > 0 else -1
 for _ in range(abs(notches)):
     wayland.sendall(

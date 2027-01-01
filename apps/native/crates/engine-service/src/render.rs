@@ -749,6 +749,9 @@ pub struct Engine {
     pub definition_failure: Option<String>,
     /// The translated-shader folder, kept for a rebuilt engine.
     pub(crate) shader_cache: Option<std::path::PathBuf>,
+    /// The compiled pipelines kept beside them.
+    #[cfg(not(target_os = "macos"))]
+    pipelines: Option<Arc<crate::pipelines::Kept>>,
     /// Effects the document uses that no installed provider defines; the
     /// viewer draws their layers without them.
     pub missing_effects: Vec<pm_render::effects::versions::MissingEffect>,
@@ -984,6 +987,10 @@ impl Engine {
             self.release_idle_memory();
             maintained.released = true;
             maintained.idle = true;
+            #[cfg(not(target_os = "macos"))]
+            if let Some(kept) = self.pipelines.clone().filter(|kept| kept.grew()) {
+                let _ = self.threads.spawn("pm-pipelines", move || kept.save());
+            }
         }
         maintained
     }
@@ -1491,7 +1498,13 @@ impl Engine {
             renderer.set_vector_batching(false);
         }
         renderer.set_program_cache_dir(shader_cache.clone());
+        #[cfg(not(target_os = "macos"))]
+        let pipelines = shader_cache
+            .as_deref()
+            .and_then(|dir| crate::pipelines::Kept::open(&gpu, dir));
         Ok(Self {
+            #[cfg(not(target_os = "macos"))]
+            pipelines,
             mastering: Default::default(),
             playing_frame: None,
             fonts: None,
@@ -2370,7 +2383,24 @@ impl Engine {
             self.renderer.prewarm(&scene.doc);
         }
         self.renderer.prewarm_programs_for(&scene.doc, &scene.comp);
+        #[cfg(not(target_os = "macos"))]
+        self.prewarm_sources(&Renderer::source_formats(&scene.doc, &scene.comp));
         self.prewarm_key = Some(key);
+    }
+    /// Has the pass that reads stills and video made for each of `formats`,
+    /// side by side and off this thread. A picture that needs one before it
+    /// is there waits for it.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn prewarm_sources(&self, formats: &[wgpu::TextureFormat]) {
+        for make in formats.iter().filter_map(|f| self.renderer.prewarm_source(*f)) {
+            let kept = self.pipelines.clone();
+            let _ = self.threads.spawn("pm-source-prewarm", move || {
+                make();
+                if let Some(kept) = kept {
+                    kept.save();
+                }
+            });
+        }
     }
     #[cfg(feature = "kernel")]
     fn drop_studio_source(&mut self) {
