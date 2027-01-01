@@ -547,14 +547,19 @@ impl Editor {
         this.hydrate_interface_mod();
         this.interface_mods_fact();
         // Its panels are kept between frames (`render`): what changes the
-        // editor draws them again, but for a panel's drag.
+        // editor draws them again, but for a panel's drag once it is under way.
         #[cfg(not(target_os = "macos"))]
-        cx.observe_self(|editor, cx| {
-            if !editor.dragging_panel() {
-                editor.scene.update(cx, |_, cx| cx.notify());
-            }
-        })
-        .detach();
+        {
+            let mut dragged = false;
+            cx.observe_self(move |editor, cx| {
+                let dragging = editor.dragging_panel();
+                if !(dragging && dragged) {
+                    editor.scene.update(cx, |_, cx| cx.notify());
+                }
+                dragged = dragging;
+            })
+            .detach();
+        }
         this
     }
 

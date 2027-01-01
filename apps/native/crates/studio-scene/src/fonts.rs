@@ -36,6 +36,9 @@ impl Fonts {
 
     /// Whether text laid out with either is the same.
     pub(crate) fn same(&self, other: &Self) -> bool {
+        if self.tape.is_some() || other.tape.is_some() {
+            return Arc::ptr_eq(&self.make, &other.make);
+        }
         if let (Some((own, at)), Some((others, then))) = (&self.service, &other.service) {
             return own.broker.is(&others.broker) && at == then;
         }
@@ -46,7 +49,12 @@ impl Fonts {
     pub fn recorded(self, tape: &Tape) -> Self {
         let kept = tape.clone();
         let recording = Self::new(move || Box::new(kept.record((self.make)())));
-        Self { tape: Some(tape.clone()), ..recording }
+        Self {
+            tape: Some(tape.clone()),
+            #[cfg(target_os = "linux")]
+            service: self.service,
+            ..recording
+        }
     }
 
     /// Those of a machine without fonts. Models written as code draw their
@@ -57,9 +65,33 @@ impl Fonts {
         Self::new(move || Box::new(fonts.clone()))
     }
 
+    /// Use this scene's project fonts both to build the model and to
+    /// record its answers, including when building on a worker.
+    pub(crate) fn lettering<T>(fonts: Option<&Self>, build: impl FnOnce() -> T) -> T {
+        #[cfg(target_os = "linux")]
+        {
+            let service = fonts.and_then(|f| f.service.as_ref());
+            letters::with_project(service.and_then(|(s, _)| s.broker.project_fonts()), build)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = fonts;
+            build()
+        }
+    }
+
     /// Fonts for one renderer.
     pub fn make(&self) -> Box<dyn TextFonts> {
         (self.make)()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn report(&self, code: &str, letters: &[Letters]) {
+        if let Some((fonts, _)) = &self.service {
+            for ask in letters {
+                fonts.broker.model_text(code, ask.font.as_deref(), ask.weight, &ask.text);
+            }
+        }
     }
 
     /// Keeps the outlines a model written as code was made from, when

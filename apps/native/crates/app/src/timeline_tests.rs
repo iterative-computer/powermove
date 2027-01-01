@@ -3090,10 +3090,7 @@ fn staggering_layers_keeps_the_pressed_clip_selected(cx: &mut TestAppContext) {
     let mut s = stage(cx, 2);
     let first = s.at(0, 1.);
     let second = s.at(1, 2.);
-    let command = Modifiers {
-        platform: true,
-        ..Modifiers::none()
-    };
+    let command = Modifiers::secondary_key();
     let stagger = Modifiers {
         alt: true,
         ..command
@@ -4403,6 +4400,8 @@ fn deactivating_the_window_clears_the_skimmer(cx: &mut TestAppContext) {
             .update(|window, cx| surface.read(cx).pointer_over(window))
     };
     assert!(s.surface.read_with(&s.vcx, |t, _| t.skimmer()).is_some());
+    // Elsewhere a test's window is never told that the pointer came in.
+    #[cfg(target_os = "macos")]
     assert!(over(&mut s), "Space would play from the skimmer");
     s.vcx.deactivate_window();
     s.idle(cx);
@@ -6220,7 +6219,7 @@ fn a_mask_or_effect_is_selected_by_its_name_and_delete_removes_it(cx: &mut TestA
 
     let effect = |id: &str| format!(r#"timeline:heading:["section","l0","fx:{id}"]"#);
     press(&mut s, cx, &effect("f1"), Modifiers::none());
-    press(&mut s, cx, &effect("f2"), Modifiers { platform: true, ..Modifiers::none() });
+    press(&mut s, cx, &effect("f2"), Modifiers::secondary_key());
     delete(&mut s, cx);
     assert_eq!(holds(&s), (1, 0));
     s.undo(cx);

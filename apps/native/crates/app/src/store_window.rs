@@ -3276,7 +3276,7 @@ impl StoreWindow {
             }
         }
         if self.folder(&menu.id).is_some() {
-            rows.push(("Show in Finder".to_owned(), CardAct::ShowInFinder));
+            rows.push((pm_environment::SHOW_IN_FOLDER.to_owned(), CardAct::ShowInFinder));
         }
         if !menu.yours {
             rows.push(("Uninstall…".to_owned(), CardAct::Uninstall));

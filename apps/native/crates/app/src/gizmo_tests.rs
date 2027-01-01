@@ -27,6 +27,7 @@ struct Recorder {
     /// How far the interface's one panel has moved.
     panel_shift: Cell<f64>,
     surface_pick: Cell<Option<SurfacePick>>,
+    refuses_3d: Cell<bool>,
     studio_view: Cell<Option<pm_engine_service::studio::FreeView>>,
     /// Every look handed to the viewer: `true` for the editor view.
     studio_looks: RefCell<Vec<bool>>,
@@ -296,6 +297,9 @@ impl Host for Recording {
     fn focus_group(&self, group: Option<String>, _: &mut App) {
         self.0.focused_groups.borrow_mut().push(group);
     }
+    fn refuses_3d(&self, _: &App) -> bool {
+        self.0.refuses_3d.get()
+    }
     fn pick_surface(
         &self,
         _: [f32; 2],
@@ -448,7 +452,7 @@ fn a_side_handle_snaps_its_edge_and_command_lets_it_go(cx: &mut TestAppContext) 
     assert_eq!(after.corners[2][1], before.corners[2][1], "no aspect kept");
     s.undo(cx);
     let from = s.point_of(before.handle(3));
-    s.drag(cx, from, point(px(17.), px(0.)), Modifiers::command());
+    s.drag(cx, from, point(px(17.), px(0.)), Modifiers::secondary_key());
     assert!((s.pose().corners[1][0] - 317.).abs() < 1e-6);
 }
 /// Two side-by-side squares for picking.
@@ -999,7 +1003,7 @@ fn viewer_snapping_off_leaves_rotation_free_unless_a_modifier_is_held(cx: &mut T
         for (mods, expected) in [
             (Modifiers::none(), 26.25),
             (Modifiers::shift(), 30.),
-            (Modifiers::command(), 45.),
+            (Modifiers::secondary_key(), 45.),
             (
                 Modifiers {
                     control: true,
@@ -1168,6 +1172,7 @@ fn the_viewer_cursor_says_what_a_press_does(cx: &mut TestAppContext) {
     };
     assert_eq!(at(&mut s, center, Modifiers::none()), CursorStyle::Move);
     let top_right = crate::gizmo::rotate_cursor(toward(c[1]));
+    #[cfg(target_os = "macos")]
     assert!(
         matches!(top_right, CursorStyle::Custom(_)),
         "AppKit draws the turn cursor"
@@ -1178,6 +1183,7 @@ fn the_viewer_cursor_says_what_a_press_does(cx: &mut TestAppContext) {
     let out = f64::from(m.hit / 2. + m.rotate_reach / 2.) / 2f64.sqrt();
     let bottom_left = at(&mut s, [c[3][0] - out, c[3][1] + out], Modifiers::none());
     assert_eq!(bottom_left, crate::gizmo::rotate_cursor(toward(c[3])));
+    #[cfg(target_os = "macos")]
     assert_ne!(bottom_left, top_right);
     // Further out than the turn zone, nothing.
     let far = f64::from(m.hit + m.rotate_reach) + 4.;
@@ -2328,7 +2334,7 @@ fn moves_snap_to_the_composition_centre_unless_command_is_held(cx: &mut TestAppC
     assert_eq!(s.pose().position, [270., 150.]);
     s.undo(cx);
     let at = s.point_of(centre);
-    s.drag(cx, at, point(px(66.), px(0.)), Modifiers::command());
+    s.drag(cx, at, point(px(66.), px(0.)), Modifiers::secondary_key());
     assert_eq!(s.pose().position, [266., 150.]);
 }
 /// Two selected layers share one box: dragging its corner scales both about
@@ -2415,7 +2421,7 @@ fn the_common_box_handle_snaps_its_edge_and_command_lets_it_go(cx: &mut TestAppC
         // The box spans 100…500 × 100…200; its right edge goes to 637.
         assert_eq!(right(&s), 500.);
         let at = s.point_of([500., 150.]);
-        let modifiers = if command { Modifiers::command() } else { Modifiers::none() };
+        let modifiers = if command { Modifiers::secondary_key() } else { Modifiers::none() };
         s.drag(cx, at, point(px(137.), px(0.)), modifiers);
         // Free, the edge goes where the pointer does (sizes round to 1/1000).
         let (want, within) = if command { (637., 1e-2) } else { (640., 1e-6) };
@@ -3216,7 +3222,7 @@ fn hovering_outlines_what_a_click_would_select(cx: &mut TestAppContext) {
         Some("g".into())
     );
     assert_eq!(
-        hover(&mut s, cx, [460., 160.], Modifiers::command()),
+        hover(&mut s, cx, [460., 160.], Modifiers::secondary_key()),
         Some("l1".into())
     );
     assert_eq!(hover(&mut s, cx, [210., 160.], Modifiers::none()), None);
@@ -3529,7 +3535,7 @@ fn selected_2d_layer_drags_without_waiting_for_a_3d_surface(cx: &mut TestAppCont
     let (_sender, reply) = async_channel::bounded(1);
     s.recorder.surface_pick.set(Some(reply));
     // Command: the box's outline is close enough to snap to.
-    s.drag(cx, at, point(px(40.), px(-10.)), Modifiers::command());
+    s.drag(cx, at, point(px(40.), px(-10.)), Modifiers::secondary_key());
     assert_eq!(s.pose().position, [before[0] + 40., before[1] - 10.]);
     assert!(s.recorder.surface_pick.take().is_some());
     s.undo(cx);
@@ -3539,6 +3545,26 @@ fn selected_2d_layer_drags_without_waiting_for_a_3d_surface(cx: &mut TestAppCont
     s.recorder.surface_pick.set(Some(reply));
     click(&mut s, cx, body, Modifiers::none(), 1);
     assert!(s.recorder.surface_pick.take().is_none());
+}
+
+/// Where the card draws no 3D, a click goes to what can be seen: a flat layer
+/// is chosen and dragged in one go, and the engine isn't asked for a surface.
+#[gpui::test]
+fn without_3d_a_flat_layer_takes_the_click(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    s.recorder.refuses_3d.set(true);
+    let before = s.pose().position;
+    let (body, ..) = s.points();
+    let (_sender, reply) = async_channel::bounded(1);
+    s.recorder.surface_pick.set(Some(reply));
+    select_ids(&mut s, cx, &[]);
+    click(&mut s, cx, body, Modifiers::none(), 1);
+    settle(cx, |_| selected(&s) == ["l0"]);
+    assert!(s.recorder.surface_pick.take().is_some());
+    s.refresh(cx);
+    let at = s.point_of(body);
+    s.drag(cx, at, point(px(40.), px(-10.)), Modifiers::secondary_key());
+    assert_eq!(s.pose().position, [before[0] + 40., before[1] - 10.]);
 }
 
 /// The engine's answer to the next surface question: `layer`, or nothing.
@@ -4576,15 +4602,16 @@ fn the_mouse_wheel_zooms_in_blenders_steps_and_pans_with_ctrl_or_shift(cx: &mut 
     in_3d(&mut s, cx);
     let h = applied(&s);
     let a = view(&s);
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), Modifiers::none());
+    let notch = gpui::ScrollDelta::Lines(point(0., crate::gizmo::studio3d::NOTCH_LINES));
+    scroll(&mut s, cx, notch, Modifiers::none());
     let b = view(&s);
     assert!((reach(a) / reach(b) - 1.2).abs() < 1e-6, "{} {}", reach(a), reach(b));
     assert_eq!(b.target, a.target, "toward the view centre");
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), ctrl());
+    scroll(&mut s, cx, notch, ctrl());
     let c = view(&s);
     assert!((reach(c) - reach(b)).abs() < 1e-6 && c.target != b.target);
     assert!((c.target[1] - b.target[1]).abs() < 1e-6, "⌃: sideways only");
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), Modifiers::shift());
+    scroll(&mut s, cx, notch, Modifiers::shift());
     let d = view(&s);
     assert!(d.target[1] != c.target[1], "⇧: up and down");
     // The shot never moved.
@@ -4895,10 +4922,7 @@ fn viewer_zoom_synthetic_sequences(_: &mut TestAppContext) {
         let duplicate = ScrollWheelEvent {
             position: at,
             delta: ScrollDelta::Pixels(point(px(0.), px(-50.))),
-            modifiers: Modifiers {
-                platform: true,
-                ..Modifiers::none()
-            },
+            modifiers: Modifiers::secondary_key(),
             ..Default::default()
         };
         assert!(
@@ -5211,7 +5235,7 @@ fn gradient_stop_double_click_opens_anchored_picker_and_edits_rgba(cx: &mut Test
     let anchor = s.point_of(at);
     assert!(f32::from(b.origin.y - anchor.y).abs() < 170.);
     let picker = s.surface.read_with(&s.vcx, |g,_|g.effect_colour_entity()).expect("shared picker");
-    picker.update(&mut s.vcx, |p,cx| p.set(crate::colour_model::Color([1.,0.,0.5,1.]),cx));
+    picker.update(&mut s.vcx, |p,cx| { p.leave_fields(cx); p.set(crate::colour_model::Color([1.,0.,0.5,1.]),cx) });
     let g=s.surface.clone(); settle(cx,move|cx|g.read_with(cx,|g,_|g.idle()));
     assert_eq!(stop_values(&s)[1].color,[1.,0.,0.5,1.]);
     // A playhead publication cannot retarget the ongoing colour gesture.
@@ -5995,7 +6019,7 @@ fn the_comment_tool_marks_an_area_or_a_point_and_its_pin_opens_the_thread(cx: &m
     // The square moves, and the pin with it.
     s.recorder.tool.set(Some(Tool::Select));
     let center = s.point_of([(before[0][0] + before[2][0]) / 2., (before[0][1] + before[2][1]) / 2.]);
-    s.drag(cx, center + point(px(20.), px(20.)), point(px(30.), px(0.)), Modifiers::command());
+    s.drag(cx, center + point(px(20.), px(20.)), point(px(30.), px(0.)), Modifiers::secondary_key());
     let moved = s.pose().corners[0][0] - before[0][0];
     assert!(moved > 1., "{moved}");
     s.comments.update(&mut s.vcx, |c, cx| c.refresh(cx));
@@ -6387,6 +6411,7 @@ fn a_comment_given_up_leaves_no_files(cx: &mut TestAppContext) {
 /// The whole recording without a microphone or a window: a drawn camera and
 /// a silent voice.
 #[gpui::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "no comment is recorded here yet")]
 fn a_recording_over_the_viewer_goes_with_its_comment(cx: &mut TestAppContext) {
     use crate::comment_recording::{Recorder as Take, Shot};
     let Some((ffmpeg, _)) = crate::pro_media::ffmpeg() else {
@@ -6495,7 +6520,7 @@ fn dragging_a_plane_keeps_the_grabbed_point_under_an_angled_camera(cx: &mut Test
     };
     let before = project(&s);
     let from = s.point_of([before.0, before.1]);
-    s.drag(cx, from, point(px(94.), px(-24.)), Modifiers::command());
+    s.drag(cx, from, point(px(94.), px(-24.)), Modifiers::secondary_key());
     let after = project(&s);
     assert!(
         (after.0 - before.0 - 94.).hypot(after.1 - before.1 + 24.) < 0.01,

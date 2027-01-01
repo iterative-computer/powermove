@@ -1,5 +1,6 @@
 [Desktop Entry]
 Type=Application
+X-Powermove-MinimumGlibc=2.39
 Name=Powermove
 Comment=Edit motion graphics and video
 Exec=powermove-native %u

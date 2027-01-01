@@ -175,6 +175,8 @@ pub(crate) fn asked_by_tool(id: pm_promedia::tasks::TaskId) -> bool {
 /// An agent's export as a Background Task: listed beside the person's, with its
 /// progress, and cancellable there.
 pub struct AgentExport {
+    #[cfg(target_os = "linux")]
+    _awake: Option<crate::platform::Busy>,
     ticket: pm_promedia::tasks::Ticket,
     pub cancel: Arc<AtomicBool>,
 }
@@ -209,6 +211,8 @@ impl AgentExport {
     fn begin_with_cancel(spec: TaskSpec, project: &str, cancel: Arc<AtomicBool>) -> Result<Self, String> {
         let tasks = tasks();
         let mut tasks = tasks.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        let export = spec.kind == TaskKind::Export;
         let id = tasks
             .enqueue(project.into(), project.into(), spec)
             .map_err(|e| format!("{e:?}"))?;
@@ -222,7 +226,12 @@ impl AgentExport {
             .lock()
             .unwrap()
             .insert(id.0, Canceller::Flag(cancel.clone()));
-        Ok(Self { ticket, cancel })
+        Ok(Self {
+            ticket,
+            cancel,
+            #[cfg(target_os = "linux")]
+            _awake: export.then(|| crate::platform::Busy::awake("Exporting a project")),
+        })
     }
     pub fn progress(&self, frames: u64, total: u64) {
         let tasks = tasks();
@@ -846,6 +855,9 @@ async fn execute(
     tasks: Arc<Mutex<BackgroundTasks>>,
     queue: QueuedRun,
 ) -> Result<Finished, String> {
+    // Keep the request through encoder cleanup on every exit path.
+    #[cfg(target_os = "linux")]
+    let _awake = crate::platform::Busy::awake("Exporting a project");
     let planned = pm_builtins::delivery::plan(
         &frozen.publication.snapshot,
         &frozen.options,
@@ -1272,13 +1284,11 @@ async fn execute_inner(
                 .ok_or("Export worker lost")?
                 .cancel();
         }
-        let status = job
-            .handle
-            .lock()
-            .unwrap()
-            .as_ref()
-            .ok_or("Export worker lost")?
-            .status();
+        let (status, prepares) = {
+            let handle = job.handle.lock().unwrap();
+            let handle = handle.as_ref().ok_or("Export worker lost")?;
+            (handle.status(), handle.preparing())
+        };
         if matches!(
             status.state,
             JobState::Done | JobState::Failed | JobState::Cancelled
@@ -1342,7 +1352,8 @@ async fn execute_inner(
             // without the offline clips (the file's notes name them).
             let without = without_offline.then_some("without the offline clips");
             let waiting = waiting.as_ref().and_then(|w| w.lock().unwrap().clone());
-            let extra = [waiting.as_deref(), without]
+            let prepares = prepares.then_some("preparing 3D…");
+            let extra = [prepares, waiting.as_deref(), without]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()

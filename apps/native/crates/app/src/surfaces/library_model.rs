@@ -340,7 +340,7 @@ impl MenuAction {
             Self::OpenNewWindow => "Open in New Window",
             Self::Rename => "Rename…",
             Self::Duplicate => "Duplicate",
-            Self::Reveal => "Show in Finder",
+            Self::Reveal => pm_environment::SHOW_IN_FOLDER,
             Self::Trash => "Move to Trash…",
             Self::PutBack => "Restore",
             Self::DeleteImmediately => "Delete Forever…",

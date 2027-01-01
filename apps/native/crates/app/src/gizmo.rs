@@ -422,6 +422,10 @@ pub trait Host: 'static {
     /// body. The viewer takes that shape first, so the view is not drawn once
     /// in the old shape and again in its own.
     fn studio_shape(&self, _free: bool, _: &mut App) {}
+    /// Whether the frame on screen has no 3D in it because the card draws none.
+    fn refuses_3d(&self, _: &App) -> bool {
+        false
+    }
     /// The engine's surface pick at normalized composition coordinates, on
     /// the frame on screen. `None` when there's no viewer frame to ask.
     fn pick_surface(
@@ -2975,7 +2979,7 @@ impl GizmoSurface {
         if self.studio_flying() {
             let dy = f32::from(event.delta.pixel_delta(line).y) as f64;
             let notches = match event.delta {
-                ScrollDelta::Lines(l) => l.y as f64,
+                ScrollDelta::Lines(l) => f64::from(l.y / studio3d::NOTCH_LINES),
                 ScrollDelta::Pixels(_) => dy / 20.,
             };
             self.studio_fly_scroll(notches);

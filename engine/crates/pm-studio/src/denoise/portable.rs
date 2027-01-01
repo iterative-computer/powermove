@@ -1,6 +1,7 @@
 //! Open Image Denoise itself, where there is no Metal. On a graphics card it
-//! runs there (CUDA, HIP, SYCL), in the memory the renderer drew into. Where
-//! the renderer draws on the processor so does it, with copies of the images.
+//! has a part for ([`crate::NVIDIA`]) it runs there, in the memory the
+//! renderer drew into. Elsewhere it runs on the processor, with copies of the
+//! images.
 //!
 //! What a filter reads was drawn before it runs and what it wrote is there
 //! before anything later reads it, as on a Mac, by waiting.
@@ -111,8 +112,16 @@ impl SharedBuffer {
 
 /// `PM_STUDIO_OIDN_DEVICE=cpu` leaves the card out of it, to compare the two.
 fn on_card(device: &wgpu::Device) -> bool {
-    device.adapter_info().device_type != wgpu::DeviceType::Cpu
+    device.adapter_info().vendor == crate::NVIDIA
         && !std::env::var("PM_STUDIO_OIDN_DEVICE").is_ok_and(|v| v == "cpu")
+}
+
+/// Where the denoiser of a renderer runs.
+pub(crate) fn backend(device: Device) -> crate::oidn::Backend {
+    match unsafe { &(*device.cast::<Denoiser>()).renderer } {
+        Some((device, _)) if !on_card(device) => crate::oidn::Backend::Cpu,
+        _ => BACKEND,
+    }
 }
 
 fn open(oidn: Oidn, renderer: Option<(wgpu::Device, wgpu::Queue)>, name: &str) -> Result<Device, String> {

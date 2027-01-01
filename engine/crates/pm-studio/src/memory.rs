@@ -41,9 +41,8 @@ pub fn needed(width: u32, height: u32) -> Result<u64, String> {
 /// doesn't say is believed to have it.
 pub fn fits(device: &wgpu::Device, width: u32, height: u32) -> Result<(), String> {
     let needed = needed(width, height)?;
-    match free(device) {
+    match own(device).map(|own| own.told.map_or(own.size, |(free, _)| free)) {
         Some(free) if free < needed => {
-            let gb = |bytes: u64| bytes as f64 / f64::from(1 << 30);
             let (needed, free) = (gb(needed), gb(free));
             Err(format!(
                 "3D at {width}×{height} needs {needed:.1} GB of the card's memory, and {free:.1} GB are free"
@@ -53,13 +52,30 @@ pub fn fits(device: &wgpu::Device, width: u32, height: u32) -> Result<(), String
     }
 }
 
-/// What nobody uses of the card's own memory. A Mac's card uses the computer's.
+/// Bytes as the gigabytes that are written to people.
+pub fn gb(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1 << 30)
+}
+
+/// What nobody uses of the card's own memory and what this program does, or
+/// `None` from a card that doesn't say.
+pub fn told(device: &wgpu::Device) -> Option<(u64, u64)> {
+    own(device)?.told
+}
+
+/// The card's own memory: all of it, and what is free and this program's.
+struct Own {
+    size: u64,
+    told: Option<(u64, u64)>,
+}
+
+/// A Mac's card uses the computer's.
 #[cfg(not(all(feature = "oidn", not(target_os = "macos"))))]
-fn free(_: &wgpu::Device) -> Option<u64> {
+fn own(_: &wgpu::Device) -> Option<Own> {
     None
 }
 #[cfg(all(feature = "oidn", not(target_os = "macos")))]
-fn free(device: &wgpu::Device) -> Option<u64> {
+fn own(device: &wgpu::Device) -> Option<Own> {
     use ash::vk;
     let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
     let (instance, card) = (hal.shared_instance().raw_instance(), hal.raw_physical_device());
@@ -78,10 +94,12 @@ fn free(device: &wgpu::Device) -> Option<u64> {
         instance.get_physical_device_memory_properties2(card, &mut all);
         (all.memory_properties, tells)
     };
-    let own = |heap: &vk::MemoryHeap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+    let local = |heap: &vk::MemoryHeap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
     let heaps = kinds.memory_heaps_as_slice().iter().enumerate();
-    let largest = heaps.filter(|(_, heap)| own(heap)).max_by_key(|(_, heap)| heap.size);
+    let largest = heaps.filter(|(_, heap)| local(heap)).max_by_key(|(_, heap)| heap.size);
     largest.map(|(i, heap)| {
-        if tells { budget.heap_budget[i].saturating_sub(budget.heap_usage[i]) } else { heap.size }
+        let used = budget.heap_usage[i];
+        let told = tells.then(|| (budget.heap_budget[i].saturating_sub(used), used));
+        Own { size: heap.size, told }
     })
 }

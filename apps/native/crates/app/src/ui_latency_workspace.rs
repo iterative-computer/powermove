@@ -368,6 +368,9 @@ fn workspace(cx: &mut TestAppContext) -> Result<Workspace, String> {
     let mut vcx = vcx.clone();
     vcx.update(|window, _| window.activate());
     vcx.simulate_resize(size(px(1728.), px(1080.)));
+    // As the app says once its extensions are up: a panel that isn't there is
+    // no longer awaited.
+    editor.update(&mut vcx, |e, cx| e.run_shell_command("panels:ready", cx));
     let mut ws = Workspace {
         published: Default::default(),
         rows: HashMap::new(),

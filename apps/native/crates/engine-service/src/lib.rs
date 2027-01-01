@@ -28,7 +28,9 @@ mod settle;
 pub use scopes::ScopeResult;
 #[cfg(not(target_os = "macos"))]
 mod pipelines;
+pub mod preparing;
 pub mod studio;
+pub use pm_studio3d_engine::allowed::refusal as refusal_3d;
 pub mod surface;
 mod threads;
 mod picker_sample;
@@ -604,6 +606,11 @@ impl ViewerStatus {
             return true;
         }
         false
+    }
+    /// Why this computer's card draws no 3D, where that is what left a layer
+    /// out.
+    pub fn refused_3d(&self) -> Option<&str> {
+        self.layer_failures.iter().find_map(|f| refusal_3d(&f.message))
     }
 
     /// What the frame on screen leaves out, for the viewer's status line:
@@ -2134,6 +2141,7 @@ impl EngineService {
         fonts: pm_render::text::host::RenderFonts,
         shader_cache: Option<std::path::PathBuf>,
     ) -> Result<Self> {
+        pm_studio3d_engine::allowed::ask_first();
         let layer_rasters = compat::LayerRasters::start(Some(fonts.clone()))?;
         // The first scene installs the pinned definitions it uses. Keep the
         // same shader cache for the viewer and its jobs (exports, cache fills).
@@ -2329,6 +2337,7 @@ impl EngineService {
     pub fn notifications(&self) -> async_channel::Receiver<()> {
         let (tx, rx) = async_channel::bounded(1);
         let _ = tx.try_send(());
+        preparing::watch(Some(tx.clone()));
         self.shared.state.lock().unwrap().subscribers.push(tx);
         rx
     }

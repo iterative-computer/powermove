@@ -4,6 +4,7 @@
     pointer.py hold             stays connected until it is stopped
     pointer.py move <x> <y>     goes there, in the screen's points
     pointer.py wheel <notches>  turns the wheel: down, or up when negative
+    pointer.py pull <dx> <dy>   from where it is, with the button down, as a hand does
 
 A desktop without devices has no pointer to give to a window, and sway's own
 `seat - cursor` then moves one that no window hears of; so one is held. Sway's
@@ -15,6 +16,7 @@ import signal
 import socket
 import struct
 import sys
+import time
 
 DISPLAY, REGISTRY, MANAGER, POINTER, DONE = 1, 2, 3, 4, 5
 WHEEL, VERTICAL = 0, 0
@@ -65,6 +67,23 @@ for _ in range(abs(notches)):
         + request(POINTER, 7, struct.pack("=IIii", 0, VERTICAL, step * 15 * 256, step))  # axis_discrete
         + request(POINTER, 4, b"")  # frame
     )
+if sys.argv[1] == "pull":
+    steps, left = 24, 0x110
+    moved = [round(float(n) * 256 / steps) for n in sys.argv[2:4]]
+
+    def now():
+        return int(time.monotonic() * 1000) & 0xFFFFFFFF
+
+    def act(body, rest):
+        wayland.sendall(body + request(POINTER, 4, b""))  # frame
+        time.sleep(rest)
+
+    time.sleep(0.2)
+    act(request(POINTER, 2, struct.pack("=3I", now(), left, 1)), 0.15)  # button
+    for _ in range(steps):
+        act(request(POINTER, 0, struct.pack("=Iii", now(), *moved)), 0.03)  # motion
+    time.sleep(0.3)
+    act(request(POINTER, 2, struct.pack("=3I", now(), left, 0)), 0.2)
 # wl_display.sync: the compositor has read it all when it answers.
 wayland.sendall(request(DISPLAY, 0, struct.pack("=I", DONE)))
 data = b""

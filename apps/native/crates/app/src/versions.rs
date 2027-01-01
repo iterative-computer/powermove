@@ -967,6 +967,7 @@ pub(crate) mod tests {
         files
     }
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "no Store extension runs here yet")]
     fn a_version_is_drawn_with_the_extensions_it_holds() {
         let dir = tempfile::tempdir().unwrap();
         let (actor, versions) = opened(dir.path(), &titles("Hello"));

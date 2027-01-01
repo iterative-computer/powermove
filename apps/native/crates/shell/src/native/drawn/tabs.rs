@@ -377,10 +377,21 @@ fn close_others(number: isize) {
         route(other, "closeTab");
     }
 }
-/// Every tab of `number`'s window, the one it shows last.
+/// Every tab of `number`'s window, the one it shows last. With no other
+/// window open this is Quit, which asks each project in turn and keeps them
+/// all at a Cancel. Not "closeTab": that closes a page or the project, and
+/// the window stays on Home.
 pub(super) fn close_all(number: isize) {
-    close_others(number);
-    route(number, "closeTab");
+    let tabs = group_of(number).tabs;
+    let only = OPEN.with_borrow(|open| {
+        open.iter().all(|one| one.host.strong_count() == 0 || tabs.contains(&self::number(one.window)))
+    });
+    if only {
+        return route(number, "quit");
+    }
+    for tab in tabs.into_iter().filter(|n| *n != number).chain([number]) {
+        route(tab, "closeWindow");
+    }
 }
 /// The keys every Linux desktop has for tabs. False: not one of them, or
 /// there are no other tabs.

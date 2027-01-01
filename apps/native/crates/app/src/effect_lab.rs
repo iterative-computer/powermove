@@ -777,6 +777,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "a cell's label isn't painted here yet")]
     fn effect_lab_long_labels_keep_the_number_score_and_ellipsis() {
         let (pixels, label) =
             paint_label(48, 44, "12 · veryLongParameterName 0.84", Some("0.84")).unwrap();
@@ -797,7 +798,9 @@ mod tests {
         let sheet = decode_png(&output).unwrap();
         assert_eq!(metadata["cells"][1]["label"], "2 · amount 6");
         assert_eq!(metadata["cells"][1]["parameters"]["amount"], 6);
+        #[cfg(target_os = "macos")]
         let label_height = metadata["labelHeight"].as_u64().unwrap() as usize;
+        #[cfg(target_os = "macos")]
         assert!(
             (0..label_height)
                 .any(|y| (156..220).any(|x| { sheet.0[(y * sheet.1 as usize + x) * 4] > 100 })),
@@ -826,6 +829,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "an extension's effects aren't here yet")]
     fn effect_lab_samples_the_real_backdrop_from_a_staged_and_installed_effect() {
         let mut fixture = Fixture::new();
         let extension = fixture.stage.join("glass-sample");

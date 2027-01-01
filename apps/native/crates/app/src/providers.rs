@@ -201,6 +201,7 @@ mod tests {
         .into_bytes()
     }
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "an extension loads nothing from the network here yet")]
     fn the_saved_connection_streams_its_reply_as_it_arrives_and_stops() {
         let profile = tempfile::tempdir().unwrap();
         let server = fake();

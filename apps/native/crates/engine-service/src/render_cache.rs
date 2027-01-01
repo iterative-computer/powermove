@@ -4536,7 +4536,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        drawables
+        let pictures = drawables
             .iter()
             .map(|&(width, height)| {
                 let output = crate::Output {
@@ -4564,7 +4564,12 @@ mod tests {
                 assert!(engine.settle_now(scene, settled, || false).unwrap());
                 shown(&mut engine, settled)
             })
-            .collect()
+            .collect();
+        // Its settling thread lets the driver go before the test may end.
+        let threads = engine.threads.clone();
+        drop(engine);
+        threads.wait(Duration::from_secs(10));
+        pictures
     }
 
     /// The fixture with `layer` on top, its still linked to `path`.

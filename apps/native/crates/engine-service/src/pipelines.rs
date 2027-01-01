@@ -23,28 +23,37 @@ pub(crate) struct Kept {
     saved: Mutex<u64>,
 }
 impl Kept {
-    /// Gives `gpu` the pipelines kept in `dir` for this card, driver and
+    /// Gives `device` the pipelines kept in `dir` for this card, driver and
     /// build of the engine. A file that is damaged or another's is not read.
-    pub(crate) fn open(gpu: &pm_gpu::Gpu, dir: &Path) -> Option<Arc<Self>> {
-        if !gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+    pub(crate) fn open(device: &wgpu::Device, dir: &Path) -> Option<Arc<Self>> {
+        Self::open_in(device, dir, "pipelines")
+    }
+    /// The same for a job's device, written when the job drops it. Jobs have a
+    /// folder of their own, as each process writes its file whole; the first
+    /// begins with the viewer's.
+    pub(crate) fn open_for_job(device: &wgpu::Device, dir: &Path) -> Option<OfJob> {
+        Self::open_in(device, dir, "pipelines-jobs").map(OfJob)
+    }
+    fn open_in(device: &wgpu::Device, dir: &Path, folder: &str) -> Option<Arc<Self>> {
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
             return None;
         }
-        let file = dir.join("pipelines").join(name(&gpu.info, &build()));
-        let data = read(&file);
+        let name = name(&device.adapter_info(), &build());
+        let file = dir.join(folder).join(&name);
+        let data = read(&file).or_else(|| read(&dir.join("pipelines").join(&name)));
         // SAFETY: the data is what this same driver gave, by the file's name
         // and its hash; wgpu and the driver check their own headers too, and
         // start empty from what they don't take (`fallback`).
         let cache = unsafe {
-            gpu.device
-                .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                    label: Some("pm pipelines"),
-                    data: data.as_deref(),
-                    fallback: true,
-                })
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("pm pipelines"),
+                data: data.as_deref(),
+                fallback: true,
+            })
         };
-        gpu.device.set_pipeline_cache(cache.clone());
+        device.set_pipeline_cache(cache.clone());
         Some(Arc::new(Self {
-            device: gpu.device.clone(),
+            device: device.clone(),
             cache,
             file,
             saved: Mutex::new(0),
@@ -68,6 +77,13 @@ impl Kept {
         {
             eprintln!("The compiled pipelines were not kept: {error}");
         }
+    }
+}
+
+pub(crate) struct OfJob(Arc<Kept>);
+impl Drop for OfJob {
+    fn drop(&mut self) {
+        self.0.save();
     }
 }
 
@@ -164,6 +180,34 @@ mod tests {
         assert_ne!(mine, name(&other, "1"));
     }
 
+    /// A job's first file begins with what the viewer kept, and neither
+    /// writes the other's.
+    #[test]
+    fn a_job_begins_with_the_viewers_pipelines() {
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = pm_gpu::Gpu::new("pipelines viewer").unwrap();
+        let viewer = Kept::open(&gpu.device, dir.path()).expect("Vulkan keeps pipelines");
+        let renderer = pm_render::Renderer::new(gpu.device.clone(), gpu.queue.clone());
+        renderer.prewarm_source(wgpu::TextureFormat::Rgba8Unorm).expect("not made yet")();
+        viewer.save();
+        let kept = std::fs::read(&viewer.file).unwrap();
+
+        let gpu = pm_gpu::Gpu::new("pipelines job").unwrap();
+        let job = Kept::open_for_job(&gpu.device, dir.path()).unwrap();
+        // (Mesa's own cache keeps what it compiled; its Vulkan one stays empty.)
+        let begun = job.0.cache.get_data().unwrap().len();
+        assert!(begun * 2 > kept.len() - HEAD, "{begun} of {} bytes", kept.len());
+        let renderer = pm_render::Renderer::new(gpu.device.clone(), gpu.queue.clone());
+        renderer.prewarm_source(wgpu::TextureFormat::Rgba16Float).expect("not made yet")();
+        let file = job.0.file.clone();
+        assert_ne!(file, viewer.file);
+        drop(job);
+        let after = read(&file).unwrap().len();
+        eprintln!("{}: a job began with {begun} bytes and left {after}", gpu.info.name);
+        assert!(after >= begun, "{after}");
+        assert_eq!(std::fs::read(&viewer.file).unwrap(), kept);
+    }
+
     /// The pass that reads video, made by a device of its own each time: with
     /// nothing kept, with what the first kept, and with that file damaged.
     /// Prints what each took.
@@ -172,7 +216,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let make = |what: &str| {
             let gpu = pm_gpu::Gpu::new("pipelines kept").unwrap();
-            let kept = Kept::open(&gpu, dir.path()).expect("Vulkan keeps pipelines");
+            let kept = Kept::open(&gpu.device, dir.path()).expect("Vulkan keeps pipelines");
             let renderer = pm_render::Renderer::new(gpu.device.clone(), gpu.queue.clone());
             let format = wgpu::TextureFormat::Rgba8Unorm;
             let started = std::time::Instant::now();

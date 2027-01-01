@@ -1,0 +1,155 @@
+//! Whether this computer's card may draw 3D. Away from a Mac the app asks
+//! before it does: without ray tracing in hardware, or without room, a frame
+//! takes minutes or takes the card down. Who draws for the cloud has a switch
+//! of its own, and a test that doesn't ask draws on any card.
+use crate::memory::{self, gb};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+static ASKS: AtomicBool = AtomicBool::new(false);
+
+/// From here on this program asks. A Mac draws 3D without.
+pub fn ask_first() {
+    ASKS.store(!cfg!(target_os = "macos"), Ordering::Relaxed);
+}
+
+/// Whether the card traces rays in hardware. Software Vulkan says it can, and
+/// takes the processor for it.
+pub fn traces(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+        && device.adapter_info().device_type != wgpu::DeviceType::Cpu
+}
+
+/// Nobody has compared the pictures of other makers' cards yet. Who does sets
+/// `PM_3D_ANY_CARD=1`.
+fn tried(vendor: u32, any: bool) -> Result<(), String> {
+    if vendor == crate::NVIDIA || any {
+        return Ok(());
+    }
+    Err("3D isn’t available on AMD and Intel graphics cards yet".into())
+}
+
+/// The sentence of [`may_draw`] at the end of a failure that names the layer.
+pub fn refusal(failure: &str) -> Option<&str> {
+    let why = failure.rsplit_once(": ").map_or(failure, |(_, why)| why);
+    ["3D needs ", "3D at ", "3D isn’t "].iter().any(|s| why.starts_with(s)).then_some(why)
+}
+
+/// The memory all of this program's renderers were let have. It is given back
+/// when the last of them goes.
+pub(crate) struct Room {
+    /// What the program used of the card before.
+    before: u64,
+    given: AtomicU64,
+}
+static ROOM: Mutex<Weak<Room>> = Mutex::new(Weak::new());
+
+/// `Err` is a sentence for the person: what 3D needs and this card lacks.
+/// `held` keeps the answer, which only a larger picture asks for again: the
+/// renderer's own memory would speak against it.
+pub(crate) fn may_draw(
+    device: &wgpu::Device,
+    size: (u32, u32),
+    held: &mut Option<Arc<Room>>,
+) -> Result<(), String> {
+    if ASKS.load(Ordering::Relaxed) { ask(device, size, held) } else { Ok(()) }
+}
+
+fn ask(
+    device: &wgpu::Device,
+    (width, height): (u32, u32),
+    held: &mut Option<Arc<Room>>,
+) -> Result<(), String> {
+    let needed = memory::needed(width, height)?;
+    let enough = |room: &Arc<Room>| room.given.load(Ordering::Relaxed) >= needed;
+    if held.as_ref().is_some_and(enough) {
+        return Ok(());
+    }
+    if !traces(device) {
+        return Err("3D needs a graphics card with hardware ray tracing, and Powermove found none".into());
+    }
+    tried(device.adapter_info().vendor, std::env::var_os("PM_3D_ANY_CARD").is_some_and(|v| v == "1"))?;
+    let mut shared = ROOM.lock().unwrap();
+    let room = shared.upgrade();
+    if !room.as_ref().is_some_and(enough) {
+        let (free, used) = memory::told(device).ok_or_else(|| {
+            let needed = gb(needed);
+            format!("3D needs {needed:.1} GB of free memory on the graphics card, and this one doesn’t say how much is free")
+        })?;
+        // Of what it was given, a renderer has taken only a part so far.
+        let taken = room.as_ref().map_or(0, |room| {
+            used.saturating_sub(room.before).min(room.given.load(Ordering::Relaxed))
+        });
+        fits(needed, free + taken, (width, height))?;
+        let room = room.unwrap_or_else(|| Arc::new(Room { before: used, given: AtomicU64::new(0) }));
+        room.given.store(needed, Ordering::Relaxed);
+        *shared = Arc::downgrade(&room);
+        *held = Some(room);
+    } else {
+        *held = room;
+    }
+    Ok(())
+}
+
+fn fits(needed: u64, free: u64, (width, height): (u32, u32)) -> Result<(), String> {
+    if needed <= free {
+        return Ok(());
+    }
+    let (needed, free) = (gb(needed), gb(free));
+    Err(format!(
+        "3D at {width}×{height} needs {needed:.1} GB of free memory on the graphics card, and {free:.1} GB are free"
+    ))
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    /// A program that draws keeps its answer while it holds the memory, asks
+    /// again for a larger picture, and software Vulkan is refused.
+    #[test]
+    fn a_card_is_asked_once_for_a_size() {
+        let gpu = pm_gpu::Gpu::new("3D allowed").unwrap();
+        let may = |side: u32, held: &mut Option<Arc<Room>>| ask(&gpu.device, (side, side), held);
+        let mut held = None;
+        let answer = may(64, &mut held);
+        if !traces(&gpu.device) {
+            assert!(answer.unwrap_err().contains("hardware ray tracing"));
+        } else if cfg!(feature = "oidn") {
+            answer.unwrap();
+            let given = |held: &Option<Arc<Room>>| held.as_ref().unwrap().given.load(Ordering::Relaxed);
+            let first = given(&held);
+            // Another renderer shares it, and a larger picture takes more.
+            let mut other = None;
+            may(64, &mut other).unwrap();
+            assert!(Arc::ptr_eq(held.as_ref().unwrap(), other.as_ref().unwrap()));
+            may(640, &mut other).unwrap();
+            assert!(given(&held) > first);
+            (held, other) = (None, None);
+            assert!(held.is_none() && other.is_none() && ROOM.lock().unwrap().upgrade().is_none());
+        } else {
+            assert!(answer.unwrap_err().contains("doesn’t say how much is free"));
+        }
+    }
+
+    #[test]
+    fn other_makers_cards_wait_for_someone_to_try_them() {
+        let (amd, intel) = (0x1002, 0x8086);
+        assert!(tried(crate::NVIDIA, false).is_ok());
+        for card in [amd, intel] {
+            let why = format!("layer cube in c: {}", tried(card, false).unwrap_err());
+            assert_eq!(refusal(&why), Some("3D isn’t available on AMD and Intel graphics cards yet"));
+            assert!(tried(card, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_full_card_is_named_with_what_it_lacks() {
+        let gigabyte = 1 << 30;
+        assert!(fits(5 * gigabyte, 5 * gigabyte, (1920, 1080)).is_ok());
+        assert_eq!(
+            fits(6 * gigabyte, 2 * gigabyte, (1920, 1080)).unwrap_err(),
+            "3D at 1920×1080 needs 6.0 GB of free memory on the graphics card, and 2.0 GB are free"
+        );
+    }
+}

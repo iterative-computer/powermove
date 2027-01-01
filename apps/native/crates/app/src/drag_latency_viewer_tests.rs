@@ -16,10 +16,7 @@ fn published_x(s: &Stage) -> f64 {
 fn drag_latency_app_viewer_layer_move(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     // Command suspends alignment snapping for exact numeric movement checks.
-    let modifiers = Modifiers {
-        platform: true,
-        ..Modifiers::none()
-    };
+    let modifiers = Modifiers::secondary_key();
     s.vcx.update(|window, _| window.activate());
     s.vcx
         .simulate_events_in_frame(std::iter::empty::<gpui::MouseMoveEvent>());
