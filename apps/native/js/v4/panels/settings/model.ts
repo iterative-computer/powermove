@@ -422,7 +422,8 @@ export class SettingsModel {
   get availableSections() {
     if (this.publication.drawn)
       return sections.filter((s) =>
-        s === "general" || s === "playback" ||
+        s === "general" || s === "playback" || s === "agents" ||
+        (s === "providers" && (this.publication.rows ?? []).some((r) => r.section === s)) ||
         (s === "shortcuts" && !!this.publication.shortcuts),
       );
     return sections.filter(
