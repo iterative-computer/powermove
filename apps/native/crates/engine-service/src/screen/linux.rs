@@ -557,9 +557,11 @@ impl Second {
         drop(slots);
         self.slot.picture(device)
     }
-    /// Whether a finished picture waits for its turn.
-    pub fn waits(&self) -> bool {
-        !self.slot.0.lock().unwrap().waiting.is_empty()
+    /// How long until it may take the next picture, if one is finished.
+    pub fn next_in(&self) -> Option<std::time::Duration> {
+        let slots = self.slot.0.lock().unwrap();
+        let due = slots.waiting.front()?.due.unwrap_or(0.);
+        Some(std::time::Duration::from_secs_f64((due - AHEAD - now()).max(0.)))
     }
     /// Whether it slept through a picture: to be shown the viewer's again.
     pub fn missed(&self) -> bool {

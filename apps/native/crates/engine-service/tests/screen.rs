@@ -673,6 +673,7 @@ fn a_second_screen_out_of_step_shows_every_picture() {
     });
     beside.dedup();
     println!("{} of {} pictures on the second screen", beside.len(), seen.frames.len());
+    assert!(seen.frames.len() > 290, "too slow here to tell");
     assert!(beside.is_sorted());
     assert!(beside.len() + 4 >= seen.frames.len());
 }

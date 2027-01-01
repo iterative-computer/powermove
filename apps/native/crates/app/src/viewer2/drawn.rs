@@ -3,8 +3,8 @@
 use super::*;
 use gpui::{
     App, Bounds, DevicePixels, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Render, Size, Styled as _, TitlebarOptions, WeakEntity, Window,
-    WindowBounds, WindowHandle, WindowOptions, canvas, div, prelude::*, px, size,
+    ParentElement as _, Pixels, Render, Size, Styled as _, Task, TitlebarOptions, WeakEntity,
+    Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, prelude::*, px, size,
 };
 use pm_engine_service::{
     Output, Viewer,
@@ -56,6 +56,7 @@ impl Popout {
             second: second.clone(),
             shown: None,
             asked: false,
+            wake: None,
             focus: cx.focus_handle(),
         };
         let options = WindowOptions::new()
@@ -114,6 +115,8 @@ struct Picture {
     shown: Option<ScreenPicture>,
     /// A frame is asked for.
     asked: bool,
+    /// Asks for one when the next picture may be taken.
+    wake: Option<Task<()>>,
     focus: FocusHandle,
 }
 impl Picture {
@@ -156,9 +159,14 @@ impl Picture {
             self.shown = Some(new);
             cx.notify();
         }
-        if self.second.waits() {
-            self.ask(window, cx);
-        }
+        // A frame asked for now would come before the picture's time or, as
+        // nothing is drawn meanwhile, well after it.
+        self.wake = self.second.next_in().map(|wait| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update_in(cx, |this, window, cx| this.ask(window, cx));
+            })
+        });
     }
     fn paint(&mut self, place: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let scale = window.scale_factor();
