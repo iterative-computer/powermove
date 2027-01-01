@@ -146,6 +146,10 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
     const extension = target?.startsWith("extension:") ? target.slice("extension:".length) : undefined;
     // `extensions:<workspace>`: the list with that workspace's.
     const place = target?.startsWith("extensions:") ? target.slice("extensions:".length) : undefined;
+    if (target?.startsWith("settings.") && model.showRow(target)) {
+      await r.flush();
+      return;
+    }
     if (extension) model.openExtension(extension);
     else if (place) model.openExtensions(place);
     else model.show(settingsSection(target));
