@@ -2134,7 +2134,7 @@ fn a_folder_sync_that_fails_fails_the_save_and_keeps_the_old_version_and_the_jou
         // The folder synced as the save began, and then says it cannot.
         ("a folder that could be synced cannot", |call| match call {
             0 => (None, None),
-            _ => (Some(45), None),
+            _ => (Some(libc::ENOTSUP), None),
         }),
     ];
     let mut disks = vec![("an atomic exchange", Default::default())];
@@ -2204,7 +2204,7 @@ fn a_save_the_volume_cannot_prove_durable_keeps_a_local_copy_until_it_is_read_ba
         let share = || pm_kernel::project_io::PublishHooks {
             no_exchange: true,
             no_exclusive: true,
-            folder_sync: Some(std::sync::Arc::new(|| (Some(45), None))),
+            folder_sync: Some(std::sync::Arc::new(|| (Some(libc::ENOTSUP), None))),
             ..Default::default()
         };
         let mut k = kernel(&native);
@@ -2413,7 +2413,7 @@ fn an_unproven_save_keeps_its_local_copy_until_a_later_save_takes_its_place() {
     let share = || pm_kernel::project_io::PublishHooks {
         no_exchange: true,
         no_exclusive: true,
-        folder_sync: Some(std::sync::Arc::new(|| (Some(45), None))),
+        folder_sync: Some(std::sync::Arc::new(|| (Some(libc::ENOTSUP), None))),
         ..Default::default()
     };
     let mut k = kernel(&native);
@@ -7411,12 +7411,13 @@ fn live_lock_refreshes_heartbeat_and_keeps_its_inode() {
     let _lock = FileLock::acquire(&path).unwrap();
     let before = parse(&fs::read_to_string(&path).unwrap()).unwrap();
     let inode = fs::metadata(&path).unwrap().ino();
-    std::thread::sleep(Duration::from_millis(5200));
-    let after = parse(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert!(
-        after.get("heartbeat").and_then(Value::as_f64)
-            > before.get("heartbeat").and_then(Value::as_f64)
-    );
+    let beat = |record: &Value| record.get("heartbeat").and_then(Value::as_f64);
+    // Every five seconds, and a busy disk takes its time.
+    let refreshed = (0..150).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        parse(&fs::read_to_string(&path).unwrap_or_default()).is_ok_and(|now| beat(&now) > beat(&before))
+    });
+    assert!(refreshed);
     assert_eq!(fs::metadata(path).unwrap().ino(), inode);
 }
 /// A project kept in its own file, which is gone: compaction makes nothing

@@ -45,20 +45,7 @@ pub fn pid_alive(pid: u32) -> bool {
         libc::kill(pid as i32, 0) == 0
             || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     };
-    exists && !uncollected(pid)
-}
-/// Whether `pid` ended and only its parent hasn't noticed, which it may never
-/// do: it still answers a signal, and holds nothing.
-#[cfg(target_os = "macos")]
-fn uncollected(pid: u32) -> bool {
-    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: proc_pidpath writes at most the buffer's length.
-    let n = unsafe { libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
-    n <= 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-#[cfg(not(target_os = "macos"))]
-fn uncollected(_: u32) -> bool {
-    false
+    exists && !crate::system::uncollected(pid)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CopyReason {
@@ -696,7 +683,6 @@ mod record_tests {
     }
 
     /// An owner that ended counts as gone before its parent collects it.
-    #[cfg(target_os = "macos")]
     #[test]
     fn an_owner_that_ended_uncollected_keeps_no_lock() {
         let dir = std::env::temp_dir().join(crate::new_id("lock-uncollected"));
