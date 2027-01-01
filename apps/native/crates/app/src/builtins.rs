@@ -7720,9 +7720,9 @@ impl crate::gizmo::Host for ControllerDelegate {
         &self,
         initial: &str,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Option<Rc<dyn crate::gizmo::text::TextInput>> {
-        crate::gizmo::text::native_input(initial, window)
+        crate::gizmo::text::native_input(initial, window, cx)
     }
 }
 struct SurfaceWindow {
