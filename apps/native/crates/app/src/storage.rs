@@ -423,7 +423,7 @@ fn build_rows(
     rows.push(
         json!({"id":"storage.native.reveal","section":"storage","group":"Powermove",
         "label":"Folder","control":"action","action":"storage.reveal.native",
-        "actionLabel":"Show in Finder"}),
+        "actionLabel":pm_environment::SHOW_IN_FOLDER}),
     );
     let Some(original) = &report.original else {
         return rows;
@@ -505,7 +505,7 @@ fn build_rows(
     rows.push(
         json!({"id":"storage.original.reveal","section":"storage","group":GROUP,
         "label":"Folder","control":"action","action":"storage.reveal.original",
-        "actionLabel":"Show in Finder"}),
+        "actionLabel":pm_environment::SHOW_IN_FOLDER}),
     );
     rows
 }

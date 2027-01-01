@@ -177,7 +177,7 @@ impl Asking {
                     line
                 }
                 Some(Video::Saved(_)) => {
-                    line("The video is saved".into(), "", Some(("show", "Show in Finder")), true)
+                    line("The video is saved".into(), "", Some(("show", pm_environment::SHOW_IN_FOLDER)), true)
                 }
                 None if render.video.as_ref().is_some_and(|video| video.state == "stored") => {
                     line(format!("{name} finished the video"), "", Some(("save", "Save…")), true)

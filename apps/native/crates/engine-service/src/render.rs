@@ -1501,7 +1501,7 @@ impl Engine {
         #[cfg(not(target_os = "macos"))]
         let pipelines = shader_cache
             .as_deref()
-            .and_then(|dir| crate::pipelines::Kept::open(&gpu, dir));
+            .and_then(|dir| crate::pipelines::Kept::open(&gpu.device, dir));
         Ok(Self {
             #[cfg(not(target_os = "macos"))]
             pipelines,

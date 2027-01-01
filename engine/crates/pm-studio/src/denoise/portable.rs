@@ -115,6 +115,14 @@ fn on_card(device: &wgpu::Device) -> bool {
         && !std::env::var("PM_STUDIO_OIDN_DEVICE").is_ok_and(|v| v == "cpu")
 }
 
+/// Where the denoiser of a renderer runs.
+pub(crate) fn backend(device: Device) -> crate::oidn::Backend {
+    match unsafe { &(*device.cast::<Denoiser>()).renderer } {
+        Some((device, _)) if !on_card(device) => crate::oidn::Backend::Cpu,
+        _ => BACKEND,
+    }
+}
+
 fn open(oidn: Oidn, renderer: Option<(wgpu::Device, wgpu::Queue)>, name: &str) -> Result<Device, String> {
     if oidn.is_null() {
         return Err(format!("Open Image Denoise has no device for {name}"));

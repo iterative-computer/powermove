@@ -224,7 +224,7 @@ fn context_menus_match_spec_and_file_backing_controls_reveal() {
         ]
     );
     r.file = Some(std::env::temp_dir().join("Film.pmv"));
-    assert!(labels(&r).contains(&Some("Show in Finder")));
+    assert!(labels(&r).contains(&Some(pm_environment::SHOW_IN_FOLDER)));
     r.trashed = true;
     assert_eq!(
         labels(&r),
@@ -503,7 +503,7 @@ fn service_errors_use_spec_sentences_and_never_show_diagnostics() {
         (
             ServiceErrorCode::PermissionDenied,
             "You don’t have permission to open “Launch Film”.",
-            "Check its sharing and permissions in Finder.",
+            pm_environment::CHECK_PERMISSIONS,
         ),
         (
             ServiceErrorCode::DiskFull,

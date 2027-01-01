@@ -665,7 +665,7 @@ impl P<'_> {
 }
 
 /// Every function the code calls by name.
-fn calls(code: &[S], seen: &mut dyn FnMut(&str, &[X])) {
+pub(crate) fn calls(code: &[S], seen: &mut dyn FnMut(&str, &[X])) {
     fn stmts(code: &[S], out: &mut dyn FnMut(&str, &[X])) {
         for s in code {
             match s {
