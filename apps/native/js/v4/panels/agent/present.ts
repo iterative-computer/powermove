@@ -2482,3 +2482,12 @@ export function cutGroups(cuts: readonly ReviewCut[]): { needs: ReviewCut[]; saf
   }).filter((g) => g.cuts.length > 0);
   return { needs, safe };
 }
+
+/** A sentence written for the Mac, as another system has it. */
+export const localWords = (words: string, system?: string) =>
+  system
+    ? words
+        .replace("this Mac", "this computer")
+        .replace("Show in Finder", "Show in Folder")
+        .replace(" in System Settings", "")
+    : words;

@@ -120,13 +120,13 @@ fn turn(access: Access, model: &str) {
     let RunResult::Success { text, .. } = &result else {
         panic!("{access:?} {model}: {result:?}\n{}\n{requests}", seen.join("\n"));
     };
-    assert!(text.contains("structured: the-tool-ran"), "{access:?}: {text}\n{requests}");
+    assert!(text.contains("ended: the-tool-ran"), "{access:?}: {text}\n{requests}");
     assert!(requests.contains(&format!("claude-{model}-")), "{model} was asked for: {requests}");
     assert_eq!(wrote(&t), may_write(access), "{access:?}: wrote inside, outside\n{}", seen.join("\n"));
 }
 #[test]
 #[ignore = "needs PM_CLAUDE_CANDIDATE"]
-fn a_turn_in_editor_access_uses_powermoves_tools_and_schema() {
+fn a_turn_in_editor_access_uses_powermoves_tools() {
     turn(Access::Editor, "opus");
 }
 #[test]

@@ -5,6 +5,11 @@ Powermove installs exact versions, by their npm SHA-512, and never npm's `latest
 Each build ships with one of each (`runtime-pins.json`). A newer one can take its
 place without an app release once it has been tested and approved here.
 
+On Linux every build runs the versions it ships with: an approval names the Mac's
+packages and their code signatures only. Each Linux pin stands beside the Mac's in
+`runtime-pins.json`, with the archive's size. When a pin moves, move the Linux ones
+of the same version too, and run `crates/agents/scripts/capture-runtime-layout.py`.
+
 The two are apart: each has its own schedule, signing key, GitHub environment and
 branch, so one can be approved, paused or taken back without the other.
 

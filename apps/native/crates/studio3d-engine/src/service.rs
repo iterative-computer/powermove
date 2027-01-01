@@ -733,9 +733,10 @@ impl StudioService {
     }
 
     /// See [`crate::allowed`].
-    fn may_draw(&mut self, request: &SceneRequest) -> Result<(), String> {
+    /// `scene` is what the scene brings to the card, 0 before it is made.
+    fn may_draw(&mut self, request: &SceneRequest, scene: u64) -> Result<(), String> {
         match self.gpu() {
-            Some((device, _)) => crate::allowed::may_draw(&device, (request.width, request.height), &mut self.room),
+            Some((device, _)) => crate::allowed::may_draw(&device, (request.width, request.height), scene, &mut self.room),
             None => Ok(()),
         }
     }
@@ -856,7 +857,7 @@ impl StudioService {
         if request.width == 0 || request.height == 0 {
             return Err("Studio output is empty".into());
         }
-        self.may_draw(&request)?;
+        self.may_draw(&request, 0)?;
         if !matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
             && source.is_cancellable_preview()
             && source.preview_cancelled(&request)
@@ -963,6 +964,8 @@ impl StudioService {
             std::sync::Arc::new(self.extractor.extract(&input)?)
         };
         validate_frame(&input, &extracted, reused)?;
+        let maps = input.maps.as_ref().map_or(0, |m| m.layers.iter().map(|l| l.len() as u64).sum());
+        self.may_draw(&request, crate::memory::scene(extracted.triangle_count, input.instances.len(), maps))?;
         let scene_bound = (extracted.bounds.1 - extracted.bounds.0)
             .length()
             .max(0.001)
@@ -1705,7 +1708,7 @@ impl StudioService {
         let mut timings = FrameTimings::default();
         if request.width == 0 || request.height == 0 {return Err("Studio output is empty".into())}
         if tier == Tier::Fast {
-            self.may_draw(&request)?;
+            self.may_draw(&request, 0)?;
             self.last_instant_export = None;
             self.last_preview_camera = None;
             self.last_trace_size = None;

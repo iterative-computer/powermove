@@ -101,13 +101,14 @@ impl Driver {
                 pm_mcp::catalog::composition_names(),
             );
             environment.runtime_updates = Arc::new(crate::updates::runtime_updates_switch(true));
+            crate::provider_keys::attach_network(&mut environment);
             let tx = self.tx.clone();
             let connecting = self.connecting.clone();
             let accounts = Arc::new(std::sync::OnceLock::<std::sync::Weak<pm_agents::account::Accounts>>::new());
             let reader = accounts.clone();
             let made = pm_agents::account::Accounts::new(
                 environment,
-                Arc::new(pm_agents::account::open_in_browser),
+                Arc::new(crate::platform::open_sign_in),
                 Arc::new(move || {
                     let Some(accounts) = reader.get().and_then(std::sync::Weak::upgrade) else {
                         return;

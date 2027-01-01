@@ -533,6 +533,12 @@ pub const SYNTHETIC_CREDENTIALS: [pm_aero_core::Credential<'static>; 3] = [
 ];
 
 /// Threads in this process.
+#[cfg(target_os = "linux")]
+pub fn thread_count() -> i32 {
+    std::fs::read_dir("/proc/self/task").expect("own threads").count() as i32
+}
+/// Threads in this process.
+#[cfg(target_os = "macos")]
 pub fn thread_count() -> i32 {
     // SAFETY: an all-zero proc_taskinfo is valid; the call writes at most
     // its size.

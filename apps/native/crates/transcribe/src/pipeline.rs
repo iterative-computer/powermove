@@ -593,10 +593,6 @@ impl<'s> Refiner<'s> {
     fn push(&self, samples: &[f32]) {
         let _ = self.audio.send(samples.to_vec());
     }
-    fn finish(self) -> Option<Retime> {
-        drop(self.audio);
-        self.thread.join().ok().flatten()
-    }
 }
 impl Refine for crate::align::Aligner {
     fn begin<'a>(&'a self, cancel: &'a AtomicBool) -> Box<dyn Refining + Send + 'a> {
@@ -731,6 +727,9 @@ fn transcribe_beside(
             break;
         }
     }
+    // Close the audio channel now. The aligner can run its last window
+    // while the recognizer does the same, even for a one-window clip.
+    let alignment = refiner.map(|r| r.thread);
     if let Some(rest) = chunker.finish()
         && rest.samples.len() >= SAMPLE_RATE / 10
     {
@@ -740,7 +739,7 @@ fn transcribe_beside(
         return Err(Failure::Cancelled);
     }
     let mut ear = None;
-    let retime = refiner.and_then(Refiner::finish);
+    let retime = alignment.and_then(|worker| worker.join().ok().flatten());
     // A cancellation while the aligner finished used to publish and cache a
     // transcript even though no caption layer was added.
     if cancel.load(Ordering::Relaxed) {

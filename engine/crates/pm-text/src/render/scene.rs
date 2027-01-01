@@ -1721,7 +1721,12 @@ impl Painter<'_> {
                     m * Affine::translate((origin.0 + glyph.x, origin.1 + glyph.y + lift));
                 // Skia's subpixel grid applies to axis-aligned text only.
                 let [ma, mb, mc, md, _, _] = m.as_coeffs();
-                if weight.snap && mb == 0.0 && mc == 0.0 && ma > 0.0 && md > 0.0 {
+                if cfg!(target_os = "linux") && canvas_mask {
+                    // Match the mask's pen. The lift belongs to the smoothed
+                    // ink: rounding it with the baseline can lose a whole row.
+                    let (x, y) = weight.place(glyph_origin.x, glyph_origin.y);
+                    transform = Affine::new([a, b, c, d, x, y + weight.dy]);
+                } else if weight.snap && mb == 0.0 && mc == 0.0 && ma > 0.0 && md > 0.0 {
                     let at = transform * kurbo::Point::ZERO;
                     let (x, y) = weight.place(at.x, at.y);
                     transform = Affine::translate((x - at.x, y - at.y)) * transform;
@@ -1984,6 +1989,79 @@ pub fn rounded_rect(x: f64, y: f64, w: f64, h: f64, r: f64) -> BezPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn canvas_outlines_snap_the_pen_before_smoothing() {
+        use crate::render::smoothing::Smoothing;
+        use read_fonts::TableProvider;
+
+        let data = include_bytes!("../../fonts/inter-project/Inter.ttf");
+        let cmap = read_fonts::FontRef::new(data).unwrap().cmap().unwrap();
+        let glyphs = [PlacedGlyph {
+            id: cmap.map_codepoint('M' as u32).unwrap().to_u32(),
+            x: 0.0,
+            y: 0.0,
+        }];
+        let mut painter = Painter {
+            outlines: &mut Outlines::new(),
+            bitmaps: &mut Bitmaps::new(),
+            unsupported: Vec::new(),
+            smoothing: Smoothing::Canvas2d,
+            glyphs: Glyphs::Fonts,
+        };
+        let mut paint = |size: f32, m: Affine, origin| {
+            let run = Run {
+                face: FaceRef {
+                    data,
+                    index: 0,
+                    id: 1,
+                },
+                size,
+                coords: Coords::User(&[]),
+                synthetic_bold: false,
+                synthetic_italic: false,
+                oblique: 0.0,
+                glyphs: &glyphs,
+                bitmap_size: None,
+            };
+            let mut items = Vec::new();
+            painter.fill_text(&mut items, &[run], origin, m, [1.0; 4], 1.0, 0.0);
+            let ItemContent::Coverage { paths } = &items[0].content else {
+                panic!("expected an outline");
+            };
+            paths[0].transform * kurbo::Point::ZERO
+        };
+
+        // The mask's quarter-pixel x and integer baseline, in raster pixels.
+        // Only the ink moves up by dy, even on either side of a half pixel.
+        for (size, scale, x, y, pen_x, baseline) in [
+            (130.0, 1.0, 3.37, 208.6, 3.25, 209.0),
+            (24.0, 1.0, -0.125, -0.5, 0.0, 0.0),
+            (32.0, 2.0, 0.19, 5.245, 0.5, 10.0),
+            (260.0, 0.5, 1.75, 21.25, 1.0, 11.0),
+            (161.5, 1.0, 1.125, 5.95, 1.25, 6.0),
+        ] {
+            let at = paint(size, Affine::scale(scale), (x, y));
+            let dy = Smoothing::Canvas2d.at(f64::from(size) * scale).dy;
+            assert_eq!(
+                at,
+                kurbo::Point::new(pen_x, baseline + dy),
+                "{size} at {scale}"
+            );
+        }
+
+        // The Mac also draws paths here. Keep their existing positions.
+        for (size, y) in [(162.0, 5.0), (200.0, 5.275), (256.0, 5.6)] {
+            let at = paint(size, Affine::IDENTITY, (3.37, 5.6));
+            assert!((at.y - y).abs() < 1e-9, "{size}: {at:?}");
+        }
+        let rotated = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            paint(64.0, rotated, (3.37, 5.6)),
+            kurbo::Point::new(-(5.6 - 0.31), 3.37)
+        );
+    }
 
     /// Every field of two item lists, as bits.
     #[cfg(all(target_os = "macos", feature = "canvas2d"))]
