@@ -394,6 +394,40 @@ fn clear_hidden(file: &fs::File) -> io::Result<()> {
     Ok(())
 }
 
+/// Why writing `temp` failed, when it is the largest file its volume can hold
+/// (FAT32: 4 GiB): the writers' own errors do not say so.
+pub(crate) fn outgrown(temp: &Path) -> Option<Error> {
+    at_limit(temp, largest_file(temp.parent()?)?)
+}
+
+/// The largest file the volume of `folder` can hold, where it says.
+#[cfg(target_os = "macos")]
+fn largest_file(folder: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a NUL-terminated path that outlives the call.
+    let bits = unsafe { libc::pathconf(folder.as_ptr(), libc::_PC_FILESIZEBITS) };
+    // The bits of a signed size.
+    (2..=64).contains(&bits).then(|| (1 << (bits - 1)) - 1)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn largest_file(_: &Path) -> Option<u64> {
+    None
+}
+
+/// The write that fails is the one that would pass the limit, so the file
+/// stops short of it by up to that write: a few large frames. An MP4 grows in
+/// its work file beside `temp` ([`sidecars`]).
+fn at_limit(temp: &Path, limit: u64) -> Option<Error> {
+    const LAST_WRITE: u64 = 64 << 20;
+    let written = sidecars(temp).into_iter().chain([temp.to_path_buf()]);
+    let longest = written
+        .filter_map(|p| Some(fs::metadata(p).ok()?.len()))
+        .max()?;
+    (longest >= limit.saturating_sub(LAST_WRITE)).then_some(Error::TooLarge(limit))
+}
+
 /// Whether `path` is the `._<name>` file macOS keeps beside `<name>` for its
 /// extended attributes on a volume without them (exFAT, FAT32). It is no
 /// output of ours: it moves and goes with its file.
@@ -676,21 +710,24 @@ pub fn clean_ledger(dir: &Path) -> Vec<PathBuf> {
     removed
 }
 
-/// Removes files named `<temp file name>.<anything>`: AVAssetWriter keeps a
+/// Files named `<temp file name>.<anything>`: AVAssetWriter keeps a
 /// `.sb-<uuid>` work file next to an MP4 it optimizes for network use, and leaves it
 /// behind when writing is cancelled.
-fn remove_sidecars(temp: &Path) {
+fn sidecars(temp: &Path) -> Vec<PathBuf> {
     let (Some(folder), Some(name)) = (temp.parent(), temp.file_name()) else {
-        return;
+        return vec![];
     };
     let prefix = format!("{}.", name.to_string_lossy());
-    let Ok(entries) = fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            let _ = fs::remove_file(entry.path());
-        }
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn remove_sidecars(temp: &Path) {
+    for path in sidecars(temp) {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -1049,6 +1086,28 @@ mod tests {
         fs::remove_file(&to).unwrap();
         answer(libc::ENOTSUP).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_stopped_at_its_volumes_limit_says_so() {
+        let dir = scratch("limit");
+        let temp = dir.join("temp");
+        let file = fs::File::create(&temp).unwrap();
+        let limit = u64::from(u32::MAX);
+        // Sparse: nothing is written. One frame short of the limit, then a
+        // failure long before it, which has another reason.
+        file.set_len(limit - (8 << 20)).unwrap();
+        let why = at_limit(&temp, limit).expect("the limit").to_string();
+        assert!(why.contains("a file over 4 GB"), "{why}");
+        file.set_len(1 << 30).unwrap();
+        assert!(at_limit(&temp, limit).is_none());
+        assert!(outgrown(&temp).is_none());
+        // An MP4's bytes are in its work file until it is finished.
+        let work = fs::File::create(dir.join("temp.sb-1234")).unwrap();
+        work.set_len(limit - (8 << 20)).unwrap();
+        assert!(matches!(at_limit(&temp, limit), Some(Error::TooLarge(_))));
+        assert!(outgrown(&dir.join("missing")).is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 
