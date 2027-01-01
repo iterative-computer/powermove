@@ -319,7 +319,9 @@ impl Properties {
             self.handles.clear();
             self.row_channels.clear();
             self.selection = model.selected_layers().to_vec();
-            if self.document != Some(model.document_id()) {
+            // Keep axes supplied for the first selection. Only a previous
+            // document can have left its own font facts behind.
+            if self.document.is_some_and(|old| old != model.document_id()) {
                 self.fonts.clear();
             }
             self.document = Some(model.document_id());
