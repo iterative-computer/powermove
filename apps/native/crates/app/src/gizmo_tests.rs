@@ -82,6 +82,7 @@ struct Recorder {
     /// Where comments keep their files.
     folder: RefCell<Option<std::path::PathBuf>>,
     posted: Cell<usize>,
+    agent_requests: RefCell<Vec<String>>,
 }
 /// The canvas editor without AppKit: typing is an event, as from NSTextView.
 #[derive(Default)]
@@ -203,6 +204,9 @@ impl Host for Recording {
     }
     fn comment_posted(&self, _: &mut App) {
         self.0.posted.set(self.0.posted.get() + 1);
+    }
+    fn ask_agent(&self, prompt: String, _: &mut App) {
+        self.0.agent_requests.borrow_mut().push(prompt);
     }
     fn focus_canvas(&self, _: &mut gpui::Window, _: &mut App) {
         self.0.canvas_focuses.set(self.0.canvas_focuses.get() + 1);
@@ -2107,6 +2111,95 @@ fn return_edits_the_selected_text_and_undo_reverts_it(cx: &mut TestAppContext) {
             .as_deref(),
         Some("Hi")
     );
+}
+
+#[gpui::test]
+fn text_edit_survives_pause_settling_and_return_resumes_the_highlight(cx: &mut TestAppContext) {
+    let mut stage = unposed(
+        cx,
+        &project_of("text").replace(
+            r#""d":{"w":100,"h":100}"#,
+            r#""d":{"text":{"v":"Hello","kf":[],"expr":null}}"#,
+        ),
+    );
+    stage.recorder.playing.set(true);
+    let surface = stage.surface.clone();
+    stage.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(surface, window, cx))
+    });
+    let recorder = stage.recorder.clone();
+    settle(cx, move |_| recorder.input.borrow().is_some());
+    let input = stage.recorder.input.borrow().clone().unwrap();
+    assert_eq!(input.value(), "Hello");
+    stage.recorder.playing.set(false);
+    stage.recorder.time.set(Some(0.5 + 1. / 30.));
+    stage.surface.update(cx, |g, cx| g.refresh(cx));
+    let kernel = stage.rig.kernel.clone();
+    settle(cx, move |_| kernel.published(PROJECT).unwrap().entry.is_some());
+    input.set_selection(1, 4);
+    input.send(TextEvent::Selection { start: 1, end: 4 });
+    input.focused.set(false);
+    input.send(TextEvent::Blurred);
+    let surface = stage.surface.clone();
+    let kernel = stage.rig.kernel.clone();
+    settle(cx, move |cx| {
+        surface.read_with(cx, |g, _| g.text_selection() == Some(("l0", 1, 4)))
+            && kernel.published(PROJECT).unwrap().entry.is_none()
+    });
+    let surface = stage.surface.clone();
+    stage.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(surface, window, cx))
+    });
+    let resumed = input.clone();
+    settle(cx, move |_| resumed.focused());
+    assert_eq!(input.selection(), (1, 4));
+    stage.surface.update(cx, |g, cx| assert!(g.finish_text(false, cx)));
+}
+
+#[gpui::test]
+fn text_character_shortcuts_keep_the_range_on_blur_and_undo_together(cx: &mut TestAppContext) {
+    let mut stage = unposed(
+        cx,
+        &project_of("text").replace(
+            r#""d":{"w":100,"h":100}"#,
+            r#""d":{"text":"A😀BC","weight":400,"size":36,"italic":false}"#,
+        ),
+    );
+    let surface = stage.surface.clone();
+    stage.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(surface, window, cx))
+    });
+    let recorder = stage.recorder.clone();
+    settle(cx, move |_| recorder.input.borrow().is_some());
+    let input = stage.recorder.input.borrow().clone().unwrap();
+    input.set_selection(1, 3);
+    input.send(TextEvent::Selection { start: 1, end: 3 });
+    for key in ["larger", "larger10", "bold", "italic", "italic"] {
+        input.key(key);
+    }
+    input.focused.set(false);
+    input.send(TextEvent::Blurred);
+    let kernel = stage.rig.kernel.clone();
+    settle(cx, move |_| {
+        kernel.published(PROJECT).unwrap().entry.is_none()
+            && layer_value(&kernel, "l0").is_some_and(|l| l.get("d").unwrap().get("styles").is_some())
+    });
+    stage.surface.read_with(cx, |g, _| assert_eq!(g.text_selection(), Some(("l0", 1, 3))));
+    let layer = layer_value(&stage.rig.kernel, "l0").unwrap();
+    let d = layer.get("d").unwrap();
+    assert_eq!(d.get("size").unwrap().as_f64(), Some(36.));
+    let styles = d.get("styles").unwrap().as_array().unwrap();
+    assert_eq!(styles.len(), 1);
+    let value = |field| styles[0].get("p").unwrap().get(field).unwrap().get("v").unwrap();
+    assert_eq!(value("size").as_f64(), Some(47.));
+    assert_eq!(value("weight").as_f64(), Some(700.));
+    assert_eq!(value("italic").as_bool(), Some(false));
+    stage.surface.update(cx, |g, cx| assert!(g.finish_text(false, cx)));
+    let undo = Request::new(Caller::native(), HistoryCall::Undo);
+    stage.rig.kernel.call(PROJECT, undo).wait().unwrap().unwrap();
+    let layer = layer_value(&stage.rig.kernel, "l0").unwrap();
+    assert!(layer.get("d").unwrap().get("styles").is_none());
+    assert!(layer.get("compat").is_none());
 }
 
 fn pen_geometry(path: &pm_model::Value) -> Option<&pm_model::Value> {
@@ -6058,6 +6151,79 @@ fn the_comment_tool_marks_an_area_or_a_point_and_its_pin_opens_the_thread(cx: &m
     settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && !c.threads()[0].resolved));
 }
 #[gpui::test]
+fn ask_agent_targets_only_the_open_comment_and_keeps_the_tool(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let _kept = drop_comment(&mut s, cx);
+    assert!(s.vcx.debug_bounds("comment.agent").is_none());
+    comment(&mut s, cx, "First request", 1);
+    click(&mut s, cx, [100., 100.], Modifiers::none(), 1);
+    comment(&mut s, cx, "Second request", 2);
+    let threads = s.comments.read_with(&s.vcx, |c, _| c.threads().to_vec());
+    let pin = bounds(&mut s.vcx, &format!("comment.pin.{}", threads[1].id)).center();
+    s.vcx.simulate_click(pin, Modifiers::none());
+    s.vcx.run_until_parked();
+    let ask = bounds(&mut s.vcx, "comment.agent").center();
+    s.vcx.simulate_click(ask, Modifiers::none());
+    s.vcx.run_until_parked();
+    let requests = s.recorder.agent_requests.borrow();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains(&format!("pm.comments.get({:?})", threads[1].id)));
+    assert!(!requests[0].contains(&threads[0].id));
+    assert!(s.comments.read_with(&s.vcx, |c, _| !c.engaged() && c.threads() == threads));
+    assert_eq!(s.recorder.tool.get(), Some(Tool::Comment));
+    assert!(s.recorder.commands.borrow().is_empty());
+    drop(requests);
+
+    let id = threads[1].id.clone();
+    s.comments.update(&mut s.vcx, |c, cx| c.resolve(id.clone(), true, cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && c.threads()[1].resolved));
+    s.comments.update(&mut s.vcx, |c, cx| c.show(id, cx));
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds("comment.card").is_some());
+    assert!(s.vcx.debug_bounds("comment.agent").is_none());
+}
+#[gpui::test]
+fn comment_popup_groups_reply_controls_and_reopens_a_resolved_thread(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let _kept = drop_comment(&mut s, cx);
+    comment(&mut s, cx, "Move the title", 1);
+    let id = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].id.clone());
+    s.comments.update(&mut s.vcx, |c, cx| c.show(id.clone(), cx));
+    s.vcx.run_until_parked();
+    let pin = bounds(&mut s.vcx, &format!("comment.pin.{id}"));
+    let card = bounds(&mut s.vcx, "comment.card");
+    assert!(pin.right() < card.left() || pin.left() > card.right());
+    let reply = bounds(&mut s.vcx, "comment.reply");
+    for control in ["comment.attach", "comment.send"] {
+        let button = bounds(&mut s.vcx, control);
+        assert!(reply.contains(&button.center()));
+    }
+    assert!(bounds(&mut s.vcx, "comment.agent").bottom() < reply.top());
+
+    let more = bounds(&mut s.vcx, "comment.more").center();
+    s.vcx.simulate_click(more, Modifiers::none());
+    s.vcx.run_until_parked();
+    assert_eq!(crate::v4_native::last_menu(), [("Delete Comment".to_owned(), false)]);
+    assert_eq!(s.comments.read_with(&s.vcx, |c, _| c.threads().len()), 1);
+
+    let resolve = bounds(&mut s.vcx, "comment.resolve").center();
+    s.vcx.simulate_click(resolve, Modifiers::none());
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && c.threads()[0].resolved));
+    s.comments.update(&mut s.vcx, |c, cx| c.show(id, cx));
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds("comment.reply").is_none());
+    assert!(s.vcx.debug_bounds("comment.agent").is_none());
+    let reopen = bounds(&mut s.vcx, "comment.reopen").center();
+    s.vcx.simulate_click(reopen, Modifiers::none());
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && !c.threads()[0].resolved));
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds("comment.reply").is_some());
+    assert!(s.vcx.debug_bounds("comment.agent").is_some());
+}
+#[gpui::test]
 fn a_canceled_or_empty_comment_writes_nothing(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     s.recorder.tool.set(Some(Tool::Comment));
@@ -6116,7 +6282,10 @@ fn a_comment_on_the_interface_follows_its_panel(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     assert!(over.read_with(vcx, |c, _| c.opened() == Some(thread.id.as_str()) && c.engaged()));
     assert!(s.recorder.seeks.borrow().is_empty());
-    over.update(vcx, |c, cx| c.close(cx));
+    let ask = bounds(vcx, "comment.agent").center();
+    vcx.simulate_click(ask, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(s.recorder.agent_requests.borrow()[0].contains(&thread.id));
     assert!(over.read_with(vcx, |c, _| c.lets_through()));
     // The picture has no such comment.
     s.comments.update(&mut s.vcx, |c, cx| c.refresh(cx));
@@ -6300,6 +6469,11 @@ fn reply_attachments_stay_with_their_message_across_retry_and_discard(cx: &mut T
     s.vcx.run_until_parked();
     board.clearContents();
     assert!(s.comments.read_with(&s.vcx, |c, cx| c.writing(cx)));
+    let ask = bounds(&mut s.vcx, "comment.agent").center();
+    s.vcx.simulate_click(ask, Modifiers::none());
+    s.vcx.run_until_parked();
+    assert!(s.recorder.agent_requests.borrow().is_empty());
+    assert!(s.comments.read_with(&s.vcx, |c, cx| c.opened().is_some() && c.writing(cx)));
 
     // Switching compositions parks the reply until its thread is visible again.
     for comp_id in ["c2", "c"] {

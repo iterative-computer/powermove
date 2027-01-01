@@ -274,6 +274,8 @@
   .head { flex: none; }
   .talk { position: relative; min-height: 0; display: flex; flex-direction: column; }
   .list { position: relative; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; margin: calc(var(--inset) * -1) 0 0; padding: var(--inset) 0; -webkit-mask: linear-gradient(transparent, #000 12px calc(100% - 14px), transparent); mask: linear-gradient(transparent, #000 12px calc(100% - 14px), transparent); }
+  /* The comment beside the one that is lit keeps its own edge. */
+  ol > li + li { padding-top: 2px; }
   h3 { padding: 16px 10px 6px; font-size: 13px; line-height: 18px; font-weight: 600; color: var(--muted); }
   .shut { padding: 12px 10px 10px; text-align: center; color: var(--muted); font-size: 14px; }
   .notice { display: flex; justify-content: space-between; padding: 4px 10px 12px; font-size: 13px; line-height: 18px; color: var(--second); }

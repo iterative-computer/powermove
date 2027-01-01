@@ -237,6 +237,13 @@ impl Ask {
             }
         }
     }
+    /// The library didn't open for request `number`, which waits for the end
+    /// of setup.
+    pub fn later(&mut self, number: u64) {
+        if number == self.sent && self.build == Build::Working {
+            self.build = Build::Later;
+        }
+    }
     /// Back to the words, nothing building (Edit Request, Undo).
     pub fn edit(&mut self) {
         self.build = Build::None;
@@ -425,6 +432,10 @@ pub(crate) fn note_request(request: InterfaceRequest) {
 pub(crate) fn request_waits() -> bool {
     REQUEST.with(|r| r.borrow().is_some())
 }
+/// The number of the request that waits.
+pub(crate) fn waiting_request() -> Option<u64> {
+    REQUEST.with(|r| r.borrow().as_ref().map(|asked| asked.number))
+}
 pub(crate) fn take_request() -> Option<InterfaceRequest> {
     REQUEST.with(|r| r.borrow_mut().take())
 }
@@ -518,6 +529,23 @@ mod tests {
         assert_eq!(ask.build, Build::Failed);
         ask.edit();
         assert_eq!((ask.build, ask.text.as_str()), (Build::None, "Now purple"));
+    }
+
+    #[test]
+    fn a_request_the_library_did_not_open_for_goes_on_waiting() {
+        let mut ask = Ask { text: "Make it blue".into(), ..Ask::default() };
+        note_request(ask.send("claude", Default::default(), false));
+        ask.later(waiting_request().unwrap());
+        assert_eq!(ask.build, Build::Later);
+        // The editor that opens after setup takes it (`firstRunInterface`).
+        assert!(request_waits());
+        assert_eq!(take_request().unwrap().number, 1);
+        assert_eq!(waiting_request(), None);
+        // The next one has its own answer.
+        ask.edit();
+        ask.send("claude", Default::default(), false);
+        ask.later(1);
+        assert_eq!(ask.build, Build::Working);
     }
 
     #[test]

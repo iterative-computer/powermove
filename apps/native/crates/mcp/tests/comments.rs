@@ -89,6 +89,8 @@ fn an_agent_lists_answers_and_resolves_what_the_person_marked() {
     let threads = &read["l"]["threads"];
     assert_eq!(threads[0]["id"], "first", "{read}");
     assert_eq!(threads[1]["id"], "later");
+    assert_eq!(threads[0]["number"], 2);
+    assert_eq!(threads[1]["number"], 1);
     assert_eq!(threads[0]["area"], json!({"x":100,"y":80,"width":300,"height":120}));
     assert_eq!(threads[0]["layer"], json!({"id":title,"name":"Title","deleted":false}));
     assert_eq!(threads[1]["layer"], Value::Null);
@@ -118,6 +120,8 @@ fn an_agent_lists_answers_and_resolves_what_the_person_marked() {
     assert_eq!(after["page"]["total"], 2);
     assert_eq!(after["page"]["nextOffset"], 1);
     let thread = &after["thread"];
+    assert_eq!(thread["number"], 2);
+    assert_eq!(after["done"]["threads"][0]["number"], 2);
     assert_eq!(thread["status"], "resolved");
     assert_eq!(thread["resolvedBy"], "Claude");
     assert_eq!(thread["messages"][1]["author"], "agent");

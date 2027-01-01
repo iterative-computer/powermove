@@ -318,6 +318,21 @@ test("new thread, send and stop use the model's commands; Send hides while worki
   assertWire(commits);
   root.dispose();
 });
+test("the docked Agent can send a message while Comments stays on", async () => {
+  const { root } = mount();
+  const actions: Action[] = [];
+  const p = fixture();
+  p.native.presentation = "docked";
+  p.native.commenting = true;
+  p.snapshot.draft.text = "Work on comment #2";
+  p.snapshot.sendable = true;
+  await root.render(<AgentView publication={p} send={(a) => actions.push(a)} />);
+  expect(byId(root, "agent-comment").props.title).toContain("Option-click");
+  await root.drive(byId(root, "agent-send").id, "click");
+  expect(actions).toEqual([{ type: "submit" }]);
+  expect(byId(root, "agent-comment").props["aria-pressed"]).toBe(true);
+  root.dispose();
+});
 test("Escape in the composer reaches the model, which closes the popover (the close bug)", async () => {
   const { root } = mount();
   const actions: Action[] = [];
