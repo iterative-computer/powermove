@@ -26,3 +26,9 @@ oxc_span = "=0.152.0"
 oxc_syntax = "=0.152.0"
 oxc_transformer = "=0.152.0"
 zstd = { version = "0.14", default-features = false }
+
+# Tries to get out of a helper, so it starts itself as one: with one thread,
+# which the usual test program hasn't.
+[[test]]
+name = "store_walls"
+harness = false

@@ -6,7 +6,8 @@ Debian 13, Fedora 40 or newer).
 Use an x86-64 Ubuntu 24.04 build environment with Python 3, binutils and
 patchelf. Install libvulkan1, libwayland-client0, libwayland-server0,
 libwayland-egl1, libegl1, libgbm1, libdrm2, libxext6 and xkb-data. Build
-the app, the shader compiler and the media libraries there. Package from
+the app, the shader compiler, the Store helper (`pm-store-helper` of
+`pm-runtime-v8`) and the media libraries there. Package from
 that checkout with the Cargo cache, Rust standard library notices, installed
 JavaScript dependencies and Debian copyright files still present. The
 packager reads them offline. About Powermove opens the credits and licences
@@ -16,11 +17,11 @@ Set `PM_FFMPEG_DIR` and `OIDN_DIR` to the library prefixes. For video
 thumbnails, filmstrips and skim previews in the Project panel, build
 `ffmpeg` and `ffprobe` under `$PM_FFMPEG_DIR/bin` with the `scale`,
 `thumbnail` and `tile` filters and raw video and PNG output.
-The packager copies both when present. Pass the app and shader compiler
-executables and a fresh output directory.
+The packager copies both when present. Pass the app, the shader compiler, the
+Store helper and a fresh output directory.
 
 ```sh
-python3 package.py /path/to/powermove-native /path/to/pm-glsl-compiler out
+python3 package.py /path/to/powermove-native /path/to/pm-glsl-compiler /path/to/pm-store-helper out
 ```
 
 Build the app with the `dist` profile and these in the environment, and the
@@ -35,7 +36,7 @@ library it ships, and keeps those of the app and the compiler in
 `out/Powermove-debug`. Keep that folder with the build: it isn't shipped, and
 without it a crash log can't be read. A panic's log is
 `diagnostics/last-panic.log` in the profile. A crash in machine code, ours or a
-library's, leaves `diagnostics/crash-<time>-<pid>.log` there, and the last five
+library's, leaves `crashes/crash-<time>-<pid>.log` there, and the last five
 stay. The `build=` in both is the commit:
 
 ```sh
@@ -59,6 +60,11 @@ location, and again after moving the folder. It installs the desktop entry,
 icon and project type under the user's XDG data directory and leaves
 existing default applications alone. It is a plain `sh` script; the desktop's
 own `update-mime-database` and `update-desktop-database` read the new files.
+
+`Powermove/control` names what the app calls or reads outside its folder, in
+the form of a Debian package's control file: curl, the system's certificates
+and the desktop portal. `install-desktop` says which of the first two are
+missing. Keep it true when the app starts to use another program.
 
 `Powermove/install-desktop --remove` takes all of that out again, and
 Powermove out of the agent apps it was added to. It deletes what Powermove

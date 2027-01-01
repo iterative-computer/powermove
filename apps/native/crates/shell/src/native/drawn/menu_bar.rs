@@ -663,7 +663,7 @@ mod tests {
         let new = file.iter().find(|m| m.label == "New").unwrap();
         assert!(new.children.iter().any(|i| i.command == "newExtension"));
         let window = children("Window");
-        for command in ["showAllTabs", "panelLibrary", "migrationReport"] {
+        for command in ["showAllTabs", "panelLibrary", "store", "migrationReport"] {
             assert!(window.iter().any(|i| i.command == command), "{command}");
         }
         let view = children("View");
@@ -673,7 +673,6 @@ mod tests {
             assert!(child.children.iter().any(|i| i.command == command));
         }
         assert!(view.iter().any(|i| i.command == "agent"));
-        assert!(!window.iter().any(|i| i.command == "store"));
     }
 
     #[test]

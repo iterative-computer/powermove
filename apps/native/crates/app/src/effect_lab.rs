@@ -829,7 +829,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "an extension's effects aren't here yet")]
     fn effect_lab_samples_the_real_backdrop_from_a_staged_and_installed_effect() {
         let mut fixture = Fixture::new();
         let extension = fixture.stage.join("glass-sample");

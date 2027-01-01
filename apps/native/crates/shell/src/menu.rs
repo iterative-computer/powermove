@@ -417,7 +417,6 @@ const ABSENT: [&str; 17] = [
     "review.turn",
     "reviewLink",
     "share",
-    "store",
     "sync",
     "viewer.popout",
     "welcomeIntro",

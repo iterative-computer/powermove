@@ -34,6 +34,9 @@ pub mod store_host;
 pub mod store_install;
 mod store_kernel;
 mod store_runtime;
+#[cfg(not(target_os = "macos"))]
+#[path = "pixels_linux.rs"]
+mod pixels;
 pub mod video;
 pub mod workspace_line;
 pub use store_dispatch::KernelStoreDispatch;
@@ -57,7 +60,7 @@ pub fn page_bundle(dark: bool, _increase_contrast: bool, _reduce_transparency: b
     )
 }
 
-/// The font families this Mac has, as `PM.Fonts.system` lists them (main's
+/// The font families this computer has, as `PM.Fonts.system` lists them (main's
 /// `setSystemFamilies` list): CoreText's names without the hidden `.` ones.
 #[cfg(target_os = "macos")]
 pub(crate) fn font_families() -> Vec<String> {
@@ -76,7 +79,7 @@ pub(crate) fn font_families() -> Vec<String> {
 }
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn font_families() -> Vec<String> {
-    vec![]
+    pm_text::registry::LinuxRegistry::new().family_names()
 }
 /// One realm holds every trusted extension and a live mirror of the project.
 /// An export's realm starts with room enough that V8 never collects its

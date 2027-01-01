@@ -56,12 +56,22 @@ def strip(binary, debug):
     command("strip", "--strip-unneeded", binary)
 
 
-def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
+def version(app, local):
+    """The package's version, with the commit the app itself reports."""
+    commit = os.environ.get("PM_BUILD_COMMIT", "dev")
+    if not local and (commit == "dev" or commit.encode() not in app.read_bytes()):
+        raise SystemExit(f"{app.name} was not built as PM_BUILD_COMMIT={commit} (README.md)")
+    number = re.search(r'^version = "(.+)"', (HERE.parents[1] / "Cargo.toml").read_text(), re.M)[1]
+    return f"Version: {number}+{commit}\n"
+
+
+def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
     lib = root / "lib"
     lib.mkdir(parents=True)
-    binaries = [root / "bin/powermove-native.bin", root / "bin/pm-glsl-compiler"]
+    binaries = [root / "bin/powermove-native.bin", root / "bin/pm-glsl-compiler", root / "bin/pm-store-helper"]
     copy(app, binaries[0])
     copy(compiler, binaries[1])
+    copy(helper, binaries[2])
     # The editor looks for the matched pair beside its own executable.
     # Some development builds of FFmpeg contain only its shared libraries.
     tools = [ffmpeg / "bin" / name for name in ("ffmpeg", "ffprobe")]
@@ -103,7 +113,7 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
                 library(name, source)
 
     for binary in binaries + list(lib.iterdir()):
-        strip(binary, debug if binary in binaries[:2] and not local else None)
+        strip(binary, debug if binary in binaries[:3] and not local else None)
         versions = re.findall(r"GLIBC_(\d+)\.(\d+)", command("readelf", "-V", binary))
         newest = max(((int(a), int(b)) for a, b in versions), default=(0, 0))
         if newest > (2, 39) and not local:
@@ -124,6 +134,7 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
             if not SHARED.match(name) and source.resolve().parent != lib.resolve():
                 raise SystemExit(f"{binary.name} still loads {name} outside the package")
     copy(HERE / "install-desktop", root / "install-desktop")
+    (root / "control").write_text(version(app, local) + (HERE / "control").read_text())
     copy(HERE / f"{APP}.desktop", root / f"share/applications/{APP}.desktop")
     copy(HERE / f"{APP}.xml", root / f"share/mime/packages/{APP}.xml")
     copy(HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg",
@@ -151,6 +162,7 @@ def main():
                         help="Build a test folder for this system only, without a distribution archive")
     parser.add_argument("app", type=Path)
     parser.add_argument("compiler", type=Path)
+    parser.add_argument("helper", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -161,7 +173,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output) as work:
         root = Path(work) / dest.name
         debug = Path(work) / "Powermove-debug"
-        bundle(root, debug, args.app, args.compiler,
+        bundle(root, debug, args.app, args.compiler, args.helper,
                Path(os.environ["PM_FFMPEG_DIR"]), Path(os.environ["OIDN_DIR"]), local=args.local)
         if args.local:
             root.rename(dest)

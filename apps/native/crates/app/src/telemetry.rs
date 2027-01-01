@@ -82,12 +82,12 @@ fn program_start() -> u64 {
 }
 
 /// A crash that is no panic, in our code or a library's, leaves its own file
-/// beside the panic log.
+/// in a folder of its own: the Error Log takes `diagnostics` only as it made it.
 #[cfg(target_os = "linux")]
 pub fn install_crash_log(profile: &Path) {
     #[cfg(target_arch = "x86_64")]
     pm_telemetry::crash_log::install(
-        &profile.join("diagnostics"),
+        &profile.join("crashes"),
         env!("CARGO_PKG_VERSION"),
         env!("PM_BUILD_COMMIT"),
     );

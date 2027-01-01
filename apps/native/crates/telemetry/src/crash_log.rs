@@ -1,5 +1,5 @@
 //! Linux: a crash in machine code (ours, the graphics driver's, any C
-//! library's) leaves `<profile>/diagnostics/crash-<time>-<pid>.log`, as a
+//! library's) leaves `<profile>/crashes/crash-<time>-<pid>.log`, as a
 //! panic leaves `last-panic.log`. `tools/linux/trace.py` names its addresses.
 //! It never leaves this computer, and holds file names without their folders.
 //!
