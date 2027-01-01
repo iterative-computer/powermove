@@ -58,7 +58,7 @@ impl Controller {
                                 #[cfg(target_os = "macos")]
                                 "Extension created. Find it in Store Library under Made by You.".into(),
                                 #[cfg(not(target_os = "macos"))]
-                                "Starter files created. Extensions can’t run on this system yet.".into(),
+                                "Extension created. Find it in Settings under Panels & Effects.".into(),
                                 cx,
                             );
                         });

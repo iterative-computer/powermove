@@ -1083,6 +1083,8 @@ impl Controller {
             },
             scope,
         );
+        #[cfg(not(target_os = "macos"))]
+        host.no_page_comes();
         rasters.connect(host.raster_inbox());
         self.extensions.doc_id = doc_id;
         if let Some(doc_id) = doc_id {
@@ -3295,6 +3297,11 @@ impl Controller {
             return None;
         }
         let t = self.host.borrow().tokens.clone();
+        if cfg!(not(target_os = "macos")) {
+            let line = "Powermove can show it only there. The rest of its extension works here.";
+            let height = px((bounds.h - t.metrics.header).max(0.));
+            return Some(pm_shell::view::empty_state(&t, "This panel needs a Mac", line).h(height).into_any_element());
+        }
         // Layout uses the same full-width body as native rows. Splitter
         // grabs are protected separately by the shell's presentation mask.
         let body = layout::Rect {
@@ -3467,7 +3474,7 @@ impl Controller {
             }
         }
     }
-    /// No page here (`pm_compat_host::MacDomHost`): the panel stays empty.
+    /// No page here (`pm_compat_host::MacDomHost`): the panel says so.
     #[cfg(not(target_os = "macos"))]
     fn open_page(&mut self, _: String, _: u64, _: &mut Context<Self>) {}
     #[cfg(target_os = "macos")]

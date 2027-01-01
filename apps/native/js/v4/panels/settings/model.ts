@@ -233,6 +233,8 @@ export interface Publication {
   extensionsState: "ready" | "loading" | "error" | "unavailable";
   /** Where there are none, said when there are none. */
   extensionsEmpty?: string | null;
+  /** False where this app has no Store to browse. */
+  hasStore?: boolean;
   interfaceMods?: InterfaceModsSnapshot | null;
   speech: readonly SpeechModel[];
   /** The Models group's quiet line (a profile on the old default model). */

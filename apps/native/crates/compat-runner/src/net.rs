@@ -50,6 +50,18 @@ fn local_v4(ip: Ipv4Addr) -> bool {
         || (a == 100 && (64..128).contains(&b))
         || (a == 198 && (b == 18 || b == 19))
 }
+/// The IPv4 address `ip` carries, which is where it leads: mapped (`::ffff:`),
+/// compatible (`::`), behind a translator (64:ff9b::, 64:ff9b:1::), 6to4.
+fn inner_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let v4 = |high: u16, low: u16| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
+    match ip.segments() {
+        [0, 0, 0, 0, 0, 0 | 0xffff, high, low]
+        | [0x64, 0xff9b, 0, 0, 0, 0, high, low]
+        | [0x64, 0xff9b, 1, _, _, _, high, low]
+        | [0x2002, high, low, ..] => Some(v4(high, low)),
+        _ => None,
+    }
+}
 fn local_v6(ip: Ipv6Addr) -> bool {
     let first = ip.segments()[0];
     ip.is_loopback()
@@ -58,7 +70,7 @@ fn local_v6(ip: Ipv6Addr) -> bool {
         || first & 0xfe00 == 0xfc00
         || first & 0xffc0 == 0xfe80
         || first & 0xffc0 == 0xfec0
-        || ip.to_ipv4_mapped().is_some_and(local_v4)
+        || inner_v4(ip).is_some_and(local_v4)
 }
 fn local(ip: IpAddr) -> bool {
     match ip {
@@ -703,10 +715,21 @@ mod tests {
             "https://100.64.0.1/",
             "https://[fd00::1]/",
             "https://[fe80::1]/",
+            "https://[::127.0.0.1]/",
+            "https://[64:ff9b::10.0.0.1]/",
+            "https://[64:ff9b:1::192.168.1.1]/",
+            "https://[2002:a9fe:a9fe::1]/",
         ] {
             assert!(admit(url, Reach::Public).is_err(), "{url}");
         }
-        assert!(admit("https://93.184.216.34/", Reach::Public).is_ok());
+        for url in [
+            "https://93.184.216.34/",
+            "https://[2606:2800:220::1]/",
+            "https://[64:ff9b::93.184.216.34]/",
+            "https://[2002:5db8:d822::1]/",
+        ] {
+            assert!(admit(url, Reach::Public).is_ok(), "{url}");
+        }
         assert!(admit("http://127.0.0.1/", Reach::Open).is_ok());
     }
     /// A public start that redirects into this Mac or its network is refused
