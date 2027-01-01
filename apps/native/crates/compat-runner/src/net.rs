@@ -4,11 +4,13 @@
 //! The host process has no sandbox, so a Store extension's fetch is held to the
 //! shipped connect policy (HTTPS only) and may not reach this Mac or its network.
 //! Trusted extensions and agents keep full freedom. A hostname is resolved and
-//! checked at the request and at every redirect; a name that changes its answer
-//! between that check and NSURLSession's own lookup is not caught.
+//! checked at the request and at every redirect. Where the request is ours to
+//! connect (Linux) it goes to just the addresses that were checked; on the Mac a
+//! name that changes its answer between that check and NSURLSession's own lookup
+//! is not caught.
 use pm_runtime_v8::{Cancellation, Error, FetchRequest, FetchResponse, HostRequest, Result};
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -64,6 +66,17 @@ fn local(ip: IpAddr) -> bool {
         IpAddr::V6(ip) => local_v6(ip),
     }
 }
+/// A name's addresses, as the system finds them. It blocks.
+fn addresses(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if let Some(answer) = tests::answer(name) {
+        return Ok(vec![SocketAddr::new(answer, port)]);
+    }
+    Ok((name, port).to_socket_addrs()?.collect())
+}
+fn refused(what: &str) -> Error {
+    Error::Host(format!("Extensions cannot reach {what}"))
+}
 /// Worker-only: a hostname is looked up here.
 fn admit(url: &str, reach: Reach) -> Result<()> {
     if reach == Reach::Open {
@@ -79,7 +92,7 @@ fn admit(url: &str, reach: Reach) -> Result<()> {
             ))),
         };
     }
-    let refused = || Error::Host(format!("Extensions cannot reach {url}"));
+    let refused = || refused(url);
     let parsed = Url::parse(url).map_err(|_| Error::Invalid("request URL"))?;
     if parsed.scheme() != "https" {
         return Err(refused());
@@ -94,9 +107,8 @@ fn admit(url: &str, reach: Reach) -> Result<()> {
             if name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local") {
                 return Err(refused());
             }
-            let found = (name.as_str(), port).to_socket_addrs();
-            // An unresolvable name fails in NSURLSession with its own message.
-            if found.is_ok_and(|mut found| found.any(|address| local(address.ip()))) {
+            // An unresolvable name fails in the system stack with its own message.
+            if addresses(&name, port).is_ok_and(|found| found.iter().any(|a| local(a.ip()))) {
                 return Err(refused());
             }
             Ok(())
@@ -128,30 +140,9 @@ fn same_origin(a: &str, b: &str) -> bool {
 
 type Slot = Arc<Mutex<Option<Result<FetchResponse>>>>;
 
-/// No HTTP off the Mac yet: what asks (the Store, an extension, media by its
-/// address) isn't there either, and a request is refused in words.
 #[cfg(not(target_os = "macos"))]
-mod system {
-    use super::*;
-
-    pub enum Task {}
-    impl Task {
-        pub fn cancel(&self) {
-            match *self {}
-        }
-        pub fn moved(&self) -> (u64, u64) {
-            match *self {}
-        }
-    }
-    pub fn start(
-        _: &FetchRequest,
-        _: Reach,
-        _: Slot,
-        _: Option<std::sync::mpsc::Sender<Streamed>>,
-    ) -> Result<Task> {
-        Err(Error::Host("Powermove can’t load from the network on this system yet".into()))
-    }
-}
+#[path = "net_linux.rs"]
+mod system;
 #[cfg(target_os = "macos")]
 mod system {
     use super::*;
@@ -561,6 +552,13 @@ pub fn send_watched(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    /// What a name answers, one look-up after another (the last one stays).
+    static ANSWERS: Mutex<Vec<(&str, Vec<IpAddr>)>> = Mutex::new(vec![]);
+    pub(super) fn answer(name: &str) -> Option<IpAddr> {
+        let mut answers = ANSWERS.lock().unwrap();
+        let (_, left) = answers.iter_mut().find(|(of, _)| *of == name)?;
+        Some(if left.len() > 1 { left.remove(0) } else { left[0] })
+    }
     fn serve(replies: Vec<Vec<u8>>) -> (u16, std::thread::JoinHandle<Vec<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -588,7 +586,7 @@ mod tests {
             reply
                 .headers
                 .iter()
-                .any(|(k, v)| k == "X-Synthetic" && v == "yes")
+                .any(|(k, v)| k.eq_ignore_ascii_case("X-Synthetic") && v == "yes")
         );
         assert!(matches!(
             get(&url, 2, 10),
@@ -769,5 +767,81 @@ mod tests {
         let reply = send(request(format!("http://127.0.0.1:{port}/")), Reach::Open).unwrap();
         assert_eq!(reply.body, b"ok");
         server.join().unwrap();
+    }
+
+    /// A name that answers with a public address when it is checked and with
+    /// this computer when it is connected to. (The Mac connects by itself.)
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_name_that_changes_its_answer_never_connects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        for (name, then) in [
+            ("turns.example", "127.0.0.1"),
+            ("mapped.example", "::ffff:127.0.0.1"),
+            ("turns.media.example", "127.0.0.1"),
+        ] {
+            ANSWERS.lock().unwrap().push((name, vec![public, then.parse().unwrap()]));
+            let reach = if name.contains("media") { Reach::Media } else { Reach::Public };
+            let refused = request(&format!("https://{name}:{port}/"), 1024, 10, reach);
+            assert!(
+                matches!(&refused, Err(Error::Host(m)) if m.contains("Extensions cannot reach")),
+                "{name}: {refused:?}"
+            );
+        }
+        assert!(listener.accept().is_err(), "a refused request connected");
+        // So at a redirect's hop, and for a mapped address the first time.
+        ANSWERS.lock().unwrap().push(("hop.example", vec!["::ffff:10.0.0.1".parse().unwrap()]));
+        assert!(hop(1, "https://hop.example/", Reach::Public).is_err());
+    }
+    /// A small packed body that unpacks past the limit stops there.
+    #[test]
+    fn a_packed_body_is_read_and_counted_unpacked() {
+        let packed = |bytes: &[u8]| {
+            let mut out = flate2::write::GzEncoder::new(vec![], flate2::Compression::best());
+            out.write_all(bytes).unwrap();
+            let body = out.finish().unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            [head.into_bytes(), body].concat()
+        };
+        let (port, server) = serve(vec![packed(b"hello"), packed(&[b'x'; 1 << 20])]);
+        let url = format!("http://127.0.0.1:{port}/packed");
+        assert_eq!(get(&url, 8192, 10).unwrap().body, b"hello");
+        assert!(matches!(get(&url, 8192, 10), Err(Error::Quota("response bytes"))));
+        server.join().unwrap();
+    }
+    /// A server's cookie is not sent back, and a form's answer that redirects
+    /// is read without the form.
+    #[test]
+    fn nothing_is_kept_between_requests() {
+        let (port, server) = serve(vec![
+            b"HTTP/1.1 302 Found\r\nSet-Cookie: seen=1\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        ]);
+        let (mut most, body) = (0, vec![b'x'; 300]);
+        let form = FetchRequest {
+            url: format!("http://127.0.0.1:{port}/form"),
+            method: "POST".into(),
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body,
+            max_response_bytes: 1024,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+        let reply = send_watched(form, Reach::Open, &mut |sent, _| {
+            most = most.max(sent);
+            true
+        });
+        assert!(reply.unwrap().url.ends_with("/end"));
+        assert!(most <= 300, "{most}");
+        get(&format!("http://127.0.0.1:{port}/again"), 1024, 10).unwrap();
+        let seen = server.join().unwrap();
+        assert!(seen[0].starts_with("POST /form") && seen[1].starts_with("GET /end"), "{seen:?}");
+        assert!(seen.iter().all(|s| !s.to_lowercase().contains("cookie:")), "{seen:?}");
     }
 }

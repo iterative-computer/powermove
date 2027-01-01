@@ -54,6 +54,32 @@ test("a row opens its thread, its button resolves it, and Resolved keeps it fold
   }
 });
 
+test("the row owns hover and only truncated comments need a tooltip", async () => {
+  const p = new Probe();
+  const long = "make it brighter ".repeat(20);
+  try {
+    await p.render(
+      <CommentsList
+        threads={[thread({ text: "Two  words" }), thread({ id: "b", number: 2, text: long })]}
+        command={() => {}}
+      />,
+    );
+    expect(p.node("inspector:comments").props.metadata).toMatchObject({ menuAnchor: true });
+    const item = p.node("comment:a");
+    expect(item.props.title).toBeUndefined();
+    expect(p.node("comment-status:a").props.title).toBe("Resolve");
+    expect(item.props.metadata).toMatchObject({ pmKit: { still: true } });
+    expect(p.node("comment:b").props.title).toBe(long);
+    const row = item.parent!;
+    await p.drive(row, "pointerenter");
+    expect(p.result.nodes[row].props.style).toHaveProperty("background");
+    await p.drive(row, "pointerleave");
+    expect(p.result.nodes[row].props.style).not.toHaveProperty("background");
+  } finally {
+    await p.dispose();
+  }
+});
+
 test("a comment on the interface says where, not when", async () => {
   const p = new Probe();
   try {

@@ -48,6 +48,9 @@ const PLACES: &[(&str, &[(&str, usize)])] = &[
     (
         "compile::compile(",
         &[
+            // Home and the other screens at startup, before a document has a
+            // host: only what runs freely, asked of its own folder.
+            ("app/src/builtins/screens.rs", 1),
             ("compat-runner/src/host.rs", 1),
             ("compat-runner/src/lib.rs", 1),
         ],
@@ -67,6 +70,7 @@ const PLACES: &[(&str, &[(&str, usize)])] = &[
     (
         "Runs::Freely",
         &[
+            ("app/src/builtins/screens.rs", 1),
             ("app/src/extension_authoring.rs", 3),
             ("compat-runner/src/compile.rs", 2),
             ("compat-runner/src/host.rs", 1),

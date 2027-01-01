@@ -115,6 +115,8 @@ impl StoreTransport for Http {
         max_bytes: usize,
     ) -> pm_services::Result<pm_services::store::Response> {
         use pm_services::{ServiceError, store::Method};
+        store_install::open_here(self.origin)
+            .map_err(|closed| ServiceError::message(ServiceErrorCode::Unavailable, closed.to_string()))?;
         let (method, body) = match request.method {
             Method::Get => ("GET", Vec::new()),
             Method::PostVersions => (
