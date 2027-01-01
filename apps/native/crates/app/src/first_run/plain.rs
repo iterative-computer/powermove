@@ -253,7 +253,7 @@ impl Render for Waiting {
                     .into_any_element()
             })
             .collect();
-        kit.utility_window(&frame.title, body.into_any_element(), buttons)
+        kit.utility_window(&frame.title, [0.; 2], body.into_any_element(), buttons)
     }
 }
 

@@ -36,6 +36,13 @@ fn descriptors() -> usize {
 
 /// Bytes malloc holds for live allocations (RSS also counts what the
 /// allocator caches after a free, so it says nothing about leaks).
+#[cfg(target_os = "linux")]
+fn in_use() -> u64 {
+    // SAFETY: mallinfo2 has no preconditions.
+    let used = unsafe { libc::mallinfo2() };
+    (used.uordblks + used.hblkhd) as u64
+}
+#[cfg(target_os = "macos")]
 fn in_use() -> u64 {
     // SAFETY: an all-zero malloc_statistics_t is valid; a null zone means all.
     unsafe {

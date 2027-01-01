@@ -459,6 +459,60 @@ impl Controller {
             Action::DeleteRendered => self.delete_rendered(cx),
         }
     }
+    /// Re-applies output mode, media, Preview Resolution and overlays to
+    /// every viewer of this editor (after any viewer is created or an option
+    /// changes).
+    pub fn apply_viewer_options(&mut self) {
+        let popout = self.popout.as_ref().and_then(|p| p.viewer.borrow().clone());
+        // Selection gizmos belong to the editing viewer alone.
+        let geometries = [
+            (self.viewer.as_ref(), self.overlay()),
+            (popout.as_ref(), self.popout_overlay()),
+        ];
+        for (viewer, geometry) in geometries {
+            let Some(viewer) = viewer else { continue };
+            if let Err(e) = self
+                .master(viewer)
+                .and_then(|_| viewer.media_mode(self.media_mode))
+                .and_then(|_| viewer.quality(self.quality))
+                .and_then(|_| viewer.focus_group(self.focus_group.clone()))
+                .and_then(|_| viewer.safe_areas(geometry))
+            {
+                self.message = format!("Viewer: {e}");
+            }
+        }
+        self.options_applied();
+    }
+    pub fn toggle_popout(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.popout.take() {
+            p.shutdown();
+            self.apply_viewer_options();
+            cx.notify();
+            return;
+        }
+        let title = format!("{} — Viewer", self.window_title());
+        match self.open_popout(&title, cx) {
+            Ok((popout, closed)) => {
+                self.popout = Some(popout);
+                self.rebuild_popout_viewer();
+                cx.spawn(async move |this, cx| {
+                    if closed.recv().await.is_ok() {
+                        let _ = this.update(cx, |v, cx| {
+                            if let Some(p) = v.popout.take() {
+                                p.shutdown();
+                            }
+                            v.apply_viewer_options();
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+            Err(e) => self.message = format!("Popout viewer failed: {e}"),
+        }
+        self.apply_viewer_options();
+        cx.notify();
+    }
     pub fn set_media_mode(&mut self, mode: MediaMode, cx: &mut Context<Self>) {
         self.media_mode = mode;
         self.apply_viewer_options();
@@ -498,6 +552,10 @@ impl Controller {
     /// beyond a float) are left out, never unwrapped: this runs on the main
     /// thread for whatever the document holds.
     fn overlay(&self) -> OverlayGeometry {
+        OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides, &self.guide_look))
+            .with_channels(self.channels)
+    }
+    fn popout_overlay(&self) -> OverlayGeometry {
         OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides, &self.guide_look))
             .with_channels(self.channels)
     }

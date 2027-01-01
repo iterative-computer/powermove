@@ -5543,6 +5543,7 @@ fn properties_show_the_3d_section_for_models_lights_and_cameras() {
 /// the session (Aero reads it as signed out): the Powermove Account row's
 /// way back is Sign In, never only Sign Out.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "no Powermove sign-in here yet")]
 fn a_rejected_powermove_session_offers_sign_in_in_providers() {
     let actor = actor();
     let identity = pm_surface::host_api::Identity {
@@ -5642,13 +5643,17 @@ fn providers_are_the_powermove_account_for_aero_openai_for_codex_and_anthropic_f
         .iter()
         .find(|r| r["id"] == "providers.powermove")
         .unwrap();
-    assert_eq!(aero["action"], "account.sign-out");
-    assert!(
-        aero["detail"]
-            .as_str()
-            .unwrap()
-            .starts_with("Signed in as @maker.")
-    );
+    if let Some(away) = pm_agents::inference::AWAY {
+        assert_eq!((&aero["action"], &aero["detail"]), (&Value::Null, &json!(away)));
+    } else {
+        assert_eq!(aero["action"], "account.sign-out");
+        assert!(
+            aero["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("Signed in as @maker.")
+        );
+    }
     for gone in [
         "providers.custom",
         "providers.custom-remove",

@@ -51,6 +51,10 @@ impl Probe for Version {
         Ok(self.0.into())
     }
 }
+/// Where Codex's archive for this system has `file`.
+fn vendor(file: &str) -> String {
+    format!("package/vendor/{}/{file}", Arch::Arm64.triple())
+}
 fn fake(provider: Runtime, name: &str, kind: u8) -> (Pin, Fake) {
     let archive = tar(name, kind, b"synthetic native executable fixture");
     let integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(&archive)));
@@ -243,7 +247,7 @@ fn codex_extracts_native_executable_without_node_launcher() {
     let t = Temp::new();
     let (p, mut f) = fake(
         Runtime::Codex,
-        "package/vendor/aarch64-apple-darwin/bin/codex",
+        &vendor("bin/codex"),
         b'0',
     );
     let binary = runtime::install_with(
@@ -289,29 +293,29 @@ fn codex_update_retains_helper_binary_and_resource_tree() {
     let t = Temp::new();
     let (p, mut f) = fake(
         Runtime::Codex,
-        "package/vendor/aarch64-apple-darwin/bin/codex",
+        &vendor("bin/codex"),
         b'0',
     );
     let mut body = vec![];
     for (name, data) in [
         (
-            "package/vendor/aarch64-apple-darwin/bin/codex",
+            &vendor("bin/codex"),
             b"main".as_slice(),
         ),
         (
-            "package/vendor/aarch64-apple-darwin/bin/codex-code-mode-host",
+            &vendor("bin/codex-code-mode-host"),
             b"native helper".as_slice(),
         ),
         (
-            "package/vendor/aarch64-apple-darwin/codex-path/rg",
+            &vendor("codex-path/rg"),
             b"native search".as_slice(),
         ),
         (
-            "package/vendor/aarch64-apple-darwin/codex-resources/runtime.json",
+            &vendor("codex-resources/runtime.json"),
             b"{\"version\":1}".as_slice(),
         ),
         (
-            "package/vendor/aarch64-apple-darwin/codex-resources/voice/model.bin",
+            &vendor("codex-resources/voice/model.bin"),
             b"unused voice payload".as_slice(),
         ),
     ] {

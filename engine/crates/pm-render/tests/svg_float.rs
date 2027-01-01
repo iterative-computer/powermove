@@ -6,7 +6,13 @@ use pm_vector::kurbo::Affine;
 use pm_vector::render::scene::PixelRect;
 use pm_vector::render::svg::SvgDocument;
 
+/// One device at a time off the Mac: NVIDIA's driver can stand still for good
+/// when a process closes its last one while another thread uses the driver. The
+/// app is safe from it, its window holds one.
+static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn render(svg: &str, w: u32, h: u32) -> Vec<f32> {
+    let _alone = (!cfg!(target_os = "macos")).then(|| DEVICE.lock().unwrap_or_else(|e| e.into_inner()));
     let gpu = pm_gpu::Gpu::new("SVG float test").unwrap();
     let doc = SvgDocument::parse(svg.as_bytes()).unwrap();
     let mut painter = SvgPainter::new(&gpu.device).unwrap();

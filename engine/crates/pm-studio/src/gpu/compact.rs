@@ -408,7 +408,7 @@ impl Renderer {
             let layout = compact.rt_trace_layout(&self.device, &self.trace_layout, &rt.layout);
             let (device, module) = (self.device.clone(), rt.module.clone());
             let job = std::thread::Builder::new()
-                .name("pm-studio-pipeline".into())
+                .name(super::programs::THREAD.into())
                 .spawn(move || rt_trace_pipeline(&device, &module, &layout, key));
             let Ok(job) = job else { return true };
             compact.rt_ahead = Some((key, job));

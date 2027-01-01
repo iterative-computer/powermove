@@ -17,6 +17,7 @@ use std::{
 };
 
 mod menu_bar;
+mod chooser;
 mod palette;
 pub(crate) mod popup;
 pub(crate) mod preferences;
@@ -26,7 +27,7 @@ mod title_bar;
 mod toolbar;
 mod viewer_slot;
 pub(crate) use popup::show_choices;
-pub(crate) use side_window::frame as side_window_frame;
+pub(crate) use side_window::{buttons_reach, frame as side_window_frame};
 pub use popup::{PopupAt, is_open as menu_open, menu_overlay, popup, show_popup, show_popup_with_icons};
 pub use preferences::{set_viewer_preference, viewer_preference};
 pub use viewer_slot::ViewerPlace;
@@ -821,17 +822,6 @@ impl Host {
 
     pub fn prompt_workspace_name(&self, _workspace: &str) {}
     pub fn edit_workspace_definition(&self, _json: &str) {}
-    pub fn open_chooser(
-        &mut self,
-        _owner: Option<OsWindow>,
-        _anchor: Rect,
-        _spec: super::chooser_rows::Spec,
-        _dismiss: Option<String>,
-    ) {
-    }
-    pub fn update_chooser(&mut self, _spec: super::chooser_rows::Spec, _dismiss: Option<String>) -> bool {
-        false
-    }
     pub fn close_flowchart(&mut self) {}
     pub fn flowchart_open(&self) -> bool {
         false
@@ -1050,6 +1040,26 @@ pub fn settings() -> Accessibility {
 /// The desktop has no accent of its own to follow.
 pub fn system_accent(_scheme: pm_design::Scheme) -> Option<u32> {
     None
+}
+/// A key pressed in the popout, which has no shortcuts of its own: it does what
+/// it does in the editor, but for the bar's and Ctrl+W, which closes the popout.
+pub fn popout_key_down(
+    host: &Rc<RefCell<Host>>,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let key = &event.keystroke;
+    let own = key.key == "f10" || key.key == "w" && key.modifiers == Modifiers::control();
+    !own && menu_bar::key_down(host, event, window, cx)
+}
+pub fn popout_key_up(
+    host: &Rc<RefCell<Host>>,
+    event: &KeyUpEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    menu_bar::key_up(host, event, window, cx);
 }
 /// There is no menu bar to build: a window's menus are made as they open.
 pub fn install_menus() {}

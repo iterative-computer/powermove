@@ -8,6 +8,14 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::*;
 
+/// Opens an agent's sign-in page in the person's browser.
+pub fn open_sign_in(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return pm_agents::account::open_in_browser(url);
+    #[cfg(not(target_os = "macos"))]
+    open_url(url).then_some(()).ok_or_else(|| "The browser could not be opened.".to_owned())
+}
+
 static TERMINATE: std::sync::OnceLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
     std::sync::OnceLock::new();
 static TERMINATE_HEARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -466,14 +466,21 @@ const pulse: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .c
 // Guarded host calls (P-PANIC): a panic on the host's thread unwinds here
 // ---------------------------------------------------------------------------
 
-/// Callee-saved state of a guarded call on aarch64: x19 to x30, sp, d8 to d15.
-const JumpBuffer = extern struct { regs: [21]u64 = @splat(0) };
+/// Callee-saved state of a guarded call. On aarch64: x19 to x30, sp, d8 to
+/// d15. On x86_64 (System V): rbx, rbp, r12 to r15, rsp.
+const JumpBuffer = extern struct { regs: [if (builtin.cpu.arch == .aarch64) 21 else 7]u64 = @splat(0) };
 
 /// Calls `function(context)` and returns its result, or the code a later
 /// `unwind` on this thread passes back from anywhere inside that call. The
 /// saved state is the caller's at this call, so unwinding resumes the caller
 /// exactly as a normal return would.
-fn guardedCallImpl() callconv(.naked) noreturn {
+const guardedCallImpl = switch (builtin.cpu.arch) {
+    .aarch64 => guardedCallAarch64,
+    .x86_64 => guardedCallX64,
+    else => @compileError("the C ABI entry's panic guard is written for aarch64 and x86_64"),
+};
+
+fn guardedCallAarch64() callconv(.naked) noreturn {
     // x0 = function, x1 = context, x2 = buffer.
     asm volatile (
         \\ stp x19, x20, [x2, #0]
@@ -498,8 +505,50 @@ fn guardedCallImpl() callconv(.naked) noreturn {
     );
 }
 
+fn guardedCallX64() callconv(.naked) noreturn {
+    // rdi = function, rsi = context, rdx = buffer. The push aligns the stack
+    // for the call, as the return address alone leaves it 8 off.
+    asm volatile (
+        \\ movq %%rbx, 0(%%rdx)
+        \\ movq %%rbp, 8(%%rdx)
+        \\ movq %%r12, 16(%%rdx)
+        \\ movq %%r13, 24(%%rdx)
+        \\ movq %%r14, 32(%%rdx)
+        \\ movq %%r15, 40(%%rdx)
+        \\ movq %%rsp, 48(%%rdx)
+        \\ movq %%rdi, %%rax
+        \\ movq %%rsi, %%rdi
+        \\ pushq %%rbx
+        \\ callq *%%rax
+        \\ popq %%rbx
+        \\ retq
+    );
+}
+
 /// Resumes the guarded call that saved `buffer`, returning `code` from it.
-fn unwindImpl() callconv(.naked) noreturn {
+const unwindImpl = switch (builtin.cpu.arch) {
+    .aarch64 => unwindAarch64,
+    .x86_64 => unwindX64,
+    else => unreachable,
+};
+
+fn unwindX64() callconv(.naked) noreturn {
+    // rdi = buffer, esi = code. The stack is back at the return address the
+    // guarded call was entered with.
+    asm volatile (
+        \\ movq 0(%%rdi), %%rbx
+        \\ movq 8(%%rdi), %%rbp
+        \\ movq 16(%%rdi), %%r12
+        \\ movq 24(%%rdi), %%r13
+        \\ movq 32(%%rdi), %%r14
+        \\ movq 40(%%rdi), %%r15
+        \\ movq 48(%%rdi), %%rsp
+        \\ movl %%esi, %%eax
+        \\ retq
+    );
+}
+
+fn unwindAarch64() callconv(.naked) noreturn {
     // x0 = buffer, x1 = code.
     asm volatile (
         \\ mov x9, x0
@@ -543,10 +592,6 @@ fn unwind(buffer: *JumpBuffer, code: i32) noreturn {
     );
     const jump: *const fn (*JumpBuffer, i32) callconv(.c) noreturn = @ptrFromInt(address);
     jump(buffer, code);
-}
-
-comptime {
-    if (builtin.cpu.arch != .aarch64) @compileError("the C ABI entry's panic guard is written for aarch64");
 }
 
 const Guard = struct {
