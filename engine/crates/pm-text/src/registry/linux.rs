@@ -28,8 +28,9 @@ pub fn interface_fonts() -> impl Iterator<Item = &'static [u8]> {
     UI_INTER.iter().chain(&BUNDLED_FONTS[2..]).copied()
 }
 
-/// Files available for project text.
-pub const BUNDLED_FONTS: &[&[u8]] = &[
+/// Files available for project text. A `static`, so a program holds them once:
+/// a `const` is copied into every crate that names it.
+pub static BUNDLED_FONTS: &[&[u8]] = &[
     include_bytes!("../../fonts/inter-project/Inter.ttf"),
     include_bytes!("../../fonts/inter-project/Inter-Italic.ttf"),
     include_bytes!("../../fonts/jetbrainsmono/JetBrainsMono.ttf"),
