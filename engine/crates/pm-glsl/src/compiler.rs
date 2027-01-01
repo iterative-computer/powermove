@@ -181,7 +181,7 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
     }
     #[cfg(target_os = "linux")]
     {
-        let resident = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        let read = || match std::fs::read_to_string(format!("/proc/{pid}/status")) {
             Ok(status) => linux_resident_bytes(&status).or_else(|e| {
                 // /proc/status snapshots State and the memory map separately:
                 // exit can drop the map after State was read as R/S. Verify
@@ -200,8 +200,19 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
             // A reaped worker is absent; IPC reports its exit.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
             Err(e) => Err(e),
+        };
+        let mut resident = read();
+        if resident.as_ref().is_ok_and(|bytes| *bytes > resident_limit) {
+            // A worker just started still has this process's memory until the
+            // compiler replaces it, a moment after `spawn` returns: that is
+            // not the compiler's. Once it has, what it uses is read again.
+            let program = |of: &str| std::fs::read_link(format!("/proc/{of}/exe")).ok();
+            resident = match program("self") {
+                own if own.is_some() && own == program(&pid.to_string()) => Ok(0),
+                _ => read(),
+            };
         }
-        .map_err(|e| {
+        let resident = resident.map_err(|e| {
             Failure::new(
                 FailureStage::CompilerResources,
                 format!("could not monitor compiler resident memory: {e}"),
