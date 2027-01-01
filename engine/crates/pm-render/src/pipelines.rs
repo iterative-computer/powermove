@@ -37,7 +37,6 @@ impl<P> LazyPipeline<P> {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn is_built(&self) -> bool {
         self.pipeline.get().is_some()
     }
@@ -134,7 +133,7 @@ pub struct Pipelines {
     solid_add: [Arc<LazyRenderPipeline>; 3],
     background: [Arc<LazyRenderPipeline>; 3],
     flip: [Arc<LazyRenderPipeline>; 3],
-    source: [LazyComputePipeline; 3],
+    source: [Arc<LazyComputePipeline>; 3],
     /// Level 2 sampling (`crate::sampling`).
     pub(crate) resample: crate::sampling::gpu::Resampler,
 }
@@ -605,7 +604,7 @@ impl Pipelines {
             solid_add: solid_add.map(Arc::new),
             background: background.map(Arc::new),
             flip: flip.map(Arc::new),
-            source,
+            source: source.map(Arc::new),
         }
     }
 
@@ -734,6 +733,19 @@ impl Pipelines {
 
     pub fn source(&self, format: wgpu::TextureFormat) -> &wgpu::ComputePipeline {
         self.source[format_index(format)].get()
+    }
+
+    /// Makes the source pass for `format`, unless it is there. It reads every
+    /// transfer, gamut and tone curve, and a Vulkan driver takes seconds over
+    /// it: a host has it made before a picture needs it.
+    pub(crate) fn prewarm_source(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> Option<impl FnOnce() + Send + use<>> {
+        let source = self.source[format_index(format)].clone();
+        (!source.is_built()).then_some(move || {
+            source.get();
+        })
     }
 
     /// The source pass bind group layout for its output storage format.
