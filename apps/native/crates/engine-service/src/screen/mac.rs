@@ -222,13 +222,7 @@ impl Display {
         let marker = self.queue.new_command_buffer();
         marker.encode_signal_event(&self.drawn, self.draws);
         let trace = trace.cloned();
-        on_gpu_done(marker, self.gpu_free.clone(), move |free, done| {
-            if let Some(trace) = &trace {
-                let mut t = trace.lock().unwrap();
-                let ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
-                t.render_gpu_ms = Some(t.render_gpu_pieces_ms + ms);
-            }
-        });
+        on_gpu_done(marker, self.gpu_free.clone(), super::frame_time(trace));
         marker.commit();
         self.draws
     }
@@ -241,10 +235,7 @@ impl Display {
             let submitted = now() - took.as_secs_f64();
             let marker = queue.new_command_buffer();
             let trace = trace.clone();
-            on_gpu_done(marker, gpu_free.clone(), move |free, done| {
-                trace.lock().unwrap().render_gpu_pieces_ms +=
-                    ((done - submitted.max(free)) * 1e3).max(0.);
-            });
+            on_gpu_done(marker, gpu_free.clone(), super::piece_time(trace, submitted));
             marker.commit();
         })
     }

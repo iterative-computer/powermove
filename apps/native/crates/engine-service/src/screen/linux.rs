@@ -632,14 +632,7 @@ impl Display {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         surface.shared.ready(&mut encoder);
         let index = self.queue.submit([encoder.finish()]);
-        let trace = trace.cloned();
-        let note = move |free: f64, done: f64| {
-            if let Some(trace) = &trace {
-                let mut t = trace.lock().unwrap();
-                let ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
-                t.render_gpu_ms = Some(t.render_gpu_pieces_ms + ms);
-            }
-        };
+        let note = super::frame_time(trace.cloned());
         self.watched.send((index, self.draws, Box::new(note))).ok();
         self.draws
     }
@@ -650,11 +643,7 @@ impl Display {
         let (queue, watched, trace) = (self.queue.clone(), self.watched.clone(), trace.clone());
         Box::new(move |took| {
             let submitted = now() - took.as_secs_f64();
-            let trace = trace.clone();
-            let note = move |free: f64, done: f64| {
-                trace.lock().unwrap().render_gpu_pieces_ms +=
-                    ((done - submitted.max(free)) * 1e3).max(0.);
-            };
+            let note = super::piece_time(trace.clone(), submitted);
             watched.send((queue.submit([]), 0, Box::new(note))).ok();
         })
     }

@@ -120,6 +120,24 @@ impl Submission {
         crate::render::picture_hash(self.width, self.height, self.read_back())
     }
 }
+/// Time on the card excludes the wait for earlier frames in the queue.
+fn piece_time(trace: Arc<std::sync::Mutex<Trace>>, submitted: f64) -> impl Fn(f64, f64) {
+    move |free, done| {
+        trace.lock().unwrap().render_gpu_pieces_ms +=
+            ((done - submitted.max(free)) * 1e3).max(0.);
+    }
+}
+
+fn frame_time(trace: Option<Arc<std::sync::Mutex<Trace>>>) -> impl Fn(f64, f64) {
+    move |free, done| {
+        if let Some(trace) = &trace {
+            let mut t = trace.lock().unwrap();
+            let ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
+            t.render_gpu_ms = Some(t.render_gpu_pieces_ms + ms);
+        }
+    }
+}
+
 /// Delays every completion (tests: the card's own handler running late under
 /// load).
 #[cfg(test)]
