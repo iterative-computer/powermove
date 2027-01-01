@@ -42,18 +42,22 @@ impl Card {
     pub fn of(device: &wgpu::Device) -> Option<Card> {
         // SAFETY: only read, while the device is alive.
         let hal = unsafe { device.as_hal::<Vulkan>() }?;
+        Some(Self::read(hal.shared_instance().raw_instance(), hal.raw_physical_device()))
+    }
+    pub(crate) fn of_adapter(adapter: &wgpu::Adapter) -> Option<Card> {
+        // SAFETY: only read, while the adapter is alive.
+        let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
+        Some(Self::read(hal.shared_instance().raw_instance(), hal.raw_physical_device()))
+    }
+    fn read(instance: &ash::Instance, card: vk::PhysicalDevice) -> Card {
         let mut ids = vk::PhysicalDeviceIDProperties::default();
         let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
         // SAFETY: a query of a live card with a chain that outlives it.
-        unsafe {
-            hal.shared_instance()
-                .raw_instance()
-                .get_physical_device_properties2(hal.raw_physical_device(), &mut all);
-        }
+        unsafe { instance.get_physical_device_properties2(card, &mut all) };
         let mut both = [0; 32];
         both[..16].copy_from_slice(&ids.device_uuid);
         both[16..].copy_from_slice(&ids.driver_uuid);
-        Some(Card(both))
+        Card(both)
     }
 }
 
@@ -84,6 +88,10 @@ impl SharedPicture {
             memory: memory.ok_or(ShareError::Unsupported)?,
             card,
         })
+    }
+
+    pub fn card(&self) -> Card {
+        self.card
     }
 
     /// Ends `encoder`'s work on the picture: from here on others may sample

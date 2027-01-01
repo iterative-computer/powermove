@@ -84,6 +84,20 @@ impl Gpu {
         .map_err(|e| DeviceError::Adapter(e.to_string()))
     }
 
+    /// A device on `card`, to share pictures with another one there.
+    #[cfg(target_os = "linux")]
+    pub fn on(card: crate::share::Card, label: &str) -> Result<Gpu, DeviceError> {
+        let adapters = pollster::block_on(instance().enumerate_adapters(wgpu::Backends::VULKAN));
+        let adapter = adapters
+            .iter()
+            .find(|adapter| crate::share::Card::of_adapter(adapter) == Some(card))
+            .ok_or_else(|| DeviceError::Adapter("the one asked for is gone".into()))?;
+        if !adapter.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD) {
+            return Err(DeviceError::Missing("VK_KHR_external_memory_fd"));
+        }
+        Self::from_adapter(adapter, label)
+    }
+
     /// A device on a given adapter.
     pub fn from_adapter(adapter: &wgpu::Adapter, label: &str) -> Result<Gpu, DeviceError> {
         Self::with_features(adapter, label, optional_features())
