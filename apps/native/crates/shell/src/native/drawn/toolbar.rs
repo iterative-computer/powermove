@@ -47,7 +47,7 @@ pub(super) struct Button {
     pub menu: Vec<MenuEntry>,
 }
 impl Button {
-    fn new(id: &str, glyph: &str, name: &str) -> Self {
+    pub fn new(id: &str, glyph: &str, name: &str) -> Self {
         Self {
             id: format!("shell.toolbar.{id}"),
             glyph: glyph.into(),
