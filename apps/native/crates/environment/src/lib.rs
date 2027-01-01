@@ -9,6 +9,19 @@
 mod folders;
 pub use folders::{Folders, folders, folders_in};
 
+/// The same file manager action in menus, notifications and document alerts.
+pub const SHOW_IN_FOLDER: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else {
+    "Show in Folder"
+};
+
+pub const CHECK_PERMISSIONS: &str = if cfg!(target_os = "macos") {
+    "Check its sharing and permissions in Finder."
+} else {
+    "Check the file’s permissions in your file manager."
+};
+
 #[cfg(not(feature = "staging"))]
 mod this {
     pub const NAME: &str = "Powermove";

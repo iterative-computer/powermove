@@ -971,10 +971,7 @@ pub fn project_menu_entries_with(
                 "newProject" => ("New Project", "newProject"),
                 "newWindow" => ("New Window", "newWindow"),
                 "rename" => ("Rename Project…", "renameProject"),
-                #[cfg(not(target_os = "macos"))]
-                "revealInFinder" => ("Show in Folder", "revealProject"),
-                #[cfg(target_os = "macos")]
-                "revealInFinder" => ("Show in Finder", "revealProject"),
+                "revealInFinder" => (pm_environment::SHOW_IN_FOLDER, "revealProject"),
                 "projectHistory" => ("Project History…", "projectHistory"),
                 "projectSettings" => ("Project Settings…", "projectSettings"),
                 "export" => ("Export…", "export"),
