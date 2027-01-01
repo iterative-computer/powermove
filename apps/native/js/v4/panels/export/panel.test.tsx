@@ -1517,15 +1517,33 @@ test("off the Mac nothing speaks of a Mac", async () => {
   await f.root.dispose();
 });
 
+test("a small 4K processor target warns about file size beside Quality", async () => {
+  const s = initial();
+  s.options.quality = "draft";
+  Object.assign(s.project!, { width: 3840, height: 2160, note: "4K files can be much larger." });
+  s.capabilities.mp4 = {
+    available: true, noHevc: true, needsOpenH264: true,
+    processorMbps: { high: 24, max: 60 },
+  };
+  const f = await mounted(s);
+  expect([...f.root.host.nodes.values()].some((n) => n.textContent === s.project!.note)).toBe(true);
+  await f.root.dispose();
+});
+
 test("the processor codec has its own control and Cisco credit", async () => {
   const s = initial();
   s.openH264 = true;
-  s.capabilities.mp4 = { available: true, noHevc: true, needsOpenH264: true };
+  s.capabilities.mp4 = {
+    available: true, noHevc: true, needsOpenH264: true,
+    processorMbps: { high: 24, max: 60 },
+  };
   const f = await mounted(s);
   const control = named(f.root, "export.openH264");
   expect(control.props.value).toBe(true);
   const copy = JSON.stringify(f.commits);
   expect(copy).toContain("OpenH264 Video Codec provided by Cisco Systems, Inc.");
+  expect(copy).toContain("High · 24 Mbps");
+  expect(copy).toContain("Max · 60 Mbps");
   await event(f.root, control.id, "change", { value: false });
   await Bun.sleep(5);
   expect(f.requests.at(-1)?.operation).toMatchObject({

@@ -1477,7 +1477,8 @@ fn child(_prepare: Option<PrepareEncoder>) -> Result<()> {
     if let Some(prepare) = _prepare {
         let job = request.job.clone();
         let cancelled = cancel.clone();
-        pm_export::movie::prepare_openh264(move || {
+        let JobSpec::Export { settings, .. } = &request.spec;
+        pm_export::movie::prepare_openh264(settings, move || {
             prepare(&cancelled, &|percent| {
                 // No frames have been rendered yet. Keep the frame count
                 // at zero while reporting download progress to the sheet.

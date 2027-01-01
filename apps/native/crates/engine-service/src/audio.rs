@@ -1323,7 +1323,7 @@ fn report_playback(status: &Mutex<AudioStatus>, playback: &Playback) {
         if status.device.as_deref() != device.map(|d| d.name.as_str()) {
             status.device = device.map(|d| d.name.clone());
         }
-        status.device_rate = device.map(|d| d.sample_rate);
+        status.device_rate = device.map(|_| playback.device_rate());
         status.latency_us = device.map(|d| d.latency_us());
     }
     status.underruns = stats.underruns;
