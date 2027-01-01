@@ -376,8 +376,10 @@ impl Stage {
         {
             self.placeholder = None;
         }
+        let mut shown = v.frame_facts.drawn.get();
+        shown.show(new.time);
+        v.frame_facts.drawn.set(shown);
         (self.picture, self.waits) = (Some((new, Instant::now())), None);
-        v.frame_facts.drawn.update(|n| n + 1);
         false
     }
 
@@ -617,7 +619,7 @@ impl Stage {
                 .and_then(|t| t.read(cx).audio_meter_rect()),
         );
         drop(host);
-        let rate = v.live_rate(v.frame_facts.drawn.get()).map(|(text, room)| {
+        let rate = v.live_rate(v.frame_facts.drawn.get().count).map(|(text, room)| {
             let run = room.style.to_run(text.len());
             let line = window.text_system().shape_line(text.into(), room.size, &[run]);
             let at = point(room.bounds.right() - line.width(), room.bounds.top());

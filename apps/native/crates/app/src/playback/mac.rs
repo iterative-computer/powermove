@@ -681,7 +681,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let _:()=msg_send![&*viewer_time,setFrame:NSRect::new(NSPoint::new((b.x+metrics.inset) as f64,height-(top+slot.h) as f64),NSSize::new(slot.w as f64,slot.h as f64))];
                         }
                         if let Some(r)=&mut rate_text {
-                            match v.live_rate(status.presented) {
+                            match v.live_rate(status.moments.count) {
                                 Some((text,room))=>r.place(text,&room,height,scale),
                                 None=>r.hide(),
                             }

@@ -771,16 +771,16 @@ mod window_host_tests {
 
 impl Controller {
     /// Whether what is looked at plays (a watcher's video too), and what the
-    /// status line says of it. `presented` is its viewer's count.
-    fn playback_state(&self, presented: u64) -> (bool, String) {
+    /// status line says of it. `shown` is its viewer's count.
+    fn playback_state(&self, shown: u64) -> (bool, String) {
         let film = crate::review::flip::state(self);
         let plays = film.map_or_else(|| self.playing(), |film| film.plays);
-        (plays, self.frame_facts.playback_state(plays, presented, std::time::Instant::now()))
+        (plays, self.frame_facts.playback_state(plays, shown, std::time::Instant::now()))
     }
     /// The rate to write into the status line while playing, and its room
     /// there. Nothing draws the window again for it.
-    pub(crate) fn live_rate(&self, presented: u64) -> Option<(String, std::cell::Ref<'_, pm_shell::integration::LiveText>)> {
-        let (plays, text) = self.playback_state(presented);
+    pub(crate) fn live_rate(&self, shown: u64) -> Option<(String, std::cell::Ref<'_, pm_shell::integration::LiveText>)> {
+        let (plays, text) = self.playback_state(shown);
         if !plays {
             // The line says the whole of it again.
             self.frame_facts.rate_room.take();
@@ -1322,8 +1322,8 @@ impl pm_shell::integration::Integration for Bridge {
             return String::new();
         }
         // Of what is looked at: a watcher's video too.
-        let presented = crate::review::flip::viewer(c).map_or(0, |v| c.frame_facts.presented(&v.status()));
-        let (_, playback) = c.playback_state(presented);
+        let shown = crate::review::flip::viewer(c).map_or(0, |v| c.frame_facts.shown(&v.status()));
+        let (_, playback) = c.playback_state(shown);
         let small = !crate::review::flip::is_on(c) && c.media_mode != pm_engine_service::MediaMode::Originals
             && c.frame_facts.shows_small(c.published.as_ref(), &c.builtins.small, c.time());
         format!(
@@ -1335,8 +1335,8 @@ impl pm_shell::integration::Integration for Bridge {
     fn status_live(&self, cx: &App) -> Option<(String, pm_shell::integration::LiveSlot)> {
         let c = self.0.read(cx);
         c.published.as_ref()?;
-        let presented = crate::review::flip::viewer(c).map_or(0, |v| c.frame_facts.presented(&v.status()));
-        let (plays, text) = c.playback_state(presented);
+        let shown = crate::review::flip::viewer(c).map_or(0, |v| c.frame_facts.shown(&v.status()));
+        let (plays, text) = c.playback_state(shown);
         plays.then(|| (text, c.frame_facts.rate_room.clone()))
     }
     fn status_alert(&self, cx: &App) -> String {
