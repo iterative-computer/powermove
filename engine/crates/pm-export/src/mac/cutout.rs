@@ -617,6 +617,13 @@ fn within(range: (f64, f64), pictures: f64, length: f64, every: f64) -> Option<(
     (range.0 < range.1 && from < to).then_some((from, to))
 }
 
+/// When to look for people between `from` and `to`, the middle first: one may
+/// come or go. A moment takes one look.
+fn looks(from: f64, to: f64) -> impl Iterator<Item = f64> {
+    let times = if to - from < 1.0 { 1 } else { 5 };
+    [0.5, 0.3, 0.7, 0.1, 0.9].into_iter().take(times).map(move |at| from + (to - from) * at)
+}
+
 /// Where a cutout up to `to` goes empty: when its last picture stops (`end`),
 /// or at `to` when that one is held longer. Another at the video's end, as a
 /// movie ends a frame (`gap`) after its last sample.
@@ -680,18 +687,28 @@ fn write(
             let stretch = played.rate.map_or(1.0, |_| played.pictures / length);
             // The sound may go on after the last picture.
             let seen = if played.rate.is_some() { to } else { to.min(played.pictures).max(from) };
-            let middle = (from + seen) / 2.0 * stretch;
-            let frame = Reader::new(&asset, &track, read_as, span(middle, to * stretch))?.next()?;
-            match frame {
-                // A face on a poster is no one to cut out.
-                Some((frame, ..))
-                    if shows_people(&frame, turned)?
-                        && Finder::new(Subject::Person, turned)?.mask(&frame)?.coverage() >= NOTHING =>
-                {
-                    Subject::Person
+            let mut found = Subject::Object;
+            for at in looks(from, seen) {
+                if stop() {
+                    return Err(Error::Cancelled);
                 }
-                _ => Subject::Object,
+                let person = autoreleasepool(|_| -> Result<bool, Error> {
+                    let frame = Reader::new(&asset, &track, read_as, span(at * stretch, to * stretch))?.next()?;
+                    // A face on a poster is no one to cut out.
+                    Ok(match frame {
+                        Some((frame, ..)) => {
+                            shows_people(&frame, turned)?
+                                && Finder::new(Subject::Person, turned)?.mask(&frame)?.coverage() >= NOTHING
+                        }
+                        None => false,
+                    })
+                })?;
+                if person {
+                    found = Subject::Person;
+                    break;
+                }
             }
+            found
         }
         known => known,
     };
@@ -843,6 +860,12 @@ mod tests {
         assert_eq!(within(3.0, 4.0), Some((1.95, 4.0)));
         assert_eq!(within(7.0, 8.0), Some((1.95, 5.0)));
         assert!(within(1.0, 1.0).is_none() && within(-2.0, -1.0).is_none());
+    }
+
+    #[test]
+    fn people_are_looked_for_all_through_a_shot() {
+        assert_eq!(looks(0.0, 10.0).collect::<Vec<_>>(), [5.0, 3.0, 7.0, 1.0, 9.0]);
+        assert_eq!(looks(2.0, 2.5).collect::<Vec<_>>(), [2.25]);
     }
 
     #[test]
