@@ -1501,11 +1501,7 @@ impl Controller {
             self.message = "Waiting to import…".into();
             cx.notify();
         }
-        // Held for less than an agent's calls retry for, then let go a while
-        // so a call that needs another to end can finish.
-        if (now - since).as_millis() % 3000 < 1000 {
-            self.mcp.request_turn(IMPORT_LOOK * 4);
-        }
+        self.ask_for_turn(now - since);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(IMPORT_LOOK).await;
             let _ = this.update(cx, |v, cx| {
@@ -1518,6 +1514,18 @@ impl Controller {
             });
         })
         .detach();
+    }
+    /// Keeps agents from starting more calls, by one that has `waited` for
+    /// its turn: for less than their calls retry for, then not for a while, so
+    /// a call that needs another to end can finish.
+    pub(crate) fn ask_for_turn(&self, waited: std::time::Duration) {
+        if waited.as_millis() % 3000 < 1000 {
+            self.mcp.request_turn(IMPORT_LOOK * 4);
+        }
+    }
+    /// Whether an import asked for now would begin at once.
+    pub(crate) fn can_import(&self) -> bool {
+        self.importing.is_none() && self.import_wait.is_none() && self.mcp.try_operation().is_some()
     }
     fn next_import(&mut self, cx: &mut Context<Self>) {
         // One already waiting takes the queue when it gets its turn.
@@ -1557,6 +1565,7 @@ impl Controller {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.importing = Some(cancel.clone());
+        self.importing_cutout = !request.cutouts.is_empty();
         self.message = "Importing…".into();
         cx.notify();
         if let Some(sequence) = &request.sequence {
@@ -1695,7 +1704,7 @@ fn stage_pasted_svg(text: &str) -> Result<(tempfile::TempDir, PathBuf), String> 
 }
 
 /// How often a waiting import looks for its turn, and for how long.
-const IMPORT_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const IMPORT_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
 const IMPORT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long the pill says "Done" after the last import ends (v1's 3.4 s).
 const TASK_DONE_SHOWN: std::time::Duration = std::time::Duration::from_millis(3400);

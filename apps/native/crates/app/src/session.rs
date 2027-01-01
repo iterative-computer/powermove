@@ -507,6 +507,8 @@ pub struct Controller {
     /// call): since when, and the document it is for.
     pub(crate) import_wait: Option<(std::time::Instant, u64)>,
     pub(crate) importing: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The running import adds a cutout: Escape doesn't throw that away.
+    pub(crate) importing_cutout: bool,
     /// Extension imports done, each answered with its asset once the media
     /// catalog holds it (`answer_cataloged_imports`).
     pub(crate) import_answers: Vec<(u64, String)>,
@@ -2077,6 +2079,7 @@ impl Controller {
             imports: Default::default(),
             import_wait: None,
             importing: None,
+            importing_cutout: false,
             import_answers: Vec::new(),
             shortcut_recording: None,
             shortcut_asked: None,
@@ -6261,7 +6264,9 @@ impl Controller {
                     cx.notify();
                 }
             },
-            "cancelImport" | "cancel" | "deselect" if self.importing.is_some() => {
+            "cancelImport" | "cancel" | "deselect"
+                if self.importing.is_some() && (cmd.name == "cancelImport" || !self.importing_cutout) =>
+            {
                 if let Some(cancel) = &self.importing {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
                 }

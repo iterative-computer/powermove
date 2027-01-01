@@ -44,22 +44,44 @@ impl Drop for Running {
     }
 }
 
+/// The cutout `cancel` stops is over, and no longer the one `running`; false
+/// when another is by now.
+fn over(running: &mut Option<Running>, cancel: &Arc<AtomicBool>) -> bool {
+    running.take_if(|r| Arc::ptr_eq(&r.0, cancel)).map(Running::finished).is_some()
+}
+
 /// One clip to cut out.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct Clip {
     layer: String,
     name: String,
     asset: String,
     /// The asset's record.
     record: Value,
+    /// How the layer times it: the same, and it shows the same.
+    timing: Value,
     /// Which seconds of the media it shows; a still has none.
     shown: Option<(f64, f64)>,
+    /// A clip whose speed varies: what it shows takes seconds to read, off
+    /// main ([`Clip::read_timing`]).
+    unread: Option<Target>,
+}
+impl Clip {
+    /// Nothing changes when it can't be read.
+    fn read_timing(&mut self, published: &Published) {
+        if let Some(target) = self.unread.take() {
+            match clip_timing(published, &target) {
+                Ok(timing) => self.shown = Some(timing.visible_source_range().into()),
+                Err(_) => self.unread = Some(target),
+            }
+        }
+    }
 }
 
 /// The unlocked video and image clips among `ids`, in the order they stack.
-fn clips(published: &Published, ids: &[String]) -> Result<Vec<Clip>, String> {
+fn clips(published: &Published, ids: &[String]) -> Vec<Clip> {
     let Some((_, comp)) = open_comp(published) else {
-        return Ok(vec![]);
+        return vec![];
     };
     let locked: std::collections::HashSet<String> = published
         .snapshot
@@ -88,20 +110,19 @@ fn clips(published: &Published, ids: &[String]) -> Result<Vec<Clip>, String> {
             .and_then(|a| serde_json::from_str(&pm_model::json::to_canonical_string(&a.to_value())).ok())
             .unwrap_or(Value::Null);
         let name = layer["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Clip").to_owned();
-        if record["imageSequence"].is_object() {
-            return Err(format!("“{name}” is an image sequence, which can’t be cut out yet."));
+        let d = &layer["d"];
+        let timing = json!([layer["from"], layer["dur"], d["trim"], d["speed"], d["timeRemap"], d["sourceTime"]]);
+        let unread = video
+            .then(|| crate::captions_generate::targets(&comp, &[id.to_owned()]).into_iter().next())
+            .flatten();
+        let constant = unread.as_ref().is_some_and(|t| t.linear.is_some());
+        let mut clip = Clip { layer: id.into(), name, asset: asset.into(), record, timing, shown: None, unread };
+        if constant {
+            clip.read_timing(published);
         }
-        let shown = if !video {
-            None
-        } else {
-            let target: Vec<Target> = crate::captions_generate::targets(&comp, &[id.to_owned()]);
-            let target = target.first().ok_or("That clip has no media.")?;
-            let [from, to] = clip_timing(published, target).map_err(|e| e.to_string())?.visible_source_range();
-            Some((from, to))
-        };
-        out.push(Clip { layer: id.into(), name, asset: asset.into(), record, shown });
+        out.push(clip);
     }
-    Ok(out)
+    out
 }
 
 /// Whether `now` shows nothing but what was cut out of `cut`: the same file,
@@ -110,14 +131,18 @@ fn covered(cut: &Clip, now: &Clip) -> bool {
     let media = |clip: &Clip| ["fingerprint", "interpret"].map(|key| clip.record[key].clone());
     cut.asset == now.asset
         && media(cut) == media(now)
-        && match (cut.shown, now.shown) {
+        && (cut.timing == now.timing || match (cut.shown, now.shown) {
             (Some(cut), Some(now)) => now.0 >= cut.0 - MARGIN && now.1 <= cut.1 + MARGIN,
-            (None, None) => true,
+            // A still shows the same whenever it is.
+            (None, None) => cut.unread.is_none() && now.unread.is_none(),
             _ => false,
-        }
+        })
 }
 
 fn seconds(clip: &Clip) -> f64 {
+    if let Some(target) = &clip.unread {
+        return target.dur.max(0.1);
+    }
     let Some((from, to)) = clip.shown else {
         return STILL;
     };
@@ -171,6 +196,12 @@ fn cut_one(
     progress: &dyn Fn(f64),
     stop: &dyn Fn() -> bool,
 ) -> Result<Made, Failure> {
+    if clip.record["imageSequence"].is_object() {
+        return Err(Failure::Said("Image sequences can’t be cut out yet.".into()));
+    }
+    if clip.unread.is_some() {
+        return Err(Failure::Said("How it is timed couldn’t be read.".into()));
+    }
     let source = files
         .get(&clip.asset)
         .ok_or_else(|| Failure::Said("Its media is offline. Relink it first.".into()))?;
@@ -246,13 +277,10 @@ impl Controller {
             return self.note("A subject is already being cut out.".into(), cx);
         }
         let ids = published.selection.layers().to_vec();
-        let clips = match clips(&published, &ids) {
-            Ok(clips) if clips.is_empty() => {
-                return self.note("Select an unlocked video or image clip to cut its subject out.".into(), cx);
-            }
-            Ok(clips) => clips,
-            Err(why) => return self.note(why, cx),
-        };
+        let mut clips = clips(&published, &ids);
+        if clips.is_empty() {
+            return self.note("Select an unlocked video or image clip to cut its subject out.".into(), cx);
+        }
         let folder = match tempfile::Builder::new().prefix("powermove-cutout-").tempdir() {
             Ok(folder) => folder,
             Err(e) => return self.note(format!("Couldn’t cut out the subject. {e}"), cx),
@@ -282,24 +310,45 @@ impl Controller {
         self.show_cutout(title, share.clone(), cancel.clone(), cx);
         let (profile, doc) = (self.profile.clone(), published.snapshot.doc_id);
         let (row, at) = (task.clone(), folder.path().to_owned());
-        let asked = clips.clone();
         let stop = cancel.clone();
         let job = cx.background_executor().spawn(async move {
+            clips.iter_mut().for_each(|clip| clip.read_timing(&published));
             let files = originals(&published, &profile);
             let progress = |p: f64| {
                 share.store((p * 1000.) as u32, Ordering::Release);
                 row.progress((p * total as f64) as u64, total);
             };
-            cut(&asked, &files, &at, &progress, &|| stop.load(Ordering::Acquire))
+            let made = cut(&clips, &files, &at, &progress, &|| stop.load(Ordering::Acquire));
+            (clips, made)
         });
         cx.spawn(async move |this, cx| {
-            let result = job.await;
+            let (clips, result) = job.await;
+            // An agent's call or another import may have the project. Waiting
+            // here, it can still be cancelled, and what changes is noticed.
+            let since = std::time::Instant::now();
+            while result.is_ok()
+                && this
+                    .update(cx, |v, cx| {
+                        let wait = !cancel.load(Ordering::Acquire) && !v.can_import();
+                        if wait {
+                            v.ask_for_turn(since.elapsed());
+                            const WAITING: &str = "Waiting to add the cutout…";
+                            if v.message != WAITING {
+                                v.message = WAITING.into();
+                                cx.notify();
+                            }
+                        }
+                        wait
+                    })
+                    .unwrap_or(false)
+            {
+                cx.background_executor().timer(crate::media_import::IMPORT_LOOK).await;
+            }
             // Dropped with its window, the row says it was cancelled.
             let task = Arc::try_unwrap(task).ok();
             let _ = this.update(cx, |v, cx| {
                 // Another project's cutout may be running by now.
-                if let Some(running) = v.cutting.take_if(|r| Arc::ptr_eq(&r.0, &cancel)) {
-                    running.finished();
+                if over(&mut v.cutting, &cancel) {
                     v.host.borrow_mut().set_task(None);
                 }
                 let gone = v.published.as_ref().is_none_or(|p| p.snapshot.doc_id != doc);
@@ -365,7 +414,14 @@ impl Controller {
         made: Vec<Result<Made, String>>,
     ) -> Result<(Vec<(Clip, Made)>, Vec<String>), Failure> {
         let ids: Vec<String> = cut.iter().map(|c| c.layer.clone()).collect();
-        let now = self.published.as_ref().map_or(Ok(vec![]), |p| clips(p, &ids)).map_err(Failure::Said)?;
+        let Some(published) = &self.published else { return Err(Failure::Cancelled) };
+        let mut now = clips(published, &ids);
+        // Only one retimed meanwhile has to be read again.
+        for (now, cut) in now.iter_mut().filter_map(|n| cut.iter().find(|c| c.layer == n.layer).map(|c| (n, c))) {
+            if now.timing != cut.timing {
+                now.read_timing(published);
+            }
+        }
         keep(cut, &now, made)
     }
 
@@ -428,14 +484,24 @@ mod tests {
     use super::*;
 
     fn clip(asset: &str, shown: Option<(f64, f64)>) -> Clip {
-        Clip { layer: "a".into(), name: "Talk".into(), asset: asset.into(), record: json!({"dur": 20}), shown }
+        Clip {
+            layer: "a".into(),
+            name: "Talk".into(),
+            asset: asset.into(),
+            record: json!({"dur": 20}),
+            timing: json!(shown.map(|(from, to)| [from, to])),
+            shown,
+            unread: None,
+        }
     }
 
     #[test]
     fn a_cutout_is_cancelled_when_dropped_but_not_when_it_is_done() {
-        let cancel = Arc::new(AtomicBool::default());
-        Running(cancel.clone()).finished();
-        assert!(!cancel.load(Ordering::Acquire));
+        let (cancel, other) = (Arc::new(AtomicBool::default()), Arc::new(AtomicBool::default()));
+        let mut running = Some(Running(cancel.clone()));
+        assert!(!over(&mut running, &other) && running.is_some(), "another's");
+        assert!(over(&mut running, &cancel) && running.is_none());
+        assert!(!cancel.load(Ordering::Acquire) && !other.load(Ordering::Acquire));
         drop(Running(cancel.clone()));
         assert!(cancel.load(Ordering::Acquire));
     }
@@ -448,7 +514,9 @@ mod tests {
         assert!(!covered(&cut, &clip("talk", Some((3., 8.)))));
         assert!(!covered(&cut, &clip("talk", Some((4., 9.)))));
         assert!(!covered(&cut, &clip("other", Some((4., 8.)))));
-        assert!(covered(&clip("photo", None), &clip("photo", None)));
+        // A photo moved or made longer meanwhile shows what it did.
+        let moved = Clip { timing: json!([3, 9]), ..clip("photo", None) };
+        assert!(covered(&clip("photo", None), &moved));
         // Replace Footage keeps the asset's id; Interpret Footage its file.
         for change in [json!({"fingerprint":"new"}), json!({"interpret":{"frameRate":24}})] {
             let mut now = clip("talk", Some((5., 7.)));
@@ -509,15 +577,42 @@ mod tests {
         });
         let desk = crate::parity_tests::Desk::new(project);
         let ids = |ids: &[&str]| ids.iter().map(|i| (*i).to_owned()).collect::<Vec<_>>();
-        let found = clips(&desk.published(), &ids(&["talk", "photo", "locked", "slow", "sound"])).unwrap();
+        let found = clips(&desk.published(), &ids(&["talk", "photo", "locked", "slow", "sound"]));
         let shown: Vec<_> = found.iter().map(|c| (c.layer.as_str(), c.shown)).collect();
         // Double speed from 1.5 s in, an interpreted rate's seconds too.
         assert_eq!(
             shown,
             [("photo", None), ("talk", Some((1.5, 9.5))), ("slow", Some((1.5, 9.5)))]
         );
-        assert_eq!(clips(&desk.published(), &ids(&["locked", "sound"])), Ok(vec![]));
-        assert!(clips(&desk.published(), &ids(&["frames"])).unwrap_err().contains("image sequence"));
+        assert!(clips(&desk.published(), &ids(&["locked", "sound"])).is_empty());
+        // One that can't be cut out doesn't cost the others.
+        let found = clips(&desk.published(), &ids(&["frames", "photo"]));
+        let Ok(made) = cut(&found, &Default::default(), Path::new("/"), &|_| {}, &|| false) else { panic!() };
+        let why: Vec<_> = made.into_iter().map(|m| m.err().unwrap()).collect();
+        assert!(why[0].contains("“photo”. Its media is offline"), "{why:?}");
+        assert!(why[1].contains("“frames”. Image sequences"), "{why:?}");
+    }
+
+    #[test]
+    fn a_retimed_clip_is_read_off_main_and_as_it_plays() {
+        let layer = json!({"id":"talk","name":"Talk","type":"video","from":0,"dur":4,"p":{},
+            "d":{"asset":"talk","trim":2,"speed":1}});
+        let mut project = crate::parity_tests::project(vec![layer]);
+        project["assets"] = json!({"talk":{"id":"talk","name":"talk.mov","kind":"video","dur":20}});
+        let desk = crate::parity_tests::Desk::new(project);
+        let clip = || clips(&desk.published(), &["talk".to_owned()]).remove(0);
+        let plain = clip();
+        assert_eq!(plain.shown, Some((2., 6.)));
+        desk.select(&["talk"]);
+        desk.run("freezeFrame", &[], 1.);
+        let now = clip();
+        assert!(now.shown.is_none() && now.unread.is_some());
+        assert_eq!(seconds(&now), 4.);
+        let mut cut = now.clone();
+        cut.read_timing(&desk.published());
+        assert_eq!(cut.shown, Some((3., 3.)));
+        assert!(covered(&cut, &now), "timed as it was, it isn't read again");
+        assert!(!covered(&plain, &now));
     }
 
     #[test]
