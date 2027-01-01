@@ -235,6 +235,12 @@ impl SavePlan {
                 let held = self.media.iter().find(|m| m.id.as_str() == Some(&id));
                 let bytes = held.and_then(|m| m.read().ok());
                 if let Some(bytes) = bytes.or_else(|| host.file(&sha256)) {
+                    // Undo-only files can come from the original media
+                    // table without going through the open project's set.
+                    #[cfg(target_os = "linux")]
+                    if pm_text::project_fonts::apple_file(&bytes) {
+                        continue;
+                    }
                     fonts.files.insert(sha256, bytes.into());
                 }
             }
