@@ -1043,6 +1043,26 @@ pub fn system_accent(_scheme: pm_design::Scheme) -> Option<u32> {
     None
 }
 /// There is no menu bar to build: a window's menus are made as they open.
+/// A key pressed in the popout, which has no shortcuts of its own: it does what
+/// it does in the editor, but for the bar's and Ctrl+W, which closes the popout.
+pub fn popout_key_down(
+    host: &Rc<RefCell<Host>>,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let key = &event.keystroke;
+    let own = key.key == "f10" || key.key == "w" && key.modifiers == Modifiers::control();
+    !own && menu_bar::key_down(host, event, window, cx)
+}
+pub fn popout_key_up(
+    host: &Rc<RefCell<Host>>,
+    event: &KeyUpEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    menu_bar::key_up(host, event, window, cx);
+}
 pub fn install_menus() {}
 pub fn on_menus_installed(_hook: Box<dyn Fn()>) {}
 pub fn set_extension_menus(sections: &[ExtensionMenuSection]) {
