@@ -52,11 +52,11 @@ impl Page {
             Self::Export => "export",
         }
     }
-    /// The node whose children the form shows.
-    fn root(self) -> &'static str {
+    /// The node whose children the form shows: the sheet marks it.
+    fn shows(self, node: &Node) -> bool {
         match self {
-            Self::Settings => "settings.detail",
-            Self::Export => crate::export_form::PAGE,
+            Self::Settings => semantic(node) == Some("settings.detail"),
+            Self::Export => crate::v4_compile::is_form(node),
         }
     }
 }

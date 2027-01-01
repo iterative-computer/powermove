@@ -20,14 +20,12 @@ fn add_layer(session: &mut McpSession, id: &str) -> Value {
         json!({"commands":[{"type":"add_layer","id":id,"layerType":"shape","name":"Synthetic"}]}),
     )
 }
-/// A running app's host with editor windows 1 and 2 showing projects A and B.
-fn two_windows() -> (
+/// A running app's host before its first window.
+fn no_windows() -> (
     tempfile::TempDir,
     pm_kernel::KernelActor,
     Arc<pm_mcp::app_host::Host>,
     Automation,
-    String,
-    String,
 ) {
     use pm_kernel::{
         KernelActor, KernelConfig,
@@ -52,9 +50,21 @@ fn two_windows() -> (
         ShellReply::Library(OpenDecision::Writable)
     ));
     let app = pm_mcp::app_host::Host::new(actor.handle(), profile.clone());
+    let host = Automation::attached(app.clone(), profile.join("exports"));
+    (root, actor, app, host)
+}
+/// A running app's host with editor windows 1 and 2 showing projects A and B.
+fn two_windows() -> (
+    tempfile::TempDir,
+    pm_kernel::KernelActor,
+    Arc<pm_mcp::app_host::Host>,
+    Automation,
+    String,
+    String,
+) {
+    let (root, actor, app, mut host) = no_windows();
     let _one = app.attach_window(1);
     let _two = app.attach_window(2);
-    let mut host = Automation::attached(app.clone(), profile.join("exports"));
     let mut create = |name: &str| {
         host.create_project(&json!({ "name": name })).unwrap()["projectId"]
             .as_str()
@@ -346,4 +356,310 @@ fn a_run_follows_the_composition_it_opens_and_not_the_persons() {
     );
     assert!(lost["error"].as_str().unwrap_or_default().contains("“Reel”"), "{lost}");
     session.finish(true).unwrap();
+}
+/// An outside client on its own connection to `host`.
+fn client(host: &Arc<Mutex<Automation>>) -> McpSession {
+    McpSession::new(host.clone())
+}
+fn created(session: &mut McpSession, name: &str) -> String {
+    ok(session.call("create_project", json!({ "name": name })))["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+fn started_in(session: &mut McpSession) -> String {
+    ok(session.call("start_session", json!({"prompt":"Synthetic"})))["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+/// Window 2 shows a project, so it hands the one MCP placed there over to a
+/// window that is still opening. A session started meanwhile works in the
+/// project its client created, never in the one window 2 still shows.
+#[test]
+fn a_client_starts_in_the_project_it_created_while_its_window_opens() {
+    let (_root, _actor, app, host, _a, b) = two_windows();
+    app.activate_window(2);
+    let host = Arc::new(Mutex::new(host));
+    let mut session = client(&host);
+    let c = created(&mut session, "Synthetic C");
+    assert_eq!(app.hand_over(2).unwrap().project, c);
+    assert_eq!(started_in(&mut session), c);
+    ok(add_layer(&mut session, "mine"));
+    ok(session.call("finish_session", json!({"commit":true})));
+    assert_eq!((layers(&host, &c), layers(&host, &b)), (1, 0));
+}
+/// The same for a client that never calls start_session: its first tool call
+/// begins the session.
+#[test]
+fn a_session_that_begins_by_itself_works_in_the_created_project() {
+    let (_root, _actor, app, host, a, b) = two_windows();
+    let host = Arc::new(Mutex::new(host));
+    let mut session = client(&host);
+    session.set_client("synthetic", "1");
+    let c = created(&mut session, "Synthetic C");
+    app.activate_window(if app.window_of(&c) == Some(1) { 2 } else { 1 });
+    ok(add_layer(&mut session, "mine"));
+    assert_eq!((layers(&host, &c), layers(&host, &a), layers(&host, &b)), (1, 0, 0));
+}
+/// Two clients of one app: each works in the project it created or opened,
+/// whichever of them did so last.
+#[test]
+fn each_client_starts_in_its_own_project() {
+    let (_root, _actor, app, host, a, _b) = two_windows();
+    let _three = app.attach_window(3);
+    let _four = app.attach_window(4);
+    let host = Arc::new(Mutex::new(host));
+    let (mut one, mut two) = (client(&host), client(&host));
+    let first = created(&mut one, "Synthetic first");
+    let second = created(&mut two, "Synthetic second");
+    assert_eq!(started_in(&mut one), first);
+    assert_eq!(started_in(&mut two), second);
+    ok(one.call("finish_session", json!({"commit":true})));
+    ok(two.call("finish_session", json!({"commit":true})));
+    ok(one.call("open_project", json!({"projectId":a})));
+    created(&mut two, "Synthetic third");
+    assert_eq!(started_in(&mut one), a);
+}
+/// What a client opened decides one session: the next follows the key window
+/// again, where the person may have gone since.
+#[test]
+fn the_next_session_follows_the_key_window_again() {
+    let (_root, _actor, app, host, a, b) = two_windows();
+    let host = Arc::new(Mutex::new(host));
+    let mut session = client(&host);
+    ok(session.call("open_project", json!({"projectId":a})));
+    app.activate_window(2);
+    assert_eq!(started_in(&mut session), a);
+    ok(session.call("finish_session", json!({"commit":true})));
+    assert_eq!(started_in(&mut session), b);
+}
+/// The project a client opened closed before its session: it is told, rather
+/// than put to work in another project. Asking again uses the one in front.
+#[test]
+fn a_client_whose_project_closed_is_told_before_it_works_in_another() {
+    let (_root, actor, app, host, a, b) = two_windows();
+    let host = Arc::new(Mutex::new(host));
+    let mut session = client(&host);
+    ok(session.call("open_project", json!({"projectId":a})));
+    let handle = app.session_of(&a).unwrap();
+    actor
+        .handle()
+        .shell(pm_kernel::session::ShellCall::Close(handle))
+        .wait()
+        .unwrap()
+        .unwrap();
+    app.bind_window(1, None);
+    app.activate_window(2);
+    let refused = session.call("start_session", json!({"prompt":"Synthetic"}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("has closed"), "{refused}");
+    assert_eq!(started_in(&mut session), b);
+}
+/// The app serves MCP before its first window exists: a project created then
+/// is the one the client's session works in, and the first window shows it.
+#[test]
+fn a_project_created_before_the_first_window_can_be_worked_in() {
+    let (_root, _actor, app, host) = no_windows();
+    let host = Arc::new(Mutex::new(host));
+    let mut session = client(&host);
+    let id = created(&mut session, "Synthetic early");
+    let one = app.attach_window(1);
+    let two = app.attach_window(2);
+    assert!(one.try_recv().is_ok(), "the first window is told");
+    assert!(two.try_recv().is_err(), "and only that one");
+    assert_eq!(app.window_of(&id), Some(1));
+    // Busy opening its own project then, it is told again when it can take it.
+    app.window_ready(1);
+    assert!(one.try_recv().is_ok());
+    assert_eq!(app.claim_placed(1).unwrap().project, id);
+    app.window_ready(1);
+    assert!(one.try_recv().is_err(), "nothing waits any more");
+    assert_eq!(started_in(&mut session), id);
+    ok(add_layer(&mut session, "mine"));
+    assert_eq!(layers(&host, &id), 1);
+}
+/// Creates a project and answers its id.
+fn new_project(host: &mut Automation, name: &str) -> String {
+    host.create_project(&json!({ "name": name })).unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+/// Launch reopens three windows' projects, the key one first. What agents
+/// open meanwhile goes to the first window that is ready, never to a tab
+/// that waits its turn, and stays MCP's default.
+#[test]
+fn projects_opened_while_windows_reopen_theirs_go_to_the_first_ready_one() {
+    let (_root, _actor, app, mut host) = no_windows();
+    let early = new_project(&mut host, "Synthetic early");
+    let one = app.attach_window(1);
+    let two = app.attach_window(2);
+    let _three = app.attach_window(3);
+    for window in 1..=3 {
+        app.window_restoring(window);
+    }
+    app.activate_window(2);
+    let late = new_project(&mut host, "Synthetic late");
+    assert_eq!(host.active_project().unwrap(), late);
+    while one.try_recv().is_ok() {}
+    while two.try_recv().is_ok() {}
+    app.window_ready(2);
+    assert!(two.try_recv().is_ok() && one.try_recv().is_err());
+    assert_eq!((app.window_of(&early), app.window_of(&late)), (Some(2), Some(2)));
+    assert_eq!(host.active_project().unwrap(), late);
+    // From here on they open where they can be seen, also from a waiting tab.
+    app.activate_window(1);
+    let next = new_project(&mut host, "Synthetic next");
+    assert_eq!(app.window_of(&next), Some(2));
+    assert_eq!(host.active_project().unwrap(), next);
+}
+/// Windows that close (one with projects waiting, then the last one) leave
+/// none of them without a window to come.
+#[test]
+fn projects_waiting_for_a_window_that_closes_wait_for_another() {
+    let (_root, _actor, app, mut host, _a, _b) = two_windows();
+    app.activate_window(1);
+    let first = new_project(&mut host, "Synthetic first");
+    let second = new_project(&mut host, "Synthetic second");
+    assert_eq!(app.window_of(&first), Some(1));
+    app.detach_window(1);
+    assert_eq!((app.window_of(&first), app.window_of(&second)), (Some(2), Some(2)));
+    assert_eq!(host.active_project().unwrap(), second);
+    host.save_library(&first).unwrap();
+    app.detach_window(2);
+    host.save_library(&first).unwrap();
+    let three = app.attach_window(3);
+    assert!(three.try_recv().is_ok());
+    assert_eq!(app.claim_placed(3).unwrap().project, first);
+    assert_eq!(app.hand_over(3).unwrap().project, second);
+}
+/// A restored window that can't reopen its project closes without what waits
+/// for it; one whose project an agent opened first takes that one.
+#[test]
+fn a_restored_window_takes_its_own_project_or_leaves_without_any() {
+    let (_root, _actor, app, mut host) = no_windows();
+    let own = new_project(&mut host, "Synthetic own");
+    let _one = app.attach_window(1);
+    let _two = app.attach_window(2);
+    app.window_restoring(1);
+    app.window_restoring(2);
+    let other = new_project(&mut host, "Synthetic other");
+    app.window_ready(1);
+    app.window_leaving(1);
+    assert!(app.is_restoring(1));
+    assert_eq!((app.window_of(&own), app.window_of(&other)), (Some(2), Some(2)));
+    // Had it taken both, its own would still be the one it shows.
+    app.window_ready(2);
+    assert!(app.claim_waiting(1, &other) && app.claim_waiting(1, &own));
+    assert_eq!((app.window_of(&own), app.window_of(&other)), (Some(1), Some(1)));
+    assert_eq!(app.claim_placed(1).unwrap().project, own);
+    assert!(!app.claim_waiting(2, &own), "a window shows it");
+    assert_eq!(host.active_project().unwrap(), other);
+}
+/// A project that closed before the first window opened is not shown there.
+#[test]
+fn a_project_closed_before_the_first_window_is_not_placed_there() {
+    let (_root, actor, app, mut host) = no_windows();
+    host.create_project(&json!({"name":"Synthetic early"})).unwrap();
+    actor
+        .handle()
+        .shell(pm_kernel::session::ShellCall::Close(app.current().unwrap()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let one = app.attach_window(1);
+    assert!(one.try_recv().is_err());
+    assert_eq!(app.window_session(1), None);
+}
+/// Between one window handing a project over and another showing it, tools
+/// still find it: it saves, it opens again as itself, and it is MCP's.
+#[test]
+fn a_project_between_windows_is_still_found() {
+    let (_root, _actor, app, mut host, _a, b) = two_windows();
+    app.activate_window(2);
+    let c = host.create_project(&json!({"name":"Synthetic C"})).unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let moving = app.hand_over(2).unwrap();
+    assert_eq!(moving.project, c);
+    // Window 2 keeps its own project, and is asked only once.
+    assert_eq!(app.window_session(2).unwrap().project, b);
+    assert_eq!(app.hand_over(2), None);
+    host.save_library(&c).unwrap();
+    assert_eq!(app.session_of(&b).unwrap().project, b);
+    assert_eq!(app.current().unwrap().project, c);
+    assert_eq!(host.open_project(&c).unwrap()["projectId"], c.as_str());
+    host.open_project(&b).unwrap();
+    assert_eq!(host.open_project(&c).unwrap()["projectId"], c.as_str());
+    // Its window shows it: from here on it is that window's alone.
+    let _three = app.attach_window(3);
+    app.bind_window(3, Some(moving));
+    app.activate_window(3);
+    assert_eq!(app.window_of(&c), Some(3));
+    app.activate_window(2);
+    assert_eq!(app.current().unwrap().project, b);
+    app.detach_window(3);
+    assert_eq!(app.session_of(&c), None);
+}
+/// A handed-over project that closed before a window took it is nobody's.
+#[test]
+fn a_project_that_closed_between_windows_is_not_the_default() {
+    let (_root, actor, app, mut host, _a, b) = two_windows();
+    app.activate_window(2);
+    host.create_project(&json!({"name":"Synthetic C"})).unwrap();
+    let moving = app.hand_over(2).unwrap();
+    actor
+        .handle()
+        .shell(pm_kernel::session::ShellCall::Close(moving.clone()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.current().unwrap().project, b);
+    assert_eq!(app.session_of(&moving.project), None);
+}
+/// Two clients create a project each before the window they were placed in
+/// catches up: neither is closed, and each client works in its own.
+#[test]
+fn two_projects_created_before_a_window_catches_up_both_stay_open() {
+    let (_root, _actor, app, host, a, b) = two_windows();
+    app.activate_window(2);
+    let host = Arc::new(Mutex::new(host));
+    let (mut one, mut two) = (client(&host), client(&host));
+    let first = created(&mut one, "Synthetic first");
+    let second = created(&mut two, "Synthetic second");
+    assert_eq!(app.current().unwrap().project, second);
+    // The window hands them over in turn; the later one stays MCP's.
+    assert_eq!(app.hand_over(2).unwrap().project, first);
+    assert_eq!(app.current().unwrap().project, second);
+    assert_eq!(app.hand_over(2).unwrap().project, second);
+    assert_eq!(app.current().unwrap().project, second);
+    assert_eq!(app.hand_over(2), None);
+    assert_eq!(started_in(&mut one), first);
+    assert_eq!(started_in(&mut two), second);
+    ok(add_layer(&mut one, "mine"));
+    ok(add_layer(&mut two, "mine"));
+    let counts = [&first, &second, &a, &b].map(|id| layers(&host, id));
+    assert_eq!(counts, [1, 1, 0, 0]);
+}
+/// Opening a project that waits behind another makes it MCP's again, and it
+/// stays so as the window hands both over.
+#[test]
+fn opening_a_project_that_waits_behind_another_makes_it_the_default() {
+    let (_root, _actor, app, mut host, _a, _b) = two_windows();
+    app.activate_window(2);
+    let mut create = |name: &str| {
+        host.create_project(&json!({ "name": name })).unwrap()["projectId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = create("Synthetic first");
+    let second = create("Synthetic second");
+    host.open_project(&first).unwrap();
+    assert_eq!(app.current().unwrap().project, first);
+    assert_eq!(app.hand_over(2).unwrap().project, first);
+    assert_eq!(app.hand_over(2).unwrap().project, second);
+    assert_eq!(app.current().unwrap().project, first);
 }

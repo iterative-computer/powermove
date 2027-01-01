@@ -712,7 +712,7 @@ mod tests {
         let zones = bar.zones(&around(false));
         assert_eq!(ids(&zones.leading), ["title"]);
         assert_eq!(ids(&zones.center), ["tools", "add"]);
-        assert_eq!(ids(&zones.trailing), ["export", " ", "settings"]);
+        assert_eq!(ids(&zones.trailing), ["export", " ", "panelLibrary", "settings"]);
         let zones = bar.zones(&around(true));
         assert_eq!(ids(&zones.center), [""; 0], "Home has no tools");
         assert_eq!(ids(&zones.trailing), ["settings"]);
@@ -725,7 +725,7 @@ mod tests {
             ..Default::default()
         };
         let trailing = bar.zones(&around(false)).trailing;
-        assert_eq!(ids(&trailing), ["tasks", " ", "export", " ", "settings"]);
+        assert_eq!(ids(&trailing), ["tasks", " ", "export", " ", "panelLibrary", "settings"]);
         assert_eq!(buttons(&trailing, "tasks")[0].lead, Lead::Ring(None));
     }
 

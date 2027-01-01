@@ -226,6 +226,9 @@ pub struct McpSession {
     rolled_back: bool,
     panel_lease: Option<crate::panel_lease::Lease>,
     pub(crate) aero_project: Option<String>,
+    /// The project this connection last created or opened outside a session:
+    /// its next session works there, whichever window is in front by then.
+    opened: Option<String>,
     aero_revision: Option<u64>,
     /// While a script runs: when its time is up. Its calls wait at most
     /// until then, and nothing it asked for lands after.
@@ -431,6 +434,7 @@ impl McpSession {
             hold_note: None,
             panel_lease: None,
             aero_project: None,
+            opened: None,
             aero_revision: None,
             aero_captions: false,
             rolled_back: false,
@@ -1303,14 +1307,17 @@ impl McpSession {
                 "open_project" if result["recoveryRequired"] != true => args["projectId"].as_str(),
                 _ => None,
             };
-            if let (Some(id), Some(active)) = (opened, self.active.as_mut()) {
-                attach(
-                    active,
-                    &mut host,
-                    id,
-                    self.writer,
-                    self.agent_token.is_some(),
-                )?;
+            if let Some(id) = opened {
+                match self.active.as_mut() {
+                    Some(active) => attach(
+                        active,
+                        &mut host,
+                        id,
+                        self.writer,
+                        self.agent_token.is_some(),
+                    )?,
+                    None => self.opened = Some(id.to_owned()),
+                }
             }
             return Ok(result);
         }
@@ -2886,7 +2893,7 @@ impl McpSession {
                     .as_deref()
                     .and_then(|token| (host.agent_projects.as_ref()?)(token))
             });
-            if pinned.is_some() || host.active_project().is_some() {
+            if pinned.is_some() || self.opened.is_some() || host.active_project().is_some() {
                 "project"
             } else {
                 "app"
@@ -3037,9 +3044,19 @@ impl McpSession {
             ("project", None) if held => {
                 return Err(Error::invalid(pm_agents::launch::CLOSED));
             }
-            ("project", None) => Some(host.active_project().ok_or_else(|| {
-                Error::invalid("Create or open a project before starting a project session.")
-            })?),
+            ("project", None) => Some(match self.opened.clone() {
+                Some(id) if host.view(&id).is_ok() => id,
+                // Said once: starting again knowingly takes the one in front.
+                Some(_) => {
+                    self.opened = None;
+                    return Err(Error::invalid(
+                        "The project you created or opened has closed. Open it again with open_project, or call start_session again to work in the project that is open now.",
+                    ));
+                }
+                None => host.active_project().ok_or_else(|| {
+                    Error::invalid("Create or open a project before starting a project session.")
+                })?,
+            }),
             _ => None,
         };
         let view = project
@@ -3169,6 +3186,7 @@ impl McpSession {
         self.script_overflow = project
             .as_deref()
             .and_then(|id| host.script_overflow(&state_key(id, owner.as_deref())));
+        self.opened = None;
         self.active = Some(Active {
             project,
             document,

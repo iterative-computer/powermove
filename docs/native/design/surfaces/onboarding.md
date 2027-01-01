@@ -14,7 +14,7 @@ them (`shell/src/welcome_view/scene.rs`). `Onboard` in
 |---|---|
 | Intro | `This is Powermove` over the editor. Then the prompt box alone, as dot rings cross the window once. Then the two together |
 | Ask | `Make the interface you want`, the Agent's prompt box, `Keep It As It Is`. A subscription connects from the box's model menu; Send with none connected opens that menu, and the request goes once one is. A sign-in out in the browser opens its page again from its row |
-| Building | the sent words break into dots, and the dots form the editor. `Continue`, `Edit Request`. Skipped with nothing asked for |
+| Building | the sent words break into dots, and the dots form the editor. `Continue`, `Edit Request`. Skipped with nothing asked for. If the library can't open yet, as while an agent works in it: `Building Starts After Setup`, and the request goes once setup ends |
 | Account | `Create Your Account`: Google, or an email and its code. Skipped if signed in from the prompt box |
 | Speech | `Local` lists the models, the recommended one picked. `Cloud` needs Aerolite. Optional: `Not Now` downloads nothing |
 | Done | `Welcome to Powermove`, `Open Powermove` |

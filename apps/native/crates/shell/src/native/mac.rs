@@ -7754,6 +7754,7 @@ pub struct Host {
     /// The panels a custom interface has placed in itself (`<Panel>`).
     pub panel_slots: RefCell<Vec<PanelSlot>>,
     comment_press: comment_press::CommentPress,
+    pub(super) comment_ground: super::comment_ground::CommentGround,
     /// Studio 3D views: 1, 2 or 4 panes. With more than one, `viewer_rect`
     /// is the first pane and `viewer_tiles` holds every pane (the host
     /// places the others' views), in content coordinates, top-left origin.
@@ -8029,6 +8030,7 @@ impl Host {
             window_panel: RefCell::new(None),
             panel_slots: RefCell::new(vec![]),
             comment_press: Default::default(),
+            comment_ground: Default::default(),
             viewer_split: Cell::new(1),
             viewer_tiles: Rc::default(),
             viewer_corners: Cell::new([true, true]),
