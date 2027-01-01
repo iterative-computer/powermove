@@ -562,20 +562,18 @@ pub fn orient<T: Copy>(
 /// DPX and other single-image formats FFmpeg reads: the first frame,
 /// decoded into pool memory (planar RGB or Y′CbCr at native depth).
 pub fn ffmpeg_still(path: &Path, pool: &FramePool) -> Result<StillImage> {
-    use crate::ff::{Input, PacketReader};
-    let input = Input::open(path)?;
+    ffmpeg_picture(path, pool, ImageFormat::Dpx)
+}
+
+fn ffmpeg_picture(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<StillImage> {
+    let input = crate::ff::Input::open(path)?;
     let v = input
         .best_video()
         .ok_or_else(|| MediaError::invalid("no image stream"))?;
     let info = input.codec_info(v);
-    let idx = crate::index::build(path, &input, v)?;
     let mut dec = crate::ff::decoder::FfDecoder::new(&input, v, None, pool.clone(), 1)?;
-    let mut reader = PacketReader::new(path, v)?;
-    let pkts = reader.read(&idx, &idx.decode_plan_for_frame(0))?;
     let mut out = Vec::new();
-    for p in &pkts {
-        dec.send(Some(p), &mut out)?;
-    }
+    dec.send(Some(&input.image_packet(v)?), &mut out)?;
     dec.send(None, &mut out)?;
     let frame = out
         .into_iter()
@@ -599,7 +597,7 @@ pub fn ffmpeg_still(path: &Path, pool: &FramePool) -> Result<StillImage> {
     let mut color = ImageColor::plain(transfer, AlphaMode::Straight);
     color.cicp = Some(cicp);
     Ok(StillImage {
-        format: ImageFormat::Dpx,
+        format,
         backend: ImageBackend::Ffmpeg,
         bit_depth: bits,
         float: false,
