@@ -747,6 +747,9 @@ fn status(
 /// compiler dies stops the job by name and is never left out of a frame.
 fn job_renderer() -> std::result::Result<pm_render::Renderer, pm_render::RenderError> {
     let mut renderer = pm_render::Renderer::headless()?;
+    // A card that may not draw it says so itself (`pm_studio3d_engine::allowed`).
+    #[cfg(not(target_os = "macos"))]
+    renderer.set_draws_3d(true);
     renderer
         .effects_mut()
         .watchdog
@@ -755,9 +758,14 @@ fn job_renderer() -> std::result::Result<pm_render::Renderer, pm_render::RenderE
 }
 /// A file missing from an image sequence read in place stops the export
 /// in the person's words, naming the file: it is the media's state, not
-/// something the engine cannot draw.
+/// something the engine cannot draw. So does a card that may not draw 3D.
 fn missing_frame(error: pm_export::render::JobError) -> anyhow::Error {
     const MISSING: &str = " of the image sequence is missing: ";
+    if let pm_export::render::JobError::Unsupported(items) = &error
+        && let Some(why) = items.iter().find_map(|i| pm_studio3d_engine::allowed::refusal(&i.text))
+    {
+        return anyhow::anyhow!("{why}.");
+    }
     if let pm_export::render::JobError::Unsupported(items) = &error
         && let Some(item) = items.iter().map(|i| &i.text).find(|t| t.contains(MISSING))
         && let Some(at) = item.rfind(": frame ")
@@ -1340,6 +1348,7 @@ pub fn run_child() -> Result<()> {
 fn child() -> Result<()> {
     end_with_parent();
     crate::preparing::watch(None);
+    pm_studio3d_engine::allowed::ask_first();
     if let Some(ledger) = std::env::var_os(EXPORT_LEDGER_ENV) {
         pm_export::atomic::set_ledger(Some(ledger.into()));
     }
