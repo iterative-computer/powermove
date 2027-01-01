@@ -408,7 +408,39 @@ impl Input {
                 ff::av_seek_frame(self.fmt, -1, 0, ff::AVSEEK_FLAG_BYTE as c_int),
                 "seek to start",
             )?;
+        }
+        self.with_next_packet(i, f)
+    }
+
+    /// A single still is one complete packet. Read it from the freshly
+    /// probed stream even when the demuxer has no byte positions (image2).
+    pub(crate) fn image_packet(&self, stream: usize) -> Result<Packet> {
+        self.with_next_packet(stream, |p| unsafe {
+            let p = &*p;
+            if p.data.is_null() || p.size <= 0 {
+                return Err(MediaError::invalid("empty image packet"));
+            }
+            Ok(Packet {
+                data: std::slice::from_raw_parts(p.data, p.size as usize).to_vec(),
+                pts: if p.pts == ff::AV_NOPTS_VALUE { 0 } else { p.pts },
+                dts: (p.dts != ff::AV_NOPTS_VALUE).then_some(p.dts),
+                duration: p.duration,
+                key: true,
+                additional: None,
+            })
+        })?
+    }
+
+    fn with_next_packet<R>(
+        &self,
+        i: usize,
+        f: impl FnOnce(*const ff::AVPacket) -> R,
+    ) -> Result<R> {
+        unsafe {
             let mut pkt = ff::av_packet_alloc();
+            if pkt.is_null() {
+                return Err(MediaError::decode("could not allocate packet"));
+            }
             let result = loop {
                 let r = ff::av_read_frame(self.fmt, pkt);
                 if r < 0 {
