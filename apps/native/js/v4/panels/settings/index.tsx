@@ -354,11 +354,11 @@ function RowCopy({
       ) : (
         <text>{title}</text>
       )}
-      {detail && (
+      {detail ? (
         <text metadata={{ settingsLayout: help ? "help" : "footer" }}>
           {detail}
         </text>
-      )}
+      ) : null}
       {children}
     </div>
   );
