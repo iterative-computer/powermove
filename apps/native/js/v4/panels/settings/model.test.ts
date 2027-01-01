@@ -689,18 +689,17 @@ test("drawn Settings searches local speech models and leaves out cloud services"
   expect([...model.matches.rows]).toEqual(["speech.nano"]);
 });
 
-test("the drawn window lists a theme and a fork with the panels and effects", () => {
+test("the drawn window lists a theme and a fork on the Interface page", () => {
   const made = (id: string, type: ExtensionCategory) => ({ ...extension(), id, name: id, type });
   const extensions = [made("glow", "Effects"), made("night", "Appearance"), made("timeline", "Built-in Forks")];
-  const drawn = fixture({ drawn: true, extensions }).model;
-  drawn.show("extensions");
-  expect(drawn.extensionCounts.all).toBe(3);
-  expect(drawn.categories.filter((type) => drawn.pageOf(type) === "extensions")).toHaveLength(3);
-  drawn.openExtension("timeline");
-  expect([drawn.active, drawn.detail?.id]).toEqual(["extensions", "timeline"]);
-  const mac = fixture({ extensions }).model;
-  expect(mac.extensionCounts.all).toBe(1);
-  expect(mac.pageOf("Appearance")).toBe("interface");
+  for (const drawn of [true, false]) {
+    const { model } = fixture({ drawn, extensions });
+    expect(model.availableSections).toContain("interface");
+    expect(model.extensionCounts.all).toBe(1);
+    expect(model.pageOf("Appearance")).toBe("interface");
+    model.openExtension("timeline");
+    expect([model.active, model.detail?.id]).toEqual(["interface", "timeline"]);
+  }
 });
 
 test("drawn Settings reuses Playback rows, bindings and profile values across mounts", async () => {
@@ -714,7 +713,7 @@ test("drawn Settings reuses Playback rows, bindings and profile values across mo
     }],
   } satisfies Partial<Publication>;
   const { host, model, actions, window, effects } = fixture(patch);
-  expect(model.availableSections).toEqual(["account", "general", "playback", "shortcuts", "agents", "extensions", "privacy"]);
+  expect(model.availableSections).toEqual(["account", "general", "playback", "shortcuts", "agents", "interface", "extensions", "privacy"]);
   // Reports are sent there too: so is their switch.
   expect(model.rows.find(r => r.id === "share-usage-data")?.profileKey).toBe("shareUsageData");
   expect(model.showRow("settings.row.timeline.skimming")).toBe(true);

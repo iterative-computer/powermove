@@ -789,23 +789,29 @@ function TweakRow({ mod, model }: { key?: string; mod: Tweak; model: SettingsMod
       setFailed(true);
     }
   };
+  const naming = mod.fields && (
+    <>
+      <UI.TextField
+        label="Tweak name"
+        binding={mod.fields.name}
+        value={draft ?? ""}
+        disabled={pending}
+        onInput={(event) => {
+          if (typeof event.value === "string") setDraft(event.value);
+          setFailed(false);
+        }}
+      />
+      <Button label="Cancel" disabled={pending} onClick={() => setDraft(null)} />
+      <Button label="Save" disabled={pending || !valid} onClick={() => void save()} />
+    </>
+  );
   return (
     <div id={`settings.modrow.${mod.id}`} role="group" label={mod.name} metadata={{ settingsLayout: "row" }}>
       {draft !== null && mod.fields ? (
         <>
           <RowCopy title="Tweak name" detail={failed ? "Couldn’t save. Try again." : !valid ? "Use 1–80 characters." : undefined} />
-          <UI.TextField
-            label="Tweak name"
-            binding={mod.fields.name}
-            value={draft}
-            disabled={pending}
-            onInput={(event) => {
-              if (typeof event.value === "string") setDraft(event.value);
-              setFailed(false);
-            }}
-          />
-          <Button label="Cancel" disabled={pending} onClick={() => setDraft(null)} />
-          <Button label="Save" disabled={pending || !valid} onClick={() => void save()} />
+          {/* The drawn form gives a row's further children lines of their own. */}
+          {model.publication.drawn ? <div metadata={{ settingsLayout: "line" }}>{naming}</div> : naming}
         </>
       ) : (
         <>

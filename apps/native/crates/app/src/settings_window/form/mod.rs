@@ -5,6 +5,9 @@ use pm_shell::native_control::Kind;
 use pm_surface::{Id, Node, Surface, events::EventDetail, kit::Component};
 use serde_json::{Value, json};
 
+mod cards;
+mod previews;
+
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]

@@ -300,11 +300,14 @@ pub fn tile_png(id: &str, dark: bool, side: f64, scale: f64) -> Option<Vec<u8>> 
 }
 
 fn tile_pixels(id: &str, dark: bool, side: f64, scale: f64) -> Option<image::RgbaImage> {
-    use resvg::{tiny_skia, usvg};
-    let svg = tile_svg(id, dark)?;
-    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).ok()?;
     let (w, h) = tile_size(side);
-    let (w, h) = ((w * scale).round() as u32, (h * scale).round() as u32);
+    svg_pixels(&tile_svg(id, dark)?, (w * scale).round() as u32, (h * scale).round() as u32)
+}
+
+/// `svg` drawn `w` × `h` pixels, straight alpha.
+pub fn svg_pixels(svg: &str, w: u32, h: u32) -> Option<image::RgbaImage> {
+    use resvg::{tiny_skia, usvg};
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
     let view = tree.size();
     resvg::render(

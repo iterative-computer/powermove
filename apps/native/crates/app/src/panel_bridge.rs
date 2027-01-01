@@ -2314,6 +2314,22 @@ fn grab_window(
     })
 }
 
+/// The window drawn once more, without the room for its shadow.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn window_picture(
+    c: &Entity<Controller>,
+    editor: &Entity<Editor>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<::image::RgbaImage> {
+    let full = grab_window(c, editor, window, cx).ok()?.image;
+    let scale = window.scale_factor();
+    let pixels = |v: Pixels| (f32::from(v) * scale).round() as u32;
+    let (margin, size) = (window.outer_margin(), window.viewport_size());
+    let (left, top) = (pixels(margin.left), pixels(margin.top));
+    Some(::image::imageops::crop_imm(&full, left, top, pixels(size.width), pixels(size.height)).to_image())
+}
+
 fn encode_window_capture(
     panel_id: &str,
     is_toolbar: bool,
