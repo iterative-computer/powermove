@@ -26,9 +26,6 @@ pub(super) struct Press {
 #[derive(Default)]
 pub(super) struct CommentPress {
     pub on: Cell<bool>,
-    agent: Cell<Option<crate::layout::Rect>>,
-    list: Cell<Option<crate::layout::Rect>>,
-    pins: RefCell<Vec<crate::layout::Rect>>,
     press: RefCell<Option<Press>>,
     /// The last click's events, in case it was for the control under it.
     click: RefCell<Option<[Retained<NSEvent>; 2]>>,
@@ -117,31 +114,9 @@ fn area(a: [f64; 2], b: [f64; 2]) -> [f64; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), (a[0] - b[0]).abs(), (a[1] - b[1]).abs()]
 }
 
-impl CommentPress {
-    /// The crosshair and its Escape hint go together. The Comments list and
-    /// the docked Agent have their own pointers and help tags.
-    fn crosshair(&self, x: f32, y: f32, flags: NSEventModifierFlags) -> bool {
-        !self.list.get().is_some_and(|r| r.contains(x, y)) && !self.agent_takes(x, y, flags)
-    }
-
-    /// Route the whole gesture at mouse-down. A pin above the Agent panel
-    /// still opens its thread without pressing the control underneath.
-    fn agent_takes(&self, x: f32, y: f32, flags: NSEventModifierFlags) -> bool {
-        self.agent.get().is_some_and(|r| r.contains(x, y))
-            && !flags.contains(NSEventModifierFlags::Option)
-            && !self.pins.borrow().iter().any(|pin| pin.contains(x, y))
-    }
-}
-
 impl Host {
-    pub(crate) fn set_comment_agent(&self, bounds: Option<crate::layout::Rect>) {
-        self.comment_press.agent.set(bounds);
-    }
-    pub fn set_comment_pins(&self, pins: Vec<crate::layout::Rect>) {
-        *self.comment_press.pins.borrow_mut() = pins;
-    }
     pub(crate) fn comment_crosshair(&self, x: f32, y: f32) -> bool {
-        self.comment_press.crosshair(x, y, NSEvent::modifierFlags_class())
+        self.comment_ground.crosshair(x, y, NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option))
     }
     /// The Comment tool is in hand or not, and whether a comment is open.
     /// Told again as long as it is, which puts the tip away when the pointer
@@ -150,11 +125,10 @@ impl Host {
         let own = &self.comment_press;
         own.on.set(on);
         own.writing.set(writing);
-        own.list.set(list);
+        self.comment_ground.list.set(list);
         if !on {
             *own.press.borrow_mut() = None;
-            own.agent.set(None);
-            own.pins.borrow_mut().clear();
+            self.comment_ground.clear();
             *own.tip.borrow_mut() = None;
             return;
         }
@@ -271,7 +245,7 @@ impl Host {
                     return false;
                 }
                 let at = self.window_point(e);
-                if own.agent_takes(at[0] as f32, at[1] as f32, e.modifierFlags()) {
+                if self.comment_ground.agent_takes(at[0] as f32, at[1] as f32, e.modifierFlags().contains(NSEventModifierFlags::Option)) {
                     return false;
                 }
                 let on = |r: &crate::layout::Rect| {
@@ -325,38 +299,6 @@ pub fn click_through(window: &NSWindow, click: &[Retained<NSEvent>; 2]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn comment_list_owns_hover_only_inside_its_visible_bounds() {
-        use crate::layout::Rect;
-        let tool = CommentPress::default();
-        let list = Rect { x: 200., y: 110., w: 300., h: 340. };
-        let inspector = Rect { x: 200., y: 80., w: 300., h: 220. };
-        let plain = NSEventModifierFlags::empty();
-        tool.list.set(Some(inspector.intersection(list)));
-        assert!(tool.crosshair(230., 90., plain));
-        assert!(!tool.crosshair(200., 110., plain));
-        assert!(!tool.crosshair(499., 299., plain));
-        assert!(tool.crosshair(230., 300., plain));
-        assert!(tool.crosshair(500., 140., plain));
-        tool.list.set(None);
-        assert!(tool.crosshair(230., 140., plain));
-    }
-
-    #[test]
-    fn the_docked_agent_keeps_presses_unless_option_marks_it() {
-        let tool = CommentPress::default();
-        tool.agent.set(Some(crate::layout::Rect { x: 200., y: 80., w: 300., h: 500. }));
-        let plain = NSEventModifierFlags::empty();
-        assert!(tool.agent_takes(200., 80., plain));
-        assert!(tool.agent_takes(490., 570., plain));
-        assert!(!tool.agent_takes(490., 570., NSEventModifierFlags::Option));
-        assert!(!tool.agent_takes(500., 570., plain));
-        tool.pins.borrow_mut().push(crate::layout::Rect { x: 480., y: 560., w: 24., h: 24. });
-        assert!(!tool.agent_takes(490., 570., plain));
-        tool.agent.set(None);
-        assert!(!tool.agent_takes(200., 80., plain));
-    }
 
     #[test]
     fn the_tip_stands_beside_the_pointer_inside_the_window() {

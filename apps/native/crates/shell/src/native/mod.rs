@@ -1,6 +1,7 @@
 //! The editor window around its panels: tabs, toolbar, menus and what the
 //! viewer stands in. No project or document state is authored here.
 pub(crate) mod chooser_rows;
+mod comment_ground;
 mod shared;
 pub use shared::*;
 mod tab_layout;
