@@ -850,7 +850,7 @@ pub fn still_cicp(cicp: [u8; 4]) -> Option<(Primaries, Transfer, MatrixCoefficie
 pub struct StillInterpretation {
     pub reading: StillReading,
     /// The embedded ICC profile (neither sRGB nor Display P3) is the
-    /// reading: ColorSync converts the samples, read with `reading.alpha`,
+    /// reading: ColorSync (this crate's `profile` off the Mac) converts the samples, read with `reading.alpha`,
     /// to premultiplied linear Rec.709
     /// ([`crate::image::imageio::convert_to_linear_srgb`]) before the source
     /// pass.
@@ -886,6 +886,12 @@ pub fn interpret_still(
         source: source.into(),
     };
     let default = |rule: &str| Origin::Default { rule: rule.into() };
+    // Who converts: the system's own parts on the Mac, this crate elsewhere.
+    let [by_colorsync, by_imageio] = if cfg!(target_os = "macos") {
+        [" by ColorSync", " by ImageIO"]
+    } else {
+        ["", ""]
+    };
     // H.273 code points when no profile overrides them.
     let cicp = color
         .cicp
@@ -911,7 +917,7 @@ pub fn interpret_still(
         Some(IccClass::DisplayP3) => (Primaries::DisplayP3, file("ICC profile (Display P3)")),
         Some(IccClass::Other) if colorsync => (
             Primaries::Bt709,
-            file("ICC profile, converted by ColorSync to Rec.709"),
+            file(&format!("ICC profile, converted{by_colorsync} to Rec.709")),
         ),
         Some(IccClass::Other) => (
             Primaries::Bt709,
@@ -921,21 +927,23 @@ pub fn interpret_still(
         ),
         Some(IccClass::ConvertedToSrgb) => (
             Primaries::Bt709,
-            file("Converted to sRGB by ImageIO from the file's color model and profile"),
+            file(&format!(
+                "Converted to sRGB{by_imageio} from the file's color model and profile"
+            )),
         ),
     };
     let transfer = if colorsync {
         (
             Transfer::Linear,
-            file("ICC profile, converted by ColorSync to linear light"),
+            file(&format!("ICC profile, converted{by_colorsync} to linear light")),
         )
     } else if let (false, Some(class)) = (float, color.icc_class.filter(|c| *c != IccClass::Other))
     {
         // Integer stills whose profile (or conversion) defines the sRGB curve.
         let source = match class {
-            IccClass::ConvertedToSrgb => {
-                "Converted to sRGB by ImageIO from the file's color model and profile (sRGB curve)"
-            }
+            IccClass::ConvertedToSrgb => &format!(
+                "Converted to sRGB{by_imageio} from the file's color model and profile (sRGB curve)"
+            ),
             IccClass::DisplayP3 => "ICC profile (Display P3, sRGB curve)",
             _ => "ICC profile equivalent to sRGB (sRGB curve)",
         };
@@ -1210,7 +1218,7 @@ mod tests {
             assert!(!si.colorsync, "{json}");
             assert_eq!(si.reading.primaries.value, Primaries::Bt709);
             assert_eq!(si.reading.transfer.value, Transfer::DisplayE);
-            assert!(source(&si.reading.primaries.origin).contains("Converted to sRGB by ImageIO"));
+            assert!(source(&si.reading.primaries.origin).contains("Converted to sRGB"));
             assert!(source(&si.reading.transfer.origin).contains("sRGB curve"));
         }
         // Overrides reinterpret the converted samples.

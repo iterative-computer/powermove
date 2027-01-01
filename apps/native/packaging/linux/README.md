@@ -93,6 +93,14 @@ icon and project type under the user's XDG data directory and leaves
 existing default applications alone. It is a plain `sh` script; the desktop's
 own `update-mime-database` and `update-desktop-database` read the new files.
 
+Inviting, joining, sharing code and what costs money need the person's yes,
+which polkit asks for. It knows Powermove's questions from
+`share/polkit-1/actions/com.zellzoi.powermove.policy`, which has to lie in
+`/usr/share/polkit-1/actions`: a package puts it there, and with the folder
+`install-desktop` says the command that does. Without it those things are
+refused. The account's sign-in and its key are in the desktop's keyring, and
+without one there is no signing in.
+
 `Powermove/control` names what the app calls or reads outside its folder, in
 the form of a Debian package's control file: curl, the system's certificates
 and the desktop portal. `install-desktop` says which of the first two are

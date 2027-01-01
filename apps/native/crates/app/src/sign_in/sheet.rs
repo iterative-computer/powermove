@@ -1,14 +1,18 @@
-//! The sign-in sheet: its window, its workers and its buttons.
+//! The sign-in sheet: its workers and its buttons. It is a window of its own
+//! on the Mac (`window.rs`) and stands over its window elsewhere (`drawn.rs`).
 use super::*;
-use gpui::{AnyWindowHandle, App, AppContext as _, Bounds, Entity, WindowBounds, WindowKind};
-use pm_shell::welcome_view::{OnAction, WelcomeView, sheet_size};
+use gpui::{App, Entity};
 use std::{cell::RefCell, rc::Rc};
 
-/// The open sign-in sheet: its flow, its view and window.
+#[cfg_attr(not(target_os = "macos"), path = "sheet/drawn.rs")]
+mod window;
+
+type OnAction = Rc<dyn Fn(&str, &mut App)>;
+/// The open sign-in sheet: its flow, its view and what shows it.
 struct Sheet {
     flow: SignInFlow,
-    view: Option<Entity<WelcomeView>>,
-    window: Option<AnyWindowHandle>,
+    view: Option<Entity<window::View>>,
+    window: Option<window::Shown>,
 }
 thread_local! {
     static OPEN: RefCell<Option<Rc<RefCell<Sheet>>>> = const { RefCell::new(None) };
@@ -19,58 +23,19 @@ pub fn open(parent: pm_shell::OsWindow, cx: &mut App) {
     if OPEN.with(|open| open.borrow().is_some()) {
         return;
     }
-    // The GPUI window `parent` is, for the sheet to hang from.
-    let Some(owner) = cx.windows().into_iter().find(|handle| {
-        handle
-            .update(cx, |_, window, _| {
-                pm_shell::os_window(window).is_some_and(|w| std::ptr::eq(&*w, &*parent))
-            })
-            .unwrap_or(false)
-    }) else {
-        return;
-    };
     let sheet = Rc::new(RefCell::new(Sheet {
         flow: SignInFlow::default(),
         view: None,
         window: None,
     }));
     OPEN.with(|open| *open.borrow_mut() = Some(sheet.clone()));
-    let on_action: OnAction = {
-        let sheet = sheet.clone();
-        Rc::new(move |id, cx| act(&sheet, id, cx))
-    };
-    let frame = sheet_frame(&sheet.borrow().flow);
-    let tokens = pm_shell::tokens();
-    let (w, h) = sheet_size();
-    let mut options = gpui::WindowOptions::new().kind(WindowKind::Dialog);
-    options.parent = Some(owner);
-    options.is_resizable = false;
-    options.is_minimizable = false;
-    options.is_movable = false;
-    let made = sheet.clone();
-    let opened = cx.open_window(
-        options.window_bounds(Some(WindowBounds::Windowed(Bounds::new(
-            gpui::point(gpui::px(0.), gpui::px(0.)),
-            gpui::size(gpui::px(w), gpui::px(h)),
-        )))),
-        move |window, cx| {
-            let view = cx.new(|cx| {
-                let mut view = WelcomeView::new(tokens, frame, on_action, cx);
-                view.sheet = true;
-                view.hold_focus(window, cx);
-                view
-            });
-            made.borrow_mut().view = Some(view.clone());
-            view
-        },
-    );
-    match opened {
-        Ok(handle) => sheet.borrow_mut().window = Some(handle.into()),
-        Err(error) => {
-            eprintln!("The sign-in sheet could not open: {error:#}");
-            OPEN.with(|open| *open.borrow_mut() = None);
-        }
+    if !window::show(&sheet, &parent, cx) {
+        OPEN.with(|open| *open.borrow_mut() = None);
     }
+}
+fn actions(sheet: &Rc<RefCell<Sheet>>) -> OnAction {
+    let sheet = sheet.clone();
+    Rc::new(move |id, cx| act(&sheet, id, cx))
 }
 
 /// Shows the flow as it stands.
@@ -91,7 +56,7 @@ fn close(sheet: &Rc<RefCell<Sheet>>, cx: &mut App) {
     let window = sheet.borrow_mut().window.take();
     OPEN.with(|open| *open.borrow_mut() = None);
     if let Some(window) = window {
-        let _ = window.update(cx, |_, window, _| window.remove_window());
+        window::take_away(window, cx);
     }
 }
 

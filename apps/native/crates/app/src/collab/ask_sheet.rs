@@ -1,15 +1,9 @@
 //! A question a push or a pull stopped at: what it is about, what can be
 //! said to it, and the buttons that say so. What each question reads is
 //! [`super::asking`]'s; this lays any of them out.
-use super::{form::Form, person::At};
+use super::{form::{Form, blank}, person::At};
 use crate::dialogs::sheet_layout::native::Sheet;
 use gpui::App;
-#[cfg(target_os = "macos")]
-use objc2::MainThreadMarker;
-#[cfg(target_os = "macos")]
-use objc2_app_kit::{NSButton, NSControlStateValueOff, NSControlStateValueOn};
-#[cfg(target_os = "macos")]
-use objc2_foundation::NSString;
 use pm_ext_history::diff;
 use std::rc::Rc;
 
@@ -101,24 +95,14 @@ pub enum Said<A> {
     No,
 }
 
-#[cfg(target_os = "macos")]
-fn radio(title: &str, on: bool, mtm: MainThreadMarker) -> objc2::rc::Retained<NSButton> {
-    let title = NSString::from_str(title);
-    let button = unsafe { NSButton::radioButtonWithTitle_target_action(&title, None, None, mtm) };
-    button.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
-    button
-}
-#[cfg(target_os = "macos")]
 fn sheet<A: Clone + PartialEq>(words: &Words<A>, tokens: &pm_design::Tokens) -> Sheet {
-    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (body, c) = (tokens.typography.body.into(), &tokens.colors);
-    let mut sheet = Sheet::new(&words.title, tokens, false, mtm);
+    let mut sheet = blank(&words.title, tokens);
     if !words.text.is_empty() {
         sheet.line(&words.text, body, c.secondary);
     }
     for (index, option) in words.options.iter().enumerate() {
-        let control = radio(&option.title, index == words.chosen, mtm);
-        sheet.option(&format!("option:{index}"), control.into_super());
+        sheet.radio(&format!("option:{index}"), &option.title, index == words.chosen);
         sheet.note(&option.note, &option.note, c.muted);
     }
     if let Some(also) = &words.also {
@@ -193,18 +177,7 @@ fn answer<A: Clone>(words: &Words<A>, on: impl Fn(usize) -> bool) -> Option<A> {
     let option = (0..words.options.len()).find(|index| on(*index)).map(|index| words.options[index].answer.clone());
     option.or_else(|| words.yes.as_ref()?.1.clone())
 }
-/// Nothing asks this off the Mac yet, so nothing goes on.
-#[cfg(not(target_os = "macos"))]
-pub fn open<A: Clone + PartialEq + 'static>(
-    _: Words<A>,
-    _: &At,
-    cx: &mut App,
-    said: impl FnOnce(Said<A>, &mut App) + 'static,
-) {
-    cx.defer(|cx| said(Said::No, cx));
-}
 /// Asks it on `at`. `said` gets one answer.
-#[cfg(target_os = "macos")]
 pub fn open<A: Clone + PartialEq + 'static>(
     words: Words<A>,
     at: &At,

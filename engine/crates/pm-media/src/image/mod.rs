@@ -4,7 +4,9 @@
 //! ImageIO for HEIF/HEIC, CMYK with a profile, the TIFF models the `image`
 //! crate does not read, animation frames, and anything else macOS reads;
 //! OpenEXR's C library for EXR; FFmpeg for DPX; resvg for SVG; and pictures
-//! the Mac opened for a machine that can't ([`opened`]).
+//! the Mac opened for a machine that can't ([`opened`]). Off the Mac
+//! (`no_imageio.rs`) FFmpeg, the `tiff` crate and `profile.rs` stand in for
+//! ImageIO and ColorSync; what they don't read is refused by name.
 //!
 //! Pixels are returned as they are stored, at the file's depth: an RGBA
 //! plane in pool memory (8 or 16-bit integer, half or float), or AVIF's
@@ -22,8 +24,11 @@ pub mod imageio;
 #[path = "no_imageio.rs"]
 pub mod imageio;
 pub mod jpeg;
+mod linear;
 pub mod opened;
 pub mod png_color;
+#[cfg(any(test, not(target_os = "macos")))]
+mod profile;
 pub mod raster;
 pub mod sequence;
 pub mod svg;
