@@ -1,5 +1,5 @@
 //! Settings is a window of its own again, one for the app (PM-375). The
-//! editor that opened it supplies the settings model for the AppKit form. Another
+//! editor that opened it supplies the settings model for the form. Another
 //! editor asking for Settings takes the window over, so Project settings and
 //! notes reflect the project it was asked from.
 pub(crate) mod form;
@@ -120,18 +120,20 @@ pub(crate) fn seen(view: &objc2_app_kit::NSView) {
     }
 }
 
-/// Frames the Settings window whose GPUI view is `view` (outside any update
-/// of that window) and sends what is done in its chrome to `owner`.
-#[cfg(target_os = "macos")]
+/// Connects the Settings window to the editor that opened it.
 pub(crate) fn install(
-    view: objc2::rc::Retained<objc2_app_kit::NSView>,
+    #[cfg(target_os = "macos")] view: objc2::rc::Retained<objc2_app_kit::NSView>,
     owner: Entity<Controller>,
     cx: &mut App,
 ) -> Option<Rc<SettingsChrome>> {
     let (tx, rx) = async_channel::unbounded();
+    #[cfg(target_os = "macos")]
     let chrome = Rc::new(SettingsChrome::install(view.clone(), tx)?);
+    #[cfg(not(target_os = "macos"))]
+    let chrome = Rc::new(SettingsChrome::install(tx, cx));
     chrome.update_sidebar_appearance();
     // A check of the window as built, for any bundle (release included).
+    #[cfg(target_os = "macos")]
     if let Some(path) = std::env::var_os("PM_NATIVE_SETTINGS_PROBE") {
         let probe = chrome.clone();
         cx.spawn(async move |cx| {
@@ -174,7 +176,10 @@ pub(crate) fn install(
     let runtime = owner.update(cx, |v, cx| {
         v.builtins.settings_chrome = Some(chrome.clone());
         v.builtins.settings_history = History::default();
+        #[cfg(target_os = "macos")]
         let mut form = form::Form::new(chrome.page());
+        #[cfg(not(target_os = "macos"))]
+        let mut form = form::Form::default();
         if let Some(section) = v.builtins.settings_reveal.take() {
             form.reveal(&section);
         }
@@ -196,6 +201,7 @@ pub(crate) fn install(
                 .await;
             let _ = tell_owner.update(cx, |v, cx| v.drain_builtins(cx));
             // Its page may come a moment after its sidebar.
+            #[cfg(target_os = "macos")]
             for _ in 0..50 {
                 let page = tell_owner.update(cx, |v, _| {
                     v.builtins.settings_form.as_ref().is_none_or(form::Form::has_page)
@@ -207,6 +213,7 @@ pub(crate) fn install(
                     .timer(std::time::Duration::from_millis(8))
                     .await;
             }
+            #[cfg(target_os = "macos")]
             seen(&view);
         })
         .detach();
@@ -215,13 +222,28 @@ pub(crate) fn install(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn install(_: Entity<Controller>, _: &mut App) -> Option<Rc<SettingsChrome>> {
-    None
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn render(_: &Entity<Controller>, _: &mut Window, _: &mut App) -> AnyElement {
-    div().into_any_element()
+pub(crate) fn render(owner: &Entity<Controller>, window: &mut Window, cx: &mut App) -> AnyElement {
+    owner.update(cx, |editor, cx| {
+        let tokens = base_tokens(&editor.host.borrow().tokens);
+        let Some(chrome) = editor.builtins.settings_chrome.clone() else {
+            return div().size_full().bg(rgb(tokens.colors.window)).into_any_element();
+        };
+        let page = editor.builtins.settings_form.as_mut()
+            .map(|form| form.render(&tokens, window, cx))
+            .unwrap_or_else(|| div().into_any_element());
+        let host = editor.host.clone();
+        // Recording gets first refusal, even for the window’s own shortcuts.
+        div().size_full()
+            .capture_key_down(move |event, window, cx| {
+                if host.borrow_mut().record_key(event) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            })
+            .child(chrome.render(page, &tokens, window, cx))
+            .child(pm_shell::menu_overlay(window, cx))
+            .into_any_element()
+    })
 }
 
 /// Settings › Project's poster: the first of `candidates` that exists, keyed
@@ -351,6 +373,11 @@ impl Controller {
     /// ⌘W): this editor no longer hosts it, and a restart of its panels does
     /// not show it again (PM-397).
     pub(crate) fn settings_closed(&mut self, _cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "macos"))]
+        if self.shortcut_recording.is_some() {
+            self.host.borrow_mut().record_next_key(false);
+            self.shortcut_recorded("escape", _cx);
+        }
         self.builtins.windows.remove("settings");
         self.cache_closed_settings_form();
         self.builtins.settings_chrome = None;
@@ -459,6 +486,8 @@ impl Controller {
         let active = input["active"].as_str().unwrap_or_default();
         chrome.show(&sections, active);
         chrome.set_search(input["query"].as_str().unwrap_or_default());
+        #[cfg(not(target_os = "macos"))]
+        cx.notify();
         if !active.is_empty() {
             self.builtins.settings_history.visit(active);
             // Come to from another page: who is in a workspace and what it

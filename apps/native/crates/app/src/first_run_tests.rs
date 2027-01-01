@@ -860,9 +860,112 @@ fn a_later_launch_that_fails_to_attach_gets_a_window() {
     let mut flow = Flow::new(plan);
     assert_eq!(flow.start(), vec![Effect::Enter(None)]);
     assert!(!flow.visible());
+    // An agent at work in the library is the one wait that shows.
+    flow.waiting_for_agent();
+    assert!(flow.visible());
+    titled(&flow.frame(), "Opening Powermove");
+    assert_eq!(flow.action("quit"), vec![Effect::Quit]);
+    // It let go: the window stays up, and no longer says that it waits.
+    flow.agent_let_go();
+    assert_eq!(flow.frame().status.as_deref(), Some("Opening Powermove…"));
+    flow.waiting_for_agent();
+    // The wait ends before the agent does: nothing failed.
+    flow.agent_still_working();
+    assert!(flow.visible());
+    titled(&flow.frame(), "An agent is still working");
+    assert_eq!(flow.action("quit"), vec![Effect::Quit]);
+    assert_eq!(flow.action("try_again"), vec![Effect::Enter(None)]);
+    flow.enter_failed("locked".into());
+    titled(&flow.frame(), "Your library couldn’t open");
+    assert_eq!(flow.action("try_again"), vec![Effect::Enter(None)]);
+    flow.entered();
+    flow.waiting_for_agent();
+    assert!(!flow.visible(), "a late word never reopens the window");
+    let mut flow = Flow::new(flow.plan.clone());
+    flow.start();
     flow.enter_failed("locked".into());
     assert!(flow.visible());
     assert_eq!(flow.action("quit"), vec![Effect::Quit]);
+}
+/// Stopping an agent's task takes a click and an answer, on either screen of
+/// the wait, and Return never gives that answer.
+#[test]
+fn an_agents_task_is_stopped_only_after_the_person_confirms_it() {
+    let (_temp, home) = home();
+    let mut plan = plan(&home);
+    plan.onboard = false;
+    plan.launch = Launch::Later;
+    let mut flow = Flow::new(plan);
+    flow.start();
+    let nothing = |flow: &mut Flow, id: &str| assert!(flow.action(id).is_empty(), "{id}");
+    // Nobody waits yet.
+    nothing(&mut flow, "stop_agent");
+    nothing(&mut flow, "stop_and_open");
+    assert!(!flow.visible());
+
+    flow.waiting_for_agent();
+    assert_eq!(flow.frame().default_action(), None);
+    nothing(&mut flow, "stop_and_open");
+    nothing(&mut flow, "stop_agent");
+    titled(&flow.frame(), "Stop the agent’s task?");
+    assert_eq!(flow.frame().default_action(), Some("keep_waiting"));
+    nothing(&mut flow, "keep_waiting");
+    assert_eq!(
+        flow.frame().status.as_deref(),
+        Some("Waiting for the agent…")
+    );
+
+    // The wait running out doesn't take the question away. The answer then
+    // asks for the library again too.
+    flow.action("stop_agent");
+    flow.agent_still_working();
+    titled(&flow.frame(), "Stop the agent’s task?");
+    assert_eq!(
+        flow.action("stop_and_open"),
+        vec![Effect::Enter(None), Effect::StopAgent]
+    );
+    assert_eq!(
+        flow.frame().status.as_deref(),
+        Some("Stopping the agent’s task…")
+    );
+    assert!(flow.visible());
+    nothing(&mut flow, "stop_agent");
+    nothing(&mut flow, "stop_and_open");
+    // It couldn't be stopped in a whole wait: nothing stays chosen.
+    flow.agent_still_working();
+    titled(&flow.frame(), "An agent is still working");
+    flow.action("stop_agent");
+    assert_eq!(flow.action("keep_waiting"), vec![Effect::Enter(None)]);
+
+    // During the wait the library is already being asked for.
+    flow.waiting_for_agent();
+    flow.action("stop_agent");
+    assert_eq!(flow.action("stop_and_open"), vec![Effect::StopAgent]);
+    // Chosen late: that wait ends before the agent's task has stopped. One
+    // more follows by itself, without stopping it again, and only one.
+    assert_eq!(flow.agent_still_working(), vec![Effect::Enter(None)]);
+    assert_eq!(
+        flow.frame().status.as_deref(),
+        Some("Stopping the agent’s task…")
+    );
+    nothing(&mut flow, "stop_and_open");
+    assert!(flow.agent_still_working().is_empty());
+    titled(&flow.frame(), "An agent is still working");
+    // The next stop has its own.
+    assert_eq!(flow.action("try_again"), vec![Effect::Enter(None)]);
+    flow.waiting_for_agent();
+    flow.action("stop_agent");
+    assert_eq!(flow.action("stop_and_open"), vec![Effect::StopAgent]);
+    assert_eq!(flow.agent_still_working(), vec![Effect::Enter(None)]);
+    flow.agent_let_go();
+    assert_eq!(flow.frame().status.as_deref(), Some("Opening Powermove…"));
+
+    // The agent finished while the question was up: it opens.
+    flow.waiting_for_agent();
+    flow.action("stop_agent");
+    flow.agent_let_go();
+    assert_eq!(flow.frame().status.as_deref(), Some("Opening Powermove…"));
+    nothing(&mut flow, "stop_and_open");
 }
 #[test]
 fn pause_waits_for_the_worker_and_resume_cannot_start_a_second_one() {
@@ -1332,6 +1435,10 @@ fn each_review_frame_shows_on_its_own_and_its_buttons_do_nothing() {
         ("original-running", "Quit the original app to continue"),
         ("original-elsewhere", "The original app might still be open"),
         ("library-failed", "Your library couldn’t open"),
+        ("agent-waiting", "Opening Powermove"),
+        ("agent-working", "An agent is still working"),
+        ("agent-stop", "Stop the agent’s task?"),
+        ("agent-stopping", "Opening Powermove"),
     ] {
         let mut flow = Flow::new(plan(&home));
         assert!(flow.show_for_review(name), "{name}");
@@ -2083,6 +2190,99 @@ fn onboarding_review_frames(
     .into_iter()
     .map(|(name, step)| (name.to_owned(), shown(step, &choices, accounts, None)))
     .collect()
+}
+
+/// A helper whose call outlasts the wait keeps the library and is not stopped,
+/// whichever way the app comes across it.
+#[test]
+fn an_agent_still_at_work_is_never_stopped() {
+    use std::io::BufRead as _;
+    let (_temp, home) = home();
+    let mut plan = plan(&home);
+    plan.launch = Launch::Later;
+    plan.config = None;
+    let profile = plan.profile.clone();
+    fs::create_dir_all(profile.join("store")).unwrap();
+    fs::create_dir_all(profile.join("mcp")).unwrap();
+    // Stands in for a helper that stopped listening and works on.
+    let mut helper = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import fcntl,json,os,sys,time
+library=open(sys.argv[1]+'/store/library.lock','w'); fcntl.flock(library,fcntl.LOCK_EX)
+json.dump({'pid':os.getpid()},library); library.flush()
+handoff=open(sys.argv[1]+'/mcp/handoff.lock','w'); fcntl.flock(handoff,fcntl.LOCK_EX)
+print('held',flush=True); time.sleep(60)",
+        ])
+        .arg(&profile)
+        .arg("--powermove-mcp")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut held = String::new();
+    std::io::BufReader::new(helper.stdout.take().unwrap())
+        .read_line(&mut held)
+        .unwrap();
+    let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+    let host = crate::mcp::Host::new(actor.handle(), profile.clone());
+    let library = Library {
+        kernel: actor.handle(),
+        tools: crate::mcp::Tools::new(host, home.join("exports")),
+        server: Default::default(),
+        attached: Default::default(),
+        handing_over: Default::default(),
+        agent_wait: std::time::Duration::from_millis(500),
+        opening: Default::default(),
+        plan,
+    };
+    // The window says that it waits while this is set.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let watched = |attempt: &dyn Fn() -> Option<anyhow::Error>| {
+        done.store(false, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let said = scope.spawn(|| {
+                let mut said = false;
+                while !done.load(Ordering::SeqCst) {
+                    said |= library.handing_over.load(Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                said
+            });
+            let error = attempt();
+            done.store(true, Ordering::SeqCst);
+            (error, said.join().unwrap())
+        })
+    };
+    let (opened, open_said) = watched(&|| library.open(None).err());
+    let (attached, attach_said) = watched(&|| {
+        attach_with_handoff(
+            &library.kernel,
+            &profile,
+            &library.handing_over,
+            library.agent_wait,
+        )
+        .err()
+    });
+    // During setup nobody is told, so it asks only briefly.
+    let patient = Library {
+        agent_wait: pm_mcp::transport::HANDOFF_WAIT,
+        ..library.clone()
+    };
+    let began = std::time::Instant::now();
+    let setup = patient.during_setup().open(None).err();
+    let asked = began.elapsed();
+    let alive = helper.try_wait().unwrap().is_none();
+    let _ = helper.kill();
+    let _ = helper.wait();
+    assert!(setup.is_some_and(|e| e.is::<AgentWorking>()));
+    assert!(asked < std::time::Duration::from_secs(20), "setup waited {asked:?}");
+    assert_eq!(held, "held\n");
+    assert!(opened.is_some_and(|e| e.is::<AgentWorking>()));
+    assert!(attached.is_some_and(|e| e.is::<AgentWorking>()));
+    assert!(alive, "the helper was stopped");
+    assert!(open_said && attach_said, "it never said that it waits");
+    assert!(!library.handing_over.load(Ordering::SeqCst), "the wait is over");
+    actor.shutdown();
 }
 
 /// The app's window comes as a new picture a few times a second: each frees

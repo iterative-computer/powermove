@@ -823,6 +823,43 @@ pub enum PlatformInput {
 }
 
 impl PlatformInput {
+    /// The event with every place in it moved by `by`.
+    pub(crate) fn moved(mut self, by: Point<Pixels>) -> Self {
+        match &mut self {
+            PlatformInput::MouseDown(e) => e.position += by,
+            PlatformInput::MouseUp(e) => e.position += by,
+            PlatformInput::MousePressure(e) => e.position += by,
+            PlatformInput::MouseMove(e) => e.position += by,
+            PlatformInput::MouseExited(e) => e.position += by,
+            PlatformInput::ScrollWheel(e) => e.position += by,
+            PlatformInput::Pinch(e) => e.position += by,
+            PlatformInput::LongPress(e) => {
+                e.start_position += by;
+                e.position += by;
+            }
+            PlatformInput::TouchDrag(e) => {
+                e.start_position += by;
+                e.position += by;
+            }
+            PlatformInput::Touch(e) => {
+                e.position += by;
+                if let Some(predicted) = &mut e.predicted_position {
+                    *predicted += by;
+                }
+            }
+            PlatformInput::FileDrop(
+                FileDropEvent::Entered { position, .. }
+                | FileDropEvent::Pending { position }
+                | FileDropEvent::Submit { position }
+                | FileDropEvent::Received { position, .. },
+            ) => *position += by,
+            PlatformInput::FileDrop(_)
+            | PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_) => {}
+        }
+        self
+    }
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
             PlatformInput::KeyDown { .. } => None,
