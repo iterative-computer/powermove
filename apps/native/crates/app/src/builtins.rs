@@ -875,6 +875,12 @@ impl Controller {
             pm_mcp::catalog::names(),
             pm_mcp::catalog::composition_names(),
         );
+        // A visual reply is a web page, and only the Mac has a viewer for one.
+        if cfg!(not(target_os = "macos")) {
+            for tools in [&mut environment.tools, &mut environment.composition_tools] {
+                tools.retain(|tool| tool != "publish_visual_reply");
+            }
+        }
         environment.user_mcp = crate::user_mcp::switch(cx);
         environment.runtime_updates = crate::updates::runtime_updates(cx);
         // The development switch: Settings › Providers (keys of the person's
