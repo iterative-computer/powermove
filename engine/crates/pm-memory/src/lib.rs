@@ -263,6 +263,12 @@ pub fn pressure_relief() {
         }
         malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
     }
+    // Glibc keeps what was freed in each thread's heap for that thread.
+    // SAFETY: callable at any time from any thread.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 #[cfg(target_os = "macos")]
