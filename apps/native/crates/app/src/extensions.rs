@@ -611,18 +611,6 @@ pub(crate) fn roots(profile: &std::path::Path) -> Vec<PathBuf> {
         profile.join("extensions"),
     ]
 }
-/// Where a project's extensions load from: nowhere off the Mac, where they
-/// would run without walls. A layer that uses one says it is missing.
-pub(crate) fn loadable(
-    profile: &std::path::Path,
-    scope: pm_compat_runner::host::ProjectScope,
-) -> (Vec<PathBuf>, pm_compat_runner::host::ProjectScope) {
-    if cfg!(target_os = "macos") {
-        (roots(profile), scope)
-    } else {
-        Default::default()
-    }
-}
 /// How long an open waits for the effects its extensions are loading before
 /// the project opens without them (their frames keep waiting).
 const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1074,14 +1062,13 @@ impl Controller {
                     .unwrap_or_default(),
                 ..Default::default()
             });
-        let (roots, scope) = loadable(&self.profile, scope);
         let host = ExtensionHost::start_scoped(
             HostConfig {
                 kernel: self.kernel.clone(),
                 frames,
                 rasters: Some(rasters.hooks()),
                 project: project.clone(),
-                roots,
+                roots: roots(&self.profile),
                 cache: self.profile.join("extensions-build"),
                 owner: Some(Arc::new(Clock(clock_tx))),
                 text: self
@@ -1096,6 +1083,8 @@ impl Controller {
             },
             scope,
         );
+        #[cfg(not(target_os = "macos"))]
+        host.no_page_comes();
         rasters.connect(host.raster_inbox());
         self.extensions.doc_id = doc_id;
         if let Some(doc_id) = doc_id {
@@ -3308,6 +3297,11 @@ impl Controller {
             return None;
         }
         let t = self.host.borrow().tokens.clone();
+        if cfg!(not(target_os = "macos")) {
+            let line = "Powermove can show it only there. The rest of its extension works here.";
+            let height = px((bounds.h - t.metrics.header).max(0.));
+            return Some(pm_shell::view::empty_state(&t, "This panel needs a Mac", line).h(height).into_any_element());
+        }
         // Layout uses the same full-width body as native rows. Splitter
         // grabs are protected separately by the shell's presentation mask.
         let body = layout::Rect {
@@ -3480,7 +3474,7 @@ impl Controller {
             }
         }
     }
-    /// No page here (`pm_compat_host::MacDomHost`): the panel stays empty.
+    /// No page here (`pm_compat_host::MacDomHost`): the panel says so.
     #[cfg(not(target_os = "macos"))]
     fn open_page(&mut self, _: String, _: u64, _: &mut Context<Self>) {}
     #[cfg(target_os = "macos")]

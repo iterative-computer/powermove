@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+const COMPUTER: &str = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
 const ORIGIN: &str = ".powermove-project-origin.json";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,9 +154,9 @@ impl Open {
                     format!("This project uses {count} extensions to render correctly.")
                 },
                 if full_access {
-                    "Extensions in a project can read your files and run programs on this Mac. Trust them only if you know who sent it."
+                    format!("Extensions in a project can read your files and run programs on this {COMPUTER}. Trust them only if you know who sent it.")
                 } else {
-                    "You can keep editing if you open without them."
+                    "You can keep editing if you open without them.".into()
                 },
                 vec![
                     Button::new("library", "Install to Library").leading(),
@@ -166,7 +167,7 @@ impl Open {
         } else {
             (
                 "Some project extensions are unavailable".into(),
-                "You can open the project and keep editing.",
+                "You can open the project and keep editing.".into(),
                 vec![Button::new("without", "Open Without")],
             )
         };
@@ -174,7 +175,7 @@ impl Open {
             surface: "project-extensions".into(),
             title,
             sheet_title: true,
-            line: line.into(),
+            line,
             rows,
             buttons,
             default: Some("without".into()),
@@ -346,14 +347,39 @@ pub fn sheet(
     .ok()?;
     Some(rx)
 }
+/// The same question, as Powermove asks its others here. Return and Escape
+/// open without them.
 #[cfg(not(target_os = "macos"))]
 pub fn sheet(
-    _: Frame,
+    frame: Frame,
     _: pm_design::Tokens,
-    _: gpui::AnyWindowHandle,
-    _: &mut AsyncApp,
+    parent: gpui::AnyWindowHandle,
+    cx: &mut AsyncApp,
 ) -> Option<async_channel::Receiver<Choice>> {
-    None
+    use crate::alert::{Alert, Button};
+    let mut words = frame.line;
+    for row in frame.rows {
+        words += "\n\n";
+        words += &row.text;
+        if let Some(detail) = row.detail {
+            words += "\n";
+            words += &detail;
+        }
+    }
+    // An alert's first button is the last one of the sheet.
+    let buttons = frame.buttons.iter().rev().map(|button| match button.id.as_str() {
+        "project" => Button::new(button.label.clone(), Choice::Project),
+        "library" => Button::new(button.label.clone(), Choice::Library),
+        _ => Button::new(button.label.clone(), Choice::Without).default().cancel(),
+    });
+    let asked = Alert::new(frame.title, words, buttons.collect()).sheet(&parent.into());
+    let (tx, rx) = async_channel::bounded(1);
+    cx.spawn(async move |_| {
+        let choice = asked.recv().await.ok().flatten();
+        let _ = tx.try_send(choice.unwrap_or(Choice::Without));
+    })
+    .detach();
+    Some(rx)
 }
 
 /// Captures the provider attribution from this window. Only the disk read

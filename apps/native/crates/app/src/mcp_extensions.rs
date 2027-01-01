@@ -75,7 +75,11 @@ const EXPORT: &str = "export:";
 
 pub(crate) fn watch(host: &Arc<ExtensionHost>, doc_id: u64) {
     if LOOP.running() {
-        host.pages_shown_without_a_window();
+        if cfg!(target_os = "macos") {
+            host.pages_shown_without_a_window();
+        } else {
+            host.no_page_comes();
+        }
         HOSTS.lock().unwrap().push((Arc::downgrade(host), doc_id));
         // After the push: the turn this starts finds the host.
         host_changed();
@@ -452,7 +456,6 @@ mod tests {
     /// What an extension host publishes wakes the loop: more than the one
     /// wake for the host itself.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "an old extension's host doesn't run here yet")]
     fn a_running_hosts_work_wakes_the_loop() {
         // On its own: the loop is the process's, and other tests start hosts.
         if let Err(ended) = crate::headless_input::tests::alone(

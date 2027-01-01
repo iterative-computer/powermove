@@ -118,6 +118,8 @@ enum Property {
     Av1c(Vec<u8>),
     Nclx([u8; 4]),
     Icc(Vec<u8>),
+    /// The item's coded size.
+    Ispe(u32, u32),
     Irot(u8),
     Imir(u8),
     /// width N/D, height N/D, horizontal offset N/D, vertical offset N/D.
@@ -336,6 +338,10 @@ fn property(ty: [u8; 4], body: &[u8]) -> Result<Property> {
             b"rICC" | b"prof" => Property::Icc(c.rest().to_vec()),
             _ => Property::Other,
         },
+        b"ispe" => {
+            c.full()?;
+            Property::Ispe(c.u32()?, c.u32()?)
+        }
         b"irot" => Property::Irot(c.u8()? & 3),
         b"imir" => Property::Imir(c.u8()? & 1),
         b"clap" => {
@@ -552,6 +558,26 @@ fn crop(image: &mut Av1Image, w: usize, h: usize) {
             .flat_map(|y| plane[y * ow * bps..][..pw * bps].iter().copied())
             .collect();
     }
+}
+
+/// The size `file` is shown at, as its boxes state it: nothing is decoded.
+pub fn size(file: &[u8]) -> Result<(usize, usize)> {
+    let meta = Meta::parse(file)?;
+    let (mut size, mut angle, mut axis, mut clap) = (None, None, None, None);
+    for p in meta.properties_of(meta.primary) {
+        match p {
+            Property::Ispe(w, h) => size = Some((*w as usize, *h as usize)),
+            Property::Irot(a) => angle = Some(*a),
+            Property::Imir(a) => axis = Some(*a),
+            Property::Clap(c) => clap = Some(*c),
+            _ => {}
+        }
+    }
+    let (w, h) = size
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .ok_or_else(|| invalid("no picture size"))?;
+    let (w, h) = clap.and_then(|c| clean_aperture(&c, w, h)).unwrap_or((w, h));
+    Ok(if orientation(angle, axis) >= 5 { (h, w) } else { (w, h) })
 }
 
 /// Reads the primary image of an AVIF.
