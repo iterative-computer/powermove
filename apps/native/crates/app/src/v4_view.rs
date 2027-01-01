@@ -8932,7 +8932,12 @@ impl Tooltip {
     }
 }
 impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The Mac's own menus take the pointer, and the tip goes with it.
+        #[cfg(not(target_os = "macos"))]
+        if pm_shell::menu_open(_window) {
+            return div().into_any_element();
+        }
         if self.in_the_way(cx) {
             return div().into_any_element();
         }
