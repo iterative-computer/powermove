@@ -52,3 +52,4 @@ opt-level = 3
 # engine/third_party/wgpu/POWERMOVE.md, docs/engine/perfbench.md).
 [patch.crates-io]
 wgpu = { path = "third_party/wgpu" }
+naga = { path = "third_party/naga" }

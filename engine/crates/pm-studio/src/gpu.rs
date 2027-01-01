@@ -2697,6 +2697,22 @@ fn uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// Where adapters come from: as pm-gpu's `instance`, which this crate does
+/// not depend on. Off the Mac the process keeps its first one, because
+/// NVIDIA's Vulkan driver crashes when it is unloaded under another thread.
+fn instance() -> wgpu::Instance {
+    let new = || {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
+        wgpu::Instance::new(desc)
+    };
+    if cfg!(target_os = "macos") {
+        return new();
+    }
+    static KEPT: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+    KEPT.get_or_init(new).clone()
+}
+
 impl Renderer {
     #[cfg(not(all(feature="metalfx",target_os="macos")))]
     pub fn allocated_gpu_bytes(&self)->Option<u64>{None}
@@ -2706,10 +2722,7 @@ impl Renderer {
     pub fn holds_spare_scaler(&self) -> bool { false }
     pub fn new(width: u32, height: u32) -> Result<Renderer, String> {
         crate::validation::target_bytes(width,height,u64::MAX)?;
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let adapter = pollster::block_on(instance().request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))
