@@ -31,4 +31,5 @@ for what in "CaptureWorkspace", "CaptureActiveScreen":  # Plasma 5.27 has only t
 os.close(theirs)
 reader.join()
 size = int(facts["width"]), int(facts["height"])
-Image.frombuffer("RGBA", size, b"".join(parts), "raw", "BGRA", int(facts["stride"]), 1).convert("RGB").save(sys.argv[1])
+order = "RGBA" if int(facts["format"]) in (16, 17, 18) else "BGRA"  # QImage's numbers; Plasma 6 has the first.
+Image.frombuffer("RGBA", size, b"".join(parts), "raw", order, int(facts["stride"]), 1).convert("RGB").save(sys.argv[1])

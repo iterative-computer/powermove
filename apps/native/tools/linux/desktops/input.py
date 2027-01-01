@@ -81,7 +81,8 @@ NAMED = {
     "Escape": 1, "BackSpace": 14, "Tab": 15, "Return": 28, "Control_L": 29, "Shift_L": 42, "Alt_L": 56,
     "space": 57, "F1": 59, "F2": 60, "F4": 62, "F5": 63, "F6": 64, "F10": 68, "F11": 87, "F12": 88, "Home": 102, "Up": 103,
     "Prior": 104, "Left": 105, "Right": 106, "End": 107, "Down": 108, "Next": 109, "Insert": 110, "Delete": 111,
-    "Super_L": 125, "minus": 12, "period": 52, "slash": 53, "comma": 51, "colon": None, "underscore": None,
+    "Super_L": 125, "minus": 12, "equal": 13, "bracketleft": 26, "bracketright": 27, "semicolon": 39, "apostrophe": 40,
+    "grave": 41, "backslash": 43, "comma": 51, "period": 52, "slash": 53,
 }
 
 
