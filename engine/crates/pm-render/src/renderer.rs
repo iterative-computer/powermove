@@ -756,6 +756,15 @@ impl Renderer {
         queued
     }
 
+    /// Whether stills and video whose samples are working values as they stand
+    /// (sRGB and Rec.709 in a Standard project) are read by a pass of their
+    /// own, without any colour conversion. The values are the same; a Vulkan
+    /// driver makes that pass in a fraction of the time. Off unless a host
+    /// asks, and set before anything is drawn.
+    pub fn set_plain_sources(&mut self, plain: bool) {
+        self.pipelines.plain_sources = plain;
+    }
+
     /// What makes the pass that reads stills and video into `format`, for a
     /// thread of the host's own. `None`: it is there.
     pub fn prewarm_source(

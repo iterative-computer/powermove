@@ -1411,7 +1411,8 @@ fn dispatch_source(
     let chroma_view =
         chroma.map_or_else(|| luma_view.clone(), |c| c.create_view(&Default::default()));
     let cr_view = cr.map_or_else(|| luma_view.clone(), |c| c.create_view(&Default::default()));
-    let layout = pipelines.source_layout(out.format());
+    let pipeline = pipelines.source(out.format(), uniform);
+    let layout = pipeline.get_bind_group_layout(0);
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pm source"),
         layout: &layout,
@@ -1446,7 +1447,7 @@ fn dispatch_source(
         label: Some("pm source"),
         timestamp_writes: None,
     });
-    pass.set_pipeline(pipelines.source(out.format()));
+    pass.set_pipeline(pipeline);
     pass.set_bind_group(0, &bind, &[]);
     pass.dispatch_workgroups(out.width().div_ceil(8), out.height().div_ceil(8), 1);
 }
