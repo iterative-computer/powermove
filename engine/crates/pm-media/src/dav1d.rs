@@ -194,7 +194,7 @@ impl Drop for Dav1dDecoder {
     }
 }
 
-/// One decoded AV1 image (an AVIF item): tightly packed planes, one byte
+/// One decoded AV1 or HEVC image (an AVIF or HEIC item): tightly packed planes, one byte
 /// per sample at 8 bits, two (little-endian) above.
 pub struct Av1Image {
     pub width: usize,

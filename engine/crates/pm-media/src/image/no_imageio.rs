@@ -114,6 +114,14 @@ pub fn read_frame(
     })
 }
 
+/// A TIFF's size as it is shown, from its header.
+pub fn tiff_size(file: &[u8]) -> Option<(usize, usize)> {
+    let mut file = tiff::decoder::Decoder::new(std::io::Cursor::new(file)).ok()?;
+    let (w, h) = file.dimensions().ok()?;
+    let turned = matches!(file.find_tag_unsigned::<u32>(tiff::tags::Tag::Orientation), Ok(Some(5..=8)));
+    Some(if turned { (h as usize, w as usize) } else { (w as usize, h as usize) })
+}
+
 /// A TIFF nobody here reads (a palette, Lab, planes), by name.
 fn refused(path: &Path) -> MediaError {
     let what = match tiff_short(path, 262) {
@@ -164,7 +172,7 @@ pub fn read_still(
     _: bool,
 ) -> Result<StillImage> {
     if format == ImageFormat::Heif {
-        return super::ffmpeg_picture(path, pool, format);
+        return super::avif::heic(path, pool)?.map_or_else(|| super::ffmpeg_picture(path, pool, format), Ok);
     }
     if format == ImageFormat::Tga {
         return super::raster::read(path, pool, format);
@@ -248,7 +256,7 @@ pub fn has_gain_map(path: &Path) -> Result<bool> {
         return Ok(false);
     }
     let file = std::fs::read(path)?;
-    Ok(super::avif::heif_properties(&file).is_some_and(|(_, _, mapped)| mapped))
+    Ok(super::avif::has_tone_map(&file))
 }
 
 /// A still through its own profile into premultiplied linear sRGB.
