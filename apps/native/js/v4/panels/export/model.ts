@@ -190,7 +190,8 @@ export interface ExportSnapshot {
   presets: { id: string; name: string; options: Options }[];
   capabilities: Record<
     Format,
-    { available: boolean; reason?: string; detail?: string }
+    /** `never`: no computer of this kind makes it, so the menu leaves it out. */
+    { available: boolean; never?: boolean; reason?: string; detail?: string }
   >;
   run: Run;
 }
