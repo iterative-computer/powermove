@@ -516,7 +516,16 @@ impl X11WindowState {
                     | xproto::EventMask::VISIBILITY_CHANGE,
             );
 
-        let mut bounds = params.bounds.to_device_pixels(scale_factor);
+        let mut bounds = params.bounds;
+        // Some window managers put a window that belongs to another over its middle, some where
+        // it asks to be.
+        if params.kind == WindowKind::Floating
+            && let Some(parent) = &parent_window
+        {
+            let under = parent.state.borrow().bounds;
+            bounds.origin = under.center() - Point::from(bounds.size) / 2.;
+        }
+        let mut bounds = bounds.to_device_pixels(scale_factor);
         if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
             log::warn!(
                 "Window bounds contain a zero value. height={}, width={}. Falling back to defaults.",

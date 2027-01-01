@@ -2,15 +2,15 @@
 #
 #   PM_APP=<package> PM_PROJECT=<a project> PM_OUT=<folder> run.sh ubuntu kde check.sh
 #
-# PM_PART is the part to do, window, menus or projects, a minute or two each:
-# they don't need each other and can run side by side. Without it, all three.
+# PM_PART is the part to do, window, menus, projects or beside, a minute or two
+# each: they don't need each other and can run side by side. Without it, all four.
 # PM_PROJECT has a picture with colours in its first frame.
 source "$here/steps.sh"
 "$PM_APP/install-desktop" >"$OUT/install.log" 2>&1
 cp "${PM_PROJECT:?}" "$HOME/Documents/Promo.pmv"
 # Settings > General > Open Projects In: Tabs.
 mkdir -p "$HOME/profile/store"
-echo '"tabs"' >"$HOME/profile/store/openProjectsIn.json"
+[[ ${PM_PART:-} = beside ]] || echo '"tabs"' >"$HOME/profile/store/openProjectsIn.json"
 
 part_window() {
   step "move it by its title"
@@ -182,6 +182,62 @@ part_projects() {
   pic again
 }
 
+raise() { look "$1"; go $((X + 300)) $((Y + 26)); sleep 0.2; click; sleep 0.8; } # by its title bar
+# The windows beside the editors, with each project in a window of its own.
+part_beside() {
+  rm -f "$HOME/profile/store/openProjectsIn.json"
+  place "$APP" 300 150
+  until_so "it isn't off the screen's middle" eval 'look && ((X >= 290 && Y >= 140))'
+
+  step "Settings opens over the middle of the editor, which stays usable"
+  key Control_L comma
+  until_so "no Settings window" look Settings
+  want "Open Projects In"
+  until_so "it isn't over the editor" over Settings Promo
+  pic settings
+  look Promo
+  go $((X + 26)) $((Y + 26))
+  sleep 0.2
+  click
+  sleep 1
+  go $((X + 50)) $((Y + 88))
+  want "New Window"
+  want "Open Projects In"
+  pic usable
+  key Escape
+  key Escape
+  hold Control_L comma
+  until_so "it doesn't get the keyboard" eval 'look Settings && [[ $STATE = *focus=true* ]]'
+  until_so "there aren't the editor and one Settings window" many 2
+
+  step "asked for from a second window, it opens over that one"
+  raise Promo
+  key Control_L Shift_L n
+  until_so "no second window" look Home
+  sleep 1
+  raise Home
+  pull 300 26 -200 40
+  key Control_L comma
+  until_so "it isn't over the second" over Settings Home
+  want "Open Projects In"
+  until_so "there aren't two editors and one Settings window" many 3
+  pic second
+
+  step "it goes with the window it belongs to"
+  raise Home
+  key Control_L Shift_L w
+  until_so "there is more than the first editor" many 1
+
+  step "Background Tasks opens over the middle, and there is one"
+  key Control_L 9
+  until_so "no Background Tasks" look "Background Tasks"
+  want "No Background Tasks"
+  until_so "it isn't over the editor" over "Background Tasks" Promo
+  pic tasks
+  key Control_L w
+  until_so "it is still there" many 1
+}
+
 step "start with a project"
 start "$HOME/Documents/Promo.pmv"
 want Promo 60 0 400 50
@@ -189,7 +245,7 @@ painted
 quiet
 pic start
 
-for part in ${PM_PART:-window menus projects}; do "part_$part"; done
+for part in ${PM_PART:-window menus projects beside}; do "part_$part"; done
 
 step "the × closes it, with no question"
 point -26 26

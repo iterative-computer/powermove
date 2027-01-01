@@ -1607,9 +1607,10 @@ impl LinuxClient for X11Client {
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
-        let parent_window = state
-            .keyboard_focused_window
-            .and_then(|focused_window| state.windows.get(&focused_window))
+        let parent_window = params
+            .parent_window
+            .and_then(|asked| state.windows.values().find(|w| w.window.state.borrow().handle == asked))
+            .or_else(|| state.windows.get(&state.keyboard_focused_window?))
             .map(|w| w.window.clone());
         let x_window = state
             .xcb_connection

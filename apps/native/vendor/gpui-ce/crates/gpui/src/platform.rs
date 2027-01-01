@@ -2832,6 +2832,10 @@ pub struct WindowParams {
     /// The native handle of [`WindowOptions::parent`].
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub parent: Option<raw_window_handle::RawWindowHandle>,
+
+    /// [`WindowOptions::parent`] itself: these platforms know their windows by it.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub parent_window: Option<AnyWindowHandle>,
 }
 
 /// Represents the status of how a window should be opened.
