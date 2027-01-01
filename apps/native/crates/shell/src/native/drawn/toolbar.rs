@@ -453,13 +453,17 @@ impl Bar {
         let mut rows: Vec<MenuEntry> = ADD
             .iter()
             .chain(spatial.then_some(&ADD_3D).into_iter().flatten())
-            .map(|(command, label)| match command.is_empty() {
+            .map(|(command, text)| match command.is_empty() {
                 true => MenuEntry::separator(),
-                false => MenuEntry {
-                    enabled: !around.menu.is_some_and(|menu| menu.disabled.contains(*command)),
-                    shortcut: menu::chord_for(command),
-                    ..MenuEntry::item(*label, *command)
-                },
+                false => {
+                    // A key that isn't in the menu stands behind the label.
+                    let (label, key) = text.trim_end_matches(')').split_once(" (").unzip();
+                    MenuEntry {
+                        enabled: !around.menu.is_some_and(|menu| menu.disabled.contains(*command)),
+                        shortcut: menu::chord_for(command).or(key.map(str::to_owned)),
+                        ..MenuEntry::item(label.unwrap_or(text), *command)
+                    }
+                }
             })
             .collect();
         let mut section = None;
@@ -787,6 +791,15 @@ mod tests {
         assert_eq!(rows.len(), STOCK_TOOLS + 1);
         assert_eq!(rows[STOCK_TOOLS].label, "Add");
         assert!(rows[STOCK_TOOLS].children.iter().any(|row| row.command == "import"));
+    }
+
+    #[test]
+    fn a_key_behind_a_label_is_the_rows_own() {
+        let state = MenuState::default();
+        let rows = Bar::default().add_menu(&Around { menu: Some(&state), ..around(false) });
+        let row = rows.iter().find(|row| row.command == "studio.addMenu").unwrap();
+        assert_eq!((row.label.as_str(), row.shortcut.as_deref()), ("Add 3D Object…", Some("⇧A")));
+        assert_eq!(menu::glyphs("⇧A"), "Shift+A");
     }
 
     #[test]
