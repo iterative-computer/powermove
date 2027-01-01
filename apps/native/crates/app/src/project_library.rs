@@ -7,12 +7,12 @@
 //! New Project; cards and rows read name, Active/Open tag and v1's facts line.
 use crate::{
     library_surface::{
-        appkit::new_project_sheet,
         controller::{Content, HostEffect, LibraryController},
         form::Format,
         kernel::KernelLibraryPort,
         model::*,
         places::{Place, absent},
+        project_sheet::{ProjectViews, new_project_sheet},
     },
     sheets::OpenSheet,
 };
@@ -544,7 +544,7 @@ impl ProjectLibrary {
     fn new_project_action(
         &mut self,
         action: &str,
-        views: &crate::library_surface::appkit::ProjectViews,
+        views: &ProjectViews,
         cx: &mut Context<Self>,
     ) -> bool {
         let sheet = self.sheet.clone();

@@ -1,17 +1,15 @@
 //! The New Project sheet: its rows, what each choice does to the form, and what
-//! the form says back.
+//! the form says back. The controls and the canvas beside them are `controls`'
+//! (`library_appkit.rs` on the Mac, `library_drawn.rs` elsewhere).
 use super::{
-    appkit::{popup, show_link},
+    appkit as controls,
     form::*,
-    sheet_layout::native::{Sheet, colour},
+    sheet_layout::native::Sheet,
 };
-use crate::sheets::OpenSheet;
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
-use objc2_app_kit::*;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use crate::sheets::{OpenSheet, hex_colour};
 
 #[path = "project_preview.rs"]
-mod preview;
+pub(super) mod preview;
 use preview::{Canvas, SHAPES};
 
 /// The Resolution menu's last item, after its divider.
@@ -19,13 +17,9 @@ const CUSTOM: usize = pm_builtins::RESOLUTIONS.len() + 1;
 
 /// What the sheet shows besides its controls.
 pub struct ProjectViews {
-    /// The card beside the form, and the canvas and proportions on it.
-    card: Retained<NSView>,
-    canvas: Retained<NSBox>,
-    ratio: Retained<NSTextField>,
-    /// The longest a canvas's side stands, and the gap to its proportions.
+    picture: controls::Picture,
+    /// The longest a canvas's side stands.
     side: f64,
-    gap: f64,
     danger: u32,
     /// The background as it was written when the sheet opened.
     seed: String,
@@ -33,43 +27,18 @@ pub struct ProjectViews {
 
 /// Publication and validation remain the form's; the caller binds the control
 /// ids to its input queue.
-pub fn new_project_sheet(
-    form: &NewProjectForm,
-    tokens: &pm_design::Tokens,
-) -> (Sheet, ProjectViews) {
-    let mtm = MainThreadMarker::new().unwrap();
+pub fn new_project_sheet(form: &NewProjectForm, tokens: &pm_design::Tokens) -> (Sheet, ProjectViews) {
     let tokens = &pm_shell::theme::window_tokens(tokens);
     let enabled = !form.submitting;
-    let mut sheet = Sheet::new(SHEET_TITLE, tokens, true, mtm);
-    let shapes = pm_shell::native_control::segments(mtm, &SHAPES.map(|(name, ..)| name));
-    shapes.setEnabled(enabled);
-    sheet.title_control("shape", "Shape", shapes);
-
-    let card = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-    let canvas = NSBox::new(mtm);
-    canvas.setBoxType(NSBoxType::Custom);
-    canvas.setTitlePosition(NSTitlePosition::NoTitle);
-    canvas.setBorderWidth(tokens.metrics.border.into());
-    canvas.setBorderColor(&NSColor::separatorColor());
-    canvas.setCornerRadius(tokens.radius.xs.into());
-    card.addSubview(&canvas);
-    let ratio = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-    ratio.setFont(Some(&NSFont::systemFontOfSize(tokens.typography.label.into())));
-    ratio.setTextColor(Some(&colour(tokens.colors.secondary)));
-    ratio.setAlignment(NSTextAlignment::Center);
-    card.addSubview(&ratio);
+    let mut sheet = controls::sheet(SHEET_TITLE, tokens);
+    controls::title_choice(&mut sheet, "shape", "Shape", &SHAPES.map(|(name, ..)| name), enabled);
     let side = f64::from(tokens.metrics.form_row) * 4.;
-    sheet.beside(&card, side + 2. * sheet.layout.pad);
+    let picture = controls::Picture::beside(&mut sheet, side, tokens);
 
     sheet.text("name", "Name", &form.name, false, enabled);
-    let names = pm_builtins::RESOLUTIONS.iter().map(|(name, ..)| (*name).to_owned());
-    let resolution = popup(mtm, names, 0, enabled);
-    if let Some(menu) = resolution.menu() {
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-    }
-    resolution.addItemWithTitle(&NSString::from_str(CUSTOM_PRESET));
-    resolution.selectItemAtIndex(form.preset.unwrap_or(CUSTOM) as isize);
-    sheet.control("resolution", "Resolution", resolution.into_super().into_super());
+    let sizes = pm_builtins::RESOLUTIONS.iter().map(|(name, ..)| *name);
+    let sizes = sizes.chain(["", CUSTOM_PRESET]).map(str::to_owned);
+    controls::popup(&mut sheet, "resolution", "Resolution", sizes, form.preset.unwrap_or(CUSTOM), enabled);
     // `1920 × 1080`, with the inspector Link in the unit column.
     sheet.pair(
         "Size",
@@ -80,57 +49,32 @@ pub fn new_project_sheet(
         "",
         enabled,
     );
-    for id in ["width", "height"] {
-        let field = &sheet.fields[id];
-        // A size reports when its editing ends, which applies the aspect link
-        // to a whole number rather than to every keystroke.
-        field.setContinuous(false);
-        // A cell property: NSTextField itself doesn't answer it (sending it
-        // there aborted the app on File ▸ New Project).
-        if let Some(cell) = field.cell() {
-            unsafe {
-                let _: () = objc2::msg_send![&*cell, setSendsActionOnEndEditing: true];
-            }
-        }
-    }
+    // A size reports when its editing ends, which applies the aspect link
+    // to a whole number rather than to every keystroke.
+    controls::report_at_end(&sheet, ["width", "height"]);
     sheet.button("link", "", enabled, false, false);
-    let link = sheet.buttons["link"].clone();
-    link.setBordered(false);
-    // The chain's tint shows the lock (`show_link`), so the button is
-    // momentary: a borderless on/off button would also draw its On state.
-    link.setButtonType(NSButtonType::MomentaryChange);
-    show_link(&link, form);
-    sheet.trailing(&link);
+    controls::link(&mut sheet);
+    controls::show_link(&sheet, form);
     sheet.number("fps", "Frame Rate", &form.fps, "fps", enabled);
     sheet.number("duration", "Duration", &form.duration, "s", enabled);
-    let well = NSColorWell::initWithFrame(NSColorWell::alloc(mtm), NSRect::ZERO);
-    well.setEnabled(enabled);
     // A preview only. The authored string is read back once the well changes (N3).
-    if let Some(rgb) = crate::sheets::hex_colour(&form.background) {
-        well.setColor(&colour(rgb));
-    }
-    sheet.swatch("background", "Background", well);
+    controls::swatch(&mut sheet, "background", "Background", hex_colour(&form.background), enabled);
     // Settings › Project › Color's Output, with its Mastering Peak only for HDR.
     let output = ProjectOutput::ALL.iter().position(|o| *o == form.output);
     let outputs = ProjectOutput::ALL.iter().map(|o| o.label().to_owned());
-    let outputs = popup(mtm, outputs, output.unwrap_or_default(), enabled);
-    sheet.control("output", "Output", outputs.into_super().into_super());
+    controls::popup(&mut sheet, "output", "Output", outputs, output.unwrap_or_default(), enabled);
     let peaks = pm_builtins::MASTERING_PEAKS;
     let peak = peaks.iter().position(|p| *p == form.mastering_peak);
     let peaks = peaks.iter().map(|p| format!("{p} nits"));
-    let peaks = popup(mtm, peaks, peak.unwrap_or_default(), enabled);
-    sheet.control("masteringPeak", "Mastering Peak", peaks.into_super().into_super());
+    controls::popup(&mut sheet, "masteringPeak", "Mastering Peak", peaks, peak.unwrap_or_default(), enabled);
     sheet.show_row("masteringPeak", form.output.hdr());
     let (label, create, cancel) = form.buttons();
     sheet.button("cancel", "Cancel", cancel, false, true);
     sheet.button("create", label, create, true, false);
     sheet.footer(&["cancel", "create"], None);
     let views = ProjectViews {
-        card,
-        canvas,
-        ratio,
+        picture,
         side,
-        gap: sheet.layout.gap,
         danger: tokens.colors.danger,
         seed: form.background.clone(),
     };
@@ -144,39 +88,16 @@ impl ProjectViews {
         let errors = form.validation();
         let error = (errors.name).or(errors.size).or(errors.fps).or(errors.duration);
         sheet.set_footer_message(error.unwrap_or_default(), self.danger);
-        sheet.buttons["create"].setEnabled(form.can_create());
+        controls::enable(sheet, "create", form.can_create());
 
         let canvas = Canvas::fit(&form.width, &form.height, self.side);
-        let shape = canvas.and_then(Canvas::shape).map_or(-1, |at| at as isize);
-        if let Some(shapes) = (sheet.controls.get("shape"))
-            .and_then(|c| c.downcast_ref::<NSSegmentedControl>())
-            .filter(|c| c.selectedSegment() != shape)
-        {
-            shapes.setSelectedSegment(shape);
-        }
-        if let Some(rgb) = crate::sheets::hex_colour(&form.background) {
-            self.canvas.setFillColor(&colour(rgb));
+        controls::show_choice(sheet, "shape", canvas.and_then(Canvas::shape));
+        if let Some(rgb) = hex_colour(&form.background) {
+            self.picture.fill(rgb);
         }
         // A size being typed keeps the last canvas it made.
-        let Some(canvas) = canvas else { return };
-        let (a, b) = canvas.ratio;
-        self.ratio.setStringValue(&NSString::from_str(&format!("{a}:{b}")));
-        let card = self.card.bounds().size;
-        let label = self.ratio.fittingSize().height.ceil();
-        let below = ((card.height - canvas.height - self.gap - label) / 2.).round();
-        let frame = |y: f64, width: f64, height: f64| {
-            let x = ((card.width - width) / 2.).round();
-            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
-        };
-        let of_canvas = frame(below + label + self.gap, canvas.width, canvas.height);
-        let of_label = frame(below, card.width, label);
-        let still = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-        if animate && !still {
-            self.canvas.animator().setFrame(of_canvas);
-            self.ratio.animator().setFrame(of_label);
-        } else {
-            self.canvas.setFrame(of_canvas);
-            self.ratio.setFrame(of_label);
+        if let Some(canvas) = canvas {
+            self.picture.show(canvas, animate);
         }
     }
 
@@ -206,7 +127,7 @@ impl ProjectViews {
             }
             "link" => {
                 form.linked = form.linked.map(|linked| !linked);
-                show_link(&open.sheet.buttons["link"], form);
+                controls::show_link(&open.sheet, form);
             }
             "output" | "masteringPeak" => {
                 if let Some((output, peak)) = open.popup("output").zip(open.popup("masteringPeak"))
