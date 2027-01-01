@@ -6892,7 +6892,10 @@ impl SurfaceView {
         {
             element = element.child(side_edges(scroll.clone(), ground, &self.table.tokens));
         }
-        if !cfg!(target_os = "macos") && self.own_sheet(node, window) {
+        if !cfg!(target_os = "macos")
+            && self.prepared.panel.export_surface
+            && (id == 0 || self.own_sheet(node, window))
+        {
             // Its card's own ground and corners (`sheets::export`), and never
             // taller than that.
             element = element.bg(transparent_black()).w_full().min_h_0();
