@@ -9,7 +9,6 @@ mod panel_previews;
 mod ring;
 
 use super::*;
-use crate::v4_compile::number_facts;
 use gpui_macos::native_text::{NativeTextSlot, TextEvent};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
@@ -3956,14 +3955,6 @@ fn load_poster(
         }
     })
     .detach();
-}
-
-fn field_value(node: &Node) -> String {
-    match node.props.get("value") {
-        Some(Value::String(value)) => value.clone(),
-        Some(Value::Number(value)) => number_facts(node).text(value.as_f64().unwrap_or_default()),
-        _ => String::new(),
-    }
 }
 
 impl Controller {

@@ -2,6 +2,7 @@ import { useState } from "preact/hooks";
 import * as UI from "../../src/components";
 import { clockDate, clockTime, daysAgo } from "../../src/clock";
 import type { ExportModel, QueueJob } from "./model";
+import { localWords } from "./spec";
 const { token: t } = UI;
 const row = {
   display: "flex",
@@ -225,7 +226,8 @@ function JobRow({
       )}
       <div style={{ ...row, flexShrink: 0, opacity: hover || focus || job.status === "Interrupted" ? 1 : 0 }}>
         {actions.map((action) => {
-          const [symbol, label] = icons[action];
+          const [symbol, words] = icons[action];
+          const label = localWords(words, model.state.system);
           return (
             <UI.ToolbarItem
               key={action}

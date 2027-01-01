@@ -1494,3 +1494,24 @@ test("a video on its way leaves the sheet free and keeps no place in line", asyn
   expect(lines.some((l) => l.includes("Move up"))).toBe(false);
   await f.root.dispose();
 });
+test("a format this kind of computer never makes is left out, unless it is the chosen one", async () => {
+  const seed = initial();
+  seed.capabilities.prores = { available: false, reason: "ProRes is made on a Mac.", never: true };
+  const shown = async (format: "mp4" | "prores") => {
+    const f = await mounted({ ...seed, options: { ...seed.options, format } });
+    const options = named(f.root, "export.format").props.options as { v: string }[];
+    await f.root.dispose();
+    return options.some((option) => option.v === "prores");
+  };
+  expect(await shown("mp4")).toBe(false);
+  expect(await shown("prores")).toBe(true);
+});
+test("off the Mac nothing speaks of a Mac", async () => {
+  const seed = { ...initial(), system: "linux" as const };
+  seed.run = { phase: "done", path: "/tmp/film.mp4" };
+  const f = await mounted(seed);
+  const said = JSON.stringify([...f.root.host.nodes.values()].map((n) => n.props));
+  expect(said).toContain("Show in Files");
+  expect(said).not.toMatch(/\bMac\b|in Finder|Touch ID/);
+  await f.root.dispose();
+});

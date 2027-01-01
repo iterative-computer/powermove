@@ -527,45 +527,41 @@ pub(crate) struct Display {
     shows: mpsc::Sender<Show>,
 }
 impl Display {
-    pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
+    pub(crate) fn new(gpu: &Gpu, threads: &crate::threads::Threads) -> Result<Self> {
         let progress = Arc::<Progress>::default();
         let (watched, watch) = mpsc::channel::<Watched>();
         let (device, far) = (gpu.device.clone(), progress.clone());
-        std::thread::Builder::new()
-            .name("pm-gpu-done".into())
-            .spawn(move || {
-                crate::qos::set_interactive_qos();
-                for (index, drawn, done) in watch {
-                    // A lost device answers at once: the engine is made anew.
-                    let _ = device.poll(wgpu::PollType::Wait {
-                        submission_index: Some(index),
-                        timeout: None,
-                    });
-                    let at = now();
-                    let mut state = far.state.lock().unwrap();
-                    let free = std::mem::replace(&mut state.free, at);
-                    drop(state);
-                    done(free, at);
-                    let mut state = far.state.lock().unwrap();
-                    state.drawn = state.drawn.max(drawn);
-                    far.moved.notify_all();
-                }
-            })?;
+        threads.spawn("pm-gpu-done", move || {
+            crate::qos::set_interactive_qos();
+            for (index, drawn, done) in watch {
+                // A lost device answers at once: the engine is made anew.
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: None,
+                });
+                let at = now();
+                let mut state = far.state.lock().unwrap();
+                let free = std::mem::replace(&mut state.free, at);
+                drop(state);
+                done(free, at);
+                let mut state = far.state.lock().unwrap();
+                state.drawn = state.drawn.max(drawn);
+                far.moved.notify_all();
+            }
+        })?;
         let (shows, show) = mpsc::channel::<Show>();
         let far = progress.clone();
-        std::thread::Builder::new()
-            .name("pm-screen".into())
-            .spawn(move || {
-                crate::qos::set_interactive_qos();
-                for show in show {
-                    let mut state = far.state.lock().unwrap();
-                    while state.drawn < show.at {
-                        state = far.moved.wait(state).unwrap();
-                    }
-                    drop(state);
-                    show.run();
+        threads.spawn("pm-screen", move || {
+            crate::qos::set_interactive_qos();
+            for show in show {
+                let mut state = far.state.lock().unwrap();
+                while state.drawn < show.at {
+                    state = far.moved.wait(state).unwrap();
                 }
-            })?;
+                drop(state);
+                show.run();
+            }
+        })?;
         Ok(Self {
             device: gpu.device.clone(),
             queue: gpu.queue.clone(),

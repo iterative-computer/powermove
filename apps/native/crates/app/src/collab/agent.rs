@@ -767,7 +767,7 @@ fn show(project: String, window: WeakEntity<Controller>, told: Told, open: Opens
                 told.failed("The project was closed.");
                 break;
             };
-            if crate::alert::can_attach_background_sheet(&at.window) {
+            if cx.update(|cx| crate::alert::can_attach_background_sheet(&at.window, cx)) {
                 told.shown();
                 let window = window.clone();
                 cx.update(|cx| open(Open { at, told, window }, cx));

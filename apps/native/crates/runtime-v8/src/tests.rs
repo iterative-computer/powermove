@@ -1523,8 +1523,11 @@ fn large_allocation_child() {
     eval(&quiet, "storage.n=3");
     eval(&big, "storage.n=5");
     let rest = at_rest(&f);
+    // V8's pointers are 4 bytes in the Mac's build and 8 in Linux's.
+    let held = if cfg!(target_os = "macos") { 8 << 20 } else { 4 << 20 };
+    let account = format!("globalThis.a=new Array({held}).fill(123);a.length");
     let source = match case.as_str() {
-        // 128 MiB in one array, far past a 16 MiB heap.
+        // 128 MiB and more in one array, far past a 16 MiB heap.
         "one" => "globalThis.a=new Array(32*1024*1024).fill(123);a.length",
         // Two of them retained.
         "two" => {
@@ -1532,12 +1535,12 @@ fn large_allocation_child() {
         }
         // 32 MiB under a 64 MiB ceiling: past what a full account holds,
         // or within one with room.
-        _ => "globalThis.a=new Array(8*1024*1024).fill(123);a.length",
+        _ => &account,
     };
     let result = wait(big.eval(source).unwrap());
     if case == "fits" {
         // Room in its ceiling and the account: it grows to hold the array.
-        assert_eq!(result.unwrap().value, "8388608");
+        assert_eq!(result.unwrap().value, held.to_string());
         let m = &wait(big.measure().unwrap()).unwrap()[0].memory;
         assert!(m.used_heap_bytes >= 32 * 1024 * 1024);
         assert!(m.reserved_heap_bytes >= m.used_heap_bytes, "{m:?}");

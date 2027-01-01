@@ -1,5 +1,5 @@
 //! Both windows read the same panel tree and dispatch through its listeners.
-use crate::session::Controller;
+use crate::{session::Controller, v4_compile::number_facts};
 use gpui::Context;
 use pm_shell::native_control::Kind;
 use pm_surface::{Id, Node, Surface, events::EventDetail, kit::Component};
@@ -63,6 +63,14 @@ fn disabled(node: &Node) -> bool {
         .get("disabled")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+fn field_value(node: &Node) -> String {
+    match node.props.get("value") {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) => number_facts(node).text(value.as_f64().unwrap_or_default()),
+        _ => String::new(),
+    }
 }
 
 fn button_title(surface: &Surface, node: &Node) -> String {

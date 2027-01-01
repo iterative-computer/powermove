@@ -21,6 +21,9 @@ mod coretext;
 pub(crate) mod linux;
 #[cfg(all(target_os = "linux", feature = "system"))]
 pub use linux::{BUNDLED_FONTS, LinuxRegistry, installed_family_axes, interface_fonts};
+/// A replay-only build has no local fonts.
+#[cfg(all(target_os = "linux", not(feature = "system")))]
+pub const BUNDLED_FONTS: &[&[u8]] = &[];
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub(crate) use coretext::accepts;
 #[cfg(all(target_os = "macos", feature = "system"))]
