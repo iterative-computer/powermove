@@ -52,6 +52,10 @@ Store helper and a fresh output directory.
 python3 package.py /path/to/powermove-native /path/to/pm-glsl-compiler /path/to/pm-store-helper out
 ```
 
+The Agent's core needs the pinned Zig: run `apps/native/vendor/fx/install-zig.sh`
+once. Without it the app holds only a stand-in, so build the app with
+`--features pm-agents/require-core`, which fails instead.
+
 Build the app with the `dist` profile and these in the environment, and the
 compiler with `--release`:
 
