@@ -635,14 +635,13 @@ impl Kit {
         self.t.translucency.hover * self.hovered(key)
             + if self.is_pressed(key) { self.t.translucency.pressed } else { 0. }
     }
-    /// The keyboard's ring round a control with corner `radius`, a hair off
-    /// it: neutral, and concentric with it.
-    pub fn focus_ring(&self, radius: f32) -> Div {
-        const OFF: f32 = 3.;
+    /// The keyboard's ring round a control with corner `radius`, `off` it:
+    /// neutral, and concentric with it.
+    pub fn focus_ring(&self, radius: f32, off: f32) -> Div {
         div()
             .absolute()
-            .inset(px(-OFF))
-            .rounded(px(radius + OFF))
+            .inset(px(-off))
+            .rounded(px(radius + off))
             .border(px(1.5))
             .border_color(ink(self.t.colors.focus, 0.7))
     }

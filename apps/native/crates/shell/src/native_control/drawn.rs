@@ -1407,7 +1407,9 @@ impl Render for NativeControl {
         let typed = self.field.is_some();
         let ringed = on && !typed && self.has_focus && window.last_input_was_keyboard();
         let face = if typed { face } else { self.heard(face, cx) };
-        let face = face.when(ringed, |d| d.child(kit.focus_ring(corner)));
+        // A panel cuts off what reaches past a well or a control that gives way.
+        let off = if self.well || self.fill { 0. } else { 3. };
+        let face = face.when(ringed, |d| d.child(kit.focus_ring(corner, off)));
 
         let (filter, shown) = reveal_paint(self.build);
         let dim = if style.disabled { 0.45 } else { 1. };
