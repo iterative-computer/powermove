@@ -17,6 +17,7 @@ use std::{
 };
 
 mod menu_bar;
+mod chooser;
 mod palette;
 pub(crate) mod popup;
 pub(crate) mod preferences;
@@ -821,17 +822,6 @@ impl Host {
 
     pub fn prompt_workspace_name(&self, _workspace: &str) {}
     pub fn edit_workspace_definition(&self, _json: &str) {}
-    pub fn open_chooser(
-        &mut self,
-        _owner: Option<OsWindow>,
-        _anchor: Rect,
-        _spec: super::chooser_rows::Spec,
-        _dismiss: Option<String>,
-    ) {
-    }
-    pub fn update_chooser(&mut self, _spec: super::chooser_rows::Spec, _dismiss: Option<String>) -> bool {
-        false
-    }
     pub fn close_flowchart(&mut self) {}
     pub fn flowchart_open(&self) -> bool {
         false
