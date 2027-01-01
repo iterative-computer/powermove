@@ -251,13 +251,6 @@ export const rows = {
     "Name these settings to reuse them in any project.",
   ],
 } as const;
-/** The same words where the person's computer is no Mac. */
-export const offMac = (words: string) =>
-  words
-    .replace("This Mac", "This Computer")
-    .replace("this Mac", "this computer")
-    .replace("Show in Finder", "Show in Files")
-    .replace(" with Touch ID", "");
 export const sizeError = "Enter a size from 16 to 8192 px.";
 /** With the Rec.709 label chosen for an SDR ProRes or MP4. */
 export const colorNoteRec709 =

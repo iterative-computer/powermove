@@ -2,7 +2,6 @@ import { useState } from "preact/hooks";
 import * as UI from "../../src/components";
 import { clockDate, clockTime, daysAgo } from "../../src/clock";
 import type { ExportModel, QueueJob } from "./model";
-import { offMac } from "./spec";
 const { token: t } = UI;
 const row = {
   display: "flex",
@@ -226,8 +225,7 @@ function JobRow({
       )}
       <div style={{ ...row, flexShrink: 0, opacity: hover || focus || job.status === "Interrupted" ? 1 : 0 }}>
         {actions.map((action) => {
-          const [symbol, words] = icons[action];
-          const label = model.state.system === "linux" ? offMac(words) : words;
+          const [symbol, label] = icons[action];
           return (
             <UI.ToolbarItem
               key={action}
