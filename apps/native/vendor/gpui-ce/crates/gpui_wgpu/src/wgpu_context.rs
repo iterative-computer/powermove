@@ -183,6 +183,7 @@ struct SelectedAdapter {
 }
 
 pub struct WgpuContext {
+    pub(crate) pipelines: std::sync::OnceLock<Arc<crate::wgpu_renderer::DevicePipelines>>,
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: Arc<wgpu::Device>,
@@ -624,6 +625,7 @@ impl WgpuContext {
         let backend = WgpuBackend::Native(info.backend);
 
         Ok(Self {
+            pipelines: Default::default(),
             instance,
             adapter,
             backend,
