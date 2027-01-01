@@ -1037,22 +1037,15 @@ mod tests {
         Ok(())
     }
 
-    /// P-WGPU-DEVICE, P-TEXTURE: the app makes the device, and what it draws
-    /// on it is painted where it is.
+    /// P-WGPU-TEXTURE, and P-WGPU-SHARED's feature on the device it is made on.
     #[test]
-    fn a_texture_of_the_apps_own_device_is_painted_over_what_is_there() -> anyhow::Result<()> {
-        let made = Arc::<Mutex<Option<wgpu::Device>>>::default();
-        let slot = made.clone();
-        let requirements = WgpuDeviceRequirements {
-            device: Some(Arc::new(move |adapter| {
-                let parts = gpui::block_on(adapter.request_device(&Default::default()))?;
-                *slot.lock().unwrap() = Some(parts.0.clone());
-                Ok(parts)
-            })),
-            ..Default::default()
-        };
-        let context = WgpuContext::new_headless(Some(&requirements))?;
-        assert_eq!(made.lock().unwrap().as_ref(), Some(&*context.device));
+    fn a_texture_is_painted_over_what_is_there() -> anyhow::Result<()> {
+        let context = WgpuContext::new_headless(None)?;
+        let shared = wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD;
+        assert_eq!(
+            context.device.features() & shared,
+            context.adapter.features() & shared
+        );
 
         // Half of a red, premultiplied, above a blue.
         let texture = context.device.create_texture(&wgpu::TextureDescriptor {

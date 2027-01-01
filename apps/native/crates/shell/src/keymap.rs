@@ -181,6 +181,10 @@ pub fn platform_assignments(mut table: Vec<Binding>) -> Vec<Binding> {
         .collect();
     let priority = |b: &Binding| (b.id.starts_with("user."), b.chord.starts_with("cmd+"));
     for b in &mut table {
+        // F10 opens the menu, including in the Resolve preset.
+        if b.command == "timeline.overwriteClip" && b.chord == "f10" {
+            b.chord = "ctrl+f10".into();
+        }
         // These are independent Control shortcuts, not aliases. Keep the
         // frame keys and Save As, and give their neighbours unused keys.
         if b.chord
@@ -602,6 +606,11 @@ mod tests {
             // A deliberate fallback already shares a portable key. Detect
             // new collisions, even where the two rows have equal priority.
             for (i, a) in physical.iter().enumerate() {
+                assert!(
+                    !matches!(a.chord.as_str(), "f10" | "f11" | "ctrl+m" | "ctrl+q"
+                        | "ctrl+tab" | "ctrl+shift+tab"),
+                    "{id}: {a:?} is taken by the window"
+                );
                 for b in &physical[..i] {
                     if a.chord == b.chord {
                         let source = |row: &Binding| {

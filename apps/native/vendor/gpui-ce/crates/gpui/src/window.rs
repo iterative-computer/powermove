@@ -10065,6 +10065,8 @@ mod tests {
         });
 
         // Once the outer App borrow ends, the preserved callback runs on the next tick.
+        // This window isn't focused, so a tick within its frame interval is put off.
+        std::thread::sleep(WindowOptions::default().inactive_frame_interval.unwrap());
         platform.simulate_frame_request(RequestFrameOptions::default());
         assert!(
             ran.get(),
