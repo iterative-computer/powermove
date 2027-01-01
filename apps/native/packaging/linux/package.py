@@ -56,6 +56,15 @@ def strip(binary, debug):
     command("strip", "--strip-unneeded", binary)
 
 
+def version(app, local):
+    """The package's version, with the commit the app itself reports."""
+    commit = os.environ.get("PM_BUILD_COMMIT", "dev")
+    if not local and (commit == "dev" or commit.encode() not in app.read_bytes()):
+        raise SystemExit(f"{app.name} was not built as PM_BUILD_COMMIT={commit} (README.md)")
+    number = re.search(r'^version = "(.+)"', (HERE.parents[1] / "Cargo.toml").read_text(), re.M)[1]
+    return f"Version: {number}+{commit}\n"
+
+
 def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
     lib = root / "lib"
     lib.mkdir(parents=True)
@@ -125,6 +134,7 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
             if not SHARED.match(name) and source.resolve().parent != lib.resolve():
                 raise SystemExit(f"{binary.name} still loads {name} outside the package")
     copy(HERE / "install-desktop", root / "install-desktop")
+    (root / "control").write_text(version(app, local) + (HERE / "control").read_text())
     copy(HERE / f"{APP}.desktop", root / f"share/applications/{APP}.desktop")
     copy(HERE / f"{APP}.xml", root / f"share/mime/packages/{APP}.xml")
     copy(HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg",

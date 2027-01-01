@@ -416,6 +416,7 @@ pub fn run_file(path: &Path, only: Option<&[Backend]>, purpose: DecodePurpose) -
                 copied += 1;
             }
             match &f.pixels {
+                #[cfg(target_os = "macos")]
                 Pixels::CoreVideo(_) => {}
                 Pixels::Pool(p) => assert!(
                     p.planes

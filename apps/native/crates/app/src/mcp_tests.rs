@@ -902,6 +902,9 @@ fn independent_window_stays_usable_while_another_window_awaits_recovery() {
         "Effect + Logo Panel — Cut".into(),
     );
 
+    assert_eq!(f.host.window_recovering("recovering-ae"), Some(1));
+    assert_eq!(f.host.window_recovering("unrelated"), None);
+
     // 1. When Window 1 (the recovering window) is active, default start_session
     //    is refused — even if an ignored `projectId` is smuggled in args.
     f.host.activate_window(1);
@@ -984,6 +987,7 @@ fn independent_window_stays_usable_while_another_window_awaits_recovery() {
     // 5. Clearing Window 1's recovery restores normal behavior.
     f.host.clear_window_recovering(1);
     assert!(f.host.recovering_error_for(Some("recovering-ae")).is_none());
+    assert_eq!(f.host.window_recovering("recovering-ae"), None);
 }
 
 #[::core::prelude::v1::test]
@@ -1096,9 +1100,8 @@ fn window_jumps_import_completion_keeps_the_key_windows_project() {
         "delta",
         "and becomes MCP's"
     );
-    // Every window has a project: the key window's is replaced (v1's one
-    // window). MCP places it, the window is told, and alpha stays open until
-    // the window closes it itself.
+    // Every window has a project: MCP places it in the key window, which is
+    // told, and alpha stays open.
     host.activate_window(1);
     host.open("gamma".into(), project("gamma")).unwrap();
     assert!(woke(&first) && !woke(&second) && !woke(&third));
@@ -1108,11 +1111,16 @@ fn window_jumps_import_completion_keeps_the_key_windows_project() {
         "MCP doesn't close a project a window still shows"
     );
     assert_eq!(host.window_session(2), Some(beta));
-    // A closed window's project is no longer anyone's.
+    // A closed window's project is no longer anyone's; the one that waited
+    // there waits for another window, which is told.
     host.detach_window(1);
-    assert_eq!(host.session_of("gamma"), None);
-    // Two opens before a window catches up: the first placement nobody took is
-    // closed (no session or lock left behind); the window takes the second.
+    assert_eq!(host.session_of("alpha"), None);
+    assert_eq!(host.current().unwrap().project, "gamma");
+    assert!(woke(&second) && !woke(&third));
+    assert_eq!(host.hand_over(2).unwrap().project, "gamma");
+    // Two opens before a window catches up: both stay open and MCP means the
+    // later one. The empty window shows the first and is told again, then
+    // hands the second over to a window of its own.
     let fourth = host.attach_window(4);
     host.activate_window(4);
     host.open("epsilon".into(), project("epsilon")).unwrap();
@@ -1121,13 +1129,18 @@ fn window_jumps_import_completion_keeps_the_key_windows_project() {
     assert!(
         host.kernel
             .published("epsilon")
-            .is_none_or(|p| p.session.is_none()),
-        "the displaced placement was closed"
+            .is_some_and(|p| p.session.is_some()),
+        "a project waiting for its window stays open"
     );
-    assert_eq!(host.claim_placed(4).unwrap().project, "zeta");
-    // Once taken, a later open leaves it to the window to close.
+    assert_eq!(host.current().unwrap().project, "zeta");
+    assert_eq!(host.claim_placed(4).unwrap().project, "epsilon");
+    assert!(woke(&fourth), "one more waits");
+    assert_eq!(host.current().unwrap().project, "zeta");
+    assert_eq!(host.hand_over(4).unwrap().project, "zeta");
+    assert!(!woke(&fourth));
+    // Once taken, a later open leaves it open.
     host.open("eta".into(), project("eta")).unwrap();
-    assert!(host.kernel.published("zeta").unwrap().session.is_some());
+    assert!(host.kernel.published("epsilon").unwrap().session.is_some());
     assert_eq!(host.window_session(4).unwrap().project, "eta");
     actor.shutdown();
 }

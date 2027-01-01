@@ -399,6 +399,10 @@ pub(crate) fn pages() -> Vec<(&'static str, u64, Option<Frame>)> {
     let mut building = Ask::default();
     building.write("Make it light, with a bigger timeline");
     let _ = building.send("claude", Default::default(), false);
+    let mut later = Ask::default();
+    later.write("Make it light, with a bigger timeline");
+    let _ = later.send("claude", Default::default(), false);
+    later.later(1);
     let ready = |viewing| {
         let mut ask = Ask { build: Build::Ready, sent: 1, menu: 2, viewing, ..Ask::default() };
         ask.live = pm_shell::welcome_view::editor_picture()
@@ -417,6 +421,7 @@ pub(crate) fn pages() -> Vec<(&'static str, u64, Option<Frame>)> {
         ("06-words-lift", 400, step(Step::Building, &building, &signed, &choices)),
         ("07-words-to-dots", 700, step(Step::Building, &building, &signed, &choices)),
         ("08-building", 4300, step(Step::Building, &building, &signed, &choices)),
+        ("08-building-later", 2500, step(Step::Building, &later, &signed, &choices)),
         ("09-account", 1500, step(Step::Account, &building, &signed, &choices)),
         ("10-speech-local", 1500, step(Step::Transcription, &building, &signed, &choices)),
         ("11-speech-cloud", 1000, step(Step::Transcription, &building, &signed, &cloud(&offer))),
@@ -425,6 +430,7 @@ pub(crate) fn pages() -> Vec<(&'static str, u64, Option<Frame>)> {
         ("14-editor-ready", 1200, step(Step::Transcription, &ready(false), &signed, &choices)),
         ("15-yours", 3000, step(Step::Transcription, &ready(true), &signed, &choices)),
         ("16-done-building", 2500, step(Step::Workspace, &building, &signed, &choices)),
+        ("16-done-later", 2500, step(Step::Workspace, &later, &signed, &choices)),
         ("17-done", 2800, step(Step::Workspace, &ready(false), &signed, &choices)),
     ]
 }

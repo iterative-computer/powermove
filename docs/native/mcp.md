@@ -14,9 +14,18 @@ window (`attach_window`/`bind_window`), and windows never follow one another.
 The key window is MCP's default project; tools reach a project in whichever
 window shows it. `open_project` of a project a window shows makes that window
 MCP's; otherwise it opens in the key window if empty, else in an empty window,
-else replaces the key window's project (v1's one window). Only that window is
-told, and it closes its previous project itself: MCP never closes a project a
-window still shows. A windowless host uses slot 0.
+else the key window is told, keeps its own project and hands the new one over
+(`hand_over`) to a window or tab it opens. Tools find the project on that way
+too. Several can wait for one window, which takes them in order. MCP never
+closes a project a window still shows or has yet to take. A windowless host uses
+slot 0; the first window to open takes over what is there. A window due to
+reopen its own project at launch does that first: the first window that is ready
+takes what waits for the others (`window_ready`). What waits for a window that
+closes waits for another, or for the next to open.
+
+A connection's next session works in the project it last created or opened,
+whichever window is key by then. If that project has closed, `start_session`
+says so once. Sessions after that one start in the key window's project again.
 
 `app/src/mcp_services.rs` holds the production hosts:
 
@@ -123,7 +132,7 @@ row's input schema, description and name match v1.2.0.
 | Name | Schema identical | Body | Backing / remaining adapter |
 |---|---|---|---|
 | `list_projects` | Yes | Implemented | Kernel shell Recent / native library |
-| `create_project` | Yes | Implemented | Kernel shell Open(New), Save; synthetic empty project |
+| `create_project` | Yes | Implemented | Kernel shell Open(Created), which saves it once; synthetic empty project |
 | `open_project` | Yes | Implemented | Kernel shell Open(Library), recovery and locks |
 | `start_session` | Yes | Implemented | Connection state, pinned document identity, isolated workspace |
 | `publish_extensions` | Yes | Pending | V8/Svelte compiler exists; missing complete API pack, source scanner, isolated activation validation and atomic source promotion/reload coordinator |

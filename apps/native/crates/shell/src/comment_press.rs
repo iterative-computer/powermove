@@ -1,7 +1,6 @@
-//! The Comment tool over the interface: while it is in hand a press anywhere
-//! in the editor window but on the picture (whose comments the viewer takes),
-//! the tools and the window's own buttons marks a place for a comment instead
-//! of reaching what is under it. With ⌘ held the interface works as ever.
+//! The Comment tool marks the interface. The viewer handles its own comments,
+//! and the window buttons, tools and Agent keep their gestures. Hold ⌥ to
+//! mark the docked Agent panel or ⌘ to use any control normally.
 use super::*;
 
 /// A press that moved less than this (points) is a click.
@@ -116,15 +115,20 @@ fn area(a: [f64; 2], b: [f64; 2]) -> [f64; 4] {
 }
 
 impl Host {
+    pub(crate) fn comment_crosshair(&self, x: f32, y: f32) -> bool {
+        self.comment_ground.crosshair(x, y, NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option))
+    }
     /// The Comment tool is in hand or not, and whether a comment is open.
     /// Told again as long as it is, which puts the tip away when the pointer
     /// left the window without a word.
-    pub fn set_commenting(&self, on: bool, writing: bool) {
+    pub fn set_commenting(&self, on: bool, writing: bool, list: Option<crate::layout::Rect>) {
         let own = &self.comment_press;
         own.on.set(on);
         own.writing.set(writing);
+        self.comment_ground.list.set(list);
         if !on {
             *own.press.borrow_mut() = None;
+            self.comment_ground.clear();
             *own.tip.borrow_mut() = None;
             return;
         }
@@ -135,7 +139,13 @@ impl Host {
     }
     fn show_comment_tip(&self, here: bool) {
         let own = &self.comment_press;
-        let shown = here && !own.writing.get() && NSApplication::sharedApplication(self.window.mtm()).isActive();
+        let shown = here
+            && !own.writing.get()
+            && NSApplication::sharedApplication(self.window.mtm()).isActive()
+            && {
+                let (x, y) = self.pointer();
+                self.comment_crosshair(x, y)
+            };
         let mut tip = own.tip.borrow_mut();
         if shown || tip.is_some() {
             tip.get_or_insert_with(|| Tip::over(&self.window, &self.tokens)).show(&self.window, shown);
@@ -173,7 +183,7 @@ impl Host {
         [p.x, if self.gpui.isFlipped() { p.y } else { self.gpui.bounds().size.height - p.y }]
     }
     /// The control of AppKit's own under the pointer, or `Err` for the ones
-    /// that keep their clicks: the tools and the window's buttons.
+    /// that keep their clicks: the tools, Agent launcher and window buttons.
     fn appkit_control(&self, e: &NSEvent) -> Result<Option<Control>, ()> {
         let frame = self.window.contentView().and_then(|v| unsafe { v.superview() });
         let mut next = frame.and_then(|v| v.hitTest(e.locationInWindow()));
@@ -189,7 +199,7 @@ impl Host {
                 return Err(());
             }
             let id = objc2_app_kit::NSAccessibility::accessibilityIdentifier(&*view);
-            if id.is_some_and(|id| id.to_string() == "shell.toolbar.tools") {
+            if id.is_some_and(|id| matches!(id.to_string().as_str(), "shell.toolbar.tools" | "shell.toolbar.agent")) {
                 return Err(());
             }
             if control.is_none()
@@ -235,6 +245,9 @@ impl Host {
                     return false;
                 }
                 let at = self.window_point(e);
+                if self.comment_ground.agent_takes(at[0] as f32, at[1] as f32, e.modifierFlags().contains(NSEventModifierFlags::Option)) {
+                    return false;
+                }
                 let on = |r: &crate::layout::Rect| {
                     (r.x..r.x + r.w).contains(&(at[0] as f32)) && (r.y..r.y + r.h).contains(&(at[1] as f32))
                 };

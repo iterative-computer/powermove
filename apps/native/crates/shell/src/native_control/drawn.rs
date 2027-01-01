@@ -399,7 +399,7 @@ impl NativeControl {
         self.shaped(Shape::Bar, height, Some(width));
     }
     /// What it does, in words, for its tooltip.
-    pub(crate) fn help(&self, help: &str) {
+    pub fn help(&self, help: &str) {
         self.help.replace(Some(help.to_owned().into()));
     }
     /// Another title on a button that stays while the page under it changes.

@@ -179,6 +179,12 @@ struct Windows {
     slots: std::collections::BTreeMap<u64, Slot>,
     /// The key editor window: where MCP opens and which project it means by default.
     active: Option<u64>,
+    /// Projects one window handed over to another that is still opening
+    /// (see `Host::hand_over`): in no slot until that window shows them.
+    moving: Vec<SessionHandle>,
+    /// The project MCP means by default while no window has it in front: one
+    /// that is moving, or waits behind another. Until a window becomes key.
+    leading: Option<SessionHandle>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RecoveringWindow {
@@ -189,16 +195,20 @@ struct RecoveringWindow {
 struct Slot {
     /// What the window shows (it reports it).
     shown: Option<SessionHandle>,
-    /// What MCP placed there and the window hasn't taken yet.
-    placed: Option<SessionHandle>,
+    /// What MCP placed there and the window hasn't taken yet, oldest first:
+    /// agents can open several before the window catches up.
+    placed: std::collections::VecDeque<SessionHandle>,
     changed: Option<async_channel::Sender<()>>,
+    /// The window has yet to reopen the project it showed at the last quit
+    /// (or closes, having failed to): what MCP placed goes to another if it can.
+    restoring: bool,
     /// Set while this window waits on a human recovery or extension consent choice.
     recovering: Option<RecoveringWindow>,
 }
 impl Slot {
     /// What the window shows, or is about to.
     fn session(&self) -> Option<&SessionHandle> {
-        self.placed.as_ref().or(self.shown.as_ref())
+        self.placed.back().or(self.shown.as_ref())
     }
     fn is_recovering(&self) -> bool {
         self.recovering.is_some()
@@ -214,13 +224,17 @@ impl Windows {
     /// Where MCP opens a project: the key window if it's empty and not awaiting
     /// recovery, else another non-recovering empty window, else the key window
     /// if not recovering, else another non-recovering window, else WINDOWLESS.
+    /// A window yet to reopen its own project comes after all the others.
     /// Never displaces a window currently holding a human recovery choice.
     fn open_target(&self) -> u64 {
         let target = self.target();
+        let ready = |w: &u64| {
+            *w != WINDOWLESS
+                && self.slots.get(w).is_some_and(|s| !s.is_recovering() && !s.restoring)
+        };
         let empty_free = |w: &u64| {
-            self.slots
-                .get(w)
-                .is_some_and(|s| s.session().is_none() && !s.is_recovering())
+            (ready(w) || *w == WINDOWLESS)
+                && self.slots.get(w).is_some_and(|s| s.session().is_none())
         };
         if empty_free(&target) {
             return target;
@@ -233,6 +247,12 @@ impl Windows {
         {
             return w;
         }
+        if ready(&target) {
+            return target;
+        }
+        if let Some(w) = self.slots.keys().copied().find(ready) {
+            return w;
+        }
         if self.slots.get(&target).is_some_and(|s| !s.is_recovering()) {
             return target;
         }
@@ -242,11 +262,38 @@ impl Windows {
             .find(|w| *w != WINDOWLESS && self.slots.get(w).is_some_and(|s| !s.is_recovering()))
             .unwrap_or(WINDOWLESS)
     }
+    /// Projects waiting for a window wait for `target` instead, which is told.
+    /// The one MCP means by default (`was`, from before) stays it.
+    fn wait_in(
+        &mut self,
+        target: u64,
+        waiting: std::collections::VecDeque<SessionHandle>,
+        was: Option<SessionHandle>,
+    ) {
+        let slot = self.slots.get_mut(&target).expect("target slot");
+        slot.placed.extend(waiting);
+        if !slot.placed.is_empty()
+            && let Some(tx) = &slot.changed
+        {
+            let _ = tx.try_send(());
+        }
+        let was = was.filter(|s| self.showing(&s.project).is_some_and(|(_, now)| now == *s));
+        if was.is_some() && self.meant() != was {
+            self.leading = was;
+        }
+    }
+    /// What `Host::current` answers, unless `leading` has closed.
+    fn meant(&self) -> Option<SessionHandle> {
+        self.leading
+            .as_ref()
+            .or_else(|| self.slots.get(&self.target())?.session())
+            .cloned()
+    }
     fn showing(&self, project: &str) -> Option<(u64, SessionHandle)> {
         self.slots.iter().find_map(|(w, slot)| {
-            [&slot.placed, &slot.shown]
-                .into_iter()
-                .flatten()
+            slot.placed
+                .iter()
+                .chain(&slot.shown)
                 .find(|s| s.project == project)
                 .map(|s| (*w, s.clone()))
         })
@@ -672,13 +719,25 @@ impl Host {
             .unwrap_or_default()
     }
     /// An editor window opened. The receiver wakes when MCP changes its project.
+    /// A project MCP opened while there was no window waits for this one.
     pub fn attach_window(&self, window: u64) -> async_channel::Receiver<()> {
         assert_ne!(window, WINDOWLESS, "window ids start at 1");
         let (tx, rx) = async_channel::bounded(1);
         let mut windows = self.windows.lock().unwrap();
+        let early = windows.slots.get_mut(&WINDOWLESS);
+        let placed: std::collections::VecDeque<_> = early
+            .map(|s| std::mem::take(&mut s.placed).into_iter().chain(s.shown.take()))
+            .into_iter()
+            .flatten()
+            .filter(|s| self.is_open(s))
+            .collect();
+        if !placed.is_empty() {
+            let _ = tx.try_send(());
+        }
         windows.slots.insert(
             window,
             Slot {
+                placed,
                 changed: Some(tx),
                 ..Slot::default()
             },
@@ -686,16 +745,89 @@ impl Host {
         windows.active.get_or_insert(window);
         rx
     }
-    /// An editor window closed; its project is no longer anyone's.
+    /// `window` is due to reopen the project it showed at the last quit: it
+    /// takes none of MCP's until it is ready (`window_ready`).
+    pub fn window_restoring(&self, window: u64) {
+        if let Some(slot) = self.windows.lock().unwrap().slots.get_mut(&window) {
+            slot.restoring = true;
+        }
+    }
+    pub fn is_restoring(&self, window: u64) -> bool {
+        let windows = self.windows.lock().unwrap();
+        windows.slots.get(&window).is_some_and(|s| s.restoring)
+    }
+    /// `window` is done opening its own project, or has none to open. It is
+    /// told of the projects that wait for it, and takes on those waiting for
+    /// windows that still have theirs to reopen.
+    pub fn window_ready(&self, window: u64) {
+        let mut windows = self.windows.lock().unwrap();
+        let was = windows.meant();
+        let Some(slot) = windows.slots.get_mut(&window) else {
+            return;
+        };
+        slot.restoring = false;
+        let waiting = windows
+            .slots
+            .values_mut()
+            .filter(|s| s.restoring)
+            .flat_map(|s| std::mem::take(&mut s.placed))
+            .collect();
+        windows.wait_in(window, waiting, was);
+    }
+    /// `window` could not reopen its project and closes: what waits for it
+    /// waits for another.
+    pub fn window_leaving(&self, window: u64) {
+        let mut windows = self.windows.lock().unwrap();
+        let was = windows.meant();
+        let Some(mut slot) = windows.slots.remove(&window) else {
+            return;
+        };
+        slot.restoring = true;
+        let waiting = std::mem::take(&mut slot.placed);
+        // Any window but this one.
+        let target = windows.open_target();
+        windows.slots.insert(window, slot);
+        windows.wait_in(target, waiting, was);
+    }
+    /// `window` is due to show `project`, which MCP opened first: if it still
+    /// waits for a window, it waits for this one, ahead of the others.
+    pub fn claim_waiting(&self, window: u64, project: &str) -> bool {
+        let mut windows = self.windows.lock().unwrap();
+        if !windows.slots.contains_key(&window) {
+            return false;
+        }
+        let was = windows.meant();
+        let found = windows.slots.values_mut().find_map(|slot| {
+            let at = slot.placed.iter().position(|s| s.project == project)?;
+            slot.placed.remove(at)
+        });
+        let Some(session) = found else {
+            return false;
+        };
+        let slot = windows.slots.get_mut(&window).expect("window slot");
+        let mut waiting = std::mem::take(&mut slot.placed);
+        waiting.push_front(session);
+        windows.wait_in(window, waiting, was);
+        true
+    }
+    /// An editor window closed; its project is no longer anyone's. Those that
+    /// waited for it wait for another window, or for the next to open.
     pub fn detach_window(&self, window: u64) {
         let mut windows = self.windows.lock().unwrap();
-        if let Some(slot) = windows.slots.remove(&window) {
-            if let Some(session) = slot.session() {
-                self.resume_project(&session.project);
-            }
-        }
+        let was = windows.meant();
+        let slot = windows.slots.remove(&window);
         if windows.active == Some(window) {
             windows.active = None;
+        }
+        if let Some(mut slot) = slot {
+            if let Some(session) = &slot.shown {
+                self.resume_project(&session.project);
+            }
+            slot.placed.retain(|s| self.is_open(s));
+            if !slot.placed.is_empty() {
+                let target = windows.open_target();
+                windows.wait_in(target, slot.placed, was);
+            }
         }
     }
     /// The key editor window changed: MCP acts there from now on.
@@ -703,14 +835,25 @@ impl Host {
         let mut windows = self.windows.lock().unwrap();
         if windows.slots.contains_key(&window) {
             windows.active = Some(window);
+            windows.leading = None;
         }
     }
     /// What a window shows, as it reports it. Never notifies anyone: a window's
     /// project is its own, and other windows don't follow it.
     pub fn bind_window(&self, window: u64, session: Option<SessionHandle>) {
-        if let Some(slot) = self.windows.lock().unwrap().slots.get_mut(&window) {
-            slot.shown = session;
+        let mut windows = self.windows.lock().unwrap();
+        if !windows.slots.contains_key(&window) {
+            return;
         }
+        // The window a moving project was waiting for shows it now.
+        if let Some(session) = &session {
+            windows.moving.retain(|s| s != session);
+            if windows.leading.as_ref() == Some(session) {
+                windows.leading = None;
+                windows.active = Some(window);
+            }
+        }
+        windows.slots.get_mut(&window).expect("window slot").shown = session;
     }
     /// What `window` shows, or MCP placed there for it to show.
     pub fn window_session(&self, window: u64) -> Option<SessionHandle> {
@@ -721,14 +864,73 @@ impl Host {
             .get(&window)
             .and_then(|s| s.session().cloned())
     }
-    /// The window takes the project MCP placed for it, before showing it: from
-    /// here on it is the window's, and a later MCP open can't displace it.
+    /// The next project MCP placed in `window`, oldest first, past any that
+    /// closed since. The window is told again while more wait.
+    fn take_placed(&self, windows: &mut Windows, window: u64) -> Option<SessionHandle> {
+        let slot = windows.slots.get_mut(&window)?;
+        let placed = loop {
+            let next = slot.placed.pop_front()?;
+            if self.is_open(&next) && slot.shown.as_ref() != Some(&next) {
+                break next;
+            }
+        };
+        if !slot.placed.is_empty()
+            && let Some(tx) = &slot.changed
+        {
+            let _ = tx.try_send(());
+        }
+        Some(placed)
+    }
+    /// The empty window takes the project MCP placed for it, before showing it.
     pub fn claim_placed(&self, window: u64) -> Option<SessionHandle> {
         let mut windows = self.windows.lock().unwrap();
-        let slot = windows.slots.get_mut(&window)?;
-        let placed = slot.placed.take()?;
-        slot.shown = Some(placed.clone());
+        let placed = self.take_placed(&mut windows, window)?;
+        windows.slots.get_mut(&window)?.shown = Some(placed.clone());
         Some(placed)
+    }
+    /// `window` shows a project of its own: the one MCP placed there opens in
+    /// another window, and this one keeps what it shows. Tools find the project
+    /// on its way too, in one step: a create_project saves it meanwhile. None
+    /// when there is nothing to open (nothing placed, or it closed since).
+    pub fn hand_over(&self, window: u64) -> Option<SessionHandle> {
+        let mut windows = self.windows.lock().unwrap();
+        let placed = self.take_placed(&mut windows, window)?;
+        windows.moving.retain(|s| self.is_open(s));
+        windows.moving.push(placed.clone());
+        // One placed after it is still MCP's (`Slot::session`).
+        // So is one it was asked for since (`bring_forward`).
+        if windows.target() == window
+            && windows.slots[&window].placed.is_empty()
+            && !windows.leading.as_ref().is_some_and(|s| self.is_open(s))
+        {
+            windows.leading = Some(placed.clone());
+        }
+        Some(placed)
+    }
+    /// Whether the kernel still has this very session open.
+    fn is_open(&self, session: &SessionHandle) -> bool {
+        self.kernel
+            .published(&session.project)
+            .is_some_and(|p| p.session.as_ref().map(|m| &m.handle) == Some(session))
+    }
+    /// A project that is open already becomes MCP's, in the window that shows
+    /// it or on its way to one. False when it has to be opened.
+    fn bring_forward(&self, project: &str) -> bool {
+        let mut windows = self.windows.lock().unwrap();
+        if let Some((window, session)) =
+            windows.showing(project).filter(|(w, _)| *w != WINDOWLESS)
+        {
+            windows.active = Some(window);
+            let front = windows.slots[&window].session() == Some(&session);
+            windows.leading = (!front).then_some(session);
+            return true;
+        }
+        let moving = windows.moving.iter().find(|s| s.project == project && self.is_open(s));
+        let Some(moving) = moving.cloned() else {
+            return false;
+        };
+        windows.leading = Some(moving);
+        true
     }
     /// The window showing `project`, if one does.
     pub fn window_of(&self, project: &str) -> Option<u64> {
@@ -738,13 +940,13 @@ impl Host {
             .map(|(w, _)| w)
             .filter(|w| *w != WINDOWLESS)
     }
-    /// The session of `project` in whichever window shows it.
+    /// The session of `project` in whichever window shows it, or is opening to.
     pub fn session_of(&self, project: &str) -> Option<SessionHandle> {
-        self.windows
-            .lock()
-            .unwrap()
-            .showing(project)
-            .map(|(_, s)| s)
+        let windows = self.windows.lock().unwrap();
+        windows.showing(project).map(|(_, s)| s).or_else(|| {
+            let mut moving = windows.moving.iter();
+            moving.find(|s| s.project == project && self.is_open(s)).cloned()
+        })
     }
     pub fn try_operation(&self) -> Option<Operation> {
         self.operations
@@ -833,6 +1035,12 @@ impl Host {
             slot.recovering = None;
         }
     }
+    /// The window whose question about `project` is still to be answered.
+    pub fn window_recovering(&self, project: &str) -> Option<u64> {
+        let windows = self.windows.lock().unwrap();
+        let asks = |slot: &Slot| slot.recovering.as_ref().is_some_and(|r| r.project.as_deref() == Some(project));
+        windows.slots.iter().find(|(_, slot)| asks(slot)).map(|(window, _)| *window)
+    }
     /// Returns the recovery conflict error if `project` (or, when `None`, the
     /// active target window) is currently waiting on a human recovery decision.
     /// Unrelated open projects/windows return `None` so independent workspaces
@@ -887,34 +1095,37 @@ impl Host {
     /// The project MCP means by default: the key window's.
     pub fn current(&self) -> Option<SessionHandle> {
         let windows = self.windows.lock().unwrap();
+        if let Some(leading) = windows.leading.as_ref().filter(|s| self.is_open(s)) {
+            return Some(leading.clone());
+        }
         windows
             .slots
             .get(&windows.target())
             .and_then(|s| s.session().cloned())
     }
     /// MCP places `session` in its window (see `open_target`), which then shows
-    /// it and becomes MCP's. Returns the session it displaces and nobody shows:
-    /// a windowless host's previous project, or a window's earlier placement it
-    /// never took (two opens before the window caught up).
-    fn place(&self, session: SessionHandle) -> (u64, Option<SessionHandle>) {
+    /// it and becomes MCP's; one the window hasn't taken yet keeps its turn.
+    /// Returns a windowless host's previous project, which nobody shows now.
+    fn place(&self, session: SessionHandle) -> Option<SessionHandle> {
         let mut windows = self.windows.lock().unwrap();
         let target = windows.open_target();
         if target != WINDOWLESS {
             windows.active = Some(target);
+            windows.leading = None;
         }
         let slot = windows.slots.get_mut(&target).expect("target slot");
         let displaced = if target == WINDOWLESS {
             slot.shown.replace(session.clone())
         } else {
-            slot.placed.replace(session.clone())
+            slot.placed.push_back(session.clone());
+            None
         };
         if let Some(tx) = &slot.changed {
             let _ = tx.try_send(());
         }
-        let displaced = displaced.filter(|old| {
+        displaced.filter(|old| {
             old != &session && windows.showing(&old.project).is_none_or(|(_, s)| &s != old)
-        });
-        (target, displaced)
+        })
     }
     pub fn shell(&self, call: ShellCall) -> Result<ShellReply> {
         self.kernel
@@ -925,14 +1136,13 @@ impl Host {
     }
     /// MCP open_project/create_project. A project a window already shows stays
     /// there and that window becomes MCP's. Otherwise it opens in an empty
-    /// window, else in the key window, which closes what it showed itself: MCP
-    /// never closes a window's project underneath it.
+    /// window, else the key window keeps its own project and hands this one
+    /// over to a window it opens: MCP never closes a window's project.
     pub fn open(&self, id: String, source: SessionSource) -> Result<Value> {
         if let Some(err) = self.recovering_error_for(Some(&id)) {
             return Err(err);
         }
-        if let Some(window) = self.window_of(&id) {
-            self.activate_window(window);
+        if self.bring_forward(&id) {
             let p = self.kernel.published(&id).ok_or_else(stopped)?;
             return Ok(with_extensions(
                 identity(&p),
@@ -990,27 +1200,19 @@ impl Host {
                 },
             );
         }
-        let (target, old) = self.place(session.clone());
-        // A window closes the project it showed once it shows the new one; MCP
-        // closes only what no window shows (see `place`).
-        if let Some(old) = old.filter(|s| {
-            self.kernel
-                .published(&s.project)
-                .is_some_and(|p| p.session.as_ref().map(|m| &m.handle) == Some(s))
-        }) {
+        let old = self.place(session.clone());
+        // MCP closes only what no window shows (see `place`).
+        if let Some(old) = old.filter(|s| self.is_open(s)) {
             match self.shell(ShellCall::Close(old.clone())) {
                 Ok(ShellReply::Closed {
                     recovery_copy: None,
                 }) => {}
-                other if target == WINDOWLESS => {
+                other => {
                     // Do not strand the newly opened project if replacing the old one fails.
                     self.bind_window(WINDOWLESS, Some(old));
                     let _ = self.shell(ShellCall::DeferClose(session));
                     return Err(Error::kernel(other));
                 }
-                // The displaced placement keeps its recovery journal; the new
-                // project still opens in the window.
-                _ => {}
             }
         }
         let p = self

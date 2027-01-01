@@ -434,7 +434,7 @@ impl GizmoSurface {
                 ("", "Drag to curve"),
                 ("", "Click the first point to close"),
                 ("⌥", "break handle"),
-                ("↵", "finish"),
+                ("return", "finish"),
             ];
             let edit = [
                 (

@@ -10,11 +10,12 @@ use crate::{
     },
 };
 use gpui::{prelude::*, *};
-use gpui_macos::hierarchy;
+use gpui_macos::{composition, hierarchy};
 use objc2::rc::Retained;
 use objc2_app_kit::{NSScrollView, NSScrollerStyle, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use pm_builtins::Publication;
+use pm_surface::Id;
 
 /// The panel's node with the settings in it.
 pub(crate) const PAGE: &str = "export.options";
@@ -27,15 +28,30 @@ pub(crate) struct ExportForm {
 impl ExportForm {
     /// Out of the sheet: the panel shows something else there.
     fn leave(&self, cx: &App) {
-        hierarchy::remove(&self.place.read(cx).scroll);
+        let scroll = &self.place.read(cx).scroll;
+        composition::conceal(scroll);
+        hierarchy::remove(scroll);
     }
 }
 
 /// Where the settings stand among the sheet's own parts.
 pub(crate) struct Place {
     scroll: Retained<NSScrollView>,
-    /// How tall all of them are: the sheet shows as much as it has room for.
-    pub tall: f32,
+    /// How tall the node shown is, and the one before it, which the sheet
+    /// still draws until its next page has compiled.
+    tall: Vec<(Id, f32)>,
+}
+impl Place {
+    /// How tall all of `node` is: the sheet shows as much as it has room for.
+    pub fn tall(&self, node: Id) -> f32 {
+        let known = self.tall.iter().find(|(id, _)| *id == node).or(self.tall.first());
+        known.map_or(0., |(_, tall)| *tall)
+    }
+    fn measured(&mut self, node: Id, tall: f32) {
+        self.tall.retain(|(id, _)| *id != node);
+        self.tall.insert(0, (node, tall));
+        self.tall.truncate(2);
+    }
 }
 impl Render for Place {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -59,6 +75,7 @@ fn stand(scroll: &NSScrollView, bounds: Bounds<Pixels>, window: &Window) {
     }
     if unsafe { scroll.superview() }.is_none_or(|on| !std::ptr::eq::<NSView>(&*on, &*host)) {
         hierarchy::add(&host, scroll, None);
+        composition::expose(&host, scroll);
     }
     scroll.setHidden(false);
     soften(scroll);
@@ -68,14 +85,10 @@ impl Controller {
     /// The settings in `publication`, shown in the form, or the form taken
     /// out of a sheet with none (its queue, an export under way).
     pub(crate) fn publish_export_form(&mut self, publication: &Publication, cx: &mut Context<Self>) {
-        let shown = publication
-            .surface
-            .nodes()
-            .values()
-            .any(|node| crate::v4_compile::is_form(node));
-        if !shown {
+        let page = publication.surface.nodes().values().find(|node| crate::v4_compile::is_form(node));
+        let Some(page) = page.map(|node| node.id) else {
             return self.leave_export_form(cx);
-        }
+        };
         if self.builtins.export_form.is_none() {
             let Some(mtm) = objc2::MainThreadMarker::new() else {
                 return;
@@ -89,7 +102,7 @@ impl Controller {
             let width = t.metrics.sheet_width_wide as f64 - 2. * (t.metrics.sheet_inset - t.settings.page_inset) as f64;
             scroll.setFrameSize(NSSize::new(width, t.metrics.sheet_body_max as f64));
             let form = Form::new(Page::Export, &scroll);
-            let place = cx.new(|_| Place { scroll, tall: 0. });
+            let place = cx.new(|_| Place { scroll, tall: vec![] });
             self.builtins.natives.views.borrow_mut().insert(PAGE.into(), place.clone().into());
             self.builtins.export_form = Some(ExportForm { form, place });
         }
@@ -100,7 +113,7 @@ impl Controller {
         form.publish(publication.clone(), &tokens, cx);
         let tall = form.height() as f32;
         place.clone().update(cx, |place, cx| {
-            place.tall = tall;
+            place.measured(page, tall);
             cx.notify();
         });
     }

@@ -395,6 +395,9 @@ fn unix_seconds(iso: &str) -> Option<u64> {
 }
 use pm_kernel::locks::now_ms;
 
+/// Whether the cloud is asked for anything: not off the Mac, where nobody can
+/// sign in yet.
+const CLOUD_HERE: bool = cfg!(target_os = "macos");
 /// How long a registry request may take.
 const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Telling the registry about a sign-out the Mac has already done.
@@ -595,6 +598,10 @@ impl Http {
         human: Option<&str>,
         deadline: std::time::Duration,
     ) -> pm_services::Result<pm_runtime_v8::FetchResponse> {
+        if !CLOUD_HERE {
+            let closed = "A Powermove account can’t be used on Linux yet.";
+            return Err(ServiceError::message(ServiceErrorCode::Unavailable, closed));
+        }
         let mut headers = vec![(
             "X-Powermove-Client".to_owned(),
             format!("desktop/{}", env!("CARGO_PKG_VERSION")),
@@ -1346,16 +1353,16 @@ pub fn payers(cx: &App) -> Option<crate::collab::payer::Payers> {
 /// The line on which the cloud says that something changed, over the same
 /// session.
 pub(crate) fn line(waits: Waits, heard: impl Fn(Heard) + Send + 'static, cx: &App) -> Option<Line> {
-    let cloud = cx.try_global::<Cloud>()?;
+    let cloud = cx.try_global::<Cloud>().filter(|_| CLOUD_HERE)?;
     let account = std::sync::Arc::new(cloud.aero.clone());
     Line::keep(cloud.origin, account, env!("CARGO_PKG_VERSION"), waits, heard).ok()
 }
 /// Shared projects' calls over the same session, for a worker to make.
-/// `None` until the account service has started.
+/// `None` until the account service has started, and without a cloud here.
 pub fn shared_projects(cx: &App) -> Option<pm_cloud_client::Cloud> {
     // What a person syncs moves only from a Mac that keeps it in step.
     let mac = crate::library_sync::this_mac(cx);
-    let cloud = cx.try_global::<Cloud>()?;
+    let cloud = cx.try_global::<Cloud>().filter(|_| CLOUD_HERE)?;
     let transport = pm_compat_runner::cloud_transport::AccountTransport::new(
         cloud.origin,
         std::sync::Arc::new(cloud.aero.clone()),

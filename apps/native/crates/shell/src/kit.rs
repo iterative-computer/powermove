@@ -2952,6 +2952,16 @@ impl Render for Tip {
     }
 }
 /// A tooltip builder naming a control's action.
+/// A page's bar, `value` (0–1) of it done.
+pub fn progress_bar(t: &Tokens, value: f32) -> Div {
+    div()
+        .h(px(t.metrics.inner_radius))
+        .w_full()
+        .rounded(px(t.metrics.inner_radius / 2.))
+        .overflow_hidden()
+        .bg(rgb(t.look_ink(Slot::ProgressTrack, Host::V4).rgb))
+        .child(div().h_full().w(relative(value)).bg(rgb(t.look_ink(Slot::ProgressFill, Host::V4).rgb)))
+}
 pub fn tooltip(
     t: &Tokens,
     text: impl Into<SharedString>,

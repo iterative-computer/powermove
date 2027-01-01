@@ -113,7 +113,7 @@
   .answers li { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .stack { display: flex; } .stack > :global(.face + .face) { margin-left: -6px; box-shadow: 0 0 0 1.5px light-dark(#f6f4f1, #2b2623); }
 
-  .menu { padding: 8px; }
+  .menu { padding: 8px; } .menu > li + li { padding-top: 2px; }
   .item, .film { display: flex; align-items: center; gap: 12px; width: 100%; border-radius: 20px; text-align: left; transition: background .12s; }
   .item { height: 40px; padding: 0 14px; font-weight: 500; }
   .item > :global(span) { color: var(--second); }

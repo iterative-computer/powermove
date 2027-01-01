@@ -34,6 +34,9 @@ pub mod model;
 #[path = "library_places.rs"]
 pub mod places;
 
+#[path = "project_sheet.rs"]
+pub mod project_sheet;
+
 #[cfg(test)]
 #[path = "library_tests.rs"]
 mod tests;

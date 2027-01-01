@@ -29,6 +29,7 @@ impl Draw<'_, '_> {
         match component {
             Some(Component::NumberField) => Some(self.typed(node, true)),
             Some(Component::TextField) if !search => Some(self.typed(node, false)),
+            Some(Component::ProgressRow) => Some(self.progress(node)),
             _ => None,
         }
     }
@@ -93,6 +94,18 @@ impl Draw<'_, '_> {
             .text_color(rgb(t.colors.secondary))
             .child(div().min_w_0().overflow_hidden().text_fade(px(t.space.lg)).child(name.to_owned()))
             .child(div().flex_none().child(end.to_owned()))
+            .into_any_element()
+    }
+
+    fn progress(&mut self, node: &Node) -> AnyElement {
+        let done = node.props.get("aria-valuenow").and_then(Value::as_f64).unwrap_or_default();
+        div()
+            .id(("settings-progress", node.id))
+            .flex_none()
+            .w(px(self.t.settings.progress_width))
+            .role(Role::ProgressIndicator)
+            .aria_label(label(node).to_owned())
+            .child(kit::progress_bar(self.t, done as f32))
             .into_any_element()
     }
 

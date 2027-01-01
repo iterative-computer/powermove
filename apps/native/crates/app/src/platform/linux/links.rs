@@ -26,21 +26,13 @@ pub fn open_document(path: &Path) -> bool {
     let path = path.to_owned();
     desktop(move |p| p.open_with_system(&path))
 }
+/// By the name of the file itself, as on the Mac and as the desktop picks the
+/// app that opens it: a link's own name doesn't count.
 pub fn media_document(path: &Path) -> Result<PathBuf, &'static str> {
     let resolved = super::super::media_file(path)?;
-    let mime = std::process::Command::new("file")
-        .args(["-b", "--mime-type", "--"])
-        .arg(&resolved)
-        .output()
-        .map_err(|_| MEDIA_REFUSED)?;
-    if mime.status.success()
-        && ["image/", "video/", "audio/"]
-            .iter()
-            .any(|prefix| mime.stdout.starts_with(prefix.as_bytes()))
-    {
-        Ok(resolved)
-    } else {
-        Err(MEDIA_REFUSED)
+    match pm_builtins::media_import::classify(&resolved) {
+        Some(("image" | "video" | "audio", _)) => Ok(resolved),
+        _ => Err(MEDIA_REFUSED),
     }
 }
 pub fn open_local_link(raw: &str) -> Result<Option<PathBuf>, &'static str> {
@@ -60,4 +52,26 @@ pub fn open_local_link(raw: &str) -> Result<Option<PathBuf>, &'static str> {
         LocalLink::Text | LocalLink::Reveal => reveal(&path),
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    #[test]
+    fn a_link_opens_media_only_by_what_it_points_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for (name, mode) in [("still.PNG", 0o644), ("clip.mov", 0o644), ("notes.txt", 0o644), ("marked.png", 0o755)] {
+            std::fs::write(root.join(name), "").unwrap();
+            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        symlink(root.join("still.PNG"), root.join("link")).unwrap();
+        symlink(root.join("notes.txt"), root.join("words.png")).unwrap();
+        assert_eq!(media_document(&root.join("clip.mov")), Ok(root.join("clip.mov")));
+        assert_eq!(media_document(&root.join("link")), Ok(root.join("still.PNG")));
+        for refused in ["notes.txt", "marked.png", "words.png"] {
+            assert_eq!(media_document(&root.join(refused)), Err(MEDIA_REFUSED), "{refused}");
+        }
+    }
 }
