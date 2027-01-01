@@ -269,6 +269,15 @@ export const rows = {
     "Name these settings to use them in any project.",
   ],
 } as const;
+/** A sentence written for the Mac, as another system has it. */
+export const localWords = (words: string, system?: string) =>
+  system
+    ? words
+        .replace("This Mac", "This Computer")
+        .replace("this Mac", "this computer")
+        .replace("Show in Finder", "Show in Files")
+        .replace(" with Touch ID", "")
+    : words;
 export const sizeError = "Enter a size from 16 to 8192 px.";
 /** With the Rec.709 label chosen for an SDR ProRes or MP4. */
 export const colorNoteRec709 =
