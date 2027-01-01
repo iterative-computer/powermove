@@ -179,6 +179,11 @@ fn stopped(error: Error) -> Error {
 }
 
 impl Sink for MovieSink {
+    #[cfg(target_os = "linux")]
+    fn compact_readback(&self) -> bool {
+        self.hardware_encoder()
+    }
+
     type Output = Delivered;
 
     fn video(&mut self, index: u64, input: &EncoderInput) -> Result<(), Error> {
