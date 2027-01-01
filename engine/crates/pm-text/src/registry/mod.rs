@@ -20,7 +20,7 @@ mod coretext;
 #[cfg(all(target_os = "linux", feature = "system"))]
 pub(crate) mod linux;
 #[cfg(all(target_os = "linux", feature = "system"))]
-pub use linux::{BUNDLED_FONTS, LinuxRegistry, installed_family_axes};
+pub use linux::{BUNDLED_FONTS, LinuxRegistry, installed_family_axes, interface_fonts};
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub(crate) use coretext::accepts;
 #[cfg(all(target_os = "macos", feature = "system"))]

@@ -540,6 +540,13 @@ impl crate::session::Controller {
             }
             Ok(Act::StopRecording) => {}
             Ok(Act::Import) => {
+                #[cfg(target_os = "linux")]
+                let rx = crate::platform::typed_file(
+                    &self.host.borrow().window,
+                    "Import Shortcuts",
+                    &["json"],
+                );
+                #[cfg(not(target_os = "linux"))]
                 let rx = crate::platform::paths(&self.host.borrow().window, false);
                 cx.spawn_in(window, async move |this, cx| {
                     let Ok(Some(path)) = rx.recv().await else {

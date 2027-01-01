@@ -2276,7 +2276,8 @@ fn face_families<'a>(
     system_font_fallback: &'a str,
 ) -> impl Iterator<Item = FontFamilyName<'a>> {
     let is_system_font = name == ".SystemUIFont";
-    let family = if is_system_font {
+    let inter_alias = system_font_fallback == "Inter Variable" && name.eq_ignore_ascii_case("Inter");
+    let family = if is_system_font || inter_alias {
         system_font_fallback
     } else {
         name
