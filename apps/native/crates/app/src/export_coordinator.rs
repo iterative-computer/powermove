@@ -1372,7 +1372,7 @@ async fn execute_inner(
             let without = without_offline.then_some("without the offline clips");
             let waiting = waiting.as_ref().and_then(|w| w.lock().unwrap().clone());
             let prepares = prepares.then_some("preparing 3D…");
-            let extra = [prepares, waiting.as_deref(), without]
+            let extra = [status.notes.first().map(String::as_str), prepares, waiting.as_deref(), without]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()

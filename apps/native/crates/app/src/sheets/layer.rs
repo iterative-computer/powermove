@@ -63,6 +63,10 @@ pub fn later(work: impl FnOnce(&mut App) + 'static) {
 fn layer(window: WindowId) -> Option<Entity<Layer>> {
     LAYERS.with_borrow(|all| all.iter().find(|l| l.0 == window).and_then(|l| l.1.upgrade()))
 }
+/// Whether something stands over any window.
+pub fn any() -> bool {
+    STANDING.with_borrow(|all| !all.is_empty())
+}
 /// Whether something stands over `window`.
 pub fn shown(window: &OsWindowRef) -> bool {
     STANDING.with_borrow(|all| all.iter().any(|card| card.window == window.handle()))

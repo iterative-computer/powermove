@@ -63,6 +63,7 @@ fn fake(provider: Runtime, name: &str, kind: u8) -> (Pin, Fake) {
         arch: Arch::Arm64,
         version: "1.2.3".into(),
         integrity: integrity.clone(),
+        size: None,
     };
     let f = Fake {
         metadata: json!({"version":p.package_version(),"dist":{"tarball":"https://registry.npmjs.org/synthetic.tgz","integrity":integrity}}),

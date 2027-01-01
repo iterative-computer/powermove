@@ -714,7 +714,9 @@ test("drawn Settings reuses Playback rows, bindings and profile values across mo
     }],
   } satisfies Partial<Publication>;
   const { host, model, actions, window, effects } = fixture(patch);
-  expect(model.availableSections).toEqual(["general", "playback", "shortcuts", "agents", "extensions"]);
+  expect(model.availableSections).toEqual(["account", "general", "playback", "shortcuts", "agents", "extensions", "privacy"]);
+  // Reports are sent there too: so is their switch.
+  expect(model.rows.find(r => r.id === "share-usage-data")?.profileKey).toBe("shareUsageData");
   expect(model.showRow("settings.row.timeline.skimming")).toBe(true);
   expect(effects.at(-1)).toEqual(["scroll", {
     section: "settings.row.timeline.skimming", reduceMotion: true,
@@ -741,6 +743,6 @@ test("drawn Settings reuses Playback rows, bindings and profile values across mo
   expect(reopened.visibleSections).toEqual(["extensions"]);
   await reopened.search("No such thing");
   expect(reopened.matches.count).toBe(0);
-  reopened.show("account");
+  reopened.show("storage");
   expect(reopened.active).toBe("general");
 });

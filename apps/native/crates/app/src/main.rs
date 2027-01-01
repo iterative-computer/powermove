@@ -32,7 +32,7 @@ mod builtins_tests;
 mod cloud;
 mod cloud_human;
 mod cloud_media;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod cloud_tests;
 mod collab;
 mod colour;
@@ -202,7 +202,7 @@ mod info_button;
 mod store_button;
 mod store_motion;
 mod store_window;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod store_window_tests;
 mod surface_routes;
 mod surfaces;
@@ -560,6 +560,10 @@ fn main() -> Result<()> {
             && let Some(profile) = std::path::Path::new(&ledger).parent()
         {
             telemetry::install_crash_log(profile);
+            let profile = profile.to_owned();
+            return pm_engine_service::jobs::run_child_with_encoder(Some(Box::new(move |cancel, progress| {
+                pm_builtins::delivery::openh264::prepare(&profile, cancel, progress)
+            })));
         }
         return pm_engine_service::jobs::run_child();
     }
@@ -712,6 +716,9 @@ fn main() -> Result<()> {
     if platform::forward_launch(&profile, launch.take()) {
         return Ok(());
     }
+    // A locked keyring's question waits for the window (`cloud::init`).
+    #[cfg(target_os = "linux")]
+    pm_cloud_client::keyring::starting();
     transcription::install(&profile);
     // The app (never a headless host) moves an existing profile's speech
     // model; an unset Cloud | Local choice waits for the plan (`cloud`).
@@ -733,7 +740,7 @@ fn main() -> Result<()> {
     let job_overrides = raster_overrides::OverrideWindows::default();
     let agent_overrides = job_overrides.clone();
     let jobs_broker = broker.clone();
-    let (actor, engine, mcp_host, tools) = std::thread::spawn(move || -> Result<_> {
+    let (actor, engine, mcp_host, tools, graphics) = std::thread::spawn(move || -> Result<_> {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
             journal_root: Some(worker_profile.join("journals")),
             text: Some(text_host::text_host(&text_fonts)),
@@ -755,6 +762,7 @@ fn main() -> Result<()> {
             eprintln!("Powermove removed {} unfinished export file(s) a forced quit left.", removed.len());
         }
         let gpu = pm_gpu::Gpu::new("powermove-native")?;
+        let graphics = (gpu.info.name.clone(), format!("{} {}", gpu.info.driver, gpu.info.driver_info));
         let engine = Arc::new(pm_engine_service::EngineService::start_with_fonts(
             gpu,
             fonts,
@@ -774,7 +782,7 @@ fn main() -> Result<()> {
             mcp::resolve_runs(&mut automation);
         }
         // The server itself starts once the library is attached (first_run).
-        Ok((actor, engine, mcp_host, tools))
+        Ok((actor, engine, mcp_host, tools, graphics))
     })
     .join()
     .map_err(|_| anyhow::anyhow!("Engine initialization panicked"))??;
@@ -801,7 +809,9 @@ fn main() -> Result<()> {
     };
     #[cfg(not(target_os = "macos"))]
     let card_bytes = None;
-    let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, card_bytes);
+    // A Mac's chip says which card it has.
+    let graphics = (!cfg!(target_os = "macos")).then_some(graphics);
+    let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, card_bytes, graphics);
     diag::line(serde_json::json!({"telemetry": format!("{telemetry_mode:?}")}));
     let service = Rc::new(RefCell::new(
         FontService::new().map_err(anyhow::Error::msg)?,

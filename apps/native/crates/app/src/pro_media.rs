@@ -4335,7 +4335,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "no preview is made here")]
+    #[cfg_attr(not(target_os = "macos"), ignore = "Linux cannot make ProRes proxies or optimized media with VideoToolbox")]
     fn cold_open_queues_without_competing_with_the_first_frame() {
         let (dir, media) = service();
         media

@@ -365,19 +365,11 @@ mod system {
         }
     }
 }
-/// Web sockets aren't on Linux yet: no line, and the app asks again itself.
 #[cfg(not(target_os = "macos"))]
-mod system {
-    pub struct Socket;
-    impl Socket {
-        pub fn open(_: &str, _: &[(&str, &str)], _: impl Fn(super::Said) + Send + Sync + 'static) -> Option<Self> {
-            None
-        }
-        pub fn ping(&self) {}
-    }
-}
+#[path = "live_linux.rs"]
+mod system;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use base64::Engine as _;

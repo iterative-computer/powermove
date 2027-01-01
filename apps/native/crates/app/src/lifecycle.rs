@@ -1070,6 +1070,8 @@ pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
                 crate::entry::note_active(window.window_handle(), cx);
                 #[cfg(target_os = "linux")]
                 v.linked_sync.activated();
+                #[cfg(not(target_os = "macos"))]
+                cx.defer(crate::cloud::came_forward);
                 v.mcp.activate_window(v.window_key);
                 // Its history names Undo and Redo now.
                 crate::session::set_menu_editor(cx.entity_id());

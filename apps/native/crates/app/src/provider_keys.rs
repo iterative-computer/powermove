@@ -10,7 +10,8 @@ use pm_agents::edge::{Chunk, Net, NetRequest, Secrets};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Generic passwords in the login Keychain, by exact service and account.
+/// Generic passwords in the login Keychain, or on Linux the desktop's
+/// keyring, by exact service and account.
 #[derive(Debug)]
 pub struct Keychain;
 impl Secrets for Keychain {
@@ -106,8 +107,7 @@ pub fn attach_network(environment: &mut pm_agents::launch::Environment) {
 pub fn attach(environment: &mut pm_agents::launch::Environment) -> Arc<pm_agents::account::Opener> {
     // The app's one Keychain door: a development build named to the local
     // fakes answers from their fake store instead (`cloud::keychain`).
-    // Off the Mac there is nowhere to keep a secret yet.
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
         environment.secrets = Some(Arc::new(Keychain));
     }
     attach_network(environment);
@@ -237,11 +237,13 @@ pub fn open(
                         std::thread::spawn(move || match (kind, accounts) {
                             (Kind::OpenAi, Some(accounts)) => accounts.connect_openai_key(key),
                             (Kind::Anthropic, Some(accounts)) => {
-                                let _ = accounts.set_anthropic_key(key);
+                                if let Err(why) = accounts.set_anthropic_key(key) {
+                                    accounts.anthropic_problem(why);
+                                }
                             }
                             (Kind::ElevenLabs, _) => {
-                                if let Err(e) = crate::transcription::save_cloud_key(&key) {
-                                    eprintln!("[transcription] cloud key not saved: {e}");
+                                if let Err(why) = crate::transcription::save_cloud_key(&key) {
+                                    pm_builtins::speech::set_cloud_key_problem(why);
                                 }
                             }
                             _ => {}

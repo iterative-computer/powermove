@@ -2,7 +2,9 @@
 //! MIAF, ISO/IEC 23000-22): the primary item, a single AV1 image or a
 //! `grid` of them, decoded by dav1d at its native depth. The samples stay
 //! Y′CbCr (with an auxiliary alpha plane); the renderer converts them with
-//! the item's color description as it converts video (H.273).
+//! the item's color description as it converts video (H.273). Off the Mac
+//! HEIC stills, which lie in the same boxes, are read here too, their HEVC
+//! items by FFmpeg.
 //!
 //! Color: a `colr` `nclx` box gives primaries, transfer and matrix, else the
 //! AV1 sequence header's color description, else MIAF's default (BT.709
@@ -116,6 +118,7 @@ struct Location {
 #[derive(Clone, Debug)]
 enum Property {
     Av1c(Vec<u8>),
+    Hvcc(Vec<u8>),
     Nclx([u8; 4]),
     Icc(Vec<u8>),
     /// The item's coded size.
@@ -312,6 +315,11 @@ impl<'a> Meta<'a> {
         Ok(out)
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn tone_mapped(&self) -> bool {
+        self.types.values().any(|kind| kind == b"tmap")
+    }
+
     /// The items `from` references with `ty`.
     fn referenced(&self, ty: &[u8; 4], from: u32) -> Vec<u32> {
         self.refs
@@ -326,6 +334,7 @@ fn property(ty: [u8; 4], body: &[u8]) -> Result<Property> {
     let mut c = Cursor::new(body);
     Ok(match &ty {
         b"av1C" => Property::Av1c(body.get(4..).unwrap_or(&[]).to_vec()),
+        b"hvcC" => Property::Hvcc(body.to_vec()),
         b"colr" => match c.take(4)? {
             b"nclx" => {
                 let p = c.u16()?;
@@ -371,6 +380,12 @@ fn property(ty: [u8; 4], body: &[u8]) -> Result<Property> {
         }
         _ => Property::Other,
     })
+}
+
+/// Whether a HEIC file has a second rendition with a gain map (`tmap`).
+#[cfg(not(target_os = "macos"))]
+pub(super) fn has_tone_map(file: &[u8]) -> bool {
+    Meta::parse(file).is_ok_and(|meta| meta.tone_mapped())
 }
 
 /// Blink's orientation for `irot`/`imir` (`kAxisAngleToOrientation`) as an
@@ -449,6 +464,23 @@ fn av1_item(meta: &Meta, id: u32) -> Result<Av1Image> {
     decode_image(&data, 4)
 }
 
+fn hevc_item(meta: &Meta, id: u32) -> Result<Av1Image> {
+    let config = meta.properties_of(id).find_map(|p| match p {
+        Property::Hvcc(config) => Some(config),
+        _ => None,
+    });
+    let config = config.ok_or_else(|| invalid(format!("item {id} has no HEVC configuration")))?;
+    crate::ff::hevc_item::decode(config, &meta.data(id)?)
+}
+
+/// An item that is a picture itself.
+fn coded(meta: &Meta, id: u32) -> Result<Av1Image> {
+    match meta.types.get(&id) {
+        Some(b"hvc1" | b"hev1") => hevc_item(meta, id),
+        _ => av1_item(meta, id),
+    }
+}
+
 /// Refuses a grid from its description alone, before any tile is decoded:
 /// an output larger than an image may be, a tile count other than one per
 /// cell, or a tile named twice.
@@ -469,10 +501,10 @@ fn check_grid(rows: usize, columns: usize, w: usize, h: usize, tiles: &[u32]) ->
     Ok(())
 }
 
-/// The image of `id`: an AV1 item, or a `grid` of them.
+/// The image of `id`: an AV1 or HEVC item, or a `grid` of them.
 fn image(meta: &Meta, id: u32) -> Result<Av1Image> {
     match meta.types.get(&id) {
-        Some(b"av01") => av1_item(meta, id),
+        Some(b"av01" | b"hvc1" | b"hev1") => coded(meta, id),
         Some(b"grid") => {
             let desc = meta.data(id)?;
             let mut c = Cursor::new(&desc);
@@ -489,12 +521,21 @@ fn image(meta: &Meta, id: u32) -> Result<Av1Image> {
             check_grid(rows, columns, w, h, &ids)?;
             // Every tile has the first one's size, so the first decode says
             // how many pixels the tiles hold together.
-            let mut tiles = vec![av1_item(meta, ids[0])?];
+            let mut tiles = vec![coded(meta, ids[0])?];
             if tiles[0].width * tiles[0].height * ids.len() > MAX_FRAME_PIXELS {
                 return Err(invalid("grid tiles hold more pixels than an image may"));
             }
-            for &t in &ids[1..] {
-                tiles.push(av1_item(meta, t)?);
+            // A photo has some fifty: side by side.
+            let rest = &ids[1..];
+            let hands = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+            let more: Vec<_> = std::thread::scope(|scope| {
+                let read = |ids: &[u32]| -> Result<Vec<Av1Image>> { ids.iter().map(|&id| coded(meta, id)).collect() };
+                let each = rest.len().div_ceil(hands).max(1);
+                let hands: Vec<_> = rest.chunks(each).map(|ids| scope.spawn(move || read(ids))).collect();
+                hands.into_iter().map(|hand| hand.join().expect("a tile's decoder")).collect()
+            });
+            for some in more {
+                tiles.extend(some?);
             }
             let first = &tiles[0];
             if tiles.iter().any(|t| {
@@ -583,9 +624,24 @@ pub fn size(file: &[u8]) -> Result<(usize, usize)> {
 /// Reads the primary image of an AVIF.
 pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     let file = std::fs::read(path)?;
-    let meta = Meta::parse(&file)?;
+    still(&Meta::parse(&file)?, pool, ImageFormat::Avif)
+}
+
+/// The primary image of a HEIC file, which is laid out as an AVIF is: the one
+/// for every screen where there is a brighter one beside it. `None` for one
+/// that only has a track of pictures.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn heic(path: &Path, pool: &FramePool) -> Result<Option<StillImage>> {
+    let file = std::fs::read(path)?;
+    let Ok(meta) = Meta::parse(&file) else { return Ok(None) };
+    let mut still = still(&meta, pool, ImageFormat::Heif)?;
+    still.color.gain_map = meta.tone_mapped();
+    Ok(Some(still))
+}
+
+fn still(meta: &Meta, pool: &FramePool, format: ImageFormat) -> Result<StillImage> {
     let id = meta.primary;
-    let mut color = image(&meta, id)?;
+    let mut color = image(meta, id)?;
     let alpha_id = meta
         .refs
         .iter()
@@ -595,7 +651,7 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
             meta.properties_of(*a)
                 .any(|p| matches!(p, Property::AuxAlpha))
         });
-    let mut alpha = alpha_id.map(|a| image(&meta, a)).transpose()?;
+    let mut alpha = alpha_id.map(|a| image(meta, a)).transpose()?;
     let premultiplied = alpha_id.is_some_and(|a| {
         meta.referenced(b"prem", id).contains(&a) || meta.referenced(b"prem", a).contains(&id)
     });
@@ -622,7 +678,11 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
         }
     }
     let orientation = orientation(angle, axis);
-    // MIAF's default color information; the bitstream's range.
+    // A HEIC's box goes before what its stream says; an AVIF's own range.
+    if let (ImageFormat::Heif, Some(n)) = (format, nclx) {
+        color.full_range = n[3] != 0;
+    }
+    // MIAF's default color information.
     let cicp = nclx
         .map(|n| [n[0], n[1], n[2]])
         .or(color.cicp)
@@ -645,8 +705,8 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     let frame = planar(pool, &color, alpha.as_ref(), rgb)?;
     Ok(StillImage {
         frame,
-        format: ImageFormat::Avif,
-        backend: ImageBackend::Dav1d,
+        format,
+        backend: if format == ImageFormat::Avif { ImageBackend::Dav1d } else { ImageBackend::Ffmpeg },
         bit_depth: color.bits,
         float: false,
         color: image_color,

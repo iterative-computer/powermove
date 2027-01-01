@@ -35,7 +35,7 @@ impl Task {
     }
 }
 
-fn runtime() -> Result<&'static tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> Result<&'static tokio::runtime::Runtime> {
     static RUNTIME: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
@@ -77,29 +77,39 @@ impl std::fmt::Display for Local {
     }
 }
 
+/// Whether `url` is on this computer.
+fn here(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+fn plain(direct: bool) -> reqwest::ClientBuilder {
+    let client = Client::builder()
+        .user_agent("Powermove")
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0);
+    if direct { client.no_proxy() } else { client }
+}
+/// For a line to the cloud that stays open ([`crate::live`]): it begins as
+/// HTTP/1.1, and what it carries goes nowhere else.
+pub(crate) fn line(url: &Url) -> Option<Client> {
+    plain(here(url)).http1_only().build().ok()
+}
+
 /// Redirects are followed here, by the rules every system has ([`hop`]). The
 /// system's proxy (`https_proxy`, `no_proxy` …) takes what may go anywhere but
 /// this computer; what is held to public addresses goes there itself, since a
 /// proxy would look the name up again, out of sight.
 fn client(url: &Url, reach: Reach) -> Result<&'static Client> {
     static CLIENTS: [OnceLock<std::result::Result<Client, String>>; 3] = [const { OnceLock::new() }; 3];
-    let here = match url.host() {
-        Some(Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
     let checked = matches!(reach, Reach::Public | Reach::Media);
-    let kind = if checked { 2 } else { usize::from(here) };
+    let kind = if checked { 2 } else { usize::from(here(url)) };
     CLIENTS[kind]
         .get_or_init(|| {
-            let mut client = Client::builder()
-                .user_agent("Powermove")
-                .redirect(reqwest::redirect::Policy::none())
-                .pool_max_idle_per_host(0);
-            if kind > 0 {
-                client = client.no_proxy();
-            }
+            let mut client = plain(kind > 0);
             if checked {
                 client = client.dns_resolver(Arc::new(Checked));
             }

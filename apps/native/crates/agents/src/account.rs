@@ -456,6 +456,11 @@ impl Accounts {
         self.refresh_anthropic();
         Ok(())
     }
+    /// Why the key wasn't saved, or couldn't be read: the row says so.
+    pub fn anthropic_problem(&self, why: String) {
+        self.keys.lock().unwrap().anthropic.detail = Some(why);
+        self.bump();
+    }
     /// Removes the key on a worker; the row follows when it is gone.
     pub fn remove_anthropic_key(self: &Arc<Self>) -> Result<(), String> {
         let secrets = self.environment.secrets.clone().ok_or("The Keychain is unavailable.")?;
@@ -482,8 +487,12 @@ impl Accounts {
         };
         let this = self.clone();
         std::thread::spawn(move || {
-            let Some(key) = crate::keys::anthropic_key(secrets.as_ref(), &this.environment) else {
-                this.keys.lock().unwrap().anthropic = KeyState::default();
+            let key = crate::keys::read_anthropic_key(secrets.as_ref(), &this.environment);
+            let Ok(Some(key)) = key else {
+                // A keyring that is locked or not there is a sentence for the
+                // person; the Keychain's own failures are numbers.
+                let detail = key.err().filter(|_| cfg!(target_os = "linux"));
+                this.keys.lock().unwrap().anthropic = KeyState { detail, ..KeyState::default() };
                 return this.bump();
             };
             {
@@ -3016,7 +3025,7 @@ for line in sys.stdin:
     /// `runtime` 999.0.0, which is `script`, approved: its key and its files.
     fn approved(runtime: Runtime, script: &str) -> (String, String, BTreeMap<String, Vec<u8>>) {
         let (integrity, mut files) = package(runtime, "999.0.0", script);
-        let release = json!({"version":"999.0.0","arm64":integrity,"x64":integrity});
+        let release = json!({"version":"999.0.0","arm64":integrity,"x64":integrity,"linux-x64":{"integrity":integrity}});
         let payload = json!({"sequence":1,(runtime.name()):release});
         let (key, approval) = crate::approved::tests::signed(runtime, &payload);
         files.insert(format!("{}-runtime/approved.json", runtime.name()), approval);
@@ -3099,7 +3108,7 @@ for line in sys.stdin:
     /// `version` of `runtime` approved: the variable for its key, the key,
     /// and the file.
     fn approval(runtime: Runtime, sequence: u64, version: &str, integrity: &str) -> (String, String, Vec<u8>) {
-        let release = json!({"version":version,"arm64":integrity,"x64":integrity});
+        let release = json!({"version":version,"arm64":integrity,"x64":integrity,"linux-x64":{"integrity":integrity}});
         let payload = json!({"sequence":sequence,(runtime.name()):release});
         let (key, file) = crate::approved::tests::signed(runtime, &payload);
         (format!("PM_{}_APPROVAL_KEY", runtime.name().to_uppercase()), key, file)

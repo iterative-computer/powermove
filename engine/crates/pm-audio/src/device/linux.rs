@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, SupportedBufferSize};
 
+pub mod input;
+mod route;
 mod transition;
 pub(crate) use transition::Transition;
 
@@ -84,6 +86,7 @@ pub(super) struct Stream {
     commands: mpsc::Sender<Command>,
     worker: Option<JoinHandle<()>>,
     route: Arc<AtomicU32>,
+    pcm_rate: Arc<AtomicU32>,
 }
 
 enum Command {
@@ -134,10 +137,12 @@ fn convert<T: cpal::SizedSample + cpal::FromSample<f32>>(
 }
 
 struct Output<F> {
-    info: DeviceInfo,
+    rate: u32,
+    channels: usize,
     callbacks: Arc<AtomicU64>,
     overloads: Arc<AtomicU64>,
     route: Arc<AtomicU32>,
+    pcm_rate: Arc<AtomicU32>,
     next_frame: Arc<AtomicU64>,
     back: mpsc::SyncSender<F>,
     returned: mpsc::Receiver<F>,
@@ -146,15 +151,13 @@ struct Output<F> {
 impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
     fn connect(&self, id: u32) -> Result<cpal::Stream> {
         let (device, supported) = default_device_config()?;
-        let channels = self.info.channels;
+        let channels = usize::from(supported.channels());
         let config = cpal::StreamConfig {
-            channels: channels as u16,
-            sample_rate: self.info.sample_rate,
-            buffer_size: match self.info.buffer_frames {
-                0 => BufferSize::Default,
-                n => BufferSize::Fixed(n),
-            },
+            channels: supported.channels(),
+            sample_rate: supported.sample_rate(),
+            buffer_size: interactive_buffer(supported.buffer_size()),
         };
+        let mut output = route::Route::new(self.rate, self.channels, config.sample_rate, channels)?;
         let format = supported.sample_format();
         let mut scratch = match format {
             SampleFormat::F32 => Vec::new(),
@@ -167,7 +170,7 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
                 )));
             }
         };
-        let rate = u64::from(self.info.sample_rate);
+        let rate = u64::from(config.sample_rate);
         let count = self.callbacks.clone();
         let overload = self.overloads.clone();
         let route = self.route.clone();
@@ -192,7 +195,7 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
                     let callback = loan.callback.as_mut().unwrap();
                     let mut render = |samples: &mut [f32], offset: usize| {
                         let elapsed = (offset / channels) as u64 * 1_000_000 / rate;
-                        callback(samples, channels, host_us + elapsed);
+                        output.render(samples, host_us + elapsed, callback);
                     };
                     match format {
                         SampleFormat::F32 => render(data.as_slice_mut().unwrap(), 0),
@@ -214,6 +217,8 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
             )
             .map_err(error)?;
         self.next_frame.store(host_now_us(), Ordering::Relaxed);
+        self.pcm_rate
+            .store(supported.sample_rate(), Ordering::Relaxed);
         self.route.store(id, Ordering::Release);
         if let Err(e) = stream.play() {
             self.route.store(0, Ordering::Release);
@@ -226,11 +231,12 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
     /// output disappears, run them silently on CLOCK_MONOTONIC until a PCM
     /// opens again. A disconnected USB device can simply stop calling back.
     fn run(self, mut stream: Option<cpal::Stream>, commands: mpsc::Receiver<Command>) {
-        let rate = self.info.sample_rate;
+        let rate = self.rate;
         let mut route = self.route.load(Ordering::Acquire);
         let mut next_probe = Instant::now() + Duration::from_secs(1);
         let mut paused = false;
-        let mut silence = vec![0.; 512 * self.info.channels];
+        let mut retry = true;
+        let mut silence = vec![0.; 512 * self.channels];
         let mut next = host_now_us();
         loop {
             let wait = if paused {
@@ -258,6 +264,7 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
             }
             let probe = Instant::now() >= next_probe;
             let changed = if probe {
+                retry = true;
                 next_probe = Instant::now() + Duration::from_secs(1);
                 let old = route;
                 route = default_output_state(rate).map_or(0, |s| s.0);
@@ -279,6 +286,13 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
                     .next_frame
                     .load(Ordering::Relaxed)
                     .max(host_now_us().saturating_sub(80_000));
+                // A late callback under load need not cost a second of
+                // silence. Try once immediately, then wait for the regular
+                // probe if the server keeps dropping the stream.
+                if !probe && retry && route != 0 {
+                    retry = false;
+                    stream = self.connect(route).ok();
+                }
             }
             if stream.is_none() && probe && route != 0 {
                 stream = self.connect(route).ok();
@@ -287,7 +301,7 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
                 let Ok(mut callback) = self.returned.recv() else {
                     break;
                 };
-                callback(&mut silence, self.info.channels, next);
+                callback(&mut silence, self.channels, next);
                 let _ = self.back.send(callback);
                 next = (next + 512_000_000 / u64::from(rate))
                     .max(host_now_us().saturating_sub(80_000));
@@ -298,20 +312,25 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
 
 impl OutputStream {
     pub fn open(callback: impl FnMut(&mut [f32], usize, u64) + Send + 'static) -> Result<Self> {
-        Self::with_info(default_output_info()?, callback)
+        let info = default_output_info()?;
+        let channels = info.channels;
+        Self::with_info(info, channels, callback)
     }
 
     pub(crate) fn with_info(
         mut info: DeviceInfo,
+        channels: usize,
         callback: impl FnMut(&mut [f32], usize, u64) + Send + 'static,
     ) -> Result<Self> {
         let (back, returned) = mpsc::sync_channel(1);
         let _ = back.send(callback);
         let output = Output {
-            info: info.clone(),
+            rate: info.sample_rate,
+            channels,
             callbacks: Arc::default(),
             overloads: Arc::default(),
             route: Arc::default(),
+            pcm_rate: Arc::new(AtomicU32::new(info.sample_rate)),
             next_frame: Arc::default(),
             back,
             returned,
@@ -324,6 +343,7 @@ impl OutputStream {
         let callbacks = output.callbacks.clone();
         let overloads = output.overloads.clone();
         let route = output.route.clone();
+        let pcm_rate = output.pcm_rate.clone();
         let (commands, rx) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("pm-alsa".into())
@@ -333,6 +353,7 @@ impl OutputStream {
                 commands,
                 worker: Some(worker),
                 route,
+                pcm_rate,
             },
             info,
             callbacks,
@@ -340,14 +361,8 @@ impl OutputStream {
         })
     }
 
-    /// Polling the device from the producer must never open another PCM
-    /// or make the producer wait on the file system.
-    pub(crate) fn watcher(&self) -> impl Fn() -> Option<(u32, u32)> + Send + 'static {
-        let route = self.stream.route.clone();
-        move || {
-            let id = route.load(Ordering::Acquire);
-            (id != 0).then_some((id, 0))
-        }
+    pub(crate) fn pcm_rate(&self) -> u32 {
+        self.stream.pcm_rate.load(Ordering::Relaxed)
     }
 
     pub(crate) fn connected(&self) -> bool {

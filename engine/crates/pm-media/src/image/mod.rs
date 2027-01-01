@@ -4,7 +4,9 @@
 //! ImageIO for HEIF/HEIC, CMYK with a profile, the TIFF models the `image`
 //! crate does not read, animation frames, and anything else macOS reads;
 //! OpenEXR's C library for EXR; FFmpeg for DPX; resvg for SVG; and pictures
-//! the Mac opened for a machine that can't ([`opened`]).
+//! the Mac opened for a machine that can't ([`opened`]). Off the Mac
+//! (`no_imageio.rs`) FFmpeg, the `tiff` crate and `profile.rs` stand in for
+//! ImageIO and ColorSync; what they don't read is refused by name.
 //!
 //! Pixels are returned as they are stored, at the file's depth: an RGBA
 //! plane in pool memory (8 or 16-bit integer, half or float), or AVIF's
@@ -22,8 +24,11 @@ pub mod imageio;
 #[path = "no_imageio.rs"]
 pub mod imageio;
 pub mod jpeg;
+mod linear;
 pub mod opened;
 pub mod png_color;
+#[cfg(any(test, not(target_os = "macos")))]
+mod profile;
 pub mod raster;
 pub mod sequence;
 pub mod svg;
@@ -315,6 +320,7 @@ pub fn read_with(path: &Path, pool: &FramePool, rendition: Rendition) -> Result<
     let format = sniff(&head[..n]);
     let hdr = rendition == Rendition::Hdr;
     let mapped = !matches!(format, ImageFormat::Heif) && gain_map(path, format, &head[..n])?;
+    #[cfg(target_os = "macos")]
     if mapped && hdr {
         return imageio::read_still(path, pool, format, true);
     }
@@ -587,15 +593,22 @@ fn ffmpeg_picture(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<
         0 | 2 => default,
         v => u8::try_from(v).unwrap_or(255),
     };
+    let planar = format == ImageFormat::Heif && frame.format.layout == Layout::Planar;
     let cicp = [
         tagged(info.color_primaries, 1),
         tagged(info.color_trc, 13),
-        0,
-        1,
+        if planar { tagged(info.color_space, 6) } else { 0 },
+        u8::from(!planar || frame.format.range == Range::Full),
     ];
     let transfer = crate::interpret::still_cicp(cicp).map_or(Transfer::DisplayE, |c| c.1);
     let mut color = ImageColor::plain(transfer, AlphaMode::Straight);
     color.cicp = Some(cicp);
+    if format == ImageFormat::Heif {
+        if !frame.format.has_alpha() {
+            color.alpha = AlphaMode::Opaque;
+        }
+        color.chroma_location = u8::try_from(info.chroma_location).ok().and_then(|n| n.checked_sub(1));
+    }
     Ok(StillImage {
         format,
         backend: ImageBackend::Ffmpeg,

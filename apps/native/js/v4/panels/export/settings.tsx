@@ -126,7 +126,9 @@ function presetRows(model: ExportModel, busy: boolean, watch: Watch) {
   const s = model.state;
   const SAVE = "save";
   const chosen = model.preset;
-  const saved = s.presets.map((p) => ({
+  const offeredCodec = (o: Partial<Options>) =>
+    !(s.capabilities.mp4.noHevc && o.format === "mp4" && o.codec === "hevc");
+  const saved = s.presets.filter((p) => offeredCodec(p.options)).map((p) => ({
     v: p.id,
     label: p.name,
     options: p.options as Partial<Options>,
@@ -135,7 +137,8 @@ function presetRows(model: ExportModel, busy: boolean, watch: Watch) {
     .filter(
       (p) =>
         kindOf(p.set.format) === model.kind &&
-        !s.capabilities[p.set.format].never,
+        !s.capabilities[p.set.format].never &&
+        offeredCodec(p.set),
     )
     .map((p) => ({
       v: p.id as string,
@@ -233,6 +236,8 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
       ? "No audio layers in this project."
       : key === "format" && kind !== "video"
         ? "One frame at the playhead, or a file for every frame."
+      : key === "format" && s.capabilities.mp4.noHevc
+        ? "This computer’s graphics card can’t export HEVC."
       : key === "captionsSidecar" && p.captionLayers > 1
         ? "Also write one subtitle file per captions layer beside the video."
         : rows[key][1];
@@ -314,12 +319,47 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
       return f.v === "mp4"
         ? [
             ...(hdr ? [] : [row(f, "h264")]),
-            forPage(row(hevc, "hevc"), false),
+            ...(s.capabilities.mp4.noHevc && !hdr && o.codec !== "hevc"
+              ? []
+              : [forPage(row(hevc, "hevc"), false)]),
           ]
         : [forPage(row(f), false)];
     });
   const most = s.send?.most;
+  const cpu = s.capabilities.mp4.needsOpenH264;
+  const rates = cpu && o.format === "mp4" && o.codec === "h264" && !hdr
+    ? s.capabilities.mp4.processorMbps
+    : undefined;
+  const sizeWarning = rates && (o.quality === "draft" || o.quality === "social")
+    && sizeOf(o, p).width * sizeOf(o, p).height >= 3840 * 2160
+    ? p.note
+    : undefined;
+  const qualityOptions = rates
+    ? qualities.map((q) => {
+        if (q.v === "high") return { ...q, label: `High · ${rates.high} Mbps` };
+        if (q.v === "max") return { ...q, label: `Max · ${rates.max} Mbps` };
+        return q;
+      })
+    : qualities;
+  const openH264 = s.openH264 !== undefined && o.format === "mp4" && o.codec !== "hevc" && !hdr ? (
+    <Row
+      key="openH264"
+      id="export.row.openH264"
+      label="Use OpenH264"
+      detail="OpenH264 Video Codec provided by Cisco Systems, Inc."
+      help="Download the H.264 encoder from Cisco the first time the processor needs it."
+    >
+      <UI.Switch
+        id="export.openH264"
+        label="Use OpenH264"
+        value={s.openH264}
+        disabled={busy}
+        onChange={(e) => watch(model.refreshPlan(Boolean(e.value)))}
+      />
+    </Row>
+  ) : null;
   const more = [
+    cpu ? null : openH264,
     shows(o, "colorTag") && !hdr ? select("colorTag", colorTags) : null,
     // HLG HEVC carries the metadata.
     hdr && o.format === "mp4" && o.dynamicRange === "hlg"
@@ -453,6 +493,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
                 ? "hevc"
                 : o.format,
           })}
+          {cpu ? openH264 : null}
           {shows(o, "profile") ? select("profile", profiles) : null}
           {p.hdr && (o.format === "prores" || o.format === "mp4")
             ? select(
@@ -462,7 +503,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
                 ),
               )
             : null}
-          {shows(o, "quality") ? select("quality", qualities) : null}
+          {shows(o, "quality") ? select("quality", qualityOptions, { note: sizeWarning }) : null}
           {shows(o, "depth") ? select("depth", depths) : null}
           {shows(o, "scale")
             ? select("scale", [

@@ -424,8 +424,10 @@ export class SettingsModel {
   get availableSections() {
     if (this.publication.drawn)
       return sections.filter((s) =>
-        s === "general" || s === "playback" || s === "agents" || s === "extensions" ||
-        (s === "providers" && (this.publication.rows ?? []).some((r) => r.section === s)) ||
+        s === "account" || s === "general" || s === "playback" || s === "agents" || s === "extensions" ||
+        s === "privacy" ||
+        ((s === "providers" || s === "workspaces") &&
+          (this.publication.rows ?? []).some((r) => r.section === s)) ||
         (s === "shortcuts" && !!this.publication.shortcuts) ||
         (s === "transcription" && this.publication.speech.length > 0),
       );
@@ -1145,7 +1147,6 @@ function validValue(row: Row, value: Json) {
       (row.max === undefined || value <= row.max)
     );
   if (row.control === "switch") return typeof value === "boolean";
-  if (row.control === "text" || row.control === "colour")
-    return typeof value === "string";
+  if (row.control === "text") return typeof value === "string";
   return false;
 }

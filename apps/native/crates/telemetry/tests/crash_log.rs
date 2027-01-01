@@ -111,6 +111,8 @@ fn crash(case: &str) -> (Output, String) {
     let log = std::fs::read_to_string(files.pop().unwrap()).unwrap();
     println!("== {case}: {}\n{log}", output.status);
     assert!(log.contains(" version=1.2.3 build=abc123 pid="), "{log}");
+    let (_, id) = log.split_once("\nprogram: started=").unwrap().1.split_once(" id=").unwrap();
+    assert!(id.find(|c: char| !c.is_ascii_hexdigit()).is_some_and(|n| n >= 16), "{log}");
     assert!(log.contains(" libc.so.6\n") && log.contains(" crash_log-"), "{log}");
     assert!(!log.contains('/'), "a folder's name is in it: {log}");
     (output, log)

@@ -1,8 +1,8 @@
 # Privacy and usage data
 
-## Do my projects and media leave my Mac?
+## Do my projects and media leave my computer?
 
-Your projects, media and renders are stored on your Mac. Powermove's usage reports never include them.
+Your projects, media and renders are stored on your computer. Powermove's usage reports never include them.
 
 Things that do go over the internet:
 
@@ -35,18 +35,18 @@ Open Settings › Privacy and turn off Share Anonymous Usage and Crash Reports. 
 
 ## How am I identified?
 
-By a random install ID made on your Mac. If you sign in to a Powermove Account, that ID is joined to your account's anonymous ID (never your email), so your Macs count as one person.
+By a random install ID made on your computer. If you sign in to a Powermove Account, that ID is joined to your account's anonymous ID (never your email), so your computers count as one person.
 
 ## What does a crash or hang report contain?
 
 - A crash: its type, and where in Powermove's own code it happened. Not the message text, and nothing from other apps.
-- A hang (the app stopped responding for more than 2 seconds): roughly how long, the last command, whether playback was running, what the front window showed, and the project's size as a range.
+- A hang (the app stopped responding for more than 2 seconds): roughly how long, the last command, whether playback was running, what the front window showed, the project's size as a range, and where in Powermove's own code it was stuck.
 
-A crash is read from the macOS crash report at the next launch, and only if that session was sharing.
+A crash is read at the next launch, from the macOS crash report or on Linux from the log Powermove wrote, and only if that session was sharing.
 
 ## Who receives the reports?
 
-They are sent to PostHog in the US. While you're offline, Powermove keeps them on your Mac (at most 200 files, 8 MB) and sends them later.
+They are sent to PostHog in the US. While you're offline, Powermove keeps them on your computer (at most 200 files, 8 MB) and sends them later.
 
 ## How are 3D model parts organized?
 

@@ -1,5 +1,8 @@
 //! Worker-only delivery planning and original-media project closure. No JS,
 //! codec or filesystem work belongs on the UI thread.
+#[cfg(target_os = "linux")]
+pub mod openh264;
+
 use crate::LockShared;
 use pm_kernel::Snapshot;
 use pm_promedia::export_panel::{Codec, Format, Options};
@@ -174,6 +177,28 @@ pub struct Plan {
     pub captions: usize,
     pub has_audio: bool,
 }
+fn video_size(mbps: f64, seconds: f64, codec: &str) -> String {
+    let mb = (mbps * seconds / 8. * 10.).round() / 10.;
+    format!("≈ {mb} MB · {mbps} Mbps {codec}")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn processor_note(settings: &ExportSettings) -> String {
+    // To keep every 4K frame, OpenH264 can overshoot low targets several
+    // times over. A size calculated from the target would be misleading.
+    if matches!(settings.quality, QualityTier::Draft | QualityTier::Social)
+        && u64::from(settings.size.width) * u64::from(settings.size.height) >= 3840 * 2160
+    {
+        return "4K files can be much larger than the target size on the processor.".into();
+    }
+    let span = settings.range.end.get() - settings.range.start.get();
+    video_size(
+        pm_export::movie::openh264_mbps(settings.quality).into(),
+        pm_time::seconds_from_ticks(span),
+        "H.264",
+    )
+}
+
 /// v1's line under the summary: a video's rough size at its data rate, how
 /// many PNG files; ProRes says nothing (its profile row does).
 fn note(options: &Options, seconds: f64, frames: u64) -> String {
@@ -184,10 +209,7 @@ fn note(options: &Options, seconds: f64, frames: u64) -> String {
         "max" => 40.,
         _ => 16.,
     };
-    let size = |codec: &str| {
-        let mb = (mbps * seconds / 8. * 10.).round() / 10.;
-        format!("≈ {mb} MB · {mbps} Mbps {codec}")
-    };
+    let size = |codec: &str| video_size(mbps, seconds, codec);
     match options.format {
         Format::Mp4 => size(
             if options.codec == pm_promedia::export_panel::Codec::Hevc
@@ -578,7 +600,9 @@ pub fn capabilities(
             result[name] = unchecked(name);
             continue;
         }
-        let check = |codec: Codec| -> Result<(), String> {
+        let mut no_hevc = false;
+        let mut needs_cpu = false;
+        let mut check = |codec: Codec| -> Result<(), String> {
             let mut options = options.clone();
             (options.format, options.codec) = (format, codec);
             let planned = plan(snapshot, &options, time)?;
@@ -620,24 +644,61 @@ pub fn capabilities(
             // names and the sheet offers Export Without Them.
             let plan = pm_export::render::plan_export_with(&job, &probe_check)
                 .map_err(|e| e.to_string())?;
-            let _encoder = pm_export::OutputSink::new(&plan.spec).map_err(|e| e.to_string())?;
-            Ok(())
+            use pm_export::CardLacks::{Encoder, Hevc, TenBit};
+            match pm_export::OutputSink::new(&plan.spec) {
+                // A previous recording may have loaded the codec here.
+                #[cfg(target_os = "linux")]
+                Ok(pm_export::OutputSink::Movie(sink)) => {
+                    needs_cpu |= !sink.hardware_encoder();
+                    Ok(())
+                }
+                Ok(_) => Ok(()),
+                // Only an export can download the library. The sheet can
+                // offer it as soon as both graphics encoders have declined.
+                Err(pm_export::Error::NeedsOpenH264) => {
+                    needs_cpu = true;
+                    Ok(())
+                }
+                Err(e) => {
+                    if matches!(plan.spec.codec, pm_export::Codec::Hevc { .. })
+                        && matches!(e, pm_export::Error::Card(Encoder | Hevc | TenBit))
+                    {
+                        no_hevc = true;
+                    }
+                    Err(e.to_string())
+                }
+            }
         };
         result[name] = match check(options.codec) {
             Ok(()) => json!({"available":true}),
             Err(reason) => unavailable(&reason),
         };
-        // A card that doesn't encode a picture this large in H.264 may in HEVC.
-        let other = match options.codec {
-            Codec::H264 => Codec::Hevc,
-            Codec::Hevc => Codec::H264,
-        };
-        if cfg!(not(target_os = "macos"))
-            && format == Format::Mp4
-            && result[name]["available"] == false
-            && check(other).is_ok()
-        {
-            result[name]["codec"] = json!(other);
+        // H.264 may have opened on the processor. Probe HEVC in its own
+        // right, even when the selected format works. HDR always uses HEVC.
+        if cfg!(target_os = "linux") && format == Format::Mp4 {
+            if options.dynamic_range == pm_promedia::export_panel::DynamicRange::Sdr {
+                let other = match options.codec {
+                    Codec::H264 => Codec::Hevc,
+                    Codec::Hevc => Codec::H264,
+                };
+                if check(other).is_ok() && result[name]["available"] == false {
+                    result[name]["codec"] = json!(other);
+                }
+            }
+            if needs_cpu {
+                result[name]["needsOpenH264"] = json!(true);
+                #[cfg(target_os = "linux")]
+                {
+                    use pm_export::movie::openh264_mbps;
+                    result[name]["processorMbps"] = json!({
+                        "high": openh264_mbps(QualityTier::High),
+                        "max": openh264_mbps(QualityTier::Max),
+                    });
+                }
+            }
+            if no_hevc {
+                result[name]["noHevc"] = json!(true);
+            }
         }
     }
     result
@@ -826,18 +887,22 @@ mod tests {
             assert_eq!(found[format]["available"], made_here(format), "{format}: {found}");
         }
     }
-    /// NVENC's H.264 ends at 4096: the sheet says so and still offers HEVC.
-    #[cfg(not(target_os = "macos"))]
+    /// A working H.264 encoder says nothing about HEVC.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_picture_too_wide_for_h264_is_offered_in_hevc() {
+    fn the_sheet_checks_hevc_even_when_h264_works() {
         let mut o = options();
-        (o.scale, o.width, o.height) = (pm_promedia::export_panel::Scale::Custom("custom".into()), 5000, 256);
-        let found = capabilities(&fixture(""), &o, 0., &BTreeMap::new());
-        assert_eq!(found["mp4"]["available"], false, "{found}");
-        assert_eq!(found["mp4"]["codec"], "hevc", "{found}");
+        let project = fixture("");
+        let h264 = capabilities(&project, &o, 0., &BTreeMap::new());
+        assert_eq!(h264["mp4"]["available"], true, "{h264}");
         o.codec = Codec::Hevc;
-        let found = capabilities(&fixture(""), &o, 0., &BTreeMap::new());
-        assert_eq!(found["mp4"], json!({"available":true}));
+        let hevc = capabilities(&project, &o, 0., &BTreeMap::new());
+        if hevc["mp4"]["available"] == false {
+            assert_eq!(hevc["mp4"]["codec"], "h264", "{hevc}");
+            assert_eq!(h264["mp4"]["noHevc"], true, "{h264}");
+        } else {
+            assert!(h264["mp4"]["noHevc"].is_null());
+        }
     }
     #[test]
     fn rational_work_range_and_frame_count_match_engine_half_up_rule() {
@@ -874,6 +939,16 @@ mod tests {
         // 1.05 s at 16 Mbps.
         let p = plan(&fixture(",\"work\":[2,3.05]"), &o, 0.).unwrap();
         assert_eq!(p.note, "≈ 2.1 MB · 16 Mbps H.264");
+        #[cfg(target_os = "linux")]
+        {
+            let mut settings = p.settings.unwrap();
+            assert_eq!(processor_note(&settings), "≈ 3.2 MB · 24 Mbps H.264");
+            settings.size = pm_protocol::common::Size::new(2160, 3840);
+            for tier in [QualityTier::Draft, QualityTier::Social] {
+                settings.quality = tier;
+                assert!(processor_note(&settings).contains("much larger"));
+            }
+        }
         o.format = Format::Png;
         o.alpha = true;
         let p = plan(&fixture(",\"work\":[2,3.05]"), &o, 0.).unwrap();

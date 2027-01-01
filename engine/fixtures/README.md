@@ -57,6 +57,12 @@ ffmpeg -y -i prores4444-alpha.mov -vf scale=320:180 -c:v hevc_videotoolbox -pix_
 
 Verified with `-pix_fmt rgba` readback at t=1.5: left `(80,90)` = `[20,255,7,255]`, right `(240,90)` = `[20,255,7,0]`.
 
+## HEIC in tiles
+
+`still-tiles.heic` is what an iPhone writes, small: a grid of 2×2 HEVC tiles of
+64×64 cropped to 100×70, turned by `irot`, with a Display P3 profile and a
+`tmap` item. `python3 heic-tiles.py` writes it (FFmpeg with libx265).
+
 ## Still AVIF decoder regressions
 
 `still-avif-{400,422,444}-full.avif` and `still-avif-icc-{p3,adobe}-alpha.avif`

@@ -1244,8 +1244,77 @@ mod attachment_tests {
         assert!(inked(half, half * 2) > inked(0, half) * 5);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "no PDF is drawn here yet")]
+    fn a_pdf_uses_only_a_current_desktop_thumbnail_and_always_sends_the_file() {
+        use base64::Engine;
+        use md5::{Digest, Md5};
+        use std::os::unix::fs::MetadataExt;
+
+        // Isolate the desktop cache without changing other tests' environment.
+        if std::env::var_os("PM_TEST_PDF_CACHE").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("PM_TEST_PDF_CACHE", "1")
+                .env("XDG_CACHE_HOME", dir.path())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success() && dir.path().join("a brief.pdf").is_file());
+            return;
+        }
+        let root = std::path::PathBuf::from(std::env::var_os("XDG_CACHE_HOME").unwrap());
+        let path = root.join("a brief.pdf");
+        let bytes = b"%PDF-1.4\n%\xff\x81\x82\x83\n%%EOF";
+        std::fs::write(&path, bytes).unwrap();
+        let attach = || {
+            let record = attachment_records(std::slice::from_ref(&path))
+                .unwrap()
+                .remove(0);
+            assert_eq!(record["name"], "a brief.pdf");
+            assert_eq!(record["type"], "application/pdf");
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(record["dataBase64"].as_str().unwrap())
+                    .unwrap(),
+                bytes
+            );
+            record
+        };
+        assert!(attach().get("thumbnail").is_none());
+        let uri = url::Url::from_file_path(&path).unwrap().to_string();
+        assert!(uri.ends_with("a%20brief.pdf"));
+        let stamp = path.metadata().unwrap().mtime();
+        let name = format!("{:x}.png", Md5::digest(uri.as_bytes()));
+        let file = root.join("thumbnails/large").join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let draw = |source: &str, time: i64| {
+            let mut png = png::Encoder::new(std::fs::File::create(&file).unwrap(), 64, 128);
+            png.set_color(png::ColorType::Rgba);
+            png.add_text_chunk("Thumb::URI".into(), source.into())
+                .unwrap();
+            png.add_text_chunk("Thumb::MTime".into(), time.to_string())
+                .unwrap();
+            png.write_header()
+                .unwrap()
+                .write_image_data(&[240, 120, 30, 255].repeat(64 * 128))
+                .unwrap();
+        };
+        draw(&uri, stamp - 1);
+        assert!(attach().get("thumbnail").is_none());
+        draw("file:///another.pdf", stamp);
+        assert!(attach().get("thumbnail").is_none());
+        draw(&uri, stamp);
+        let picture = preview_of(&attach());
+        assert_eq!(picture.dimensions(), (64, 128));
+        assert_eq!(picture.get_pixel(2, 2).0, [240, 120, 30, 255]);
+        std::fs::remove_file(file).unwrap();
+        assert!(attach().get("thumbnail").is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn a_pdf_previews_as_its_first_page() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("brief.pdf");

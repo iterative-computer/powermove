@@ -467,6 +467,22 @@ impl Consumer {
                 }
                 continue;
             }
+            // ALSA can ask for 512 frames just as the producer publishes
+            // the first 256 of a scrub. Starting now would split the grain
+            // with half a buffer of silence. Leave the first chunk queued
+            // until the next arrives or the producer marks the end. Never
+            // defer a timed start or an epoch already heard.
+            #[cfg(all(target_os = "linux", feature = "output"))]
+            if self.transition.is_some()
+                && first.is_none()
+                && self.heard_epoch != Some(current)
+                && head - tail == 1
+                && (tag.frames as usize) < frames
+                && ring.start_at.load(Ordering::Acquire) == 0
+                && ring.expecting.load(Ordering::Acquire)
+            {
+                break;
+            }
             if first.is_none() {
                 first = Some(Heard {
                     tag,
@@ -538,6 +554,29 @@ mod tests {
         assert_eq!(h.tag.media_ticks, 5000);
         assert_eq!(out[0], 0.0);
         assert_eq!(out[3], 3.0);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "output"))]
+    #[test]
+    fn alsa_waits_for_the_rest_of_the_first_scrub_buffer() {
+        let ring = Ring::new(4, 1);
+        let mut c = Consumer::new(ring.clone());
+        c.transition = Some(crate::device::linux::Transition::new(96_000, 1));
+        let mut out = [0.; CHUNK * 2];
+        ring.set_epoch(1);
+        ring.set_expecting(true);
+        assert!(ring.push(tag(0, 1, CHUNK as u32), &[0.5; CHUNK]));
+        assert!(c.fill_from(&mut out, 1, 0, 96_000).is_none());
+        assert_eq!(c.queued_frames(), CHUNK);
+        assert!(ring.push(tag(1, 1, CHUNK as u32), &[0.5; CHUNK]));
+        assert!(c.fill_from(&mut out, 1, 5333, 96_000).is_some());
+        assert!(out.iter().all(|&x| x > 0.));
+        assert_eq!(ring.underruns(), 0);
+
+        ring.set_epoch(2);
+        assert!(ring.push(tag(2, 2, 10), &[0.5; 10]));
+        ring.set_expecting(false);
+        assert!(c.fill_from(&mut out, 1, 10666, 96_000).is_some());
     }
 
     #[test]

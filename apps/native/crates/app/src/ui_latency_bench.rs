@@ -223,9 +223,57 @@ fn thread_instructions() -> Option<u64> {
     let ok = unsafe { thread_selfcounts(1, counts.as_mut_ptr(), std::mem::size_of_val(&counts)) };
     (ok == 0 && counts[0] > 0).then_some(counts[0])
 }
-#[cfg(not(target_os = "macos"))]
+/// Retired user instructions on the calling thread. The desktop or the
+/// container may deny the counter. Keep that absence visible to the gate.
+#[cfg(target_os = "linux")]
 fn thread_instructions() -> Option<u64> {
-    None
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+
+    fn open() -> Option<File> {
+        // Linux perf_event_attr v0, PERF_TYPE_HARDWARE (0), no sampling.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Event {
+            kind: u32,
+            size: u32,
+            config: u64,
+            sample_period: u64,
+            sample_type: u64,
+            read_format: u64,
+            flags: u64,
+            reserved: [u64; 2],
+        }
+        let mut event = Event {
+            size: size_of::<Event>() as u32,
+            config: 1, // PERF_COUNT_HW_INSTRUCTIONS
+            flags: (1 << 5) | (1 << 6), // exclude kernel and hypervisor
+            ..Default::default()
+        };
+        // SAFETY: event is writable for its entire declared size. A successful
+        // call returns a new close-on-exec descriptor owned by this thread.
+        unsafe {
+            let fd = libc::syscall(
+                libc::SYS_perf_event_open,
+                &mut event,
+                0, // current thread
+                -1, // any CPU
+                -1, // no group
+                1u64 << 3, // PERF_FLAG_FD_CLOEXEC
+            );
+            (fd >= 0).then(|| File::from_raw_fd(fd as i32))
+        }
+    }
+    thread_local! {
+        static COUNTER: Option<File> = open();
+    }
+    COUNTER.with(|counter| {
+        let mut bytes = [0; 8];
+        counter.as_ref()?.read_exact(&mut bytes).ok()?;
+        let value = u64::from_ne_bytes(bytes);
+        (value > 0).then_some(value)
+    })
 }
 
 /// Lets GPUI tasks and the kernel/V8 threads run until `done` holds.
@@ -1973,7 +2021,8 @@ fn telemetry_for_the_bench() {
         headless: false,
         development: true,
         debug_build: cfg!(debug_assertions),
-        displays: (1, 2.),
+        displays: Some((1, 2.)),
+        graphics: None,
         metal_bytes: None,
     });
     assert_eq!(mode, pm_telemetry::Mode::Internal, "build the bench with --features telemetry");
@@ -2050,7 +2099,6 @@ fn ui_latency_catalogue(cx: &mut TestAppContext) {
 
 /// The catalogue's own arithmetic (no GPUI): percentiles and budgets.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "a thread's instructions are counted on the Mac only")]
 fn ui_latency_stats_and_budget() {
     let (p50, p95, max) = stats(&[5., 1., 3., 2., 4.]);
     assert_eq!((p50, max), (3., 5.));
@@ -2121,7 +2169,18 @@ fn ui_latency_stats_and_budget() {
     assert!(json["main_minstr"].is_null());
     assert_eq!(json["instr_unavailable"], 1);
     assert_eq!(report(&[read])["version"], 3);
+    #[cfg(target_os = "macos")]
     assert!(thread_instructions().is_some_and(|n| n > 0));
+    #[cfg(target_os = "linux")]
+    if let Some(before) = thread_instructions() {
+        for i in 0..4096 {
+            std::hint::black_box(i);
+        }
+        assert!(thread_instructions().is_some_and(|after| after > before));
+    } else {
+        eprintln!("Thread instruction counter unavailable, checking CPU and wall time only.");
+        assert_eq!(thread_instructions(), None);
+    }
     let project: Value = serde_json::from_str(&project_json(6)).unwrap();
     assert_eq!(project["layers"].as_array().unwrap().len(), 6);
     assert_eq!(project["layers"][1]["type"], "image");

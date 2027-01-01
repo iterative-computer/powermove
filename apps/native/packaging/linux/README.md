@@ -63,10 +63,30 @@ compiler with `--release`:
 PM_BUILD_COMMIT=<commit> CARGO_PROFILE_DIST_STRIP=none CARGO_PROFILE_DIST_SPLIT_DEBUGINFO=off
 ```
 
-The packager takes function names and line numbers out of every program and
-library it ships, and keeps those of the app and the compiler in
+The package that is given out also needs `--features telemetry` in the app's
+build and `--release` for the packager, which then writes
+`share/powermove/id`. Only an app that has both sends usage and crash reports,
+and only while the person shares them
+([docs/telemetry.md](../../../../docs/telemetry.md)). A package for a test is
+made without `--release` and sends nothing, whatever its app was built with.
+
+The packager takes line numbers out of every program and library it ships, and
+function names out of all but the app, whose hangs and panics name their calls
+as they happen. It keeps those of the app, the compiler and the Store helper in
 `out/Powermove-debug`. Keep that folder with the build: it isn't shipped, and
-without it a crash log can't be read. A panic's log is
+without it a crash can't be read.
+
+Crash reports name their calls once PostHog has the release's symbols. It finds
+them by the program's build id, which the linker writes and both halves keep.
+With the release's key in `POSTHOG_CLI_API_KEY`:
+
+```sh
+POSTHOG_CLI_HOST=https://us.posthog.com POSTHOG_CLI_PROJECT_ID=766251 \
+  posthog-cli symbol-sets upload --directory out/Powermove-debug
+```
+
+`tools/linux/trace.py Powermove-debug <event.json>` reads an event copied from
+PostHog without that, a hang too. A panic's log is
 `diagnostics/last-panic.log` in the profile. A crash in machine code, ours or a
 library's, leaves `crashes/crash-<time>-<pid>.log` there, and the last five
 stay. The `build=` in both is the commit:
@@ -93,6 +113,14 @@ icon and project type under the user's XDG data directory and leaves
 existing default applications alone. It is a plain `sh` script; the desktop's
 own `update-mime-database` and `update-desktop-database` read the new files.
 
+Inviting, joining, sharing code and what costs money need the person's yes,
+which polkit asks for. It knows Powermove's questions from
+`share/polkit-1/actions/com.zellzoi.powermove.policy`, which has to lie in
+`/usr/share/polkit-1/actions`: a package puts it there, and with the folder
+`install-desktop` says the command that does. Without it those things are
+refused. The account's sign-in and its key are in the desktop's keyring, and
+without one there is no signing in.
+
 `Powermove/control` names what the app calls or reads outside its folder, in
 the form of a Debian package's control file: curl, the system's certificates
 and the desktop portal. `install-desktop` says which of the first two are
@@ -106,11 +134,11 @@ folder itself can be deleted.
 ## The agents
 
 The Agent panel downloads Claude Code and Codex from npm the first time each is
-used, checked against the size and SHA-512 pinned in the build, and keeps both
-programs, and the sign-ins made in them, in Powermove's profile. A login that
+used, checked against the size and SHA-512 pinned in the build, or in a newer
+approval (`docs/native/runtime-updates.md`), and keeps both programs, and the sign-ins made in them, in Powermove's profile. A login that
 Claude Code or Codex already has on the computer is never looked for. Claude
 Code keeps its commands to the project with `bubblewrap` and `socat`, which the
-system has to have; Codex brings its own copy of `bubblewrap`. Ubuntu 24.04
+system has to have and `control` recommends; Codex brings its own copy of `bubblewrap`. Ubuntu 24.04
 also stops both from using it until AppArmor has a profile for it. Without that
 Codex runs no command in Project access, and Claude Code starts only with Full
 access. Aero needs a Powermove account, which Linux doesn't have yet.

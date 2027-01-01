@@ -518,6 +518,33 @@ impl Sheet {
         }));
         self.controls.insert(id.into(), control);
     }
+    /// A radio whose title is its own.
+    pub fn radio(&mut self, id: &str, title: &str, on: bool) {
+        let title = NSString::from_str(title);
+        let radio = unsafe { NSButton::radioButtonWithTitle_target_action(&title, None, None, self.mtm) };
+        radio.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+        self.option(id, radio.into_super());
+    }
+    /// A row whose control is a small button.
+    pub fn press(&mut self, id: &str, label: &str, title: &str) {
+        let title = NSString::from_str(title);
+        let button = unsafe { NSButton::buttonWithTitle_target_action(&title, None, None, self.mtm) };
+        self.control(id, label, button.into_super());
+    }
+    pub fn popup(&mut self, id: &str, label: &str, items: Vec<String>, selected: usize, enabled: bool) {
+        let popup = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), NSRect::ZERO, false);
+        for item in &items {
+            popup.addItemWithTitle(&NSString::from_str(item));
+        }
+        popup.selectItemAtIndex(selected as isize);
+        popup.setEnabled(enabled);
+        self.control(id, label, popup.into_super().into_super());
+    }
+    pub fn placeholder(&mut self, id: &str, text: &str) {
+        if let Some(field) = self.fields.get(id) {
+            field.setPlaceholderString(Some(&NSString::from_str(text)));
+        }
+    }
     /// A yes-or-no row: its title, and the system switch at the trailing edge.
     pub fn toggle(&mut self, id: &str, label: &str, on: bool, enabled: bool) {
         let switch = NSSwitch::initWithFrame(NSSwitch::alloc(self.mtm), NSRect::ZERO);

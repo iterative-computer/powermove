@@ -24,7 +24,6 @@ use std::sync::Arc;
 /// How a picture's stored R′G′B′ becomes sRGB.
 enum Colour {
     AsStored,
-    Profile(Vec<u8>),
     /// A power or a known curve, then the primaries.
     Light { curve: Transfer, gamma: Option<f64>, to_709: Mat3 },
     Hdr { signal: HdrSignal, peak: f64, still: bool, to_709: Mat3 },
@@ -45,7 +44,6 @@ impl Colour {
     fn convert(&self, px: &mut [f32]) {
         match self {
             Self::AsStored => {}
-            Self::Profile(icc) => profiled(px, icc),
             Self::Light { curve, gamma, to_709 } => each(px, |rgb| {
                 let light = rgb.map(|v| match gamma {
                     Some(gamma) => v.max(0.).powf(1. / gamma),
@@ -65,34 +63,6 @@ fn each(px: &mut [f32], convert: impl Fn([f64; 3]) -> [f64; 3]) {
     for px in px.chunks_exact_mut(4) {
         let rgb = convert([px[0], px[1], px[2]].map(f64::from));
         (0..3).for_each(|c| px[c] = rgb[c] as f32);
-    }
-}
-
-/// Through the picture's own ICC profile; one that can't be read leaves the
-/// values as sRGB.
-fn profiled(px: &mut [f32], icc: &[u8]) {
-    use moxcms::{ColorProfile, DataColorSpace, Layout};
-    let Ok(from) = ColorProfile::new_from_slice(icc) else { return };
-    let gray = from.color_space == DataColorSpace::Gray;
-    let (layout, n) = if gray { (Layout::Gray, 1) } else { (Layout::Rgb, 3) };
-    let Ok(transform) =
-        from.create_transform_f32(layout, &ColorProfile::new_srgb(), Layout::Rgb, Default::default())
-    else {
-        return;
-    };
-    const AT_ONCE: usize = 4096;
-    let (mut source, mut shown) = (vec![0f32; AT_ONCE * n], vec![0f32; AT_ONCE * 3]);
-    for px in px.chunks_mut(AT_ONCE * 4) {
-        let count = px.len() / 4;
-        for (from, px) in source.chunks_exact_mut(n).zip(px.chunks_exact(4)) {
-            from.copy_from_slice(&px[..n]);
-        }
-        if transform.transform(&source[..count * n], &mut shown[..count * 3]).is_err() {
-            return;
-        }
-        for (to, px) in shown.chunks_exact(3).zip(px.chunks_exact_mut(4)) {
-            px[..3].copy_from_slice(to);
-        }
     }
 }
 
@@ -193,9 +163,14 @@ fn bytes(
 /// A picture's size as it is shown, from its header.
 pub(crate) fn size(file: &[u8]) -> Option<(u64, u64)> {
     let format = sniff(&file[..file.len().min(4096)]);
-    if format == ImageFormat::Avif {
-        let (w, h) = pm_media::image::avif::size(file).ok()?;
-        return Some((w as u64, h as u64));
+    let own = match format {
+        ImageFormat::Avif | ImageFormat::Heif => pm_media::image::avif::size(file).ok(),
+        // Gray with alpha and CMYK, which `image` has no reader for, too.
+        ImageFormat::Tiff => pm_media::image::imageio::tiff_size(file),
+        _ => None,
+    };
+    if let Some((w, h)) = own {
+        return (w > 0 && h > 0).then_some((w as u64, h as u64));
     }
     let reader = image::ImageReader::new(Cursor::new(file)).with_guessed_format().ok()?;
     let mut decoder = reader.into_decoder().ok()?;
@@ -213,12 +188,20 @@ pub(crate) fn size(file: &[u8]) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn picture(file: &[u8]) -> Option<ImageData> {
-    let still = pm_media::image::read_bytes(file, &FramePool::new(0)).ok()?;
+    let pool = FramePool::new(0);
+    let mut still = pm_media::image::read_bytes(file, &pool).ok()?;
+    let mut read = interpret_still(&still.color, still.float, &Interpretation::default());
+    if read.colorsync {
+        // A profile that can't be read leaves the values as sRGB.
+        match pm_media::image::imageio::convert_to_linear_srgb(&still, &pool, read.reading.alpha.value) {
+            Ok(lit) => still = lit,
+            Err(_) => still.color.icc_class = None,
+        }
+        read = interpret_still(&still.color, still.float, &Interpretation::default());
+    }
     let color = &still.color;
-    let read = interpret_still(color, still.float, &Interpretation::default());
     let (curve, primaries) = (read.reading.transfer.value, read.reading.primaries.value);
     let colour = match (&color.icc, color.chromaticities) {
-        (Some(icc), _) if read.colorsync => Colour::Profile(icc.clone()),
         (None, from) if color.cicp.is_none() && (from.is_some() || color.gamma.is_some()) => {
             let srgb = chromaticities(Primaries::Bt709)?;
             let from = from.map_or(srgb, |c| {
@@ -338,15 +321,11 @@ mod tests {
         let mut read = 0;
         for file in std::fs::read_dir(stills).unwrap().map(|f| f.unwrap().path()) {
             let kind = file.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !["png", "jpg", "gif", "webp", "tiff", "avif"].contains(&kind) {
+            if !["png", "jpg", "gif", "webp", "tiff", "avif", "heic"].contains(&kind) {
                 continue;
             }
             let bytes = std::fs::read(&file).unwrap();
-            // A gray TIFF with alpha: no reader here has it.
-            let Some(size) = size(&bytes) else {
-                assert!(picture(&bytes).is_none(), "{file:?}");
-                continue;
-            };
+            let size = size(&bytes).unwrap_or_else(|| panic!("no size: {file:?}"));
             let picture = picture(&bytes).unwrap_or_else(|| panic!("not read: {file:?}"));
             assert_eq!((u64::from(picture.width()), u64::from(picture.height())), size, "{file:?}");
             read += 1;
@@ -362,6 +341,36 @@ mod tests {
         let shown = picture(&png((2, 1), &px, Some(adobe))).unwrap();
         near(&shown.bytes()[..4], [232, 46, 46, 255]);
         near(&shown.bytes()[4..], [232, 46, 46, 128]);
+    }
+    /// A phone's HEIC: one picture of its tiles, upright, in sRGB.
+    #[test]
+    fn a_heic_in_tiles_comes_out_whole_and_in_srgb() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../engine/fixtures/still-tiles.heic");
+        let shown = picture(&std::fs::read(file).unwrap()).unwrap();
+        assert_eq!((shown.width(), shown.height()), (70, 100));
+        // Display P3's C03030 and 30A040, and white's D0 as it was.
+        let at = |x: usize, y: usize| &shown.bytes()[(y * 70 + x) * 4..][..4];
+        assert!(at(38, 32)[0] >= 205 && at(38, 32)[1] < 40, "{:?}", at(38, 32));
+        assert!(at(38, 80)[0] < 20 && at(38, 80)[1] >= 160, "{:?}", at(38, 80));
+        assert!(at(2, 80)[..3].iter().all(|v| v.abs_diff(0xD0) < 4), "{:?}", at(2, 80));
+    }
+    /// The pictures of the folder `PICTURES`, each beside itself as PNG.
+    #[test]
+    #[ignore = "needs PICTURES, a folder of files to look at"]
+    fn pictures_to_look_at() {
+        for file in std::fs::read_dir(std::env::var("PICTURES").unwrap()).unwrap().map(|f| f.unwrap().path()) {
+            if file.extension().is_some_and(|e| e == "out") {
+                continue;
+            }
+            let bytes = std::fs::read(&file).unwrap();
+            let started = std::time::Instant::now();
+            let shown = picture(&bytes);
+            println!("{:?} {:?} in {:?}", file.file_name().unwrap(), size(&bytes), started.elapsed());
+            if let Some(shown) = shown {
+                let png = png((shown.width(), shown.height()), shown.bytes(), None);
+                std::fs::write(file.with_extension("out"), png).unwrap();
+            }
+        }
     }
     #[test]
     fn a_photo_taken_on_its_side_stands_upright() {
