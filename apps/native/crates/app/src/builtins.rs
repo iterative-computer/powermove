@@ -2961,6 +2961,8 @@ impl Controller {
         }
         if let Some(form) = &self.builtins.settings_form {
             form.refresh_panel_previews(self, cx);
+            #[cfg(not(target_os = "macos"))]
+            self.refresh_settings_window(cx);
         }
     }
 

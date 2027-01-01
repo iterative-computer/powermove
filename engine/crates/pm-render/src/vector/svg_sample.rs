@@ -96,8 +96,7 @@ pub fn plan_with_clip(
     let mut hash = Sha256::new();
     hash.update(b"pm-svg-float-raster/3");
     hash.update(path.as_os_str().as_encoded_bytes());
-    hash.update(stamp.0.to_le_bytes());
-    hash.update(stamp.1.to_le_bytes());
+    super::svg::hash_stamp(&mut hash, stamp);
     hash.update(bucket.to_le_bytes());
     for point in user_clip {
         hash.update(point.x.to_bits().to_le_bytes());

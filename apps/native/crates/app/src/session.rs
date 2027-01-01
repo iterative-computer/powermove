@@ -6340,7 +6340,13 @@ impl Controller {
             // forward. Its rows have saved as they changed (as its × closes).
             // ⌘, with Settings in front closes it.
             "settings" if self.settings_in_front(cx) => self.close_settings(cx),
-            "settings" => self.show_builtin(&cmd.name, window, cx),
+            "settings" => {
+                self.show_builtin(&cmd.name, window, cx);
+                // The drawn window mounts independently. Don't invalidate
+                // every view of the project underneath it while it opens.
+                #[cfg(not(target_os = "macos"))]
+                return true;
+            }
             "agent.launcher.open" => self.open_agent_from_launcher(window, cx),
             "agent.launcher.task" => {
                 if let Some(id) = cmd.args.first().and_then(|v| v.as_str()) {

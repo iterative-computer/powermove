@@ -79,6 +79,8 @@ struct Import<'a> {
 // Give unnamed geometry transient IDs so usvg's generated path can be
 // associated with its original element type. Never save these as SVG IDs.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Svg, String> {
+    #[cfg(target_os = "linux")]
+    pm_render::text::host::install_svg_fonts();
     let source = utf8_source(bytes);
     let text = std::str::from_utf8(&source).map_err(|e| e.to_string())?;
     let xml = roxmltree::Document::parse_with_options(
