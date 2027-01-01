@@ -735,6 +735,8 @@ pub struct SurfaceView {
     /// an idle window draws no other.
     settle: u8,
     truncated: Rc<RefCell<HashMap<Id, bool>>>,
+    /// The frame a running export last wrote.
+    export_preview: Rc<RefCell<crate::media_thumbs::Latest>>,
     /// The height a sheet's body wants, measured as it is laid out.
     sheet_fit: Rc<std::cell::Cell<f32>>,
     /// End-anchored scrollers' tokens and whether the reader is away, by node.
@@ -1025,6 +1027,7 @@ impl SurfaceView {
             sizes: Default::default(),
             settle: 0,
             truncated: Default::default(),
+            export_preview: Default::default(),
             sheet_fit: Default::default(),
             follow: Default::default(),
             probing: false,
@@ -8266,12 +8269,14 @@ impl SurfaceView {
         }
         // A picture the host made (a Project thumbnail): it fills the node,
         // cropped to its shape; until it exists the node shows its fill.
-        if let Some(path) = node
-            .resource
-            .as_ref()
-            .and_then(|key| crate::media_thumbs::resolve(key))
-        {
-            let mut picture = img(path).absolute().inset_0().size_full().object_fit(
+        let picture = node.resource.as_ref().and_then(|key| {
+            if key.starts_with(crate::media_thumbs::EXPORT_PREVIEW) {
+                return Some(crate::media_thumbs::Latest::source(&self.export_preview, key));
+            }
+            crate::media_thumbs::resolve(key).map(ImageSource::from)
+        });
+        if let Some(source) = picture {
+            let mut picture = img(source).absolute().inset_0().size_full().object_fit(
                 if node.contain {
                     ObjectFit::Contain
                 } else {
@@ -8711,6 +8716,13 @@ impl Render for SurfaceView {
         }
         self.motion.frame(window);
         self.plan_cull(window, cx);
+        if self.prepared.panel.export_surface
+            && !self.prepared.nodes.values().any(|n| {
+                n.resource.as_ref().is_some_and(|key| key.starts_with(crate::media_thumbs::EXPORT_PREVIEW))
+            })
+        {
+            self.export_preview.borrow_mut().end(window, cx);
+        }
         let viewport = window.viewport_size();
         let t = &self.table.tokens;
         let root = div().relative().w_full();
