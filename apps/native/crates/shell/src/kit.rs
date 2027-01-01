@@ -1292,19 +1292,22 @@ impl Kit {
     pub fn slider(&self, id: impl Into<SharedString>, value: f32) -> Stateful<Div> {
         let id = id.into();
         let resolved = self.resolve_control("slider", "panel", "kit.slider", id.as_ref());
-        self.slider_with_resolved(id, value, &resolved)
+        self.slider_with_resolved(id, value, &resolved, None)
     }
+    /// With `control` it is a panel's own control: a knob of that colour, its
+    /// edge always drawn, on a thicker track.
     pub(crate) fn slider_with_resolved(
         &self,
         id: SharedString,
         value: f32,
         resolved: &ResolvedControlStyle,
+        control: Option<u32>,
     ) -> Stateful<Div> {
         let (t, c, k) = (&self.t, &self.t.colors, key(&id));
         let (knob, value) = (SLIDER_KNOB, value.clamp(0., 1.));
         let mut track = div()
             .w_full()
-            .h(px(4.))
+            .h(px(if control.is_some() { 8. } else { 4. }))
             .rounded_full()
             .bg(resolved.fill.map_or(ink(c.text, 0.14), rgb));
         let travelled = resolved.accent.or(resolved.active_fill).or(resolved.selected_fill);
@@ -1313,13 +1316,14 @@ impl Kit {
             .w(relative(value))
             .rounded_full()
             .bg(travelled.map_or(ink(c.text, 0.62 + self.lift(k)), rgb));
+        let edged = control.is_some() || !t.aqua();
         let mut knob_el = div()
             .absolute()
             .left(relative(value))
             .ml(px(-knob * value))
             .size(px(knob))
             .rounded_full()
-            .bg(rgb(if let Some(tc) = resolved.text_color {
+            .bg(rgb(if let Some(tc) = control.or(resolved.text_color) {
                 tc
             } else if t.aqua() || t.scheme == pm_design::Scheme::Dark {
                 c.text
@@ -1327,10 +1331,10 @@ impl Kit {
                 c.raised
             }))
             // The editor's knob has no line: its ink parts it from the track.
-            .when(!t.aqua(), |d| d.shadow(control_edge(t)))
+            .when(edged, |d| d.shadow(control_edge(t)))
             .when(self.is_pressed(k), |d| {
                 let halo = shadow(ink(c.text, t.translucency.pressed), 0., 0., 4., false);
-                let edge = if t.aqua() { vec![] } else { control_edge(t) };
+                let edge = if edged { control_edge(t) } else { vec![] };
                 d.shadow([vec![halo], edge].concat())
             });
         if resolved.explicit_radius {
