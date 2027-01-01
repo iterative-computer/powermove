@@ -6658,7 +6658,8 @@ impl Renderer {
             self.plan_floor_light();
             self.ensure_floor_light();
         }
-        if !self.trace_programs_come(mode_opt, photons, bounces, path_guiding, cancelled) {
+        let gives_way = || cancelled() || progress.is_some_and(|p| !p(0, spp));
+        if !self.trace_programs_come(mode_opt, photons, bounces, path_guiding, &gives_way) {
             self.film_reset = film_reset;
             self.note_doubt = note_doubt;
             return start.elapsed().as_secs_f64() * 1000.;

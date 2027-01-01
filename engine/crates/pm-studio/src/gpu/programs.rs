@@ -167,6 +167,8 @@ mod tests {
         }
         r.trace_interruptible(8, 4, true, 64, &|| true);
         assert_eq!(r.samples, 0, "it waited for its programs");
+        r.trace_with_progress(8, 4, true, 64, &|_, _| false);
+        assert_eq!(r.samples, 0, "a refining picture waited for its programs");
         assert!(!r.rt.as_ref().unwrap().ahead.is_empty());
         // The next one takes them, and draws what one draws that never gave way.
         r.trace(8, 4, true, 64);
