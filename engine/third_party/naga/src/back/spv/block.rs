@@ -1244,7 +1244,9 @@ impl BlockContext<'_> {
                             Some(crate::ScalarKind::Sint | crate::ScalarKind::Uint) => {
                                 spirv::Op::INotEqual
                             }
-                            Some(crate::ScalarKind::Float) => spirv::Op::FOrdNotEqual,
+                            // Powermove: a NaN is unequal to itself, and shaders
+                            // look for it so. Upstream writes `FOrdNotEqual`.
+                            Some(crate::ScalarKind::Float) => spirv::Op::FUnordNotEqual,
                             Some(crate::ScalarKind::Bool) => spirv::Op::LogicalNotEqual,
                             _ => unimplemented!(),
                         },
