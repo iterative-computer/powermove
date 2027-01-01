@@ -732,16 +732,18 @@ fn batch_context_menu_manages_the_selected_videos_renditions_and_deletes() {
     }
     // A selection never offers Attach (one file per video).
     assert!(!commands.contains(&MenuCommand::Rendition(RenditionAction::AttachProxy)));
-    let o = invoke(
-        &mut p,
-        &c,
-        &r,
-        MenuCommand::Rendition(RenditionAction::CreateProxy),
-    );
-    assert!(o.effects.contains(&Effect::Renditions {
-        action: RenditionAction::CreateProxy,
-        assets: videos.clone(),
-    }));
+    if MAKES_RENDITIONS {
+        let o = invoke(
+            &mut p,
+            &c,
+            &r,
+            MenuCommand::Rendition(RenditionAction::CreateProxy),
+        );
+        assert!(o.effects.contains(&Effect::Renditions {
+            action: RenditionAction::CreateProxy,
+            assets: videos.clone(),
+        }));
+    }
     // Always Play Original shows checked once every video has it.
     for id in &videos {
         r.states.get_mut(id.as_str()).unwrap().play_original = true;
@@ -774,11 +776,10 @@ fn the_originals_of_small_copies_are_got_for_the_selection_or_all() {
     // No proxy can be made from a small copy, and it isn't a file of theirs.
     let commands = p.menu(&c, &r, Some(asset("a"))).unwrap().entries;
     assert!(commands.iter().all(|e| !matches!(e.command, MenuCommand::Reveal(_))));
-    assert!(commands.contains(&MenuEntry {
-        command: MenuCommand::Rendition(RenditionAction::CreateProxy),
-        enabled: false,
-        checked: false,
-    }));
+    let create = commands
+        .iter()
+        .find(|e| e.command == MenuCommand::Rendition(RenditionAction::CreateProxy));
+    assert_eq!(create.map(|e| e.enabled), MAKES_RENDITIONS.then_some(false));
     // On its way, or nowhere to be had.
     r.states.get_mut("a").unwrap().small = Some(SmallCopy::Getting { percent: 4 });
     r.states.get_mut("e").unwrap().small = Some(SmallCopy::Only("On Ana’s drive".into()));

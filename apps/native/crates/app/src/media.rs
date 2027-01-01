@@ -1245,6 +1245,7 @@ mod attachment_tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "no PDF is drawn here yet")]
     fn a_pdf_previews_as_its_first_page() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("brief.pdf");

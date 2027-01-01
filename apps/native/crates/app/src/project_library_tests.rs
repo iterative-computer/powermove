@@ -257,17 +257,25 @@ fn lists_the_library_filters_by_search_and_escape_clears_then_leaves() {
     cx.simulate_keystrokes("escape");
     assert_eq!(*log.borrow(), ["hide home"]);
 }
+/// The header's two buttons: a test's window holds none of AppKit's, so the
+/// Mac shows its quiet icons there.
+const OPEN: &str = if cfg!(target_os = "macos") { "home-open" } else { "home.open" };
+const NEW: &str = if cfg!(target_os = "macos") { "home-new" } else { "home.header" };
 #[::core::prelude::v1::test]
 fn header_buttons_run_the_window_commands_and_sort_reorders() {
     let fixture = fixture();
     let mut cx = TestAppContext::single();
     let (view, cx, log) = open(&mut cx, &fixture);
     for (id, command) in [
-        ("home-open", "command open"),
-        ("home-new", "command newProject"),
+        (OPEN, "command open"),
+        (NEW, "command newProject"),
         ("home-store", "command store"),
         ("home-account", "command cloudSignIn"),
     ] {
+        if !pm_shell::menu::is_here(command.trim_start_matches("command ")) {
+            assert!(cx.debug_bounds(id).is_none());
+            continue;
+        }
         let bounds = cx.debug_bounds(id).expect("control on screen");
         cx.simulate_click(bounds.center(), Modifiers::default());
         cx.run_until_parked();
@@ -300,7 +308,7 @@ fn home_menus_are_system_menus_whose_items_run_their_commands() {
     let mut cx = TestAppContext::single();
     let (view, cx, log) = open(&mut cx, &fixture);
     let sort = cx.debug_bounds("home-sort").unwrap().center();
-    let open = cx.debug_bounds("home-open").unwrap().center();
+    let open = cx.debug_bounds(OPEN).unwrap().center();
     let modifiers = Modifiers::none();
     cx.simulate_click(sort, modifiers);
     cx.run_until_parked();

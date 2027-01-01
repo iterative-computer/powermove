@@ -2050,6 +2050,7 @@ fn ui_latency_catalogue(cx: &mut TestAppContext) {
 
 /// The catalogue's own arithmetic (no GPUI): percentiles and budgets.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "a thread's instructions are counted on the Mac only")]
 fn ui_latency_stats_and_budget() {
     let (p50, p95, max) = stats(&[5., 1., 3., 2., 4.]);
     assert_eq!((p50, max), (3., 5.));

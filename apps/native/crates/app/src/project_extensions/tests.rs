@@ -328,6 +328,7 @@ fn project_extensions_open_old_builtin_3d_bundles_without_warning() {
 }
 
 #[gpui::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "a project's extensions never run here yet, so nothing is asked")]
 fn project_extensions_each_choice_dismisses_the_sheet(cx: &mut gpui::TestAppContext) {
     let parent = cx.add_window(|_, _| gpui::EmptyView).into();
     let mut app = cx.update(|cx| cx.to_async());

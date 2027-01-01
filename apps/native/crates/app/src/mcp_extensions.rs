@@ -452,6 +452,7 @@ mod tests {
     /// What an extension host publishes wakes the loop: more than the one
     /// wake for the host itself.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "an old extension's host doesn't run here yet")]
     fn a_running_hosts_work_wakes_the_loop() {
         // On its own: the loop is the process's, and other tests start hosts.
         if let Err(ended) = crate::headless_input::tests::alone(

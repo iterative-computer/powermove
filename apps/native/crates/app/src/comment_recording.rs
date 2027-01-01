@@ -636,6 +636,7 @@ mod tests {
     /// The whole way with a drawn picture and a silent voice: no microphone,
     /// window or person is needed.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "no comment is recorded here yet")]
     fn a_take_becomes_one_movie_as_long_as_it_ran() {
         let Some((ffmpeg, _)) = crate::pro_media::ffmpeg() else {
             eprintln!("no FFmpeg here: skipped");

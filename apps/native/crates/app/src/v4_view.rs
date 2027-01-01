@@ -9852,6 +9852,7 @@ mod tests {
             })
         });
         picker.update(&mut vcx, |p, cx| {
+            p.leave_fields(cx);
             p.input_numeric(6, "127.5", cx);
             p.input_numeric(7, "63.75", cx);
             p.input_numeric(8, "191.25", cx);
