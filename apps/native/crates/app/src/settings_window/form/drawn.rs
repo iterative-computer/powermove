@@ -66,7 +66,11 @@ impl Form {
             self.controls.remove(&0);
         }
         self.publication = Some(publication);
-        cx.notify();
+        // Export is part of the editor. Settings redraws its own window
+        // once mounted (see Controller::refresh_settings_window).
+        if self.of == Page::Export {
+            cx.notify();
+        }
     }
 
     pub(crate) fn take_publication(&mut self) -> Option<Publication> {
