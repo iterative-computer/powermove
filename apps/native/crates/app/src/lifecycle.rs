@@ -141,6 +141,21 @@ impl QuitRun {
         self.active && self.generation == generation
     }
 }
+#[cfg(target_os = "macos")]
+type QuitPrompt = pm_shell::OsWindow;
+#[cfg(target_os = "linux")]
+type QuitPrompt = crate::alert::Asked;
+
+fn dismiss_quit_prompt(window: pm_shell::OsWindow, sheet: QuitPrompt) {
+    #[cfg(target_os = "macos")]
+    window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
+    #[cfg(target_os = "linux")]
+    {
+        let _ = window;
+        sheet.end();
+    }
+}
+
 struct QuitCoordinator {
     _delegate: crate::platform::QuitGuard,
     /// The viewers' last pictures still being written: a quit waits for
@@ -171,10 +186,7 @@ struct QuitCoordinator {
     terminating: bool,
     /// A second Quit's prompt is showing: the window and its sheet, ended
     /// before the app terminates (AppKit refuses to while a sheet is up).
-    asking_now: Option<(
-        pm_shell::OsWindow,
-        pm_shell::OsWindow,
-    )>,
+    asking_now: Option<(pm_shell::OsWindow, QuitPrompt)>,
     host: std::sync::Arc<crate::mcp::Host>,
 }
 impl gpui::Global for QuitCoordinator {}
@@ -325,6 +337,29 @@ struct Blocker {
     owner: Option<Entity<Controller>>,
     what: &'static str,
 }
+#[cfg(target_os = "linux")]
+fn find_blocker(cx: &mut App) -> Option<Blocker> {
+    for owner in crate::entry::editors(cx) {
+        let editor = owner.read(cx);
+        let window = editor.host.borrow().window;
+        let chooser = crate::platform::choosing(&window);
+        if chooser || !crate::alert::dismiss_notice(&window) {
+            let what = blocker_name(
+                chooser,
+                editor.recovery_pending,
+                editor.builtins.windows.contains_key("export"),
+            );
+            return Some(Blocker {
+                window,
+                owner: Some(owner),
+                what,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn find_blocker(cx: &mut App) -> Option<Blocker> {
     let mtm = objc2::MainThreadMarker::new()?;
     // Notices that ask nothing go first; a quit never stops at one.
@@ -366,8 +401,7 @@ fn hold_quit(blocker: Blocker, quitting: bool, cx: &mut App) {
     }
     bring_forward(&blocker.window);
 }
-/// `pm_shell::bring_forward`, except a development lane launched in the
-/// background, which takes no focus.
+/// A development lane launched in the background takes no focus.
 fn bring_forward(window: &pm_shell::OsWindowRef) {
     if !crate::gpui_system::child_window::would_hold() {
         pm_shell::bring_forward(window);
@@ -587,6 +621,9 @@ fn next_quit(cx: &mut App) {
 /// Hides the app for a quit that asks nothing more: its windows are gone at
 /// once while the projects close behind. Never for a quit signal (nobody is
 /// watching) or a development lane in the background.
+#[cfg(target_os = "linux")]
+fn hide_for_quit(_: &mut App) {}
+#[cfg(target_os = "macos")]
 fn hide_for_quit(cx: &mut App) {
     let q = cx.global_mut::<QuitCoordinator>();
     if q.hidden || q.terminating || crate::gpui_system::child_window::would_hold() {
@@ -599,6 +636,7 @@ fn hide_for_quit(cx: &mut App) {
 }
 /// The app shown again after a quit hid it (cancelled, or about to ask).
 fn show_app() {
+    #[cfg(target_os = "macos")]
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         objc2_app_kit::NSApplication::sharedApplication(mtm).unhide(None);
     }
@@ -662,6 +700,9 @@ fn ask_quit_now(cx: &mut App) {
         show_app();
     }
     let mut sheet = None;
+    #[cfg(target_os = "linux")]
+    let answer = quit_now_alert(&note).sheet_with(&window, |alert| sheet = Some(alert.clone()));
+    #[cfg(target_os = "macos")]
     let answer = quit_now_alert(&note).sheet_with(&window, |alert| sheet = Some(alert.window()));
     cx.global_mut::<QuitCoordinator>().asking_now = sheet.map(|sheet| (window, sheet));
     cx.spawn(async move |cx| {
@@ -698,7 +739,7 @@ fn ask_stalled(stall: crate::quit_limit::Stall, cx: &mut App) {
             .filter_map(|weak| weak.upgrade())
             .any(|c| {
                 let c = c.read(cx);
-                c.save_pending || c.host.borrow().window.attachedSheet().is_some()
+                c.save_pending || crate::alert::sheet_shown(&c.host.borrow().window)
             });
     if busy {
         if let Some((name, bound)) = q.stage {
@@ -884,7 +925,7 @@ fn finish_quit(cx: &mut App) {
                 // A second Quit's prompt would hold the termination.
                 if let Some((window, sheet)) = cx.global_mut::<QuitCoordinator>().asking_now.take()
                 {
-                    window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
+                    dismiss_quit_prompt(window, sheet);
                 }
                 allow_quit(cx);
                 if signal {
@@ -894,7 +935,13 @@ fn finish_quit(cx: &mut App) {
                     // question, New Project), so they end first; the normal
                     // teardown then stops what the app started (engine jobs).
                     crate::diag::line(serde_json::json!({"quit":"end_sheets"}));
+                    #[cfg(target_os = "macos")]
                     crate::platform::end_all_sheets();
+                    #[cfg(target_os = "linux")]
+                    for editor in crate::entry::editors(cx) {
+                        let window = editor.read(cx).host.borrow().window;
+                        crate::alert::end_sheet(&window);
+                    }
                 }
                 // The session's last events (a moment at most; what does not
                 // leave in time goes at the next launch).
@@ -1060,6 +1107,11 @@ pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
     .detach();
     let weak = entity.downgrade();
     window.on_window_should_close(cx, move |_, cx| {
+        #[cfg(target_os = "linux")]
+        if crate::entry::editors(cx).len() <= 1 {
+            cx.defer(begin_quit);
+            return false;
+        }
         let _ = weak.update(cx, |v, cx| v.request_close(Intent::Window, cx));
         false
     });
@@ -1192,6 +1244,9 @@ impl Controller {
     /// This window in front (its tab selected), so what a close waits on is
     /// seen. Not in a development lane launch, which never takes the front.
     fn show_window(&self) {
+        #[cfg(target_os = "linux")]
+        self.bring_forward();
+        #[cfg(target_os = "macos")]
         if !crate::gpui_system::child_window::would_hold() {
             // Hidden (Hide Powermove): it comes forward when the person shows the app.
             let window = objc2::rc::Weak::from(&*self.host.borrow().window);
@@ -1294,6 +1349,16 @@ impl Controller {
             self.complete_close(intent, cx);
             return;
         }
+        #[cfg(target_os = "linux")]
+        if crate::platform::choosing(&self.host.borrow().window) {
+            self.message = held_by(blocker_name(true, false, false));
+            self.show_window();
+            if intent == Intent::Quit {
+                cancel_quit(cx);
+            }
+            cx.notify();
+            return;
+        }
         if intent == Intent::Quit && self.closed_for_quit {
             // Already released for this quit: the quit goes on past it.
             cx.defer(next_quit);
@@ -1303,13 +1368,13 @@ impl Controller {
             if intent == Intent::Quit {
                 // This window's close is asking (Save, Don't Save) or still
                 // finishing: the quit stops, and says so where it stopped.
-                let asking = self.host.borrow().window.attachedSheet().is_some();
+                let asking = crate::alert::sheet_shown(&self.host.borrow().window);
                 self.message = held_note(intent, asking).into();
                 crate::diag::line(serde_json::json!({"quit":"held", "intent":"Quit", "asking":asking, "closing":true}));
                 self.bring_forward();
                 cancel_quit(cx);
                 cx.notify();
-            } else if self.host.borrow().window.attachedSheet().is_some() {
+            } else if crate::alert::sheet_shown(&self.host.borrow().window) {
                 self.show_window();
             }
             return;
@@ -1361,7 +1426,7 @@ impl Controller {
                 .global::<QuitCoordinator>()
                 .asking_now
                 .as_ref()
-                .is_some_and(|(window, _)| **window == *self.host.borrow().window);
+                .is_some_and(|(window, _)| window == &self.host.borrow().window);
         // An unanswered open has not adopted a session or any recovered edits.
         // Cancel its ticket, not the quit; the open task releases its fence
         // after the kernel acknowledges cancellation. Never cancel a save.
@@ -1373,9 +1438,7 @@ impl Controller {
             });
         if cancelling_open {
             let window = &self.host.borrow().window;
-            if let Some(sheet) = window.attachedSheet() {
-                window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
-            }
+            crate::alert::end_sheet(window);
         }
         let asking = !cancelling_open && (self.recovery_pending
             || (!quit_now_here && !crate::alert::dismiss_notice(&self.host.borrow().window)));
@@ -1418,7 +1481,7 @@ impl Controller {
         if quit_now_here
             && let Some((window, sheet)) = cx.global_mut::<QuitCoordinator>().asking_now.take()
         {
-            window.endSheet_returnCode(&sheet, objc2_app_kit::NSModalResponseAbort);
+            dismiss_quit_prompt(window, sheet);
         }
         match state {
             CloseState::Saving => {

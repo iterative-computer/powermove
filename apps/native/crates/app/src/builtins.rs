@@ -6939,7 +6939,10 @@ impl crate::timeline_surface::Delegate for ControllerDelegate {
             E::FocusGroup(group) => v.focus_builtin_group(group, true, cx),
             E::CopyKeys(tracks) => {
                 crate::layer_commands::set_clipboard(crate::layer_commands::Clipboard::Keys(tracks));
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string("Powermove keyframes".into()));
+                let text = "Powermove keyframes".to_owned();
+                #[cfg(target_os = "linux")]
+                let text = crate::platform::layer_text(text);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             }
             // The keyframe sheets on the keys the right-click was on.
             E::EditKeyValues(keys) => {

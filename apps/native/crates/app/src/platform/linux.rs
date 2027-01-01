@@ -1,22 +1,108 @@
 use super::*;
-use std::rc::Rc;
-pub fn forward_launch(_: &std::path::Path) -> bool {
-    false
+use std::{rc::Rc, sync::OnceLock, time::Duration};
+
+mod awake;
+mod clipboard;
+mod dialogs;
+mod launch;
+mod links;
+pub use awake::Busy;
+pub(crate) use clipboard::*;
+pub(crate) use dialogs::*;
+pub(crate) use links::*;
+
+enum DesktopCall {
+    Platform(Box<dyn FnOnce(&dyn gpui::Platform) + Send>),
+    Attention,
 }
-pub fn receive_launches(_: &mut gpui::App) {}
+static DESKTOP: OnceLock<async_channel::Sender<DesktopCall>> = OnceLock::new();
+
+/// Clipboard callbacks and file workers may be off the application thread.
+fn desktop(call: impl FnOnce(&dyn gpui::Platform) + Send + 'static) -> bool {
+    if let Some(platform) = pm_shell::launch::platform() {
+        call(platform.as_ref());
+        return true;
+    }
+    DESKTOP
+        .get()
+        .is_some_and(|tx| tx.try_send(DesktopCall::Platform(Box::new(call))).is_ok())
+}
+
+pub fn forward_launch(profile: &std::path::Path, argument: Option<PathBuf>) -> bool {
+    launch::start(profile, argument)
+}
+
+pub fn receive_launches(cx: &mut gpui::App) {
+    let (tx, rx) = async_channel::bounded::<DesktopCall>(64);
+    if DESKTOP.set(tx).is_err() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        while let Ok(call) = rx.recv().await {
+            match call {
+                DesktopCall::Platform(call) => {
+                    if let Some(platform) = pm_shell::launch::platform() {
+                        call(platform.as_ref());
+                    }
+                }
+                DesktopCall::Attention => cx.update(|cx| {
+                    if cx.active_window().is_none()
+                        && let Some(window) = cx.windows().first()
+                    {
+                        let _ = window.update(cx, |_, w, _| w.request_attention());
+                    }
+                }),
+            }
+        }
+    })
+    .detach();
+    if let Some(inbox) = launch::inbox() {
+        cx.spawn(async move |cx| {
+            while let Ok(url) = inbox.recv().await {
+                cx.update(|cx| {
+                    if !url.is_empty() {
+                        crate::entry::receive(vec![url], cx);
+                    } else if let Some(window) = cx
+                        .active_window()
+                        .or_else(|| cx.windows().into_iter().next())
+                    {
+                        let _ = window.update(cx, |_, w, _| w.activate());
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    cx.spawn(async move |cx| {
+        let mut awake = None;
+        loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let busy = cx.update(|cx| {
+                crate::entry::editors(cx)
+                    .iter()
+                    .any(|editor| editor.read(cx).playing())
+                    || crate::export_coordinator::tasks()
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|task| {
+                            task.kind == pm_promedia::tasks::TaskKind::Export
+                                && !task.state.terminal()
+                        })
+            });
+            if busy {
+                awake.get_or_insert_with(|| Busy::awake("Playing or exporting a project"));
+            } else {
+                awake = None;
+            }
+        }
+    })
+    .detach();
+}
 fn answer<T>(value: T) -> async_channel::Receiver<T> {
     let (tx, rx) = async_channel::bounded(1);
     let _ = tx.try_send(value);
     rx
-}
-pub struct Busy;
-impl Busy {
-    pub fn begin(_: &str) -> Self {
-        Self
-    }
-    pub fn awake(_: &str) -> Self {
-        Self
-    }
 }
 pub struct QuitDelegate(async_channel::Sender<()>);
 pub type QuitGuard = Rc<QuitDelegate>;
@@ -43,120 +129,18 @@ impl AttachmentPaste {
         })
     }
 }
-pub fn text_clipboard() -> pm_compat_runner::TextClipboard {
-    std::sync::Arc::new(|_| Err("No clipboard".into()))
-}
 pub(crate) fn drop_option_held(window: &gpui::Window) -> bool {
     window.modifiers().alt
 }
-pub fn typed_file(
-    _window: &pm_shell::OsWindowRef,
-    _message: &str,
-    _types: &[&str],
-) -> async_channel::Receiver<Option<PathBuf>> {
-    answer(None)
-}
-pub fn paths_named_in(
-    _window: &pm_shell::OsWindowRef,
-    _save: bool,
-    _name: &str,
-    _start: Option<&std::path::Path>,
-) -> async_channel::Receiver<Option<PathBuf>> {
-    answer(None)
-}
-pub fn ext_open_dialog(
-    _window: &pm_shell::OsWindowRef,
-    _files: bool,
-    _folders: bool,
-    _multiple: bool,
-    _show_hidden: bool,
-    _extensions: &[String],
-    _title: Option<&str>,
-    _message: Option<&str>,
-    _default_path: Option<&std::path::Path>,
-) -> async_channel::Receiver<Option<Vec<PathBuf>>> {
-    answer(None)
-}
-pub fn ext_save_dialog(
-    _window: &pm_shell::OsWindowRef,
-    _title: Option<&str>,
-    _message: Option<&str>,
-    _default_path: Option<&std::path::Path>,
-    _default_name: Option<&str>,
-    _extensions: &[String],
-) -> async_channel::Receiver<Option<PathBuf>> {
-    answer(None)
-}
-pub fn export_destination_in(
-    _window: &pm_shell::OsWindowRef,
-    _folder: bool,
-    _name: &str,
-    _directory: Option<&std::path::Path>,
-) -> async_channel::Receiver<Option<PathBuf>> {
-    answer(None)
-}
-pub fn choose_paths(
-    _window: &pm_shell::OsWindowRef,
-    _folders: bool,
-    _multiple: bool,
-    _extensions: &[&str],
-    _prompt: &str,
-) -> async_channel::Receiver<Vec<PathBuf>> {
-    answer(Vec::new())
-}
-pub fn import_media_paths(
-    _window: &pm_shell::OsWindowRef,
-    _extensions: &[&str],
-) -> async_channel::Receiver<Vec<PathBuf>> {
-    answer(Vec::new())
-}
+
 pub fn moved() -> async_channel::Receiver<bool> {
     answer(false)
 }
-pub fn end_all_sheets() {}
-pub fn request_attention() {}
-pub fn review_pasteboard(_name: Option<String>) {}
-pub fn answer_next_open_panel(_paths: Vec<PathBuf>) {}
-pub fn reveal(_path: &std::path::Path) {}
-pub fn open_url(_url: &str) -> bool {
-    false
-}
-pub fn has_pasteboard_content() -> bool {
-    false
-}
-pub fn has_pasteboard_content_per_frame() -> bool {
-    false
-}
-pub fn open_document(_path: &std::path::Path) -> bool {
-    false
-}
-pub(crate) fn local_link(_resolved: &std::path::Path) -> LocalLink {
-    LocalLink::Reveal
-}
-pub fn open_local_link(_raw: &str) -> Result<Option<PathBuf>, &'static str> {
-    Err("Unavailable")
-}
-pub fn media_document(_path: &std::path::Path) -> Result<PathBuf, &'static str> {
-    Err("Unavailable")
-}
-pub(crate) fn pasteboard_svg() -> Option<String> {
-    None
-}
-pub fn pasteboard_media() -> Option<PastedMedia> {
-    None
-}
-pub fn pasteboard_figma() -> Option<(String, Option<Vec<u8>>)> {
-    None
-}
-pub(crate) fn agent_pasteboard() -> Option<AttachmentPaste> {
-    None
-}
-pub(crate) fn comment_pasteboard() -> Option<AttachmentPaste> {
-    None
-}
-pub fn tiff_to_png(_tiff: &[u8]) -> Option<Vec<u8>> {
-    None
+pub fn request_attention() {
+    if let Some(tx) = DESKTOP.get() {
+        let _ = tx.try_send(DesktopCall::Attention);
+    }
 }
 pub fn bundle_id() -> Option<String> {
-    None
+    Some(pm_environment::BUNDLE_ID.to_owned())
 }
