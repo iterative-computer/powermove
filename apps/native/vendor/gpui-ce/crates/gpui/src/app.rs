@@ -3,13 +3,14 @@ use crate::{
     ArenaBox, Asset, AssetRegistry, BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError,
     CursorStyle, DispatchPhase, DisplayId, EventEmitter, ExternalDragPayload, FocusHandle,
     FocusMap, ForegroundExecutor, Global, HapticFeedbackStyle, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, Menu, MenuItem, OwnedMenu, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, Priority,
-    PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
+    Keystroke, LayoutId, Menu, MenuItem, OwnedMenu, PathPromptOptions,
+    Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point,
+    Priority, PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
     RenderablePromptHandle, Reservation, ScreenCaptureSource, SharedString, SubscriberSet,
     Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
-    TextRenderingMode, TextSystem, ThermalState, Window, WindowAppearance, WindowButtonLayout,
-    WindowHandle, WindowId, WindowInvalidator,
+    TextRenderingMode, TextSystem, ThermalState, TitlebarOptions, Window, WindowAppearance,
+    WindowButtonLayout, WindowDecorations, WindowHandle, WindowId, WindowInvalidator, WindowKind,
+    WindowOptions,
     colors::{Colors, GlobalColors},
     hash,
     http_client::{HttpClient, NullHttpClient},
@@ -728,6 +729,38 @@ enum PlatformOwnedDragState {
     RestoredInSourceWindow,
 }
 
+/// Powermove: a frame the app draws round its windows, where the desktop
+/// leaves that to it.
+#[derive(Clone)]
+pub struct WindowFrame {
+    /// The app's id, for the windows that name none.
+    pub app_id: String,
+    /// The shadow's room ([`Window::set_outer_margin`]).
+    pub margin: Pixels,
+    /// Makes the view that draws the frame, with [`Window::framed`] in it. A
+    /// window without [`TitlebarOptions`] has its buttons in its content.
+    pub build: fn(Option<TitlebarOptions>, &mut Window, &mut App) -> AnyView,
+}
+
+impl WindowFrame {
+    fn meet(
+        self,
+        mut options: WindowOptions,
+    ) -> (WindowOptions, Option<(Self, Option<TitlebarOptions>)>) {
+        options.app_id.get_or_insert_with(|| self.app_id.clone());
+        if options.window_decorations.is_some() || options.kind != WindowKind::Normal {
+            return (options, None);
+        }
+        options.window_decorations = Some(WindowDecorations::Client);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            options.linux_window_background = crate::LinuxWindowBackground::Transparent;
+        }
+        let titlebar = options.titlebar.clone();
+        (options, Some((self, titlebar)))
+    }
+}
+
 /// Contains the state of the full application, and passed as a reference to a variety of callbacks.
 /// Other [Context] derefs to this type.
 /// You need a reference to an `App` to access the state of a [Entity].
@@ -817,6 +850,8 @@ pub struct App {
     /// Dirty windows draw as effects settle (a benchmark harness asks for it;
     /// tests and headless apps do it by their mode).
     pub(crate) settle_draws: bool,
+    /// Powermove: what goes round the windows that bring no frame of their own.
+    pub(crate) window_frame: Option<WindowFrame>,
     /// Powermove P-BENCH-FRAMES: nothing draws as effects settle.
     #[cfg(any(test, feature = "headless-support", feature = "bench-support"))]
     pub(crate) frame_draws: bool,
@@ -874,6 +909,7 @@ impl App {
                 text_rendering_mode: Rc::new(Cell::new(TextRenderingMode::default())),
                 mode: GpuiMode::Production,
                 settle_draws: false,
+                window_frame: None,
                 #[cfg(any(test, feature = "headless-support", feature = "bench-support"))]
                 frame_draws: false,
                 actions: Rc::new(ActionRegistry::default()),
@@ -1345,6 +1381,12 @@ impl App {
         self.platform.active_window()
     }
 
+    /// Powermove: the app draws the frame of every window that doesn't say
+    /// how it is decorated, and gives its id to those that have none.
+    pub fn set_window_frame(&mut self, frame: WindowFrame) {
+        self.window_frame = Some(frame);
+    }
+
     /// Opens a new window with the given option and the root view returned by the given function.
     /// The function is invoked with a `Window`, which can be used to interact with window-specific
     /// functionality.
@@ -1356,12 +1398,21 @@ impl App {
         self.update(|cx| {
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
+            let (options, frame) = match &cx.window_frame {
+                Some(frame) => frame.clone().meet(options),
+                None => (options, None),
+            };
             match Window::new(handle.into(), options, cx) {
                 Ok(mut window) => {
+                    if let Some((frame, _)) = &frame {
+                        window.set_outer_margin(frame.margin);
+                    }
                     cx.window_update_stack.push(id);
                     let root_view = build_root_view(&mut window, cx);
                     cx.window_update_stack.pop();
                     window.root.replace(root_view.into());
+                    window.frame =
+                        frame.map(|(frame, titlebar)| (frame.build)(titlebar, &mut window, cx));
                     window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
                     // allow a window to draw at least once before returning

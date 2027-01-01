@@ -275,7 +275,7 @@ export const localWords = (words: string, system?: string) =>
     ? words
         .replace("This Mac", "This Computer")
         .replace("this Mac", "this computer")
-        .replace("Show in Finder", "Show in Files")
+        .replace("Show in Finder", "Show in Folder")
         .replace(" with Touch ID", "")
     : words;
 export const sizeError = "Enter a size from 16 to 8192 px.";

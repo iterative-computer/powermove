@@ -648,13 +648,14 @@ pub fn capabilities(
 /// extension layers against the built-in and installed definitions (a missing
 /// one stops the job with its name and the choice to export without it), so
 /// only the rest (media, image sequences, ...) can make a format unavailable.
+/// It draws 3D, or says what the card lacks for it.
 fn probe_check(
     document: &pm_model::Document,
     composition: &str,
     media: &pm_export::render::MediaPaths,
 ) -> Vec<pm_render::Unsupported> {
     use pm_render::capability::Feature;
-    pm_render::capability::unsupported_with_fonts(document, composition, Some(media))
+    pm_render::capability::unsupported_for(document, composition, Some(media), None, true, true)
         .into_iter()
         .filter(|u| {
             !matches!(
@@ -1314,6 +1315,16 @@ mod provenance_tests {
 #[cfg(test)]
 mod capability_tests {
     use super::*;
+    /// The export's job draws 3D on every computer, so the sheet offers it: a
+    /// card that can't says so when it is asked.
+    #[test]
+    fn a_3d_layer_makes_no_format_unavailable() {
+        let comp = r#"{"comps":{"c":{"layers":[{"id":"box","type":"extension","d":{"definition":"powermove.3d.object"}},
+            {"id":"deep","type":"shape","threeD":true,"d":{"extrusion":{"enabled":true}}}]}}}"#;
+        let document = pm_model::Document::new(Some(pm_model::json::parse(comp).unwrap()), 1);
+        let missing = probe_check(&document, "c", &Default::default());
+        assert!(missing.iter().all(|u| !format!("{:?}", u.feature).contains("3D")), "{missing:?}");
+    }
     #[test]
     fn pmv_is_platform_independent_but_requires_every_original_to_be_a_readable_file() {
         let snapshot = pm_kernel::DocumentStore::new_untitled(

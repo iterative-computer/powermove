@@ -20,11 +20,13 @@ mod menu_bar;
 mod palette;
 pub(crate) mod popup;
 pub(crate) mod preferences;
+mod side_window;
 mod tabs;
 mod title_bar;
 mod toolbar;
 mod viewer_slot;
 pub(crate) use popup::show_choices;
+pub(crate) use side_window::frame as side_window_frame;
 pub use popup::{PopupAt, is_open as menu_open, menu_overlay, popup, show_popup, show_popup_with_icons};
 pub use preferences::{set_viewer_preference, viewer_preference};
 pub use viewer_slot::ViewerPlace;
@@ -69,11 +71,17 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
 }
+/// The window has the keyboard, as far as it last drew. A tab behind another
+/// draws no more and may still think so.
+fn in_front(window: AnyWindowHandle, active: &Cell<bool>) -> bool {
+    let number = tabs::number(window);
+    active.get() && tabs::group_of(number).front == number
+}
 /// The editor windows that are still there, the one in front first.
 fn open<T>(of: impl Fn(&Open) -> Option<T>) -> Vec<T> {
     OPEN.with_borrow_mut(|open| {
         open.retain(|one| one.host.strong_count() > 0);
-        let (front, rest): (Vec<_>, Vec<_>) = open.iter().partition(|one| one.active.get());
+        let (front, rest): (Vec<_>, Vec<_>) = open.iter().partition(|one| in_front(one.window, &one.active));
         front.into_iter().chain(rest).filter_map(of).collect()
     })
 }
@@ -299,7 +307,7 @@ impl Host {
         // Without a place of its own it would stand below the content.
         let layer = |view: AnyView| div().absolute().inset_0().child(view);
         let tiling = window_tiling(window);
-        let corners = window_corners(&tokens, tiling);
+        let corners = window_corners(&tokens, tiling, window);
         let rounded = |mut d: Div| {
             d.style().corner_radii = CornersRefinement {
                 top_left: Some(corners.top_left.into()),
@@ -783,7 +791,7 @@ impl Host {
         self.fullscreen.get()
     }
     pub fn is_key(&self) -> bool {
-        self.active.get()
+        in_front(self.window.handle(), &self.active)
     }
     pub fn set_window_id(&self, id: u64) {
         self.id.set(id);
@@ -949,7 +957,11 @@ fn window_tiling(window: &Window) -> Tiling {
         _ => Tiling::tiled(),
     }
 }
-fn window_corners(t: &Tokens, tiling: Tiling) -> Corners<Pixels> {
+/// Square where nothing can be seen through them: without room for a shadow.
+fn window_corners(t: &Tokens, tiling: Tiling, window: &Window) -> Corners<Pixels> {
+    if window.outer_margin() == Edges::default() {
+        return Corners::default();
+    }
     // Concentric with the panels, a dock's gap inside it.
     let radius = px(t.metrics.panel_radius + t.metrics.dock_gap);
     let corner = |a: bool, b: bool| if a || b { Pixels::ZERO } else { radius };
@@ -964,7 +976,7 @@ fn window_corners(t: &Tokens, tiling: Tiling) -> Corners<Pixels> {
 /// room for a shadow is not drawn rounded.
 pub fn over_window<E: Styled>(mut over: E, t: &Tokens, window: &Window) -> E {
     if window.outer_margin() != Edges::default() {
-        let corners = window_corners(t, window_tiling(window));
+        let corners = window_corners(t, window_tiling(window), window);
         over.style().corner_radii = CornersRefinement {
             top_left: Some(corners.top_left.into()),
             top_right: Some(corners.top_right.into()),
@@ -1121,7 +1133,7 @@ pub fn send_menu_command(name: &str) {
         args: parts.map(serde_json::Value::from).collect(),
         token: None,
     };
-    if let Some(sender) = open(|one| one.active.get().then(|| one.sender.clone())).first() {
+    if let Some(sender) = open(|one| in_front(one.window, &one.active).then(|| one.sender.clone())).first() {
         let _ = sender.try_send(command);
     }
 }
@@ -1184,7 +1196,7 @@ pub fn apply_tabs_mode(tabs: bool) {
 pub fn editor_window_tabbing(_window: &OsWindowRef) {}
 /// The session id of the editor window in front, if one is.
 pub fn front_window_id() -> Option<u64> {
-    open(|one| one.active.get().then(|| one.id.get())).first().copied()
+    open(|one| in_front(one.window, &one.active).then(|| one.id.get())).first().copied()
 }
 /// The session ids of the editor windows open now.
 pub fn live_window_ids() -> Vec<u64> {

@@ -560,6 +560,8 @@ pub struct ViewerStatus {
     pub stale_rejections: u64,
     pub no_drawable: u64,
     pub audio_fallback: bool,
+    /// What plays goes to no output device. Says nothing until it plays.
+    pub audio_without_device: bool,
     pub skipped_targets: u64,
     /// Display ticks whose frame was identical to the one already on screen.
     /// The layer keeps showing it; no drawable is spent (see `run`).
@@ -4742,6 +4744,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             v.desired_rate = r.transport.rate();
             v.playing.follow(v.desired_rate);
             v.status.audio_fallback = r.transport.fallback;
+            v.status.audio_without_device =
+                (r.transport.audio.as_ref()).is_some_and(|a| a.without_device());
             changed |= v.status.wants_display != r.transport.running();
             v.status.wants_display = r.transport.running();
             if let Some((_, interval)) = v.phase {

@@ -18,6 +18,26 @@ executables and a fresh output directory.
 python3 package.py /path/to/powermove-native /path/to/pm-glsl-compiler out
 ```
 
+Build the app with the `dist` profile and these in the environment, and the
+compiler with `--release`:
+
+```sh
+PM_BUILD_COMMIT=<commit> CARGO_PROFILE_DIST_STRIP=none CARGO_PROFILE_DIST_SPLIT_DEBUGINFO=off
+```
+
+The packager takes function names and line numbers out of every program and
+library it ships, and keeps those of the app and the compiler in
+`out/Powermove-debug`. Keep that folder with the build: it isn't shipped, and
+without it a crash log can't be read. A panic's log is
+`diagnostics/last-panic.log` in the profile, and its `build=` is the commit:
+
+```sh
+tools/linux/trace.py Powermove-debug last-panic.log
+```
+
+Libraries that the graphics driver or the sound system also load come from
+the system. `lib/stand-in` holds ours for a system without them.
+
 The folder and tarball contain the same files. Extract the folder anywhere,
 then run `Powermove/bin/powermove-native`. A desktop session supplies
 the GPU driver and xdg-desktop-portal with a file chooser backend. OIDN

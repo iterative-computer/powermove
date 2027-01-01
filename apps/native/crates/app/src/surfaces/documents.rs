@@ -1,6 +1,7 @@
 //! S002/S004 document alerts, design/surfaces/documents.md: closing with
 //! unsaved changes, quitting with several, and a project that can't open.
 //! `lifecycle.rs` owns the close and quit sequence.
+use super::HERE;
 use crate::alert::{Alert, Button, Key};
 use pm_services::ServiceErrorCode;
 
@@ -300,7 +301,7 @@ pub fn kept_beside(file: &str, rows: &[(String, Option<String>)]) -> Option<Aler
     }
     if unconfirmed.is_some() {
         said.push(format!(
-            "The last time “{file}” was saved, its drive could not confirm that the save arrived, and the file there now is not that version. The version you saved is kept on this Mac."
+            "The last time “{file}” was saved, its drive could not confirm that the save arrived, and the file there now is not that version. The version you saved is kept on {HERE}."
         ));
     }
     if let Some(kept) = &changed {
@@ -486,7 +487,7 @@ pub fn open_error(name: &str, failure: OpenFailure, path_exists: bool) -> Alert<
             crate::access::REFUSED_DETAIL,
         ),
         OpenFailure::StillCopying => (
-            format!("“{name}” is still being copied to this Mac."),
+            format!("“{name}” is still being copied to {HERE}."),
             "Wait until the copy or sync is done, then open it again. Nothing was changed.",
         ),
     };
@@ -588,7 +589,7 @@ mod write_failure_tests {
             alert.message,
             "The last save of “cut.pmv” may not have arrived."
         );
-        assert!(alert.informative.contains("kept on this Mac"));
+        assert!(alert.informative.contains(&format!("kept on {HERE}")));
         assert!(alert.informative.ends_with("Nothing was lost."));
         let alert = kept_beside(
             "cut.pmv",
