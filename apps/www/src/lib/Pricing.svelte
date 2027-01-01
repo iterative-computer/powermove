@@ -32,7 +32,7 @@
       name: 'Powermove Aerolite',
       price: '$9.99',
       period: 'per month',
-      note: 'Built-in intelligence.',
+      note: 'Access ChatGPT and Anthropic models.',
       lead: 'Everything in Free, plus',
       features: [
         { title: '1,000 AI credits monthly' },
@@ -304,5 +304,5 @@
     {/each}
   </div>
 
-  <p class="pricing-fine">Prices in US dollars. Credits pay for Aero’s inference.</p>
+  <p class="pricing-fine">Prices in US dollars. Credits cover included model usage and cloud transcription.</p>
 </section>

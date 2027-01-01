@@ -1,4 +1,4 @@
-//! Aero's agent core: the vendored libfx core (`apps/native/vendor/fx`) behind
+//! Powermove's in-process runtime uses the vendored libfx core (`apps/native/vendor/fx`) behind
 //! its C ABI (`vendor/fx/include/fx_core.h`, ABI 2), and a safe wrapper.
 //!
 //! One [`Runtime`] is one agent session on its own core thread. The thread

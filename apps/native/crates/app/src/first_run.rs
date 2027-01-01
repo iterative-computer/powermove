@@ -268,7 +268,7 @@ pub enum Effect {
     EnterCode,
     /// The page of a sign-in that waits on the browser, opened again.
     SignInPage(pm_agents::Provider),
-    /// Checkout for Aero's plan (this id), in the browser.
+    /// Checkout for the subscription (this id), in the browser.
     Subscribe(String),
     /// The account step: email a code to this address (the sign-in sheet's
     /// own request, `cloud::send_code`).
@@ -331,7 +331,7 @@ pub(crate) struct Choices {
     pub found:
         std::sync::Arc<std::sync::OnceLock<std::collections::BTreeMap<String, &'static str>>>,
 }
-/// Aero's plan as the account's billing has it: not read yet (or signed
+/// The subscription as the account's billing has it: not read yet (or signed
 /// out), Free with the plan the backend offers (its id, name and price), or
 /// on a plan.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1864,7 +1864,7 @@ fn aerolite(plan: &AeroPlan) -> pm_shell::welcome::Offer {
         price: price.into(),
         period: "per month".into(),
         note: format!(
-            "{credits} AI credits a month, used for Cloud speech to text and Powermove’s own agent."
+            "{credits} monthly credits for ChatGPT and Anthropic models and Cloud speech to text."
         ),
         features: vec![],
         action: "Subscribe to Aerolite".into(),

@@ -1673,7 +1673,7 @@ mod tests {
     fn the_list_heads_only_matching_rows_and_numbers_the_first_nine_models() {
         let mut spec = Spec {
             rows: vec![
-                row(Part::Harness, "Aero"),
+                row(Part::Harness, "Powermove"),
                 row(Part::Heading, "ChatGPT"),
                 row(Part::Model, "GPT Sol"),
                 row(Part::Model, "GPT Luna"),
@@ -1700,7 +1700,7 @@ mod tests {
     #[test]
     fn a_choice_in_the_same_harness_keeps_the_list_place_and_a_harness_switch_does_not() {
         let spec = |harness: &str, model: usize| Spec {
-            rows: ["Aero", "Codex"]
+            rows: ["Powermove", "Codex"]
                 .iter()
                 .map(|h| Row {
                     checked: *h == harness,
@@ -1715,8 +1715,8 @@ mod tests {
         };
         // Twenty 28 pt rows overflow the 360 pt list; choosing the 18th
         // (below the fold) keeps the place, switching harness starts over.
-        assert!(spec("Aero", 0).keeps_place(&spec("Aero", 17)));
-        assert!(!spec("Aero", 0).keeps_place(&spec("Codex", 0)));
+        assert!(spec("Powermove", 0).keeps_place(&spec("Powermove", 17)));
+        assert!(!spec("Powermove", 0).keeps_place(&spec("Codex", 0)));
         assert!(!Spec::default().keeps_place(&Spec::default()));
         let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
         let shape = Shape::new(&t);

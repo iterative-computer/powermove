@@ -5528,7 +5528,7 @@ fn providers_are_the_powermove_account_for_aero_openai_for_codex_and_anthropic_f
     assert_eq!(
         seen,
         [
-            "Powermove Account (Aero)",
+            "Powermove Account",
             "OpenAI (Codex)",
             "Anthropic (Claude Code)"
         ]
@@ -9967,7 +9967,7 @@ fn part_organizer_setting_round_trips_without_touching_the_agent_model() {
     assert!(row(&before)["binding"].is_string());
     let options = row(&before)["options"].clone();
     assert!(options.as_array().unwrap().iter().any(|v|
-        v["v"] == "aero-sol" && v["label"] == "GPT Sol · Aero"
+        v["v"] == "aero-sol" && v["label"] == "GPT Sol · Powermove"
     ));
     let write = |value: &str| json!({"revision":before["revision"],"action":{
         "type":"write","id":"modelPartOrganizer","value":value

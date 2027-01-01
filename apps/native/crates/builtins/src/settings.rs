@@ -427,15 +427,15 @@ impl Backend {
         }
         rows
     }
-    /// The Powermove Account, which Aero runs on (the same account as
-    /// Settings › Account): signed in or out, and where Aero stands on it.
+    /// Show sign-in and included model access for the same Powermove
+    /// account as Settings › Account.
     fn powermove_provider_rows(
         &self,
         row: &dyn Fn(&str, &str, &str) -> Value,
         action: &dyn Fn(Value, &str, &str, String) -> Value,
     ) -> Vec<Value> {
         use pm_agents::inference::Standing;
-        const GROUP: &str = "Powermove Account (Aero)";
+        const GROUP: &str = "Powermove Account";
         let cloud = &self.native.facts["cloud"];
         if !cloud.is_object() {
             return vec![];
@@ -444,11 +444,11 @@ impl Backend {
         let aero = match &standing {
             Some(Standing::Ready { billing, .. }) => {
                 let plan = billing.plan.as_ref().map_or("", |p| p.name.as_str());
-                format!("Aero runs on {plan}: {}.", billing.credits_left())
+                format!("{plan} · {}.", billing.credits_left())
             }
             Some(Standing::Free(_)) => pm_agents::inference::NEEDS_PLAN.into(),
             Some(Standing::Unreachable(why)) => why.clone(),
-            _ => "Aero runs on Powermove inference.".into(),
+            _ => "Aerolite includes ChatGPT and Anthropic models.".into(),
         };
         // Signed in here, but Powermove refused the session (it ended or
         // was revoked): the way back is Sign In, never only Sign Out.
@@ -459,7 +459,7 @@ impl Backend {
                 row("powermove", GROUP, "Powermove Account"),
                 "account.sign-in",
                 "Sign In…",
-                format!("Your session as {identity} ended. Sign in again to use Aero."),
+                format!("Your session as {identity} ended. Sign in again to use included models."),
             );
             r["target"] = json!(identity);
             r
@@ -478,7 +478,7 @@ impl Backend {
                 row("powermove", GROUP, "Powermove Account"),
                 "account.sign-in",
                 "Sign In…",
-                "Signed out. Aero runs on Powermove inference.".into(),
+                "Signed out. Aerolite includes ChatGPT and Anthropic models.".into(),
             )
         };
         r["disabled"] = json!(cloud["busy"] == true);
@@ -489,7 +489,7 @@ impl Backend {
                 row("aero-plan", GROUP, "Aerolite"),
                 "settings.show-account",
                 "Choose a Plan…",
-                "Aerolite, on your Powermove account.".into(),
+                "Access ChatGPT and Anthropic models.".into(),
             ));
         }
         rows
@@ -1671,7 +1671,7 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
             options.extend(plans.iter().map(|p| {
                 let name = p["name"].as_str().unwrap_or_default();
                 let note = match p["id"].as_str() {
-                    Some("aerolite") => "Your editing agent, with inference included.",
+                    Some("aerolite") => "Access ChatGPT and Anthropic models.",
                     _ => "",
                 };
                 let lines = [
@@ -1681,7 +1681,7 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
                     note.to_owned(),
                     format!("Get {name}"),
                     format!(
-                        "{} credits a month\tInference for Aero, run by Powermove",
+                        "{} credits a month\tUse with your Powermove account",
                         pm_agents::inference::grouped(credits(p))
                     ),
                 ];
@@ -1699,7 +1699,7 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
         if extra > 0 {
             let mut kept = row("extra", EXTRA, &credits_left(extra), "status");
             kept["detail"] =
-                json!("Extra usage never expires. Aero uses it while you have an Aerolite plan.");
+                json!("Extra usage never expires. You can use it with an active Aerolite plan.");
             kept["reading"] = json!(true);
             rows.push(kept);
         }
@@ -1741,7 +1741,7 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
     );
     left["value"] = json!(format!("Resets {resets}"));
     left["meter"] = json!({"used": count("used"), "included": count("included")});
-    // Extra usage Aero can spend now carries on after this month's credits.
+    // Available extra usage applies after this month's credits.
     let extra = &billing["extra"];
     let extra_left = extra["remaining"].as_u64().unwrap_or(0);
     let extra_usable = extra["usable"] == true && extra_left > 0;
@@ -1788,11 +1788,11 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
         let price = pack["priceCents"].as_u64().zip(pack["credits"].as_u64());
         balance["detail"] = json!(match price {
             Some((cents, credits)) => format!(
-                "Never expires. Aero uses it after this month’s credits. {} for {} credits.",
+                "Never expires. Applies after this month’s credits run out. {} for {} credits.",
                 dollars(cents),
                 pm_agents::inference::grouped(credits)
             ),
-            None => "Never expires. Aero uses it after this month’s credits.".to_owned(),
+            None => "Never expires. Applies after this month’s credits run out.".to_owned(),
         });
         balance["reading"] = json!(true);
         if extra["paused"] == true {
@@ -1800,9 +1800,9 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
                 json!("Extra usage is paused while we look at a payment. Contact support.");
         } else if extra_left > 0 && extra["usable"] != true {
             balance["error"] = json!(if billing["status"] == "past_due" {
-                "Aero can use extra usage again once your payment goes through."
+                "Extra usage becomes available again once your payment goes through."
             } else {
-                "Aero can use extra usage again once your plan is paid."
+                "Extra usage becomes available again once your plan is paid."
             });
         } else if count("remaining") == 0 && extra_usable {
             balance["value"] = json!("In use");
@@ -2227,7 +2227,7 @@ mod cloud_tests {
         assert!(billing_rows(&json!({"state":"missing"}), false).is_empty());
         let error = billing_rows(&json!({"state":"error"}), false);
         assert_eq!(error[0]["action"], "account.billing-refresh");
-        // Free: says Aero needs a plan, then the plans and Continue…; no chart.
+        // Free: included models require a plan, then the plans and Continue…; no chart.
         let free = billing_rows(
             &ready(
                 json!({"subscribed":false,"plan":null,"status":null,"resets":null,
@@ -2251,8 +2251,8 @@ mod cloud_tests {
         );
         assert_eq!(
             options[1]["label"],
-            "Aerolite\n$9.99\nper month\nYour editing agent, with inference included.\n\
-             Get Aerolite\n1,000 credits a month\tInference for Aero, run by Powermove"
+            "Aerolite\n$9.99\nper month\nAccess ChatGPT and Anthropic models.\n\
+             Get Aerolite\n1,000 credits a month\tUse with your Powermove account"
         );
         assert_eq!(options.len(), 3);
         // Only the plans the backend lists: Aerolite alone, no Aero anywhere.
@@ -2355,7 +2355,7 @@ mod cloud_tests {
         assert_eq!(extra["actionLabel"], "Add Extra Usage…");
         assert_eq!(
             extra["detail"],
-            "Never expires. Aero uses it after this month’s credits. $5 for 1,000 credits."
+            "Never expires. Applies after this month’s credits run out. $5 for 1,000 credits."
         );
         assert_eq!(extra["reading"], true);
         // None yet: still offered.
@@ -2399,7 +2399,7 @@ mod cloud_tests {
         assert!(due[3].get("action").is_none());
         assert_eq!(
             due[3]["error"],
-            "Aero can use extra usage again once your payment goes through."
+            "Extra usage becomes available again once your payment goes through."
         );
         // A refunded or disputed payment paused it: support resolves it, and
         // nothing can be bought meanwhile (the app offers no pack).
@@ -2423,7 +2423,7 @@ mod cloud_tests {
         );
         assert_eq!(
             unpaid[3]["error"],
-            "Aero can use extra usage again once your plan is paid."
+            "Extra usage becomes available again once your plan is paid."
         );
         // Checkout open in the browser: a quiet line with Cancel.
         let waiting = billing_rows(
@@ -2452,7 +2452,7 @@ mod cloud_tests {
         assert_eq!(free[1]["control"], "status");
         assert_eq!(
             free[1]["detail"],
-            "Extra usage never expires. Aero uses it while you have an Aerolite plan."
+            "Extra usage never expires. You can use it with an active Aerolite plan."
         );
     }
 }

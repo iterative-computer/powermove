@@ -10,7 +10,7 @@ import { parsePricing } from '../src/aero/pricing';
 import { meteredOf } from '../src/aero/meter';
 
 const TOOLS = [{ type: 'function', function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }];
-const SYSTEM = { role: 'system', content: 'You are Aero, the agent in Powermove.' };
+const SYSTEM = { role: 'system', content: 'You help edit projects in Powermove.' };
 const chat = (s: Stack, body: Record<string, unknown>, headers: Record<string, string> = {}) =>
   s.request('/v2/aero/chat/completions', { json: { stream: true, stream_options: { include_usage: true }, ...body } }, { ...s.user.headers, ...headers });
 const spends = async (s: Stack, data: Parameters<Parameters<typeof withData>[0]>[0]) => data.db.select().from(creditLedger).where(ne(creditLedger.kind, 'grant'));

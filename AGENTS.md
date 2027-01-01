@@ -37,6 +37,17 @@ out before its processor does.
 - Use the worktree's own `target`. A new `CARGO_TARGET_DIR` compiles everything
   again and takes gigabytes.
 
+## AI terminology
+
+Aerolite is the Powermove subscription tier that includes access to ChatGPT
+and Anthropic models. Neither Aero nor Aerolite is an agent or model name.
+Use **Powermove** for the account option and the selected model's name for
+the model. Claude Code and Codex use the user's own accounts.
+
+Keep `aero` identifiers for the in-process runtime, API routes, saved threads
+and billing records. Never turn those identifiers into an assistant identity
+in prompts, UI, documentation or examples.
+
 ## UI Geometry: Concentric Corner Radii
 
 Keep corners concentric on closely nested surfaces using

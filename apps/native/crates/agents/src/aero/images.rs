@@ -144,7 +144,7 @@ pub fn file(
     for (index, (mime, bytes)) in result.images.iter().enumerate() {
         let name = folder
             .put_image(bytes)
-            .map_err(|e| format!("Aero couldn't save a captured image: {e}"))?;
+            .map_err(|e| format!("Couldn’t save a captured image: {e}"))?;
         let what = match times.as_ref().map(|times| times[index]) {
             Some(time) => format!("frame at {} from {tool} {op}", clock(time)),
             None if count == 1 => format!("{tool} {op}"),
@@ -209,7 +209,7 @@ pub fn view(scope: &Path, input: &str, budget: &mut Budget) -> Result<ToolResult
             ));
         };
         let bytes = SessionFolder::image(scope, name)
-            .map_err(|e| format!("Aero couldn't read {wanted}: {e}"))?;
+            .map_err(|e| format!("Couldn’t read {wanted}: {e}"))?;
         let mime = mime(&bytes).ok_or_else(|| format!("{wanted} is not an image."))?;
         lines.push(format!("{}: {}", handle(name), facts(mime, &bytes)));
         result.images.push((mime.to_owned(), bytes));

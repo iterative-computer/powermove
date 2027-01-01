@@ -426,7 +426,7 @@ fn deliver_live(
     let origin = pm_aero_core::origin_of(url);
     let (trusted, mut credentials) = (live.credentials)(None)?;
     if origin.as_deref() != Some(trusted.as_str()) {
-        return Err("Aero refused a request outside the account’s inference origin.".into());
+        return Err("The runtime refused a request outside the account’s inference origin.".into());
     }
     let mut entered = false;
     let mut frames = 0usize;
@@ -452,7 +452,7 @@ fn deliver_live(
             progress(if resume {
                 "Reconnecting to the same reply…".into()
             } else if delay.as_secs() >= 1 {
-                format!("Aero is busy. Retrying in {} seconds…", delay.as_secs())
+                format!("The model service is busy. Retrying in {} seconds…", delay.as_secs())
             } else {
                 "Retrying the model request…".into()
             });
@@ -532,7 +532,7 @@ fn deliver_live(
             Chunk::Data(bytes) => {
                 let safe = guard.feed(bytes);
                 if guard.failure.is_some() {
-                    return Err("Aero stream failed.".into());
+                    return Err("The model stream failed.".into());
                 }
                 if safe.is_empty() {
                     return Ok(());
@@ -611,11 +611,11 @@ fn deliver_live(
                     .as_ref()
                     .is_err_and(|e| e.starts_with("The model stopped responding"))
                 {
-                    "Aero timed out waiting for the model. Check the connection and try again."
+                    "Timed out waiting for the model. Check the connection and try again."
                 } else if resume || code != 0 {
-                    "Aero lost the stream and couldn’t reconnect. Try again to continue."
+                    "Couldn’t reconnect after the stream dropped. Try again to continue."
                 } else {
-                    "Aero couldn’t reach Powermove. Check the connection and try again."
+                    "Couldn’t reach Powermove. Check the connection and try again."
                 },
             ));
         }
@@ -665,7 +665,7 @@ fn deliver_live(
         *failed.lock().unwrap() = Some(words);
         return status(remote, fetch, code).and_then(|_| push(&safe));
     }
-    Err("Aero couldn’t reconnect. Try again.".into())
+    Err("Couldn’t reconnect. Try again.".into())
 }
 
 fn without_rejected_reasoning(body: &[u8]) -> Option<Vec<u8>> {
@@ -693,7 +693,7 @@ pub(crate) fn unpaid_words(body: &[u8]) -> &'static str {
     if value["error"]["code"] == "extra_usage_paused" {
         "Extra usage is paused while we look at a payment. Contact support."
     } else if value["error"]["code"] == "payment_failed" {
-        "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Account › Manage Billing…"
+        "Your Aerolite payment didn’t go through. Access to included models is paused. Update your card in Settings › Account › Manage Billing…"
     } else {
         "You’re out of Aerolite credits and extra usage. Your credits come back when your plan resets, or add more in Settings › Account › Add Extra Usage…"
     }
@@ -707,17 +707,17 @@ pub(crate) fn refused_words(code: u16, body: &[u8], sent: &[&str]) -> String {
     let value: Value = serde_json::from_slice(body).unwrap_or_default();
     match (code, value["error"]["code"].as_str()) {
         (402, Some("request_exceeds_balance")) => "The remaining credits won’t cover this request. Try a shorter thread, a less expensive model, or add extra usage in Settings › Account.".into(),
-        (402, Some("plan_required")) => "Subscribe to Aerolite in Settings › Account to use Aero.".into(),
+        (402, Some("plan_required")) => "Subscribe to Aerolite in Settings › Account to use included models.".into(),
         (403, Some("account_review")) => "Your account is under review. Contact Powermove support.".into(),
         (413, _) => "This request is too large. Remove some attachments or start a new thread.".into(),
-        (429, Some("too_many_calls")) => "You have several Aero calls running. Wait for one to finish and try again.".into(),
-        (503, Some("capacity_exhausted")) => "Aero’s daily capacity is full. Try again later or contact Powermove support.".into(),
+        (429, Some("too_many_calls")) => "You have several model requests running. Wait for one to finish and try again.".into(),
+        (503, Some("capacity_exhausted")) => "Daily model capacity is full. Try again later or contact Powermove support.".into(),
         (503, Some("session_unavailable")) => "Powermove couldn’t verify your session. Try again in a moment.".into(),
-        (503, Some("upstream_timeout" | "admission_timeout")) => "Aero timed out starting this request. Try again.".into(),
-        (503, Some("inference_unavailable" | "misconfigured")) => "Aero isn’t configured on the server. Contact Powermove support.".into(),
+        (503, Some("upstream_timeout" | "admission_timeout")) => "Timed out starting this request. Try again.".into(),
+        (503, Some("inference_unavailable" | "misconfigured")) => "Model access isn’t configured on the server. Contact Powermove support.".into(),
         (402, _) => unpaid_words(body).into(),
         (400, Some("unknown_model")) => {
-            "This model isn’t in Powermove’s catalogue anymore. Choose another model for Aero.".into()
+            "This model isn’t in Powermove’s catalogue anymore. Choose another model.".into()
         }
         (400, _) => match identifier(&value["error"]["reason"], sent) {
             Some(reason) => format!(
@@ -728,7 +728,7 @@ pub(crate) fn refused_words(code: u16, body: &[u8], sent: &[&str]) -> String {
         (401 | 403, _) => {
             "Powermove refused the session. Sign in to Powermove again in Settings › Account.".into()
         }
-        (429, _) => "Aero is sending requests too quickly. Wait a minute and try again.".into(),
+        (429, _) => "Too many requests. Wait a minute and try again.".into(),
         (500.., _) => "Powermove inference isn’t available right now. Try again in a moment.".into(),
         _ => format!("Powermove inference refused the request (HTTP {code}). Try again."),
     }
@@ -806,7 +806,7 @@ fn error_words(kind: &str) -> &'static str {
         code if code.contains("invalid_request") => {
             "The model rejected this request. Remove attachments or start a new thread."
         }
-        _ => "Aero didn’t get a complete reply. Try another model or contact Powermove support.",
+        _ => "The model response was incomplete. Try another model or contact Powermove support.",
     }
 }
 
@@ -909,7 +909,7 @@ fn status(remote: Remote, fetch: u64, code: u16) -> Result<(), String> {
         .map_err(|e| e.to_string())?
     {
         Outcome::Applied => Ok(()),
-        other => Err(format!("Aero's fetch status was rejected: {other:?}")),
+        other => Err(format!("The request’s fetch status was rejected: {other:?}")),
     }
 }
 
@@ -920,7 +920,7 @@ fn push(remote: Remote, fetch: u64, bytes: &[u8]) -> Result<(), String> {
                 Outcome::Applied => break,
                 Outcome::Stale => return Ok(()),
                 Outcome::Backpressure | Outcome::Busy => thread::sleep(Duration::from_millis(2)),
-                other => return Err(format!("Aero's fetch bytes were rejected: {other:?}")),
+                other => return Err(format!("The request’s fetch bytes were rejected: {other:?}")),
             }
         }
     }
@@ -991,7 +991,7 @@ pub(super) fn demo(bytes: &[u8]) -> Reply {
             "args":{"label":"Aero demo edit","script":script}}),
         };
     }
-    Reply::Text("Aero is running on a fake model. Open a project with a layer and choose Project access to try the demo edit.".into())
+    Reply::Text("This demo uses a simulated model. Open a project with a layer and choose Project access to try the demo edit.".into())
 }
 
 fn find_text<'a>(value: &'a Value, marker: &str) -> Option<&'a str> {
@@ -1159,7 +1159,7 @@ mod tests {
         let failed = super::unpaid_words(br#"{"error":{"code":"payment_failed"}}"#);
         assert_eq!(
             failed,
-            "Your Aerolite payment didn’t go through, so Aero can’t run. Update your card in Settings › Account › Manage Billing…"
+            "Your Aerolite payment didn’t go through. Access to included models is paused. Update your card in Settings › Account › Manage Billing…"
         );
         for body in [
             &br#"{"error":{"code":"credits_exhausted"}}"#[..],

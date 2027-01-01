@@ -14,7 +14,7 @@ export function accountTools(data: Data, env: CloudflareBindings) {
   return defineConfig({
     tools: {
       accountStatus: {
-        description: 'The signed-in customer’s Powermove Account: email, handle, how they sign in, how many devices are signed in, their plan (Free or Aerolite) and its status (active, past_due, canceled), whether it cancels at period end, the period end date, this period’s plan credits (included, used, remaining), extra usage (left; usable now; paused by a refunded or disputed payment, and which), whether Aero is paused on the account for review. Call it first for any account, plan, credits or billing question.',
+        description: 'The signed-in customer’s Powermove Account: email, handle, sign-in method, device count, their plan (Free or Aerolite) and its status (active, past_due, canceled), whether it cancels at period end, the period end date, this period’s plan credits (included, used, remaining), extra usage (left; usable now; paused by a refunded or disputed payment, and which), whether model access is paused for review. Call it first for any account, plan, credits or billing question.',
         risk: 'low',
         input: {},
         async execute(_input, context) {

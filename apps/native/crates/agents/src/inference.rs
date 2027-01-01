@@ -1,4 +1,4 @@
-//! Aero on Powermove inference, and nothing else: the Powermove account's
+//! Powermove inference for the models included with Aerolite: the Powermove account's
 //! session pays for every request, on the account's own API origin
 //! (`docs/native/aero-inference.md` is the contract). Three calls on the
 //! account's origin: `GET /v2/billing` (the plan, its credits this period
@@ -46,8 +46,8 @@ pub const CATALOGUE: &str = "pm/";
 pub const DEVELOPMENT_CREDENTIAL: &str = "pm-aero-development";
 /// How long a billing or catalogue read may stay silent.
 const READ_IDLE: Duration = Duration::from_secs(15);
-pub const SIGN_IN: &str = "Sign in to Powermove to use Aero.";
-const SIGN_IN_AGAIN: &str = "Your Powermove session ended. Sign in to Powermove again to use Aero.";
+pub const SIGN_IN: &str = "Sign in to Powermove to use included models.";
+const SIGN_IN_AGAIN: &str = "Your Powermove session ended. Sign in again to use included models.";
 
 /// The signed-in Powermove account (the app's Cloud session).
 #[derive(Clone, PartialEq, Eq)]
@@ -159,7 +159,7 @@ pub enum Standing {
     #[default]
     Checking,
     SignedOut,
-    /// Signed in on Free (or a cancelled plan): Aero needs Aerolite or Aero.
+    /// Signed in on Free (or a cancelled plan): included models require a paid plan.
     Free(Billing),
     Ready {
         billing: Billing,
@@ -307,7 +307,7 @@ pub fn standing(env: &Environment) -> Standing {
             },
         )
     };
-    let unreachable = || Standing::Unreachable("Aero couldn’t reach Powermove. Try again.".into());
+    let unreachable = || Standing::Unreachable("Couldn’t reach Powermove. Try again.".into());
     let Ok((status, body)) = get(BILLING) else {
         return unreachable();
     };
@@ -320,21 +320,21 @@ pub fn standing(env: &Environment) -> Standing {
     match parse_billing(status, &body) {
         Ok(BillingAnswer::SignedOut) => ended(),
         Ok(BillingAnswer::Missing) => {
-            Standing::Unreachable("Aero isn’t available on Powermove yet.".into())
+            Standing::Unreachable("Included models aren’t available yet.".into())
         }
         Ok(BillingAnswer::Billing(billing)) if !billing.subscribed() => Standing::Free(billing),
         Ok(BillingAnswer::Billing(billing)) => match get(&format!("{PATH}/models")) {
             Ok((200, body)) => match catalogue(&body, &origin) {
                 Ok(models) => Standing::Ready { billing, models },
                 Err(_) => {
-                    Standing::Unreachable("Aero couldn’t read its models from Powermove.".into())
+                    Standing::Unreachable("Couldn’t load the included models.".into())
                 }
             },
             Ok((401, _)) => ended(),
             Ok((403, _)) => Standing::SignedOut,
             _ => unreachable(),
         },
-        Err(_) => Standing::Unreachable("Aero couldn’t read your plan from Powermove.".into()),
+        Err(_) => Standing::Unreachable("Couldn’t load your Powermove plan.".into()),
     }
 }
 
@@ -706,7 +706,7 @@ pub(crate) fn for_thread(
         bearer,
     } = route(env, &session, STREAM_IDLE)?;
     let base = format!("{api}{PATH}");
-    let origin = pm_aero_core::origin_of(&base).ok_or("Aero's address is invalid.")?;
+    let origin = pm_aero_core::origin_of(&base).ok_or("The inference address is invalid.")?;
     let started = token_id(&session.token);
     let client = client(env);
     let watched = account.clone();
@@ -750,7 +750,7 @@ pub(crate) fn for_thread(
     Ok((live, fx_history))
 }
 /// Why a thread's model can't run: it names none of the catalogue's.
-pub const CHOOSE: &str = "Choose a model for Aero from Powermove’s catalogue.";
+pub const CHOOSE: &str = "Choose a model from Powermove’s catalogue.";
 pub const CHANGED: &str = "The Powermove account changed during this turn. Send it again.";
 
 /// The core's connection to Aero's Chat Completions: the picked level as

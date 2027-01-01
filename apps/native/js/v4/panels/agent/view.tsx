@@ -880,12 +880,11 @@ function ProseBlock({
 
 // ── Menus and the thread bar ────────────────────────────────────────────
 
-/** Aero is offered: the picker is harness, then model. */
+/** When included models are available, pick a connection and then a model. */
 export function harnessMode(s: Snapshot): boolean {
   return s.catalog.providers.some(([id]) => id === "aero");
 }
-/** The provider (Settings › Providers) a harness's model runs on: Aero's
- * every model is Powermove inference. */
+/** Settings › Providers groups the included models under Powermove. */
 export function providerGroup(harness: string, model: string): string {
   if (harness === "chatgpt") return "OpenAI";
   if (harness === "claude") return "Anthropic";
@@ -893,7 +892,7 @@ export function providerGroup(harness: string, model: string): string {
 }
 /** The development switch's demo model. */
 const FAKE_MODEL = "fake/model";
-/** An Aero catalogue model's own mark, from its provider (`pm/<provider>/<model>`):
+/** An included model's own mark, from its provider (`pm/<provider>/<model>`):
  * Claude's for Anthropic, OpenAI's blossom, Pierre's neutral sparkle for the rest
  * (Google's marks need its approval). */
 export function aeroModelMark(model: string): string {
@@ -921,7 +920,7 @@ export function currentEffort(s: Snapshot, efforts: string[]): string {
  * it, before the pill reads the kernel's again. */
 const PICK_SETTLE_MS = 2000;
 /** The mark the chooser and the pill show for a harness's model: Claude
- * Code's own, Codex's OpenAI blossom, and the Powermove mark for Aero. */
+ * Code's own, Codex's OpenAI blossom, and the Powermove mark for included models. */
 function providerMark(harness: string, group: string): string {
   if (harness === "claude") return "claude";
   if (harness === "chatgpt") return "chatgpt";
@@ -961,7 +960,7 @@ function headingIcon(heading: string): string {
 function harnessMark(harness: string): string {
   return harness === "aero" ? "powermove" : harness === "chatgpt" ? "chatgpt" : "claude";
 }
-/** The chosen harness has no account yet (Aero: the Powermove account): the
+/** The chosen connection has no account yet. The
  * chooser leads to Settings › Providers. */
 export function harnessSignedOut(s: Snapshot, n: NativeFacts): boolean {
   return (
@@ -970,12 +969,11 @@ export function harnessSignedOut(s: Snapshot, n: NativeFacts): boolean {
     (n.connection === "waiting" || (n.connection === "unavailable" && !!n.signedOut))
   );
 }
-/** Aero signed in on Free: it needs a plan. Honest and quiet (no fault, no
- * Try Again); Subscribe… leads to Settings › Account. */
+/** On Free, offer Subscribe… in Settings › Account without a retry prompt. */
 export function aeroNeedsPlan(s: Snapshot, n: NativeFacts): boolean {
   return s.settings.provider === "aero" && n.connection === "unavailable" && !n.signedOut && !!n.aero?.needsPlan;
 }
-/** Quiet credit notice copy for Aero once 80% or 95% of monthly credits are used. */
+/** Quiet credit notice for the Powermove account once 80% or 95% of monthly credits are used. */
 export function aeroLowCreditsCopy(
   low: NonNullable<NonNullable<NativeFacts["aero"]>["lowCredits"]>,
 ): string {
@@ -1033,7 +1031,7 @@ export type Menu = (request: {
   typed?: "commands" | "names";
   /** Which of the pill's menus a `chooser` request opens. */
   menu?: "effort";
-  /** The model picker's usage monitor (Aero's credits, plan, reset day). */
+  /** The model picker's usage monitor (plan credits, plan, reset day). */
   usage?: [string, string][];
   search?: boolean;
   /** New rows for the menu still open after a row that stays was chosen. */
@@ -4538,7 +4536,7 @@ function Composer({
   // With the harnesses, the pill's model part opens the model picker
   // (PM-727, Capy's layout): the harnesses as a rail attached to the card of
   // the models the chosen one runs, under their account headings, with
-  // Aero's usage monitor at its foot. Signed out, the card leads to
+  // The account’s usage monitor at its foot. Signed out, the card leads to
   // Settings › Providers.
   const chooserRequest = (s: Snapshot): { options: MenuOption[]; usage?: [string, string][] } => {
     const n = native.current;
@@ -4556,7 +4554,7 @@ function Composer({
     // Nothing to choose: one compact pane with its one action (Try Again
     // for a harness that couldn't start), and no card. The composer's own
     // line says where to sign in.
-    // Aero on Free: one quiet line and Subscribe…, which opens Settings ›
+    // Powermove on Free: one quiet line and Subscribe…, which opens Settings ›
     // Account on its plans.
     if (aeroNeedsPlan(s, n) && s.runId === null) {
       options.push({ kind: "status", label: "Subscribe to Aerolite.", value: "" });
@@ -4623,7 +4621,7 @@ function Composer({
       if (spent.upgrade) options.push({ kind: "action", label: `Upgrade to ${spent.upgrade}…`, value: "account:" });
     }
     options.push({ kind: "add", label: "Providers…", value: "providers:" });
-    // Aero's usage monitor (credits, plan, reset day) once the backend has
+    // The account’s usage monitor (credits, plan, reset day) once the backend has
     // answered; Claude Code and Codex report none.
     const usage = harness === "aero" && n.aero?.usage.length ? n.aero.usage : undefined;
     return { options, ...(usage ? { usage } : {}) };
@@ -5271,7 +5269,7 @@ function Composer({
           }}
         />
         {aeroNeedsPlan(s, n) && (
-          // Aero on Free: Checkout straight from the composer, a compact
+          // Powermove on Free: Checkout straight from the composer, a compact
           // accent pill beside the model's (the plan the backend offers).
           <button
             id="agent-subscribe"

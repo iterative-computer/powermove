@@ -1,8 +1,9 @@
-# Aero inference API
+# Powermove inference API
 
-Aero, Powermove's own agent, runs only on Powermove inference and is paid for by
-the person's Powermove plan. There are no bring-your-own keys and no custom
-endpoint. Claude Code and Codex keep their own sign-ins and keys.
+Aerolite is the subscription tier that includes access to ChatGPT and Anthropic
+models. The selected model receives requests through Powermove's inference API.
+The `aero` path identifies that API. Claude Code and Codex use their own sign-ins
+and keys.
 
 The backend is `apps/cloud`. Everything is under `{origin}/v2`, with
 `Authorization: Bearer <Powermove session>`. `/v1/aero/*` answers 404.
@@ -13,7 +14,7 @@ The backend is `apps/cloud`. Everything is under `{origin}/v2`, with
 |---|---|
 | Free | none |
 | Aerolite | 1,000 |
-| Aero | 2,500 |
+| Aero (defined in billing, unavailable for purchase) | 2,500 |
 
 - Credits are granted when a billing period's invoice is paid and reset every
   month: they don't roll over. An upgrade mid-period tops the period up to the
@@ -33,8 +34,7 @@ The backend is `apps/cloud`. Everything is under `{origin}/v2`, with
   "credits": {"included": 1000, "used": 188, "remaining": 812},
   "period": {"start": "2026-11-25T00:00:00.000Z", "end": "2026-12-25T00:00:00.000Z"},
   "daily": [{"date": "2026-11-25", "credits": 40}],
-  "plans": [{"id": "aerolite", "name": "Aerolite", "priceCents": 999, "credits": 1000},
-            {"id": "aero", "name": "Aero", "priceCents": 1999, "credits": 2500}] }
+  "plans": [{"id": "aerolite", "name": "Aerolite", "priceCents": 999, "credits": 1000}] }
 ```
 
 - No plan: `plan: null`, `status: null` (or `"canceled"` after a plan ended),
@@ -43,7 +43,7 @@ The backend is `apps/cloud`. Everything is under `{origin}/v2`, with
   `canceled`.
 - `daily` is every UTC day of the current period up to today, zero days included.
 
-`POST /v2/billing/checkout {"plan": "aerolite" | "aero"}` → `{"url"}` (Stripe
+`POST /v2/billing/checkout {"plan": "aerolite"}` → `{"url"}` (Stripe
 Checkout). `400 invalid_plan` for any other plan; `409 has_plan` when the account
 already has a live plan (use the portal).
 
@@ -72,7 +72,7 @@ unavailable by itself: `/v2/aero/models` leaves it out and a request for it
 answers 400 `unknown_model`, while the other models, billing and
 transcription keep working (the Worker logs the unpriced ids). So a Worker
 deployed before the price only hides Astra. A Mac app released before the
-Worker never lists Astra in Aero, since the picker reads `/v2/aero/models`.
+Worker never lists Astra among the included models, since the picker reads `/v2/aero/models`.
 The test and local development prices are fixtures.
 
 ## Client-side video and audio on Mac
@@ -93,7 +93,7 @@ the end of the source and returns a diagnostic for unsupported reads.
 Each read allows 30 seconds, 16 frames and 2048 pixels per side. Ask for
 shorter ranges or smaller frames when a read exceeds the limits.
 
-Aero keeps the four most recent media results in memory for that run.
+The in-process runtime keeps the four most recent media results in memory for that run.
 Only text enters the tool journal. Expired video reads replay as diagnostics.
 Video frames have a separate budget from the images FX sends. For audio the desktop sends
 mono PCM16 at 16 kHz. The Worker builds WAV for video reads and inline

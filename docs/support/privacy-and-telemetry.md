@@ -52,15 +52,15 @@ They are sent to PostHog in the US. While you're offline, Powermove keeps them o
 
 When you import a GLB or glTF model with multiple parts, Powermove can send part and material names, parent relationships, and approximate positions and sizes to an AI provider. The organizer keeps the model file, textures and file path on your Mac.
 
-In Settings › General › 3D Models › Organize Parts on Import, **Automatic** tries your Claude subscription with Sonnet first, then your ChatGPT subscription with GPT Terra, then Aero credits with GPT Sol. Choose **Local only** to group parts on your Mac without using a subscription or credits. This setting is independent of usage reporting.
+In Settings › General › 3D Models › Organize Parts on Import, **Automatic** tries your Claude subscription with Sonnet first, then your ChatGPT subscription with GPT Terra, then Aerolite credits with GPT Sol. Choose **Local only** to group parts on your Mac without using a subscription or credits. This setting is independent of usage reporting.
 
 Groups and name edits are saved on this Mac and reused for identical models. You can search by the original name, switch back to the original hierarchy or edit a selected part's name and group without changing its animation.
 
 ## What happens when I use an agent?
 
-With GPT-6.3 Astra, Aero and Codex can request excerpts of attached recordings and imported clips. Powermove decodes the requested range on your Mac and sends the audio and sampled frames through the selected agent’s connection.
+GPT-6.3 Astra, through your Powermove account or Codex, can request excerpts of attached recordings and imported clips. Powermove decodes the requested range on your Mac and sends the audio and sampled frames through the selected agent’s connection.
 
-- **Aero:** your messages and what Aero reads to do the task (which can include frames it renders to check its work) go through Powermove's service to the AI provider of the model you picked (OpenAI or Anthropic). To charge credits, Powermove records which model ran and how many tokens it used.
+- **Included models:** your messages and the context the model receives (including any frames rendered to check its work) go through Powermove's service to the AI provider of the model you picked (OpenAI or Anthropic). To charge credits, Powermove records which model ran and how many tokens it used.
 - **Claude Code and Codex:** these talk to Anthropic or OpenAI with your own sign-in or key. They don't go through Powermove's AI service.
 
 How each AI provider keeps and uses data is set by that provider's terms.

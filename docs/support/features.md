@@ -1,6 +1,6 @@
 # What Powermove can do
 
-Everything here is in the free editor. Only Aero, Powermove's own agent, needs the Aerolite plan.
+The editor is free. An Aerolite subscription includes access to ChatGPT and Anthropic models.
 
 ## Motion and editing
 
@@ -69,7 +69,7 @@ Layer › Add 3D Layer adds shapes, lights, cameras, sky, fog, terrain and scatt
 
 ## The agent
 
-The agent panel works with Aero (with Aerolite), Claude Code or Codex. It can edit your project and build effects, panels and extensions. Its changes are undoable. See "The agent".
+In the Agent panel, choose a model included with Aerolite or connect Claude Code or Codex. Ask for project edits or new effects, panels and extensions. You can undo the changes. See "The agent".
 
 ## Extensions and the Store
 

@@ -212,7 +212,7 @@ impl<T: Clone + Send + 'static> Job<T> {
     }
 }
 /// No model can serve the call. The text starts with `{"status":"model-required"`
-/// whichever harness relays it (Aero, Codex, Claude Code), so the agent panel
+/// whichever harness relays it (in-process runtime, Codex, Claude Code), so the agent panel
 /// marks the step and puts an Open Transcription Settings button on it.
 fn model_required(what: &str) -> Error {
     let message = format!(

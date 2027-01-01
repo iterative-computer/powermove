@@ -32,7 +32,7 @@ Not for editing. You need a connection to:
 - download Powermove and its updates,
 - sign in to a Powermove Account,
 - use the Store,
-- use an agent (Aero, Claude Code or Codex),
+- use included models, Claude Code or Codex,
 - download extra tools the first time you use them, such as speech-to-text models.
 
 Speech-to-text transcription runs on your Mac once its model is downloaded.

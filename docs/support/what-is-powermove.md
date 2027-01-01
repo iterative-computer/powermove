@@ -8,7 +8,7 @@ You can edit with layers, keyframes, easing curves, effects and a timeline, and 
 
 Yes. The whole editor is free: every tool, effect and export. You can use it with your own Claude Code or Codex subscription at no extra cost from Powermove.
 
-There is one paid plan, Aerolite, for people who want Powermove's own agent with the AI usage included. See "Plans and credits".
+Aerolite is an optional subscription that includes access to ChatGPT and Anthropic models. See "Plans and credits".
 
 ## Is Powermove open source?
 
@@ -20,11 +20,11 @@ Powermove 2 (version 2.0 and later) is a full rebuild of the app in Rust as a na
 
 If you used Powermove 1, your library and extensions come across the first time you open Powermove 2, and your Powermove 1 data is left as it was. See "Moving from Powermove 1 to Powermove 2".
 
-## What is Aero?
+## How do I use the included models?
 
-Aero is the name of Powermove's built-in agent. You talk to it in the agent panel. It can edit your project, add effects, or build a new panel, and its changes go into the same undo history as your own edits.
+With Aerolite, open the Agent panel, choose **Powermove** and select a model. Ask it to edit your project, add effects or build a new panel. Its changes go into the same undo history as your own edits.
 
-Aero runs on Powermove's own AI service, which comes with the Aerolite plan. You can also connect Claude Code or Codex instead. See "The agent".
+You can also connect Claude Code or Codex with your own account. See "The agent".
 
 ## What is a "malleable" editor?
 

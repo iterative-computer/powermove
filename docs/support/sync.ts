@@ -12,7 +12,7 @@ import { join } from 'node:path';
 const COLLECTIONS: Record<string, string[]> = {
   'Getting started': ['what-is-powermove.md', 'features.md', 'system-requirements.md', 'install-and-update.md', 'v1-to-v2.md'],
   'Account and billing': ['account-and-sign-in.md', 'plans-and-credits.md', 'billing.md'],
-  'Aero and extensions': ['agent.md', 'extensions-and-store.md'],
+  'Agents and extensions': ['agent.md', 'extensions-and-store.md'],
   'Troubleshooting': ['troubleshooting-launch-and-crashes.md', 'troubleshooting-playback.md', 'troubleshooting-media-and-export.md'],
   'Privacy and community': ['privacy-and-telemetry.md', 'community-and-feedback.md'],
 };
@@ -60,13 +60,16 @@ for (const [collection, names] of Object.entries(COLLECTIONS)) {
     const title = text.match(/^# (.+)$/m)?.[1]?.trim();
     if (!title) throw new Error(`${name} has no # title`);
     wanted.push({ title, folder });
-    const doc = manual.get(title);
+    // Match the previous title once so the renamed article keeps its ID and links.
+    const doc = manual.get(title) ?? (name === 'agent.md'
+      ? manual.get('The agent: Aero, Claude Code and Codex')
+      : undefined);
     let id = doc?.id;
     if (!doc) {
       id = median(['knowledge', 'write', '--title', title, '--file', path, '--folder', folder]).id;
       console.log(`written  ${title}`);
     } else {
-      if (normal(median(['knowledge', 'get', doc.id]).body ?? '') !== normal(text)) {
+      if (doc.title !== title || normal(median(['knowledge', 'get', doc.id]).body ?? '') !== normal(text)) {
         median(['knowledge', 'edit', doc.id, '--title', title, '--file', path]);
         console.log(`edited   ${title}`);
       } else {

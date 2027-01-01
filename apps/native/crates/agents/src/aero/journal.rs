@@ -151,7 +151,7 @@ impl Journal {
 
     pub fn store_input(&self, id: &str, input: &str) -> Result<(), String> {
         if !crate::valid_id(id, 200) {
-            return Err("Invalid Aero message id.".into());
+            return Err("Invalid message id.".into());
         }
         store(&self.dir, &format!("{id}.input"), &input)
     }
@@ -235,7 +235,7 @@ fn store(dir: &Path, name: &str, value: &impl serde::Serialize) -> Result<(), St
 }
 
 fn show(error: impl std::fmt::Display) -> String {
-    format!("Aero's session storage failed: {error}")
+    format!("Session storage failed: {error}")
 }
 
 #[cfg(test)]

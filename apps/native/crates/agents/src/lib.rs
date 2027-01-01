@@ -2,7 +2,7 @@
 //! OAuth homes are opaque runtime-owned paths, never read or modified here.
 /// The one set of instructions every agent gets, word for word: the MCP
 /// `initialize` reply and start_session (in-app and external clients), the
-/// in-app Claude Code and Codex launch prompts, and Aero's prompt (followed
+/// in-app Claude Code and Codex launch prompts, and the in-process runtime's prompt (followed
 /// by its marked addendum, `aero/addendum.md`).
 pub const AGENT_INSTRUCTIONS: &str = include_str!("agent/instructions.md");
 /// The calls most requests need, written out: every agent has them in its
@@ -87,6 +87,7 @@ pub enum Provider {
     Chatgpt,
     Claude,
     Compatible,
+    /// Powermove account and in-process runtime. The wire ID stays "aero" for saved threads.
     Aero,
 }
 impl Provider {

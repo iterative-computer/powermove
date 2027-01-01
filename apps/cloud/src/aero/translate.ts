@@ -103,7 +103,7 @@ function text(content: z.infer<typeof Content> | null | undefined): string {
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const DATA_URL = /^data:([a-z]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i;
 /** What the model reads in place of an image left out of a long thread. */
-export const IMAGE_LEFT_OUT = '[An earlier image was left out: Aero sends only the newest images of a thread. Look again to see it.]';
+export const IMAGE_LEFT_OUT = '[An earlier image was left out: Only the newest images in a thread are sent. Look again to see it.]';
 
 /** Keeps the thread's newest images (at most `IMAGE_LIMITS.count`, at most `IMAGE_LIMITS.totalBase64Bytes` together)
     and turns every older one into a short note, in place. Returns how many were left out. */

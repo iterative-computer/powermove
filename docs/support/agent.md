@@ -1,4 +1,4 @@
-# The agent: Aero, Claude Code and Codex
+# The agent
 
 ## What can the agent do?
 
@@ -14,32 +14,28 @@ Right-click a property under **Group Controls** and choose **Reset** to restore 
 
 Drag the group to move everything together. To change the pace, right-click it and choose **Stretch Agent Group**. For example, 150% turns a four-second animation into six seconds. This scales child offsets, key times and caption cues, and adjusts constant-speed media to keep the same source interval. Clips with animated speed or time remapping need separate timing edits.
 
-## Which agents can I use?
+## How do I choose a model?
 
-The agent panel has three choices:
+Open the model picker in the Agent panel and choose a connection.
 
-| Agent | What it is | What you need |
+| Connection | What you can use | What you need |
 |---|---|---|
-| **Aero** | Powermove's own agent | A Powermove Account with the Aerolite plan |
+| **Powermove** | Included ChatGPT and Anthropic models | A Powermove account with an Aerolite subscription |
 | **Claude Code** | Anthropic's coding agent, bundled with Powermove | Your own Claude sign-in or an Anthropic API key |
 | **Codex** | OpenAI's coding agent, bundled with Powermove | Your own ChatGPT sign-in or an OpenAI API key |
 
-You switch between them in the agent panel's composer.
+## What does Aerolite include?
 
-## What is Aero?
+Aerolite is a Powermove subscription that includes access to ChatGPT and Anthropic models and 1,000 credits a month. You don't need an API key or a separate subscription with either provider.
 
-Aero is Powermove's built-in agent. It runs on Powermove's own AI service (Powermove inference), and the Aerolite plan pays for it with 1,000 credits a month. You don't need an API key or another subscription.
-
-Aero lets you pick a model and an effort level. The model picker lists the models Powermove offers, from OpenAI and Anthropic. Bigger models and higher effort use more credits.
-
-Note: the plan is called Aerolite, and the agent is called Aero. There is no separate "Aero" plan for sale.
+Choose **Powermove** in the model picker, then pick a model and an effort level. Larger models and higher effort can use more credits.
 
 ## Can the agent listen to audio and watch clips?
 
-Yes. Every agent watches footage: it sees frames of the span in order, each with its time. To have it hear the sound itself, choose **GPT-6.3 Astra**, in Codex or in Aero. Other models get what was said and where speech, music and silence fall instead, and say so. Attach a recording or name an imported clip, then ask something like “Find the first drum hit after the speaker stops and check whether the picture cuts on it.”
+Yes. Every agent watches footage: it sees frames of the span in order, each with its time. To have it hear the sound itself, choose **GPT-6.3 Astra**, through Codex or your Powermove account. Other models get what was said and where speech, music and silence fall instead, and say so. Attach a recording or name an imported clip, then ask something like “Find the first drum hit after the speaker stops and check whether the picture cuts on it.”
 
 - **Codex and Claude Code** watch your edit as it plays, a clip where it sits, an imported file or an attached recording, up to 48 frames and two minutes of sound a watch. With GPT-6.3 Astra in Codex, they hear the finished mix too.
-- **Aero with GPT-6.3 Astra** reads source clips and attached recordings with OpenAI’s native video reader. It picks the time range, frame rate, crop and resolution, up to 16 frames and 30 seconds of sound per read. To check your edit as it plays it watches the timeline, which in Aero gives it frames and what was said, not the mix.
+- **GPT-6.3 Astra through Powermove** reads source clips and attached recordings with OpenAI’s native video reader. It picks the time range, frame rate, crop and resolution, up to 16 frames and 30 seconds of sound per read. To check your edit as it plays it watches the timeline, which gives it frames and what was said, not the mix.
 
 A brief visual event can fall between frames, so ask for a closer look around a specific time when precision matters.
 
@@ -47,7 +43,7 @@ A brief visual event can fall between frames, so ask for a closer look around a 
 
 Open Settings › Providers. There are three groups:
 
-- **Powermove Account (Aero):** your Powermove sign-in, and how many Aerolite credits are left.
+- **Powermove Account:** your Powermove sign-in, and how many Aerolite credits are left.
 - **OpenAI (Codex):** Sign in with ChatGPT, or add an API key. Used by Codex. Codex keeps one sign-in, so adding a key replaces the ChatGPT sign-in, and the other way round.
 - **Anthropic (Claude Code):** Sign in with Claude, or add an API key. The key is used by Claude Code while you are signed out of Claude.
 
@@ -61,7 +57,7 @@ API keys you add are kept in your Mac's Keychain.
 
 ## What uses credits?
 
-Only Aero. Claude Code and Codex run on your own subscription or key, so their usage is billed by Anthropic or OpenAI under your account with them, not by Powermove. See "Plans and credits".
+In the Agent panel, requests through your Powermove account use Aerolite credits. Claude Code and Codex bill your own subscription or API key. See "Plans and credits".
 
 ## What are the Approvals choices?
 
@@ -76,7 +72,7 @@ Every new chat starts on Auto. For a tighter limit, choose Composition only or S
 
 ## Can I use my own API, Ollama, LM Studio or a local model?
 
-Not in Powermove 2 today. The agent panel offers Aero, Claude Code and Codex. Claude Code and Codex can use an Anthropic or OpenAI API key. If you need another provider, Mallo can pass the request to the team.
+Not in Powermove 2 today. The Agent panel supports the models included with Aerolite, Claude Code and Codex. Claude Code and Codex can use an Anthropic or OpenAI API key. If you need another provider, Mallo can pass the request to the team.
 
 ## Will the agent tell me when it's done?
 
@@ -84,12 +80,12 @@ Yes, if you allow notifications. The first time you send a run, macOS asks wheth
 
 ## Common agent messages
 
-- "Sign in to Powermove to use Aero." Sign in from Settings › Providers or Settings › Account.
-- "Your Powermove session ended. Sign in to Powermove again to use Aero." Sign in again.
-- "Subscribe to Aerolite." You are on Free. Aero needs Aerolite. Or switch to Claude Code or Codex.
+- "Sign in to Powermove to use included models." Sign in from Settings › Providers or Settings › Account.
+- "Your Powermove session ended. Sign in again to use included models." Sign in again.
+- "Subscribe to Aerolite." Subscribe for included models or connect your own Claude Code or Codex account.
 - "You're out of Aerolite credits and extra usage." The month's credits and your extra usage are both used up. Add more in Settings › Account › Add Extra Usage…, or wait for your plan to reset. See "Plans and credits". (Earlier versions of the app say "You're out of Aerolite credits. They come back when your plan resets.")
 - "Extra usage is paused while we look at a payment. Contact support." Your month's credits are used up and your extra usage is paused after a refund or dispute of an extra usage payment. Mallo hands this to the team.
-- "Your Aerolite payment didn't go through, so Aero can't run." Update your card in Settings › Account › Manage Billing…. See "Billing".
+- "Your Aerolite payment didn’t go through. Access to included models is paused." Update your card in Settings › Account › Manage Billing…. See "Billing".
 - "Sign in to Claude in Settings › Providers" or "Sign in to ChatGPT in Settings › Providers." Connect that agent first.
 - "Powermove needs to install Claude Code first" (or Codex). Choose the Install button. This needs an internet connection.
 - "The model is overloaded right now. Try again in a moment." The AI provider is busy. Wait and try again.

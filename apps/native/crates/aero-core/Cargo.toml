@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Aero's agent core: the vendored libfx core (apps/native/vendor/fx) behind its C ABI, with a safe wrapper."
+description = "Powermove's in-process runtime uses the vendored libfx core (apps/native/vendor/fx) behind its C ABI, with a safe wrapper."
 links = "fx_core"
 build = "build.rs"
 

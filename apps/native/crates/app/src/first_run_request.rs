@@ -332,7 +332,7 @@ impl Ask {
             ask: self.menu,
         }
     }
-    /// Powermove's own agent runs on the account and its Aerolite plan.
+    /// The Powermove account provides model access through Aerolite.
     fn powermove_row(&self, a: &Agent, standing: &Standing, agent: Option<&str>) -> MenuRow {
         let base = MenuRow {
             action: "connect:aero".into(),

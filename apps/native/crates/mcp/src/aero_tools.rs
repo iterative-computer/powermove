@@ -1,4 +1,4 @@
-//! In-process Aero calls to the same tool bodies used by MCP.
+//! In-process calls to the same tool bodies used by MCP.
 use super::*;
 use crate::extensions::{self, Stage};
 use pm_agents::aero::{Failing, Failure};
@@ -12,7 +12,7 @@ use std::{
 };
 
 /// The bound project was closed, or reopened as another document.
-const GONE: &str = "The project this Aero session works on was closed or replaced, so nothing more was changed. Ask the user to reopen it and start a new turn.";
+const GONE: &str = "The project attached to this session was closed or replaced, so nothing more was changed. Ask the user to reopen it and start a new turn.";
 /// The person pressed Stop: nothing new starts.
 const HALTED: &str = "The turn was stopped before this tool changed anything.";
 /// Another writer changed the project while a script ran: what changed is
@@ -211,7 +211,7 @@ impl Tools {
         if let Some(token) = token {
             session.set_agent_run(token);
         }
-        session.start(&json!({"prompt":"Aero project tools"}))?;
+        session.start(&json!({"prompt":"Project tools"}))?;
         let active = session.active.as_mut().unwrap();
         let guard = Automation::fenced(&session.host, active.document)?;
         assert_project(active, &guard, project)?;
@@ -230,7 +230,7 @@ impl Tools {
             let staging = scope.join("extensions");
             let saved = match fs::read(&stage_path) {
                 Ok(bytes) => Some(serde_json::from_slice::<SavedStage>(&bytes).map_err(|e| {
-                    Error::invalid(format!("Read Aero's saved extension stage: {e}"))
+                    Error::invalid(format!("Read the saved extension stage: {e}"))
                 })?),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
@@ -247,7 +247,7 @@ impl Tools {
         let plan_path = scope.join("plan.json");
         let plan = match fs::read(&plan_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| Error::invalid(format!("Read Aero's saved plan: {e}")))?,
+                .map_err(|e| Error::invalid(format!("Read the saved plan: {e}")))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
@@ -329,8 +329,8 @@ impl Tools {
         }))
     }
 
-    /// A call Aero's model makes. It reaches only the tools
-    /// [`pm_agents::agent_surface`] lists for Aero, the same set an MCP
+    /// A model tool call. It reaches only the tools
+    /// [`pm_agents::agent_surface`] lists for this runtime, the same set an MCP
     /// agent sees: any other op (an older thread's `edit`, `export video`, a
     /// panel or extension op) runs only as a script's `pm` call.
     pub fn call(
@@ -433,7 +433,7 @@ impl Tools {
             "plan" => self.plan(input.op, &input.args),
             "export" => self.export(input.op, &input.args),
             "script" => self.script(input.op, input.revision, &input.args, approve),
-            _ => Err(Error::invalid("Unknown Aero tool. Read docs with op list.")),
+            _ => Err(Error::invalid("Unknown tool. Read docs with op list.")),
         }
     }
 
@@ -455,7 +455,7 @@ impl Tools {
                 }
             }
             return Err(Error::conflict(
-                "The project kept changing while Aero read it. Read it again in a moment.",
+                "The project kept changing while it was being read. Read it again in a moment.",
             ));
         };
         if !result.is_object() {
@@ -937,7 +937,7 @@ impl Tools {
             Err(key) => key,
         };
         let Some((tool, op)) = script_route(name) else {
-            return Err(Error::invalid(format!("Aero scripts can't call {name}.")));
+            return Err(Error::invalid(format!("Scripts can't call {name}.")));
         };
         let revision = if tool == "edit" { *planned } else { None };
         let input = Input {
@@ -967,7 +967,7 @@ impl Tools {
         };
         let Some((tool, op)) = script_route(name) else {
             self.session.defer_reads = false;
-            return Err(Error::invalid(format!("Aero scripts can't call {name}.")));
+            return Err(Error::invalid(format!("Scripts can't call {name}.")));
         };
         let input = Input {
             op,
@@ -1137,7 +1137,7 @@ impl Tools {
             extensions::record_restore(
                 host.as_ref(),
                 &result,
-                &pm_ext_history::Author::agent("Aero"),
+                &pm_ext_history::Author::agent("An agent"),
             );
             // Only the restored extensions follow the installed trees again;
             // the session's other drafts stay staged.
@@ -1399,7 +1399,7 @@ fn parse<'a>(tool: &str, input: &'a str) -> Result<Input<'a>> {
 
 /// The op each host tool runs as in Aero, as (tool, op, the MCP tool whose
 /// body it runs): its permission, Pause/Stop and planned-revision checks.
-/// Aero's model calls only the ops [`pm_agents::agent_surface`] lists (the
+/// The selected model calls only the ops [`pm_agents::agent_surface`] lists (the
 /// MCP agent tools' counterparts); the rest run only as a script's `pm`
 /// calls. `edit captions` runs `generate_captions`, then writes its captions
 /// with `apply_commands`; `extension publish` adds the staged health and
@@ -1877,8 +1877,8 @@ fn answer(value: Result<Value>) -> std::result::Result<pm_agents::aero::ToolResu
                     .map_err(|e| format!("The renderer returned an unreadable image: {e}"))?;
                 result.images.push((mime.into(), bytes));
             } else if part["type"] == "audio" {
-                // Aero's models take no sound (pm_agents::hearing::AERO_SOUND).
-                text.push(json!({"type":"text","text":"(sound left out: Aero passes no sound to its models yet)"}));
+                // The in-process tool bridge omits audio (pm_agents::hearing::AERO_SOUND).
+                text.push(json!({"type":"text","text":"(sound left out: this connection does not forward audio from this tool)"}));
             } else {
                 text.push(part.clone());
             }
@@ -2083,7 +2083,7 @@ mod tests {
         .unwrap()
     }
 
-    /// w255: a script's return up to its 64 KB reaches Aero's model whole:
+    /// w255: a script's return up to its 64 KB reaches the selected model whole:
     /// the text Aero hands the core (value, trace and all) fits the core's
     /// tool-result limit, which refuses a bigger result outright.
     #[test]
@@ -2163,7 +2163,7 @@ mod tests {
         assert_eq!(kinds, ["colorWheels", "colorCurves"]);
     }
 
-    /// Aero's model reaches only what an MCP agent sees. Every op that runs
+    /// The selected model reaches only what an MCP agent sees. Every op that runs
     /// only inside a script (an older thread's `edit`, an export, a media
     /// import, a panel, extension or Store op) is refused with a plain
     /// pointer to script and changes nothing; an op a listed tool doesn't
@@ -2201,7 +2201,7 @@ mod tests {
             assert!(
                 error
                     .message
-                    .starts_with(&format!("Aero has no {tool} anything tool"))
+                    .starts_with(&format!("There is no {tool} anything tool"))
             );
         }
         let host = fixture.host.lock().unwrap();
@@ -2224,13 +2224,10 @@ mod tests {
         assert_eq!(wrong.message, "Choose undo op session, extension.");
     }
 
-    /// Aero and MCP agents see the same Powermove tools, from one table
-    /// (`pm_agents::agent_surface`). For every tool an MCP agent lists, Aero
-    /// lists its counterpart, admits it and runs that tool's body, or says
-    /// why it has none; every Powermove op Aero's model may call is such a
-    /// counterpart or one of Aero's own, none of which runs an MCP tool; and
-    /// no edit, import, export, panel or extension op is callable outside a
-    /// script.
+    /// The in-process runtime and MCP share one tool table in
+    /// `pm_agents::agent_surface`. Each MCP tool has a working counterpart
+    /// or a documented exclusion. Edits, imports, exports, panel changes
+    /// and extension changes always require a script.
     #[test]
     fn aero_sees_exactly_the_tools_an_mcp_agent_sees() {
         use pm_agents::agent_surface::{self as surface, Aero};
@@ -2269,7 +2266,7 @@ mod tests {
                         .map(|e| e.message)
                         .unwrap_or_default();
                     assert!(
-                        !error.starts_with("Aero has no") && !error.starts_with("Choose"),
+                        !error.starts_with("There is no") && !error.starts_with("Choose"),
                         "{name}: {error}"
                     );
                 }
@@ -2393,7 +2390,7 @@ mod tests {
         assert!(error.contains("\"ok\":false"), "{error}");
     }
 
-    /// Every op Aero's model no longer calls is reached by pm: a script
+    /// Every op the selected model no longer calls is reached by pm: a script
     /// calls its MCP tool, which runs as that op (its permission, Pause/Stop
     /// and revision checks). None of Aero's abilities was dropped.
     #[test]
@@ -2776,7 +2773,7 @@ mod tests {
             .err();
             let message = refused.map(|e| e.message).unwrap_or_default();
             assert!(
-                !message.starts_with("Unknown Aero tool")
+                !message.starts_with("Unknown tool")
                     && !message.starts_with(&format!("Choose {tool} op"))
                     && !message.contains("outside this run's Access"),
                 "{tool} {op} is declared but Aero never dispatches it: {message}"

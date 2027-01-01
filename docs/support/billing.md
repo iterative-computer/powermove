@@ -43,7 +43,7 @@ Your plan stays active until the end of the period you paid for. Settings › Ac
 
 ## What happens if a payment fails?
 
-If a renewal payment fails, Settings › Account shows "Payment failed" and "Update your payment method to keep Aerolite running." While the payment is failed, Aero can't use credits or extra usage (your extra usage stays on your account). Aero says "Your Aerolite payment didn't go through, so Aero can't run. Update your card in Settings › Account › Manage Billing…" (earlier versions of the app say "You're out of Aerolite credits" instead).
+If a renewal payment fails, Settings › Account shows "Payment failed" and "Update your payment method to keep Aerolite running." Until payment succeeds, you can’t spend credits or extra usage. Your extra usage stays on your account. The Agent panel says "Your Aerolite payment didn’t go through. Access to included models is paused. Update your card in Settings › Account › Manage Billing…" (earlier versions of the app say "You're out of Aerolite credits" instead).
 
 Update your card in Manage Billing…. When Stripe takes the payment, the new month's credits are added.
 

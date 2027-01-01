@@ -302,7 +302,7 @@ fn the_primary_button_never_moves_between_frames() {
             ..Frame::default()
         },
         continuing("Choose your timeline", vec![row("a"), row("b")]),
-        continuing("Choose your agent", vec![row("a"), row("b"), row("c")]),
+        continuing("Choose a provider", vec![row("a"), row("b"), row("c")]),
         Frame {
             title: "Sign in to Powermove".into(),
             line: "Your account remembers the extensions you install on each Mac.".into(),

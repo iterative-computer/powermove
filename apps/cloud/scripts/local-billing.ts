@@ -102,7 +102,7 @@ if (mara.credits.used === 0) {
     }
   } finally { await pool.end(); }
   for (const model of ['openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-5']) {
-    const r = await api(maraToken, '/v2/aero/chat/completions', { model, stream: true, messages: [{ role: 'system', content: 'You are Aero.' }, { role: 'user', content: 'Hello from the seed.' }] });
+    const r = await api(maraToken, '/v2/aero/chat/completions', { model, stream: true, messages: [{ role: 'system', content: 'Help edit in Powermove.' }, { role: 'user', content: 'Hello from the seed.' }] });
     await r.text();
   }
   mara = await (await api(maraToken, '/v2/billing')).json() as any;

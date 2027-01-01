@@ -2015,7 +2015,7 @@ fn a_ready_editor_shows_over_setup_and_setup_goes_on() {
     titled(&flow.frame(), "Make the interface you want");
     assert_eq!(build(&flow), Build::None);
 }
-/// Powermove's own agent signs in with Google from the box's menu; the
+/// The Powermove account signs in with Google from the box's menu; the
 /// account step then has nothing to ask and is passed over.
 #[test]
 fn signed_in_from_the_box_the_account_step_is_skipped() {

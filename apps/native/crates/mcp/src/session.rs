@@ -3560,8 +3560,7 @@ pub(crate) fn agent_name(token: Option<&str>) -> &'static str {
     match token.and_then(pm_agents::launch::grants::provider) {
         Some(Provider::Claude) => "Claude",
         Some(Provider::Chatgpt) => "Codex",
-        Some(Provider::Aero) => "Aero",
-        Some(Provider::Compatible) | None => "An agent",
+        Some(Provider::Aero | Provider::Compatible) | None => "An agent",
     }
 }
 

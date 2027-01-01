@@ -1049,7 +1049,7 @@ test("opening Shortcuts with 260 commands sends one commit, not five", async () 
   model.dispose();
 });
 
-test("General lets the user choose GPT Sol on Aero for imported parts", async () => {
+test("General lets the user choose GPT Sol through Powermove for imported parts", async () => {
   const f = fixture({
     rows: [
       {
@@ -1064,8 +1064,8 @@ test("General lets the user choose GPT Sol on Aero for imported parts", async ()
           { v: "auto", label: "Automatic" },
           { v: "claude", label: "Sonnet · Claude" },
           { v: "chatgpt", label: "GPT Terra · ChatGPT" },
-          { v: "aero-sol", label: "GPT Sol · Aero" },
-          { v: "aero-sonnet", label: "Sonnet · Aero" },
+          { v: "aero-sol", label: "GPT Sol · Powermove" },
+          { v: "aero-sonnet", label: "Sonnet · Powermove" },
           { v: "local", label: "Local only" },
         ],
       },

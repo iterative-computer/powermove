@@ -1,6 +1,6 @@
-# Aero eval
+# Agent evaluation with `aero-eval`
 
-How "Aero is better" is proved (Aero design, section 8). The crate is
+The `aero` harness runs the selected model in process. It is a runtime identifier, independent of the model or subscription under test. The crate is
 `apps/native/crates/aero-eval` (`pm-aero-eval`, binary `aero-eval`); its data is
 in `data/`: `suite.json` (the versioned task file), `fixtures/` (synthetic
 projects, media and broken extensions, see its README), `references/`,
@@ -71,7 +71,7 @@ aero-eval regrade <runs>/<task>/<run>      # after adding spot-check.json
 
 A replayed `run` exits 1 when any run's replay diverged or was incomplete,
 its harness did not complete its turn (an exit status other than 0, a failed
-turn, Aero `completed: false`) or the run errored, whatever the graders said:
+turn, in-process `completed: false`) or the run errored, whatever the graders said:
 that is the regression gate. A recording replays only the slot it was made
 for: its task, harness, model and effort are checked before anything starts.
 
@@ -84,7 +84,7 @@ runs the harness (Codex and Claude Code attach with `--powermove-mcp
 --profile`), then saves and reads the project back, renders, reports
 extensions, runs panel probes, grades, and writes `run.json` and
 `artifacts.json`. Evidence is collected and kept even when the harness or the
-replay failed. `--ablate` passes the subsystems to switch off to Aero (topics,
+replay failed. `--ablate` passes the subsystems to switch off to the in-process harness (topics,
 completion-gate, self-check, evaluator); `--cohort` names the batch. `--setting key=json` seeds a profile setting into every run (`agentScripts=true` turns on Settings › Experimental › Agent Scripts).
 
 ### Isolation
@@ -150,10 +150,10 @@ hold a request, a notification or a cancel past its deadline: a write that
 misses it spends the connection (every later call fails at once) and the
 host is stopped. One step is one tool call the model issued, counted once
 per call id the moment the call starts (Codex `item.started`, Claude Code's
-`content_block_start` with `--include-partial-messages`, Aero `tool-started`),
+`content_block_start` with `--include-partial-messages`, in-process `tool-started`),
 so a call that starts and stalls has used its step. Every adapter counts
 steps as the stream arrives and stops the run the moment it passes the
-task's limit (Codex and Claude Code by stopping the CLI; Aero by
+task's limit (Codex and Claude Code by stopping the CLI, the in-process harness by
 `aero/cancel`). No turn cap is passed to a CLI.
 
 ## Scoring
@@ -176,7 +176,7 @@ order-statistic interval reaches 90 %), mean tool calls, retries and gate
 continuations, and how often the owner said a result needed fixing. Modes
 and ablations are never pooled; duplicate run ids count once.
 
-**Aero is better** on a model and effort when, against every other harness
+**The in-process harness performs better** on a model and effort when, against every other harness
 that ran live on it (`none` never counts), its success interval lies wholly
 above the other's and its median wall time and tokens are no worse. Runs
 compare only inside a cohort both harnesses ran in as one interleaved batch
@@ -204,7 +204,7 @@ refuses credential-named fields, key-shaped strings, `Bearer` values and home
 or temp paths of any platform. SSE is decoded per complete line, so a
 character split across reads is kept intact.
 
-The replayer serves a recording on loopback (or in process, for Aero's Rust
+The replayer serves a recording on loopback (or in process, for the runtime’s Rust
 fetch bridge): requests must arrive in order and match. The first error of
 any kind (a divergence, a malformed or unfinished request, a body that is not
 JSON) is latched; every later request gets the same 409 and the report fails.
@@ -241,7 +241,7 @@ answer, `capabilities.experimental.powermoveEval`, and offers the tools:
 ### `aero/run` wire contract
 
 The eval adapter is a private method on the runner's own host connection,
-around the same in-process `pm-agents` Aero harness the app uses; the
+around the same in-process `pm-agents` harness the app uses; the
 product UI keeps the normal Action/Event path. The runner's client side is in
 `runner/harness.rs` and is tested against the fake host.
 

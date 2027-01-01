@@ -7,7 +7,7 @@ License: Apache-2.0, retained in `LICENSE`; upstream's third-party notices in
 `THIRD_PARTY_NOTICES.md`. Every file we changed or added carries a
 "Powermove notice"; nothing here has been submitted upstream.
 
-This is Aero's agent core (design: Aero Phase 1, section 2). Only the closure
+This is the core of Powermove's in-process runtime. Only the closure
 that the C ABI surface compiles is vendored, so the tree is libfx's headless
 core and nothing else.
 

@@ -61,7 +61,7 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::Fenced => f.write_str("another writer holds this session's journal"),
             StoreError::TooLarge => f.write_str(
-                "Aero couldn't save this much work in one turn. Start a new thread to continue.",
+                "Couldn’t save this much work in one turn. Start a new thread to continue.",
             ),
             StoreError::Corrupt(why) => write!(f, "the session's journal is corrupt: {why}"),
             StoreError::Io(error) => write!(f, "{error}"),

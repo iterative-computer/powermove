@@ -1,4 +1,4 @@
-//! In-process Aero transport. The runtime worker owns every libfx call.
+//! In-process transport for models accessed through a Powermove account. The runtime worker owns every libfx call.
 use crate::{
     Access, Event, RunResult, approvals,
     continuation_guard::{self, ToolEffect, TurnGuardInput},
@@ -224,7 +224,7 @@ pub fn permission(access: Access, tool: &str, op: &str) -> Permission {
     }
 }
 
-/// Every tool name Aero exposes to the model for `access`.
+/// Every tool name the runtime exposes to the model for `access`.
 pub fn tool_names(access: Access) -> Vec<&'static str> {
     tools(access).into_iter().map(|t| t.name).collect()
 }
@@ -273,13 +273,13 @@ mod permission_tests {
     }
 }
 
-/// Every agent's instructions, then the marked lines where Aero differs.
+/// Shared instructions followed by the in-process tool mapping.
 const INSTRUCTIONS: &str = concat!(
     include_str!("agent/instructions.md"),
-    "\nAERO ONLY (where Aero differs from every other agent):\n",
+    "\nIN-PROCESS TOOL ACCESS:\n",
     include_str!("aero/addendum.md")
 );
-/// Aero's system instructions as its runs get them.
+/// The system instructions sent to the selected model.
 pub fn instructions(skip_topics: bool) -> String {
     if skip_topics {
         INSTRUCTIONS
@@ -293,7 +293,7 @@ pub fn instructions(skip_topics: bool) -> String {
 }
 const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"op":{"type":"string"},"revision":{"type":"integer"},"args":{"type":"object"}},"required":["op"],"additionalProperties":false}"#;
 
-/// Aero's primary tool: every read and edit is a TypeScript script against
+/// The primary tool: every read and edit is a TypeScript script against
 /// the typed `pm` API, checked before it runs.
 const SCRIPT: &str = concat!(
     "Read and edit the project with one TypeScript script against the typed pm API. ",
@@ -304,9 +304,8 @@ const SCRIPT: &str = concat!(
     include_str!("agent/calls.ts"),
 );
 
-/// What each of Aero's Powermove tools does, for the model. The tools and
-/// their ops come from [`crate::agent_surface`]: the MCP agent tools' Aero
-/// counterparts and Aero's own.
+/// Model-facing descriptions of the grouped tools. [`crate::agent_surface`]
+/// defines the MCP mappings and the additional in-process operations.
 fn describe(tool: &str) -> (&'static str, bool) {
     match tool {
         "script" => (SCRIPT, true),
@@ -430,7 +429,7 @@ impl Options {
 /// that isn't there; one that can't be read is an error.
 pub fn has_history(scope: &Path) -> Result<bool, String> {
     let unread =
-        |error: std::io::Error| format!("Aero's session storage couldn't be read: {error}");
+        |error: std::io::Error| format!("Session storage couldn't be read: {error}");
     let entries = match std::fs::read_dir(scope) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -460,9 +459,9 @@ pub fn forget_history(scope: &Path) -> Result<(), String> {
                 thread::sleep(Duration::from_millis(10))
             }
             Err(StoreError::Fenced) => {
-                return Err("This Aero session is still running elsewhere.".into());
+                return Err("This session is still running elsewhere.".into());
             }
-            Err(error) => return Err(format!("Aero's session storage failed: {error}")),
+            Err(error) => return Err(format!("Session storage failed: {error}")),
             Ok(()) => return Ok(()),
         }
     }
@@ -506,7 +505,7 @@ pub fn start(
             run: run_id,
             result,
         });
-        let _ = events.send(Event::Stopped("Aero's turn ended.".into()));
+        let _ = events.send(Event::Stopped("The turn ended.".into()));
     });
     handle
 }
@@ -549,7 +548,7 @@ fn unfinished(failures: &[Failure]) -> String {
         .join(", ");
     let total = failures.len();
     format!(
-        "Aero stopped before its checks passed: {total} {} ({kinds}). Review the result before you continue.",
+        "The run stopped before all checks passed: {total} {} ({kinds}). Review the result before you continue.",
         if total == 1 {
             "problem remains"
         } else {
@@ -709,7 +708,7 @@ fn wait_open_step(
         // Opening looks the model up in the provider's catalog.
         if let Some(fetch) = runtime.fetches.take().map_err(|e| e.to_string())? {
             if fetch.purpose != pm_aero_core::Purpose::Catalog {
-                return Err("Aero's core asked for the model before its session opened.".into());
+                return Err("The runtime requested the model before the session opened.".into());
             }
             model::catalog(edge, remote, fetch.fetch, fetch.url, model, effort);
         }
@@ -752,7 +751,7 @@ fn wait_open_step(
                     outcome: Err(error),
                 } if done == request => {
                     return Err(format!(
-                        "Aero couldn't open the session: {error}. {message}"
+                        "Couldn’t open the session: {error}. {message}"
                     ));
                 }
                 pm_aero_core::Event::Exited { message, .. } => return Err(message.into()),
@@ -761,7 +760,7 @@ fn wait_open_step(
         }
         wait_ready(runtime);
     }
-    Err("Aero timed out opening the session.".into())
+    Err("Timed out opening the session.".into())
 }
 
 /// Waits for a non-journaled session `request` to open (`evaluate`).
@@ -775,7 +774,7 @@ fn wait_open(
     match wait_open_step(runtime, edge, request, model_effort, deadline)? {
         OpenStep::Opened(opened) => Ok(opened),
         OpenStep::ImagesNeeded(_) => {
-            Err("Aero's saved session names images it no longer has.".into())
+            Err("Some images from the saved session are missing.".into())
         }
     }
 }
@@ -796,7 +795,7 @@ fn wait_request_done(runtime: &mut Runtime, request: u64, deadline: Instant) -> 
                     message,
                 } if done == request => {
                     return Err(format!(
-                        "Aero couldn't stage saved images: {error}. {message}"
+                        "Couldn’t stage saved images: {error}. {message}"
                     ));
                 }
                 pm_aero_core::Event::Exited { message, .. } => return Err(message.into()),
@@ -805,7 +804,7 @@ fn wait_request_done(runtime: &mut Runtime, request: u64, deadline: Instant) -> 
         }
         wait_ready(runtime);
     }
-    Err("Aero timed out staging saved images.".into())
+    Err("Timed out staging saved images.".into())
 }
 
 /// Opens a journaled session, staging any stored images from `scope/images/`
@@ -825,12 +824,12 @@ fn open_journaled(
             OpenStep::Opened(opened) => return Ok(opened),
             OpenStep::ImagesNeeded(names) => {
                 if names.is_empty() {
-                    return Err("Aero's saved session names images it no longer has.".into());
+                    return Err("Some images from the saved session are missing.".into());
                 }
                 let mut loaded = Vec::with_capacity(names.len());
                 for name in names {
                     let bytes = SessionFolder::image(scope, &name).map_err(|_| {
-                        "Aero's saved session names images it no longer has.".to_owned()
+                        "Some images from the saved session are missing.".to_owned()
                     })?;
                     loaded.push((name, bytes));
                 }
@@ -854,7 +853,7 @@ fn open_journaled(
             }
         }
     }
-    Err("Aero's saved session names images it no longer has.".into())
+    Err("Some images from the saved session are missing.".into())
 }
 
 /// Takes a best-effort journal checkpoint while the session is quiet,
@@ -943,14 +942,14 @@ fn drive(
         }
     };
     let folder = opened_folder.map_err(|error| match error {
-        StoreError::Fenced => "This Aero session is already running elsewhere.".to_owned(),
+        StoreError::Fenced => "This session is already running elsewhere.".to_owned(),
         StoreError::TooLarge => {
-            "This Aero session's history is too large to reopen. Start a new thread.".to_owned()
+            "This session's history is too large to reopen. Start a new thread.".to_owned()
         }
         StoreError::Corrupt(detail) => {
-            format!("This Aero session's saved history is damaged ({detail}). Start a new thread.")
+            format!("This session's saved history is damaged ({detail}). Start a new thread.")
         }
-        StoreError::Io(error) => format!("Aero's session storage failed: {error}"),
+        StoreError::Io(error) => format!("Session storage failed: {error}"),
     })?;
     let stored = folder.take_stored();
     let writer = JournalWriter::start(folder).map_err(|e| e.to_string())?;
@@ -991,7 +990,7 @@ fn drive(
     let workspace_str = workspace
         .to_str()
         .or_else(|| scope.to_str())
-        .ok_or("Aero needs a UTF-8 session path.")?;
+        .ok_or("The session path must be UTF-8.")?;
     let mut runtime = Runtime::create(
         &Config {
             provider: options.model.provider(),
@@ -1001,7 +1000,7 @@ fn drive(
             endpoint_url: options.model.endpoint(),
             instructions: &instructions,
             workspace_root: workspace_str,
-            home: scope.to_str().ok_or("Aero needs a UTF-8 session path.")?,
+            home: scope.to_str().ok_or("The session path must be UTF-8.")?,
             tools: &registry,
             max_agent_steps: options.steps,
             max_concurrent_tools: 1,
@@ -1051,7 +1050,7 @@ fn drive(
     let emit = |event| {
         events
             .send(event)
-            .map_err(|_| "Aero's run was closed.".to_owned())
+            .map_err(|_| "The run was closed.".to_owned())
     };
     let trace = |value| {
         emit(Event::Trace {
@@ -1173,7 +1172,7 @@ fn drive(
                         }))
                         .is_err()
                     {
-                        return Err("Aero's question channel closed.".into());
+                        return Err("The question channel closed.".into());
                     }
                     rx.recv()
                         .ok()
@@ -1484,7 +1483,7 @@ fn drive(
                     tool_calls.insert(id, (tool.name().to_owned(), args));
                     tool_tx
                         .send(Work::Tool(tool))
-                        .map_err(|_| "Aero's tool worker stopped.")?;
+                        .map_err(|_| "The tool worker stopped.")?;
                     in_flight += 1;
                 }
                 Callback::Tool(tool) => {
@@ -1510,7 +1509,7 @@ fn drive(
                         stop_hook = Some(question);
                         tool_tx
                             .send(Work::Check(text.clone()))
-                            .map_err(|_| "Aero's completion check worker stopped.")?;
+                            .map_err(|_| "The completion check worker stopped.")?;
                     }
                 }
             }
@@ -1749,14 +1748,14 @@ fn drive(
                             ("cancelled", "Stopped.".into())
                         }
                         (Some("deadline"), _) => {
-                            ("deadline", "Aero reached its time limit for one turn. Send a message to continue.".into())
+                            ("deadline", "This turn reached its time limit. Send a message to continue.".into())
                         }
                         (_, StopReason::EndTurn) => gate_exhausted.take().map_or_else(
                             || ("completed", std::mem::take(&mut text)),
                             |text| ("gate-exhausted", text),
                         ),
                         (_, StopReason::MaxSteps) => {
-                            ("step-limit", "Aero reached its tool-step limit for one turn. Send a message to continue.".into())
+                            ("step-limit", "This turn reached its tool-step limit. Send a message to continue.".into())
                         }
                         // The edge's own words for a failed request (a
                         // dropped or silent stream) before the core's code.
@@ -1770,7 +1769,7 @@ fn drive(
                                     StopReason::Refusal => {
                                         "The model declined to continue this turn. Try rephrasing your request.".into()
                                     }
-                                    _ => format!("Aero ended the turn: {reason:?}"),
+                                    _ => format!("The turn ended: {reason:?}"),
                                 }),
                         ),
                     });
@@ -1778,7 +1777,7 @@ fn drive(
                 Core::Error { message, .. } => diagnostic = Some(message.to_owned()),
                 Core::Exited { message, .. } => {
                     outcome.get_or_insert_with(|| {
-                        ("error", format!("Aero's core stopped. {message}"))
+                        ("error", format!("The runtime stopped. {message}"))
                     });
                 }
                 _ => {}
@@ -1808,7 +1807,7 @@ fn drive(
             tool_outputs.clear();
             tool_tx
                 .send(Work::Begin)
-                .map_err(|_| "Aero's tool worker stopped.")?;
+                .map_err(|_| "The tool worker stopped.")?;
             turn = prompt_turn(&mut runtime, &next, &message)?;
             current = message;
             outcome = None;
@@ -1893,7 +1892,7 @@ fn drive(
                     if reason == "cancelled" {
                         "Stopped.".into()
                     } else {
-                        "Aero reached its time limit for one turn. Send a message to continue."
+                        "This turn reached its time limit. Send a message to continue."
                             .into()
                     },
                 ));
@@ -1925,7 +1924,7 @@ fn drive(
         writer.stop();
         let _ = session_worker
             .join()
-            .map_err(|_| "Aero's tool worker panicked.")??;
+            .map_err(|_| "The tool worker panicked.")??;
     }
     Ok(outcome)
 }
@@ -2635,7 +2634,7 @@ mod limits_tests {
     /// w181: a request Powermove inference refuses (400 `invalid_request`,
     /// as a thread past the cloud's image limit was) ends the turn with
     /// Powermove's words and its reason: never the core's raw
-    /// "HTTP 400: {…}" as the reply, never "Aero ended the turn: Refusal".
+    /// "HTTP 400: {…}" as the reply, never "The turn ended: Refusal".
     /// Try Again on the same session then runs.
     #[test]
     fn a_refused_request_ends_the_turn_in_words_and_try_again_runs() {
@@ -3431,10 +3430,22 @@ mod limits_tests {
                 "Aero Computer missing Powermove tool {pm_tool}"
             );
         }
-        // Shared instructions + Aero addendum state Aero has a shell and coding tools.
+        // The addendum describes coding tools at Project and Full access.
         let instr = instructions(false);
-        assert!(instr.contains("full coding agent"), "{instr}");
+        assert!(instr.contains("In Project/Full access you have a shell"), "{instr}");
         assert!(instr.contains("`shell`"), "{instr}");
+    }
+
+    #[test]
+    fn plan_names_do_not_become_assistant_identities() {
+        for skip_topics in [false, true] {
+            let prompt = instructions(skip_topics);
+            let mut mentions = prompt.lines().filter(|line| line.contains("Aero"));
+            let terminology = mentions.next().unwrap();
+            assert!(terminology.contains("Aerolite is a subscription"));
+            assert!(terminology.contains("ChatGPT and Anthropic models"));
+            assert!(mentions.next().is_none(), "unexpected identity in prompt");
+        }
     }
 
     /// Full coding-agent turn through libfx: shell streaming + exitCode,
@@ -3480,7 +3491,7 @@ mod limits_tests {
         let options = Options {
             model: Model::fake(move |body| {
                 let text = String::from_utf8_lossy(body);
-                if text.contains("You are a focused Aero sub-agent") {
+                if text.contains("You are a focused sub-agent") {
                     sub_flag.store(true, Ordering::SeqCst);
                     return Reply::Text("SUBAGENT_REPORT_OK".into());
                 }

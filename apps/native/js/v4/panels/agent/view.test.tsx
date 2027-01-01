@@ -2489,7 +2489,7 @@ test("the send slot says what Return will do", () => {
 const harnessCatalog = (models: [string, string][], efforts: string[] = []) => ({
   models,
   providers: [
-    ["aero", "Aero"],
+    ["aero", "Powermove"],
     ["claude", "Claude Code"],
     ["chatgpt", "Codex"],
   ] as [string, string][],
@@ -2505,7 +2505,7 @@ const segmented = (root: ReturnType<typeof mount>["root"]) =>
   root.inspect().nodes.filter((n) => n.type === "segmented-control" || n.props.role === "radiogroup");
 const chooserRows = (r: Parameters<Menu>[0]) =>
   r.options.map((o) => [o.kind, o.label, o.checked ?? null, o.icon ?? null, !!o.disabled, !!o.stays]);
-test("with Aero the composer is one row: \"+\", the split pill (the Aero mark and model, then the effort, each its own menu), and Send; no segmented control", async () => {
+test("with the Powermove account the composer is one row: \"+\", the split pill (the Powermove mark and model, then the effort, each its own menu), and Send; no segmented control", async () => {
   const { root } = mount();
   const p = fixture();
   p.snapshot.catalog = harnessCatalog([["pm/openai/gpt-6-sol", "GPT-6 Sol"]], ["low", "high"]);
@@ -2553,7 +2553,7 @@ test("with Aero the composer is one row: \"+\", the split pill (the Aero mark an
   expect(inside("agent-model").at(-1)).toEqual(["composer.chevron", null, null]);
   root.dispose();
 });
-test("with Aero the model part opens the picker: the rail (Aero, Claude Code, Codex), Powermove's catalogue and the usage monitor at its foot; a model closes it", async () => {
+test("with the Powermove account the model part opens the picker: the rail (Powermove, Claude Code, Codex), Powermove's catalogue and the usage monitor at its foot; a model closes it", async () => {
   const { root } = mount();
   const actions: Action[] = [];
   const p = fixture();
@@ -2593,7 +2593,7 @@ test("with Aero the model part opens the picker: the rail (Aero, Claude Code, Co
   expect(first.menu).toBeUndefined();
   expect(first.placeholder).toBe("Search models");
   expect(chooserRows(first)).toEqual([
-    ["harness", "Aero", true, "provider.powermove", false, true],
+    ["harness", "Powermove", true, "provider.powermove", false, true],
     ["harness", "Claude Code", false, "provider.claude", false, true],
     ["harness", "Codex", false, "provider.chatgpt", false, true],
     ["heading", "Powermove", null, "provider.powermove", false, false],
@@ -2706,7 +2706,7 @@ test("the effort part opens the reasoning menu: the model's levels in order, ✓
   expect(byId(root, "agent-effort").props.label).toBe("Reasoning effort, Low");
   root.dispose();
 });
-test("Aero's card shows no usage monitor until the backend has answered", async () => {
+test("The Powermove card shows no usage monitor until the backend has answered", async () => {
   const { root } = mount();
   const p = fixture();
   p.snapshot.catalog = harnessCatalog([["pm/openai/gpt-6-sol", "GPT-6 Sol"]]);
@@ -2727,7 +2727,7 @@ test("Aero's card shows no usage monitor until the backend has answered", async 
   expect(asked[0]!.usage).toBeUndefined();
   root.dispose();
 });
-test("Aero out of credits says until when in the chooser, and offers the bigger plan on Aerolite", async () => {
+test("Powermove out of credits says until when in the chooser, and offers the bigger plan on Aerolite", async () => {
   for (const [upgrade, rows] of [
     [
       "Aero",
@@ -2771,7 +2771,7 @@ test("Aero out of credits says until when in the chooser, and offers the bigger 
     root.dispose();
   }
 });
-test("Aero on Free says it needs a plan, quietly, with Subscribe… to Settings › Account", async () => {
+test("Powermove on Free says it needs a plan, quietly, with Subscribe… to Settings › Account", async () => {
   for (const [needsPlan, rows] of [
     [
       true,
@@ -2786,7 +2786,7 @@ test("Aero on Free says it needs a plan, quietly, with Subscribe… to Settings 
     p.snapshot.catalog = harnessCatalog([]);
     p.snapshot.settings.provider = "aero";
     p.native.connection = "unavailable";
-    p.native.reason = "Aero needs Aerolite.";
+    p.native.reason = "Subscribe to Aerolite.";
     p.native.aero = { usage: [], needsPlan };
     const asked: Parameters<Menu>[0][] = [];
     await root.render(
@@ -2806,13 +2806,13 @@ test("Aero on Free says it needs a plan, quietly, with Subscribe… to Settings 
     root.dispose();
   }
 });
-test("Aero on Free offers Subscribe beside the model pill and in the empty panel, straight to Checkout", async () => {
+test("Powermove on Free offers Subscribe beside the model pill and in the empty panel, straight to Checkout", async () => {
   const { root } = mount();
   const p = fixture();
   p.snapshot.catalog = harnessCatalog([]);
   p.snapshot.settings.provider = "aero";
   p.native.connection = "unavailable";
-  p.native.reason = "Aero needs Aerolite.";
+  p.native.reason = "Subscribe to Aerolite.";
   p.native.aero = { usage: [], needsPlan: true };
   const sent: Action[] = [];
   await root.render(<AgentView publication={p} send={(a) => sent.push(a)} />);
@@ -2829,7 +2829,7 @@ test("Aero on Free offers Subscribe beside the model pill and in the empty panel
   expect(paid.inspect().nodes.some((node) => node.props.id === "agent-subscribe")).toBe(false);
   paid.dispose();
 });
-test("Aero shows a quiet low-credit notice at 80% (warning) and 95% (critical), hidden when out of credits or on other harnesses", async () => {
+test("The Powermove account shows a quiet low-credit notice at 80% (warning) and 95% (critical), hidden when out of credits or on other harnesses", async () => {
   for (const [level, remaining, percentUsed, expected] of [
     ["warning", 180, 82, "Low on credits: 180 of 1,000 left · resets Dec 25"],
     ["critical", 40, 96, "Almost out of credits: 40 of 1,000 left · resets Dec 25"],
@@ -2867,7 +2867,7 @@ test("Aero shows a quiet low-credit notice at 80% (warning) and 95% (critical), 
     root.dispose();
   }
 });
-test("the pill shows Claude Code's logo, OpenAI's for Codex, and the Aero (Powermove) mark for every Aero model", async () => {
+test("the pill shows Claude Code's logo, OpenAI's for Codex, and the Powermove mark for every included model", async () => {
   for (const [harness, model, mark] of [
     ["claude", "claude-opus-5-5", "provider.claude"],
     ["aero", "pm/anthropic/claude-opus-5.5", "provider.powermove"],
@@ -3047,7 +3047,7 @@ test("Stop is the same rounded rect as Send: the pill's highlight box (no circle
   expect(stop.props.style.borderRadius).toEqual({ token: "metrics.inner_radius" });
   root.dispose();
 });
-test("with Aero a rail harness keeps the chooser open and switches the harness", async () => {
+test("with the Powermove account a rail harness keeps the chooser open and switches the harness", async () => {
   const { root } = mount();
   const actions: Action[] = [];
   const p = fixture();
@@ -3061,14 +3061,14 @@ test("with Aero a rail harness keeps the chooser open and switches the harness",
     return "provider:claude";
   };
   await root.render(<AgentView publication={p} menu={menu} send={(a) => actions.push(a)} />);
-  // No model chosen: the pill shows the one Aero runs.
+  // No model chosen: the pill shows the default model.
   expect(byId(root, "agent-model").props.label).toBe("Model, GPT-6 Sol");
   await root.drive(byId(root, "agent-model").id, "click");
   await Promise.resolve();
   expect(actions).toEqual([{ type: "setProvider", provider: "claude" }]);
   root.dispose();
 });
-test("signed out: the pill reads Sign in to Powermove (Aero, with its mark) or Connect a provider, and opens the rail and one compact card; no line under the composer", async () => {
+test("signed out: the pill reads Sign in to Powermove (with its mark) or Connect a provider, and opens the rail and one compact card; no line under the composer", async () => {
   for (const [harness, line, pillText, mark, action] of [
     ["aero", "Sign in to Powermove in Settings › Providers", "Sign in to Powermove", "provider.powermove", "Sign In to Powermove…"],
     ["chatgpt", "Sign in to ChatGPT in Settings › Providers", "Connect a provider", null, "Connect a provider…"],
@@ -3110,7 +3110,7 @@ test("signed out: the pill reads Sign in to Powermove (Aero, with its mark) or C
     await Promise.resolve();
     expect(asked[0]!.picker).toBe("chooser");
     expect(chooserRows(asked[0]!).map(([kind, label, checked]) => [kind, label, checked])).toEqual([
-      ["harness", "Aero", harness === "aero"],
+      ["harness", "Powermove", harness === "aero"],
       ["harness", "Claude Code", harness === "claude"],
       ["harness", "Codex", harness === "chatgpt"],
       ["status", line, null],

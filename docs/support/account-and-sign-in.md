@@ -6,7 +6,7 @@ No. You can edit, import and export without an account.
 
 A Powermove Account is for:
 
-- using Aero, Powermove's own agent, with the Aerolite plan,
+- using the ChatGPT and Anthropic models included with Aerolite,
 - buying and managing a plan,
 - remembering the extensions you install from the Store,
 - publishing your own extensions to the Store.
@@ -51,7 +51,7 @@ If it still doesn't arrive, Mallo hands this to the team.
 
 ## How long do I stay signed in?
 
-A session lasts up to 90 days. If it ends, Settings shows "Your session ended. Sign in again." and Aero asks you to sign in again.
+A session lasts up to 90 days. If it ends, Settings shows "Your session ended. Sign in again." and the Agent panel prompts you to reconnect.
 
 ## What is a handle?
 

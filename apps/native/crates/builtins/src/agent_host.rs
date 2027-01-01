@@ -54,7 +54,7 @@ pub(crate) struct AgentLink {
     /// The window's notification policy (S114), told on the delivery worker.
     notices: Mutex<Option<Arc<NoticeSink>>>,
     pub completion: Mutex<Option<Arc<crate::agent_completion::Service>>>,
-    /// The Powermove account's revision Aero last read its standing for.
+    /// Account revision used for the last model access check.
     account_revision: AtomicU64,
     /// Wakes the window's host: a run on a thread the panel isn't showing
     /// changes no panel publication, yet the toolbar's agent pill reads it.
@@ -160,7 +160,7 @@ impl AgentLink {
         if notices.is_empty() {
             return;
         }
-        // A finished turn may have spent Aero credits: the monitor reads them again.
+        // A finished turn may have spent plan credits: the monitor reads them again.
         if notices
             .iter()
             .any(|n| matches!(n, pm_panel_agentpanel::runtime::Notice::Finished { .. }))
@@ -278,7 +278,7 @@ impl AgentLink {
             _ => Some(false),
         }
     }
-    /// Aero (Powermove's harness) is offered in this build.
+    /// The in-process runtime is available in this build.
     pub fn offers_aero(&self) -> bool {
         self.environment
             .shared()
@@ -327,13 +327,13 @@ impl AgentLink {
             State::Unavailable => ("unavailable", status.detail.unwrap_or_else(signed_out)),
         }
     }
-    /// Aero on the Powermove account: signed out, no plan yet (honest before
-    /// the backend exists), or ready with its catalogue. The development
+    /// The Powermove account can be signed out, on Free, or ready with
+    /// its included models. The development
     /// switch's fake model runs without an account.
     fn aero_connection(&self) -> (&'static str, String) {
         use pm_agents::inference::Standing;
         let Some(env) = self.environment().filter(|env| env.aero.is_some()) else {
-            return ("unavailable", "Aero's development switch is off.".into());
+            return ("unavailable", "The in-process runtime is disabled in this build.".into());
         };
         if fake_model(&env) {
             return ("connected", String::new());
@@ -402,7 +402,7 @@ impl AgentLink {
             })
         }
     }
-    /// Aero's models: the Powermove catalogue while the account has a plan,
+    /// The Powermove catalogue while the account has a plan,
     /// and the development switch's fake model when it lists one.
     pub fn powermove_models(&self) -> Vec<pm_agents::account::Model> {
         let mut out = match self.accounts().map(|a| a.aero()) {
@@ -421,8 +421,8 @@ impl AgentLink {
         }
         out
     }
-    /// Aero may send on `model`: one of the catalogue's now (a thread saved
-    /// before Aero ran only on Powermove names none, and waits for a choice).
+    /// Require a current catalogue model. Threads with older model IDs
+    /// wait for the user to choose one.
     pub fn aero_choice_ok(&self, model: Option<&str>) -> bool {
         let models = self.powermove_models();
         match model {
@@ -432,13 +432,12 @@ impl AgentLink {
             None => false,
         }
     }
-    /// Signed in on Free: Aero needs a plan, a quiet state with Subscribe,
-    /// never a fault.
+    /// Signed in on Free. Offer Subscribe without showing an error.
     pub fn aero_needs_plan(&self) -> bool {
         self.accounts()
             .is_some_and(|a| matches!(a.aero(), pm_agents::inference::Standing::Free(_)))
     }
-    /// The usage monitor's lines for Aero's picker card (nothing until the
+    /// The usage monitor's lines for the Powermove card (nothing until the
     /// backend answers), and the reset day and bigger plan for an
     /// out-of-credits turn.
     pub fn aero_usage(&self) -> (Vec<(String, String)>, Option<pm_agents::inference::Billing>) {
@@ -449,14 +448,14 @@ impl AgentLink {
         }
     }
     /// The Powermove account's revision as Settings last published it: a
-    /// new one (a sign-in, a sign-out) reads Aero's standing again.
+    /// new one (a sign-in, a sign-out) refreshes model access.
     pub fn follow_account(&self, revision: u64) {
         if self.account_revision.swap(revision, Ordering::AcqRel) != revision {
             self.refresh_aero();
         }
     }
     /// The account changed (signed in or out) or a turn spent credits:
-    /// Aero's standing is read again.
+    /// Refresh model access.
     pub fn refresh_aero(&self) {
         if let Some(accounts) = self.accounts() {
             accounts.refresh_aero();
@@ -480,9 +479,9 @@ impl AgentLink {
         }
         drop(environment);
         if aero {
-            // The harnesses: Aero (Powermove inference), Claude Code, Codex.
+            // The Powermove account, Claude Code and Codex.
             providers = vec![
-                ("aero".into(), "Aero".into()),
+                ("aero".into(), "Powermove".into()),
                 ("claude".into(), "Claude Code".into()),
                 ("chatgpt".into(), "Codex".into()),
             ];
@@ -660,9 +659,9 @@ pub fn now_ms() -> u64 {
 }
 /// The provider a thread with none recorded starts on: the one chosen in
 /// onboarding (the `agentProvider` setting, as v1 kept it); with none
-/// recorded, Codex or Claude Code when a sign-in to it exists, else Aero
+/// recorded, Codex or Claude Code when a sign-in to it exists, else Powermove
 /// (w117). `codex`/`claude`: signed in, `None` while that is still being
-/// checked (no answer yet: `None`, the thread stays as it is). `aero`: Aero
+/// checked (no answer yet: `None`, the thread stays as it is). `aero`: the in-process runtime
 /// is offered in this build.
 pub fn default_provider(
     chosen: Option<&str>,
@@ -1062,7 +1061,7 @@ fn record_journal(
     }
     let bytes = serde_json::json!({"open": open, "epoch": epoch}).to_string();
     pm_agents::runtime::atomic_write(&file, bytes.as_bytes())
-        .map_err(|error| format!("Aero's journal record couldn't be saved: {error}"))
+        .map_err(|error| format!("The journal record couldn't be saved: {error}"))
 }
 pub(crate) fn settle_journal(
     profile: &std::path::Path,
@@ -1157,7 +1156,7 @@ fn aero_reset_if_needed(
     }
     match std::fs::remove_file(&file) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Error::Host(format!(
-            "Aero's journal record couldn't be reset: {error}"
+            "The journal record couldn't be reset: {error}"
         ))),
         _ => Ok(true),
     }
@@ -2292,7 +2291,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     /// w127: the composer starts on the agent chosen in onboarding; with
-    /// none chosen, on Codex or Claude Code when signed in to it, else Aero;
+    /// none chosen, on Codex or Claude Code when signed in to it, else Powermove;
     /// nothing is decided while a sign-in is still being checked.
     #[test]
     fn a_new_thread_starts_on_the_onboarding_choice_else_the_sign_ins_else_aero() {
@@ -2332,7 +2331,7 @@ mod tests {
         let mut panel = Panel::load(&mut store, "project", "thread", 0).unwrap();
         let mut catalog = Catalog::default();
         catalog.providers = vec![
-            ("aero".into(), "Aero".into()),
+            ("aero".into(), "Powermove".into()),
             ("claude".into(), "Claude Code".into()),
             ("chatgpt".into(), "Codex".into()),
         ];

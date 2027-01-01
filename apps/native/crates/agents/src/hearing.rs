@@ -56,11 +56,11 @@ fn hearing_in(
         Provider::Aero => match named {
             Some(id) if model_hears(id) && AERO_SOUND => Ok(format!("{} hears it", label(id))),
             Some(id) if model_hears(id) => Err(format!(
-                "Aero hands {} a watch's words, not its sound; it hears source footage with video_read",
+                "{} receives the transcript from pm.watch and hears source footage with video_read",
                 label(id)
             )),
             Some(id) => Err(not_heard(id)),
-            None => Err("Aero's model takes no sound".into()),
+            None => Err("The selected model takes no sound".into()),
         },
         // The OpenAI-compatible link sends tool results as text and images.
         Provider::Compatible => Err("Powermove passes no sound to models connected by API".into()),

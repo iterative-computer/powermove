@@ -16,7 +16,7 @@ import { available, displayCredits } from '../src/billing/ledger';
 import type { Data } from '../src/db/client';
 import type { Script } from '../scripts/ai-simulator';
 
-const SYSTEM = { role: 'system', content: 'You are Aero, the agent in Powermove.' };
+const SYSTEM = { role: 'system', content: 'You help edit projects in Powermove.' };
 const TOOLS = [{ type: 'function', function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
 let ids = 0;
 const chat = (s: Stack, body: Record<string, unknown>, id = `req-metering-${++ids}`) =>

@@ -23,7 +23,7 @@ ask an agent to build any effect, tool, or panel right inside the app.
 <br>
 
 <p align="center">
-  <img src="assets/readme/editor.jpg" alt="The Powermove editor with a project called Summer in Lisbon: a graded sunset over Lisbon with the title in the viewer, a Layers timeline with captions, title keyframes, lower thirds and shots, a Grade layer's effects, and an Aerolite agent turn that warmed the sunset and added a glow to the title." width="100%">
+  <img src="assets/readme/editor.jpg" alt="The Powermove editor with a project called Summer in Lisbon: a graded sunset over Lisbon with the title in the viewer, a Layers timeline with captions, title keyframes, lower thirds and shots, a Grade layer's effects, and an Agent panel conversation about warming the sunset and adding a glow to the title." width="100%">
 </p>
 
 <br>
@@ -80,11 +80,11 @@ Powermove is free and open source. You can support it on [Open Collective](https
 
 ## Agents and plans
 
-Powermove works with its built-in **Aero** agent as well as your own **Claude Code** or **Codex** subscription. Every agent edits through the same undoable tool layer and renders frames to inspect its own work.
+In the Agent panel, choose a model included with **Aerolite** or connect your own **Claude Code** or **Codex** account. All three options use the same undoable editing tools and can render frames to check the result.
 
-| Agent | What it is | Sign-in |
+| Connection | What you can use | Sign-in |
 | --- | --- | --- |
-| **Aero** | Powermove's built-in AI agent. Pick a model and effort level per thread. | Powermove account (Aerolite plan) |
+| **Powermove** | ChatGPT and Anthropic models. Pick a model and effort level per thread. | Powermove account with an Aerolite subscription |
 | **Claude Code** | Anthropic's coding agent, bundled with the app. | Your own Claude Code subscription |
 | **Codex** | OpenAI's coding agent, bundled with the app. | Your own Codex subscription |
 
@@ -95,7 +95,7 @@ Claude Code and Codex use your own credentials and never proxy through Powermove
 | | Free | Powermove Aerolite |
 | --- | --- | --- |
 | **Price** | $0 | $9.99 / month |
-| **Best for** | The full editor, with your own agent | Built-in intelligence |
+| **Best for** | The full editor, with your own agent | Included access to ChatGPT and Anthropic models |
 | **Includes** | Every tool, effect, and export · Store extensions or agent-built mods · Bring your Claude Code or Codex subscription | Everything in Free, plus **1,000 AI credits monthly** · Review links *(soon)* · Cloud projects *(soon)* |
 
 Prices are in US dollars. Credits do not roll over — see [docs/native/aero-inference.md](docs/native/aero-inference.md) for details.
@@ -133,13 +133,13 @@ flowchart TB
     panels["<b>Built-in panels</b><br/>timeline · viewer · inspector · effects<br/>export · agent · color · easing · project"]
     mods["<b>Your extensions</b><br/>v4 API, plus Powermove 1 compatibility"]
     v8["<b>Extension runtime</b><br/>V8 isolates, sandbox enabled"]
-    agents["<b>Agents</b><br/>Aero · Claude Code · Codex"]
+    agents["<b>Agent panel</b><br/>Included models · Claude Code · Codex"]
     mcp["<b>Tool layer</b><br/>typed, undoable MCP tools"]
     kernel["<b>Kernel</b><br/>single writer: document, transactions,<br/>history, journal, library"]
     engine["<b>Engine</b><br/>Metal renderer · media · audio · text · 3D · export"]
   end
   store["<b>Store helper</b><br/>sandboxed process per Store extension"]
-  cloud["<b>Powermove Cloud</b><br/>accounts · Store registry · billing · Aero"]
+  cloud["<b>Powermove Cloud</b><br/>accounts · Store registry · billing · inference"]
 
   shell --> panels
   panels --> v8
@@ -149,7 +149,7 @@ flowchart TB
   kernel --> engine
   mods -.-> store
   store -.-> cloud
-  agents -.->|Aero| cloud
+  agents -.->|Included models| cloud
 ```
 
 The kernel is the single writer to every project. Panels, extensions, and agents all commit through typed transactions, so a drag on the timeline and a multi-step agent edit share one history and one undo stack.
@@ -164,9 +164,9 @@ Further reading: [native engine design](docs/rust-engine.md) ·
 ```text
 apps/
   native/        The macOS app: Rust workspace (crates/), in-app JS (js/), vendored GPUI,
-                 taffy, and Aero's core (vendor/), plus bundle and packaging scripts
+                 taffy, and the in-process runtime (vendor/), plus bundle and packaging scripts
   cloud/         Powermove Cloud: Hono Worker on Cloudflare for accounts, Store, billing
-                 (Stripe), and Aero
+                 (Stripe), and model inference
   www/           trypowermove.com, a prerendered SvelteKit site on Cloudflare Workers
   admin/         Admin panel, SvelteKit on Cloudflare Workers
 engine/          The native engine (second Rust workspace): Metal render, media, audio,
@@ -218,7 +218,7 @@ for d in v4 compat remote-dom; do (cd "apps/native/js/$d" && bun install); done
 # Powermove's LGPL-only FFmpeg, built reproducibly from checksummed sources
 PM_FFMPEG_OUT="$PM_FFMPEG_DIR" engine/third_party/ffmpeg/build.sh
 
-# Pinned Zig for Aero's core (without it, Aero builds as an unavailable stub)
+# Pinned Zig for the in-process runtime (without it, the runtime builds as an unavailable stub)
 apps/native/vendor/fx/install-zig.sh
 ```
 

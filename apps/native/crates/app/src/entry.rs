@@ -641,8 +641,8 @@ mod tests {
     }
 }
 
-/// A plan was just bought: Aerolite's credits run only Aero, so new agent
-/// threads start on Aero from now on (the person can still pick another).
+/// A plan was just bought: default new threads to the Powermove account
+/// so the included models are available. The user can still switch providers.
 /// Without it a buyer signed in to Codex or Claude Code stayed there.
 fn prefer_aero(cx: &mut App) {
     let editors = cx.default_global::<Entries>().editors.clone();

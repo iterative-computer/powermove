@@ -1,28 +1,27 @@
 //! The Powermove tools every agent sees, in one table. MCP agents (in-app
-//! Claude Code and Codex, external MCP clients) see the MCP names; Aero sees
-//! the same tools under its grouped names (tool + op). `pm_mcp`'s
-//! `AGENT_TOOLS` and Aero's tool list both come from here, so the two can't
+//! Claude Code and Codex, external MCP clients) see the MCP names. The in-process
+//! runtime groups the same tools by tool and op. Its tool list and
+//! `pm_mcp`'s `AGENT_TOOLS` both come from here, so the two can't
 //! drift. Every other Powermove ability (editing, media, exports, panels,
 //! extensions, the Store) is a `pm` call inside one type-checked script: one
 //! Undo step that rolls back as a whole when it fails.
 
-/// What Aero has for one MCP agent tool.
+/// Mapping from an MCP tool to the in-process runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aero {
-    /// Aero's tool and op, which run the same tool body.
+    /// The grouped tool and op, which run the same tool body.
     Op(&'static str, &'static str),
-    /// Aero has none, and why.
+    /// Why this tool has no direct equivalent.
     Without(&'static str),
 }
 
 use Aero::{Op, Without};
 
-const PROJECT_CHOICE: &str = "Aero works in the one project its turn is attached to; choosing, creating and packaging projects is the person's";
+const PROJECT_CHOICE: &str = "this turn is limited to the attached project. The user chooses, creates and packages projects";
 const PROVIDER_THREADS: &str =
-    "threads and delegation are for provider runs; Aero has its own agent tool for sub-agents";
+    "the in-process runtime uses the agent tool for sub-agents";
 
-/// Every Powermove tool an MCP agent sees, `run_script` first, with Aero's
-/// counterpart.
+/// Each MCP tool and its in-process counterpart, starting with `run_script`.
 pub const MCP: &[(&str, Aero)] = &[
     ("run_script", Op("script", "run")),
     // Seeing tools a script can't replace.
@@ -32,11 +31,11 @@ pub const MCP: &[(&str, Aero)] = &[
     // Session and project lifecycle.
     (
         "start_session",
-        Without("the harness opens Aero's session on the attached project"),
+        Without("the harness opens the session on the attached project"),
     ),
     (
         "finish_session",
-        Without("the harness ends Aero's session; each script is already one Undo step"),
+        Without("the harness ends the session; each script is already one Undo step"),
     ),
     ("rollback_changes", Op("undo", "session")),
     ("list_projects", Without(PROJECT_CHOICE)),
@@ -45,7 +44,7 @@ pub const MCP: &[(&str, Aero)] = &[
     ("manage_project", Without(PROJECT_CHOICE)),
     (
         "save_project",
-        Without("saving is the person's; Aero's edits stay in Undo"),
+        Without("the user saves the project. Edits stay in Undo"),
     ),
     // Background export polling.
     ("export_status", Op("export", "status")),
@@ -64,18 +63,18 @@ pub const MCP: &[(&str, Aero)] = &[
     ("thread_cancel", Without(PROVIDER_THREADS)),
     (
         "publish_visual_reply",
-        Without("the Agent panel shows Aero's captures itself"),
+        Without("the Agent panel displays captures automatically"),
     ),
 ];
 
-/// Aero's own ops, which no MCP tool has, as (tool, op or "*" for every op,
+/// In-process ops with no MCP equivalent, as (tool, op or "*" for every op,
 /// what an MCP agent uses instead). None of them edits the project.
 pub const AERO_OWN: &[(&str, &str, &str)] = &[
     ("script", "types", "run_script's types argument"),
     (
         "look",
         "view",
-        "nothing: MCP results carry their images inline, Aero's come back as handles",
+        "MCP results carry images inline. The in-process runtime returns handles",
     ),
     (
         "docs",
@@ -90,7 +89,7 @@ pub const AERO_OWN: &[(&str, &str, &str)] = &[
     (
         "undo",
         "extension",
-        "the person's extension History (Aero reverts a change set it published, with approval)",
+        "extension History (revert a published change set with approval)",
     ),
     ("plan", "*", "its own plan tool (TodoWrite, update_plan)"),
     ("review", "*", "its own sub-agent"),
@@ -107,8 +106,8 @@ pub const AGENT_TOOLS: [&str; MCP.len() - 1] = {
     out
 };
 
-/// Whether Aero's model may call `tool`'s `op` directly. Every other op
-/// Aero knows runs only as a script's `pm` call.
+/// Whether the model may call this op directly. Other supported ops run
+/// only through a script's `pm` call.
 pub fn aero_lists(tool: &str, op: &str) -> bool {
     MCP.iter()
         .any(|(_, aero)| matches!(aero, Op(t, o) if *t == tool && *o == op))
@@ -117,7 +116,7 @@ pub fn aero_lists(tool: &str, op: &str) -> bool {
             .any(|(t, o, _)| *t == tool && (*o == "*" || *o == op))
 }
 
-/// Aero's Powermove tools, in the order the model sees them.
+/// In-process tools, in the order the model sees them.
 pub fn aero_tools() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = vec![];
     let ops = MCP
@@ -135,7 +134,7 @@ pub fn aero_tools() -> Vec<&'static str> {
     out
 }
 
-/// The ops of Aero's `tool` its model may call ("*" for every op).
+/// The ops of `tool` the model may call ("*" for every op).
 pub fn aero_ops(tool: &str) -> Vec<&'static str> {
     MCP.iter()
         .filter_map(|(_, aero)| match aero {
@@ -151,7 +150,7 @@ pub fn aero_ops(tool: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// What Aero answers when its model calls an op that runs only inside a
+/// The response when the model calls an op that runs only inside a
 /// script (an older thread's `edit`, `export video`, a panel or extension op).
 pub fn script_only(tool: &str, op: &str) -> String {
     let name = if op.is_empty() {
@@ -160,6 +159,6 @@ pub fn script_only(tool: &str, op: &str) -> String {
         format!("{tool} {op}")
     };
     format!(
-        "Aero has no {name} tool: every edit, import, export, panel and extension change is one TypeScript script against pm (script op run), one Undo step that rolls back if it fails. script op types lists the pm functions."
+        "There is no {name} tool here. Every edit, import, export, panel and extension change is one TypeScript script against pm (script op run), one Undo step that rolls back if it fails. script op types lists the pm functions."
     )
 }

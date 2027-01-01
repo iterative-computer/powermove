@@ -1,4 +1,4 @@
-//! What Aero asks before a change that needs the person's yes, in the words
+//! What the agent asks before a change that needs the person's yes, in the words
 //! of someone who doesn't know its tools.
 //!
 //! The first line is the question and names the kind of change: "Allow for
@@ -25,7 +25,7 @@ fn plain(value: &Value, max: usize) -> String {
     }
 }
 
-/// An extension's own name, from the draft Aero wrote.
+/// An extension's own name, from the draft the agent wrote.
 fn name(staging: Option<&Path>, id: &Value) -> String {
     let written = staging
         .zip(id.as_str().filter(|id| !id.contains(['/', '\\']) && *id != ".."))
@@ -47,7 +47,7 @@ fn join(question: &str, body: &[String]) -> String {
     out
 }
 
-/// The question for `tool`'s `op`. `staging` holds the extensions Aero is
+/// The question for `tool`'s `op`. `staging` holds the extensions the agent is
 /// writing.
 pub(super) fn question(tool: &str, op: &str, args: &Value, staging: Option<&Path>) -> String {
     let named = |key: &str| {
@@ -111,10 +111,10 @@ pub(super) fn question(tool: &str, op: &str, args: &Value, staging: Option<&Path
         ("panel", "begin" | "build") => {
             let title = plain(&args["title"], 80);
             let title = if title.is_empty() { title } else { format!("**{title}**") };
-            join("Let Aero build a panel in your workspace?", &[title])
+            join("Let the agent build a panel in your workspace?", &[title])
         }
         ("panel", "interact" | "pointer") => join(
-            "Let Aero click and type in your panels?",
+            "Let the agent click and type in your panels?",
             &["Only inside Powermove. What it changes can be undone.".into()],
         ),
         ("panel", "set_layout") => {
@@ -124,13 +124,13 @@ pub(super) fn question(tool: &str, op: &str, args: &Value, staging: Option<&Path
             } else {
                 format!("Adds a workspace called **{workspace}** and opens it. Your others stay.")
             };
-            join("Let Aero arrange your panels?", &[body])
+            join("Let the agent arrange your panels?", &[body])
         }
         ("undo", "extension") => join(
-            "Undo something Aero saved to Powermove?",
+            "Undo something the agent saved to Powermove?",
             &["It goes back to how it was before that change.".into()],
         ),
-        _ => "Let Aero make this change?".into(),
+        _ => "Let the agent make this change?".into(),
     }
 }
 
@@ -145,7 +145,7 @@ mod tests {
     }
 
     /// Everything that needs a yes has a question of its own, without the
-    /// tool's name in it ("Allow Aero to extension publish?").
+    /// tool's name in it ("Allow the agent to extension publish?").
     #[test]
     fn every_change_that_needs_a_yes_is_asked_in_plain_words() {
         let asked: Vec<_> = super::super::ROUTES

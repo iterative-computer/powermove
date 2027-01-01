@@ -1,4 +1,4 @@
-//! Full coding-agent tools for Aero, bringing Aero to parity with in-app
+//! In-process coding tools, matching the capabilities of in-app
 //! Claude Code and Codex alongside Powermove's `script` / `look` tools.
 //!
 //! Tool names match `vendor/fx/src/builtins/tools.zig` (`shell`, `read_file`,
@@ -51,7 +51,7 @@ pub fn is_coding_tool(name: &str) -> bool {
     CODING_TOOLS.contains(&name)
 }
 
-/// Compact tool descriptors registered alongside Powermove's tools in Aero.
+/// Compact tool descriptors registered alongside Powermove's editing tools.
 pub fn coding_tools(access: Access) -> Vec<Tool<'static>> {
     let editor = access == Access::Editor;
     let specs: &[(&str, &str, &str, bool, bool)] = &[
@@ -1179,7 +1179,7 @@ fn run_subagent(state: &mut State, args: &Value, ctx: &mut Context<'_>) -> Resul
         .ok_or("agent requires prompt or message.")?;
     let custom_instructions = args["instructions"]
         .as_str()
-        .unwrap_or("You are a focused Aero sub-agent. Complete the assigned task concisely and report your findings.");
+        .unwrap_or("You are a focused sub-agent. Complete the assigned task concisely and report your findings.");
 
     let child_dir = ctx.scope.join("subagents").join(&agent_name);
     let _ = fs::create_dir_all(&child_dir);

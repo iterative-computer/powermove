@@ -5,7 +5,7 @@ import type { Qa } from './site';
 export const HOME_FAQ: Qa[] = [
   {
     q: 'What is Powermove?',
-    a: 'Powermove is a free, open-source video and motion editor for Apple silicon Macs that you can customize with AI. Use the built-in Aero agent, or connect your own Claude Code or Codex account, to add extensions, restyle the workspace, and build custom effects.',
+    a: 'Powermove is a free, open-source video and motion editor for Apple silicon Macs that you can customize with AI. Use models included with Aerolite or connect your own Claude Code or Codex account to add extensions, restyle the workspace, and build custom effects.',
   },
   {
     q: 'What is a malleable video editor?',
@@ -13,11 +13,11 @@ export const HOME_FAQ: Qa[] = [
   },
   {
     q: 'Can I make motion graphics with Claude or Codex?',
-    a: 'Yes. Powermove works with its built-in Aero agent as well as Claude Code and Codex. Describe what you want in the agent panel and it edits layers, keyframes, and effects through the same undoable tools you use — and if an effect doesn’t exist yet, it can build one.',
+    a: 'Yes. Powermove works with Claude Code and Codex. You can also choose a ChatGPT or Anthropic model included with Aerolite. Describe what you want in the agent panel and it edits layers, keyframes, and effects through the same undoable tools you use — and if an effect doesn’t exist yet, it can build one.',
   },
   {
     q: 'Is Powermove free?',
-    a: 'Yes. The entire editor is free and open source under AGPL-3.0, with the source code on GitHub. You can bring your own Claude Code or Codex account at no extra cost, or subscribe to Aerolite ($9.99/month) for built-in AI with 1,000 monthly credits.',
+    a: 'Yes. The entire editor is free and open source under AGPL-3.0, with the source code on GitHub. You can bring your own Claude Code or Codex account at no extra cost, or subscribe to Aerolite ($9.99/month) for access to ChatGPT and Anthropic models with 1,000 monthly credits.',
   },
   {
     q: 'Is Powermove an After Effects alternative?',

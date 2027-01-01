@@ -234,7 +234,7 @@ pub struct Environment {
     pub compatible: Option<std::sync::Arc<dyn compatible::ChatHost>>,
     pub aero: Option<crate::aero::Launcher>,
     pub media: Option<crate::media::Reader>,
-    /// The Powermove account Aero runs on (the app's Cloud session).
+    /// The account for included models (the app's Cloud session).
     pub powermove: Option<std::sync::Arc<dyn crate::inference::PowermoveAccount>>,
     /// The Keychain, for Providers' credentials (the app's).
     pub secrets: Option<std::sync::Arc<dyn crate::edge::Secrets>>,
@@ -404,8 +404,7 @@ impl Environment {
         }
         Ok(vars)
     }
-    /// Aero is offered (shipping builds since 2.0.6): its plan and models are
-    /// read from the Powermove account.
+    /// Whether to load the plan and models from the Powermove account.
     pub fn providers(&self) -> bool {
         self.aero.is_some()
     }
@@ -754,15 +753,14 @@ pub fn launch_prepared(
     let token = grant.token().to_owned();
     if request.provider == Provider::Aero {
         let crate::aero::Launcher(open) = environment.aero.clone()
-            .ok_or("Aero's development switch is off.")?;
+            .ok_or("The in-process runtime is disabled in this build.")?;
         let project = request
             .project
             .as_deref()
-            .ok_or("Open a composition before running Aero.")?;
+            .ok_or("Open a composition before starting a run.")?;
         let (id, scope) = aero_session(&environment.profile, project, &request.workspace);
         let authority = request.clone();
-        // Aero runs on Powermove inference only; the development switch's
-        // demo runs on the fake model.
+        // Use Powermove inference except for the development demo.
         let mut options = match request.model.as_deref() {
             // A debug build's demo only: a release build never runs it.
             Some(model) if crate::inference::runs_fake(model) => {

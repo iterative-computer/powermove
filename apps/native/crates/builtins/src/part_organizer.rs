@@ -27,8 +27,8 @@ const CHOICES: [(&str, &str); 6] = [
     ("auto", "Automatic"),
     ("claude", "Sonnet · Claude"),
     ("chatgpt", "GPT Terra · ChatGPT"),
-    ("aero-sol", "GPT Sol · Aero"),
-    ("aero-sonnet", "Sonnet · Aero"),
+    ("aero-sol", "GPT Sol · Powermove"),
+    ("aero-sonnet", "Sonnet · Powermove"),
     ("local", "Local only"),
 ];
 pub fn valid_choice(id: &str) -> bool {
@@ -112,7 +112,7 @@ pub fn settings_row(kernel: &pm_kernel::KernelHandle, link: &AgentLink, binding:
                 let current = match available.resolve("auto") {
                     Some((Provider::Claude, _)) => "Claude",
                     Some((Provider::Chatgpt, _)) => "ChatGPT",
-                    Some(_) => "Aero",
+                    Some(_) => "Powermove",
                     None => "Local",
                 };
                 format!("Automatic · {current}")
@@ -124,7 +124,7 @@ pub fn settings_row(kernel: &pm_kernel::KernelHandle, link: &AgentLink, binding:
         .collect();
     json!({"id":SETTING,"section":"general","group":"3D Models","control":"choice","binding":binding,
         "label":"Organize Parts on Import","value":selected,"options":options,
-        "detail":"Automatic prefers Sonnet with Claude, then GPT Terra with ChatGPT, then GPT Sol with Aero. Sends part names, hierarchy, materials and bounds using your subscription or Aero credits. Local only keeps everything on this device. Unavailable models use local grouping."})
+        "detail":"Automatic prefers Sonnet with Claude, then GPT Terra with ChatGPT, then GPT Sol through Powermove. Sends part names, hierarchy, materials and bounds using your subscription or Aerolite credits. Local only keeps everything on this device. Unavailable models use local grouping."})
 }
 
 static REVISION: AtomicU64 = AtomicU64::new(0);

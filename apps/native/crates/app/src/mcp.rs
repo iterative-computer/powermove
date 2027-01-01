@@ -34,7 +34,7 @@ static COMPLETION_HOST: std::sync::OnceLock<Arc<Host>> = std::sync::OnceLock::ne
 pub(crate) fn aero_launcher() -> pm_agents::aero::Launcher {
     pm_agents::aero::Launcher(Arc::new(|request, scope, token| {
         let host = AUTOMATION.get().ok_or("Powermove's tool host is still starting.")?;
-        let project = request.project.as_deref().ok_or("Open a project to use Aero.")?;
+        let project = request.project.as_deref().ok_or("Open a project to start a run.")?;
         pm_mcp::session::aero_tools::Tools::open(
             host.clone(), project, None, scope, request.access, Some(token),
         )

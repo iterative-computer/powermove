@@ -92,7 +92,7 @@ test('3. a long visual thread (PM w181): past 20 images, its newest 20 go and ol
         { role: 'user', content: [{ type: 'text', text: 'Frames' }, ...Array.from({ length: count }, () => image(png(width++, 10)))] },
       ];
       const thread = [
-        { role: 'system', content: 'You are Aero.' },
+        { role: 'system', content: 'Help edit in Powermove.' },
         { role: 'user', content: 'Project at session start\n{}\n\nadd a text' },
         ...look(1), { role: 'user', content: 'a steer' }, ...look(5), ...look(2),
         { role: 'assistant', content: 'Done.' },
@@ -125,7 +125,7 @@ test('3. an older app\'s long visual thread over 8 MiB still goes: the newest im
       // 2.0.8 resends every image a thread has seen. 30 frames of about 700 KB each is about 21 MB of body.
       const frame = (width: number) => image(Buffer.concat([Buffer.from(png(width, 10), 'base64'), Buffer.alloc(525_000)]).toString('base64'));
       const messages = [
-        { role: 'system', content: 'You are Aero.' },
+        { role: 'system', content: 'Help edit in Powermove.' },
         ...Array.from({ length: 30 }, (_, i) => ({ role: 'user', content: [{ type: 'text', text: `Frames ${i}` }, frame(200 + i)] })),
         { role: 'user', content: 'Try again' },
       ];

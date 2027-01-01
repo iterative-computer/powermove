@@ -46,7 +46,7 @@ these docs are relative to the repository root unless they are links.
 ## Native app
 
 - Agents: [agents](native/agents.md), [MCP tools](native/mcp.md),
-  [Aero inference API](native/aero-inference.md), [Aero eval](native/aero-eval.md).
+  [Powermove inference API](native/aero-inference.md), [Agent evaluation](native/aero-eval.md).
 - Extensions: [v4 API](native/v4-api.md), [UI kit](native/ui-kit.md),
   [extensions in the app](native/extensions-app.md),
   [Store view host](native/store-host.md).

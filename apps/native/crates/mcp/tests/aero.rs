@@ -332,13 +332,13 @@ fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
             Err("Stopped.".into())
         }
     }
-    let dropped = "Aero lost the stream and couldn’t reconnect. Try again to continue.";
+    let dropped = "Couldn’t reconnect after the stream dropped. Try again to continue.";
     for (broken, expected) in [
         (Broken::Reset, dropped),
         (Broken::Ends, dropped),
         (
             Broken::Silent,
-            "Aero timed out waiting for the model. Check the connection and try again.",
+            "Timed out waiting for the model. Check the connection and try again.",
         ),
     ] {
         let fixture = Fixture::new();
@@ -1448,7 +1448,7 @@ fn a_draft_survives_stop_after_a_compile_error_and_the_next_send() {
         RunResult::Success { text, .. } => assert_eq!(text, "The draft is still there."),
         RunResult::Failure { error, .. } => assert_eq!(
             error,
-            "Aero stopped before its checks passed: 1 problem remains (1 unpublished draft). Review the result before you continue."
+            "The run stopped before all checks passed: 1 problem remains (1 unpublished draft). Review the result before you continue."
         ),
     }
 }
@@ -1490,7 +1490,7 @@ fn a_draft_survives_an_exhausted_gate_and_the_next_send() {
     );
     let (result, _) = complete_with_progress(&first);
     assert!(
-        matches!(&result, RunResult::Failure { error, .. } if error.starts_with("Aero stopped before its checks passed")),
+        matches!(&result, RunResult::Failure { error, .. } if error.starts_with("The run stopped before all checks passed")),
         "{result:?}"
     );
     let mut reopened = fixture.tools_at(&scope, Access::Project);
@@ -2089,7 +2089,7 @@ fn an_exhausted_gate_ends_the_turn_in_plain_words() {
     );
     assert_eq!(
         error,
-        "Aero stopped before its checks passed: 1 problem remains (1 hidden layer). Review the result before you continue."
+        "The run stopped before all checks passed: 1 problem remains (1 hidden layer). Review the result before you continue."
     );
     assert!(
         !error.contains(['{', '[', '"']) && error.len() <= 400,
@@ -2176,7 +2176,7 @@ fn an_exhausted_gate_never_quotes_a_plan_or_the_project() {
     };
     assert_eq!(
         error,
-        "Aero stopped before its checks passed: 1 problem remains (1 plan check). Review the result before you continue."
+        "The run stopped before all checks passed: 1 problem remains (1 plan check). Review the result before you continue."
     );
     assert!(
         error.len() <= 200 && !error.contains(['{', '[', '"']),
@@ -3329,12 +3329,12 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
             );
         }
     }
-    // Aero: the same instructions word for word, then its marked addendum,
+    // In-process runtime: the same instructions word for word, then its marked addendum,
     // and the same types through its script tool.
     for skip_topics in [false, true] {
         let aero = aero::instructions(skip_topics);
         let (common, addendum) = aero
-            .split_once("\nAERO ONLY (where Aero differs from every other agent):\n")
+            .split_once("\nIN-PROCESS TOOL ACCESS:\n")
             .unwrap();
         assert_eq!(common, shared);
         assert!(addendum.len() < shared.len(), "the addendum is small");
@@ -3348,7 +3348,7 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
         )
         .unwrap();
     assert_eq!(&aero_types, types, "Aero's types differ from MCP's");
-    // Aero has full coding-agent parity with Claude Code & Codex in Project/Computer
+    // The in-process runtime has coding tool parity with Claude Code & Codex in Project/Computer
     // while keeping Powermove's tools alongside them.
     for access in [Access::Project, Access::Computer] {
         let aero_list = aero::tool_names(access);

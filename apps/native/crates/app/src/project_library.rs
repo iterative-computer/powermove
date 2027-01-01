@@ -959,7 +959,7 @@ impl ProjectLibrary {
                 .id("home-aero-offer")
                 .debug_selector(|| "home-aero-offer".into())
                 .role(Role::Group)
-                .aria_label(format!("Aero, your editing agent. Get {plan}."))
+                .aria_label(format!("Get {plan} for access to ChatGPT and Anthropic models."))
                 .relative()
                 .mx(px(t.space.xs))
                 .mb(px(t.space.sm))
@@ -982,7 +982,7 @@ impl ProjectLibrary {
                         .pr(px(t.metrics.hit))
                         .text_role(t, Text::Caption)
                         .text_color(ink(pm_shell::brand::AEROLITE_TINT, 0.78))
-                        .child("Your editing agent, with inference included."),
+                        .child("Access ChatGPT and Anthropic models."),
                 )
                 .child(
                     div()

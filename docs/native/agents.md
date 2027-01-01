@@ -1,5 +1,11 @@
 # Rust agents
 
+Aerolite is the subscription tier that includes access to ChatGPT and Anthropic
+models. The Agent panel labels this connection **Powermove**. The internal
+`Provider::Aero` variant and `aero` wire ID select the in-process runtime.
+Keep the model identity separate from the account, plan and runtime.
+Claude Code and Codex use their own sign-ins.
+
 ## Current state (2026-11-06)
 
 A panel run is real, from keystroke to durable reply:
@@ -119,10 +125,10 @@ A server that the harness reports as failed to start (Codex's startup status
 or stderr, Claude's `init`) is left out of that harness's later runs until
 Powermove restarts. The run that hit it still warns.
 
-Aero and its sub-agents share the registrations loaded at launch. With the
+The in-process runtime and its sub-agents share the registrations loaded at launch. With the
 switch off, `mcp` lists no personal servers and cannot call one by name. On
 Project and Computer access, opting in loads Claude's configuration if present,
-otherwise Codex's. Editor access never allows Aero to use personal servers.
+otherwise Codex's. Editor access never allows the runtime to use personal servers.
 
 Proof: `agents/tests/user_mcp.rs`
 (`user_servers_stay_out_of_every_launch_until_turned_on`,
@@ -160,10 +166,10 @@ Settings omit it. The separate Notes panel for handwritten notes remains.
   task's result, a continuation, a check) picks one, and a subagent's task
   never gets one. The request kept for recovery, repairs and restarts holds
   the guide. The guide is a section of its own (`skills::PINNED`), so the
-  turn guard still reads the words alone, and Aero's Try Again from a steer
+  turn guard still reads the words alone, and the in-process retry from a steer
   keeps it with the request's files.
 - A row reads what its call did from the whole reply, never from the excerpt
-  it shows, which is cut at 600 characters (1,000 for Aero). Each harness
+  it shows, which is cut at 600 characters (1,000 for the in-process runtime). Each harness
   attaches `trace::effects` to the call's tool-end event, for Powermove's own
   tools only: Codex names another MCP server's tool `mcp__<server>__<tool>`,
   only `mcp__powermove__<tool>` exactly is Powermove's (a user server can't
@@ -232,7 +238,7 @@ latest run. It no longer starts from zero on every message.
   one 32 MiB store. A file's text over 16 KB is saved as the path it was
   written to in the run's workspace, text files included, and a recovery
   reads it back into the request, so a run that can't read files (Claude
-  Code or Aero in Editor) gets it (`context::kept_file`,
+  Code or the in-process runtime in Editor) gets it (`context::kept_file`,
   `context::restore_file`): every file together within 12 MiB
   (`RESTORED_TEXT`), the request's own first, since the turn goes in one
   message and Claude Code takes 32 MiB at most. Past that, a file is given
@@ -261,16 +267,16 @@ latest run. It no longer starts from zero on every message.
   it waits to be the next turn, else `live` with the run that took it. A
   direction that never reached the run is an error to the caller. Composition
   editor runs keep no session and continue none.
-- Aero keeps a thread in its own journal. The host records whether the
+- The runtime keeps a thread in its own journal. The host records whether the
   turn settled and checks the document generation before a relaunch. Legacy
   journals that received project notes start a new conversation. The tools'
   drafts and stage stay.
-- Each request an Aero run is launched with is an input of its own
+- Each request to the in-process runtime is an input of its own
   (`<run>-prompt-<hash of the request>` in its journal). The host launches a
   run again with new words: a direction that restarts its turn, a
   continuation after its tasks, a task's next turn. Only the same request
   launched again runs the input it stored.
-- Try Again can pick up a failed Aero turn's accepted directions only when
+- Try Again can pick up a failed in-process turn's accepted directions only when
   the panel identifies that failed run. A new message never takes a retry
   simply because it uses the same words.
 - A continued run (`launch::Resume`) gets this request with its observation,
@@ -321,7 +327,7 @@ is whole.
 
 - **Hearing it.** `pm_agents::live` passes on a script call's JSON as the
   provider streams it: Claude Code's `input_json_delta`, and the tool deltas of
-  Aero's own model stream. Codex sends a call only once it is whole, so its
+  the in-process model stream. Codex sends a call only once it is whole, so its
   scripts run as before. Only a message's first call is heard (later ones wait
   for it), and never a sub-agent's or an outside client's.
 - **Running it.** `pm_mcp::live::Slot` reads the arguments so far and starts one
@@ -356,9 +362,9 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   a minute is 45 at 0.75. Frames are 768 px on the long side (OpenAI's video
   reads hand GPT-6.3 Astra 768×432 frames) and JPEG at quality 82. GPT through
   Codex gets each frame as one image after a line with its time, at most 48 a
-  watch. Claude and Aero get four frames to a contact sheet, each cell stamped
+  watch. Claude Code and the in-process runtime get four frames to a contact sheet, each cell stamped
   with its time, at most 32 frames on 8 sheets a watch: Claude takes 100
-  images a request, history included, and Aero opens 8 at once (a tool result
+  images a request, history included, and the in-process runtime opens 8 at once (a tool result
   carrying more opens none of them, so `aero/images.rs` attaches at most 8
   and says how to open the rest). Frames are rendered or decoded 16 at a
   time, a composition's several frames in one warm engine child (its
@@ -390,7 +396,7 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
   read, and from a sign-out or a new sign-in until it is read again, a
   model that hears by name gets the sound and the transcript, as Codex's
   default does, since Codex's run may be without that list too.
-  Claude models and the API-connected link take no sound. Aero carries no
+  Claude models and the API-connected link take no sound. The in-process runtime carries no
   watch's sound (`AERO_SOUND`): its GPT-6.3 Astra hears source footage in its
   own media reads instead (`read_media` and `video_read`, see
   [aero-inference.md](aero-inference.md)), and a watch of the edit hands it
@@ -398,10 +404,10 @@ span and packs it. The app's `EngineHook::sound` (`span_sound` in
 - **One way per harness.** Codex (any model; GPT-6.3 Astra hears) and
   Claude Code watch everything with `pm.watch`: the composition, a clip
   where it plays, an imported file, an attached recording by its path.
-  Aero's GPT-6.3 Astra reads source footage, imported or attached, with
+  GPT-6.3 Astra through Powermove reads source footage, imported or attached, with
   OpenAI's native `video_read` (opened by `read_media`, which also plays
   audio files), and checks the edit as it plays with `pm.watch`
-  (`pm_agents::media::AERO_GUIDANCE` says so in its prompt). Only Aero's
+  (`pm_agents::media::AERO_GUIDANCE` says so in its prompt). Only in-process
   Astra runs get the scoped reader (`agent_reader`), including subagents and
   continuations, which also read the attachments their root was given. A client Powermove
   didn't launch is known by `initialize`'s `clientInfo`, which the stdio

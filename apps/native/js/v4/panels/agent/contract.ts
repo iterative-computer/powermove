@@ -168,13 +168,13 @@ export interface NativeFacts {
   /** The account each agent harness runs on, as the chooser heads its
    * models ("ChatGPT", "OpenAI API key", …). */
   accounts?: Record<string, string>;
-  /** Aero on the Powermove account: its usage monitor's lines (credits,
+  /** Usage details for the Powermove account (credits,
    * plan, reset day; none until the backend answers), whether the account
    * is on Free, and when its credits are spent, the reset day and the
    * bigger plan. */
   aero?: {
     usage: [label: string, value: string][];
-    /** Signed in on Free: Aero needs Aerolite (quiet, never a fault). */
+    /** Signed in on Free: included models need Aerolite (quiet, never a fault). */
     needsPlan?: boolean;
     /** Running low on credits this period (80%+ warning, 95%+ critical). */
     lowCredits?: {
