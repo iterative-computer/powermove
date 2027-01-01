@@ -2479,7 +2479,7 @@ impl Backend {
             for format in crate::delivery::FORMATS {
                 if !self.native.export["capabilities"][*format].is_object() {
                     self.native.export["capabilities"][*format] =
-                        json!({"available":false,"reason":"Checking…"});
+                        crate::delivery::unchecked(format);
                 }
             }
             if !self.native.export["capabilities"]["json"].is_object() {
@@ -2677,7 +2677,7 @@ impl Backend {
         for format in crate::delivery::FORMATS {
             if !self.native.export["capabilities"][*format].is_object() {
                 self.native.export["capabilities"][*format] =
-                    json!({"available":false,"reason":"Checking…"});
+                    crate::delivery::unchecked(format);
             }
         }
         self.native.export["capabilities"]["json"] =

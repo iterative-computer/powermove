@@ -333,10 +333,9 @@ fn originals_are_kept_only_for_shared_projects_until_they_are_sent() {
     s.history
         .update_sidecar(|s| s.cloud_project = Some("cloud".into()))
         .unwrap();
-    assert_eq!(
-        media.pin(&hash, &clip).unwrap(),
-        Pinned::Kept { shared: true }
-    );
+    // Off the Mac the copy itself shares the bytes where the disk can, unsaid.
+    let shared = cfg!(target_os = "macos");
+    assert_eq!(media.pin(&hash, &clip).unwrap(), Pinned::Kept { shared });
     assert_eq!(media.pin(&hash, &clip).unwrap(), Pinned::Already);
     assert_eq!(
         media.pin(&"0".repeat(64), &clip).unwrap_err(),
