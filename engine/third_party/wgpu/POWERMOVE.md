@@ -84,7 +84,8 @@ app's file is `apps/native/crates/engine-service/src/pipelines.rs`.
 
 `watch_pipelines` calls a host's function when a pipeline begins to be made and
 when it is there, with its label and the time it took, so a program can say why
-it waits. Without a call nothing changes.
+it waits. Without a call nothing changes. `watched` tells of a thread that waits
+for a pipeline another one makes.
 
 `src/pm_pipeline_watch.rs` (new; `mod` and `pub use` in `src/lib.rs`) and the
 three `watched(..)` calls in `src/api/device.rs`. pm-gpu's `pipeline_watch` test

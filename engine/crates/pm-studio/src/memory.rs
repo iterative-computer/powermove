@@ -1,12 +1,15 @@
 //! What a graphics card has room for, asked before it draws.
 
-/// What a scene may bring at most (`validation::SCENE_BUDGET_BYTES`), its
-/// tree and the pictures on it.
-const SCENE: u64 = 1536 << 20;
+/// What a picture of any size takes: the program's own share of the card, the
+/// light maps, the denoiser's weights and the video encoder. With [`DENOISER`]
+/// it covers the most that films of ten scenes took on an RTX 5080, from
+/// 640×360 to 3840×2160: 2.7 GB at 1920×1080 and 4.7 GB at 3840×2160.
+const ANY: u64 = 1536 << 20;
 
-/// Open Image Denoise's own work, for each pixel of the largest piece it takes
-/// a picture in (`unet_filter.h`, `defaultMaxTileSize`).
-const DENOISER: u64 = 1536;
+/// What Open Image Denoise takes beyond the picture's buffers, for each pixel
+/// of the largest piece it takes a picture in (`unet_filter.h`,
+/// `defaultMaxTileSize`).
+const DENOISER: u64 = 128;
 const PIECE: u64 = 2160 * 2160;
 
 /// How many frames on either side a video frame is averaged with. Every one
@@ -28,19 +31,27 @@ const KEPT: u64 = 12 + 2 * 4;
 /// the relief of surfaces and the first hits (`gpu/surface_grain.rs`).
 const PASSES: u64 = 32 + 16 + 16;
 
-/// The most a picture of this size takes, its scene, the denoiser and what is
-/// kept from the pictures around it included.
-pub fn needed(width: u32, height: u32) -> Result<u64, String> {
+/// What a scene takes on the card: each triangle and placement with the tree
+/// over them while it is built (`validation::validate_scene_budget`), and
+/// `maps` bytes of pictures with their smaller copies.
+pub fn scene(triangles: usize, placements: usize, maps: u64) -> u64 {
+    (triangles as u64 + placements as u64) * 512 + maps / 3 * 4
+}
+
+/// The most a picture of this size takes with a [`scene`], the denoiser and
+/// what is kept from the pictures around it, and a fifth more: running out
+/// halfway is worse than not starting.
+pub fn needed(width: u32, height: u32, scene: u64) -> Result<u64, String> {
     let film = crate::validation::target_bytes(width, height, u64::MAX)?;
     let pixels = u64::from(width) * u64::from(height);
     let around = pixels * (KEPT * (2 * reach(width, height) as u64 + 1) + PASSES);
-    Ok(film + around + pixels.min(PIECE) * DENOISER + SCENE)
+    Ok((film + around + pixels.min(PIECE) * DENOISER + ANY + scene) / 5 * 6)
 }
 
-/// `Err` says what a picture needs and what this card has. A card that
-/// doesn't say is believed to have it.
+/// `Err` says what a picture needs without its scene, and what this card has.
+/// A card that doesn't say is believed to have it.
 pub fn fits(device: &wgpu::Device, width: u32, height: u32) -> Result<(), String> {
-    let needed = needed(width, height)?;
+    let needed = needed(width, height, 0)?;
     match own(device).map(|own| own.told.map_or(own.size, |(free, _)| free)) {
         Some(free) if free < needed => {
             let (needed, free) = (gb(needed), gb(free));

@@ -3130,6 +3130,25 @@ test("with Aero a rail harness keeps the chooser open and switches the harness",
   expect(actions).toEqual([{ type: "setProvider", provider: "claude" }]);
   root.dispose();
 });
+test("where Powermove has no sign-in, Aero says so once and leads to the other providers", async () => {
+  const { root } = mount();
+  const p = fixture();
+  p.snapshot.catalog = harnessCatalog([["gpt-6-sol", "GPT-6 Sol"]], ["low", "high"]);
+  p.snapshot.settings.provider = "aero";
+  p.native.connection = "unavailable";
+  p.native.signedOut = true;
+  p.native.aeroAway = "Aero isn’t here.";
+  const asked: Parameters<Menu>[0][] = [];
+  await root.render(<AgentView publication={p} menu={async (r) => void asked.push(r)} send={() => {}} />);
+  expect(byId(root, "agent-model").props.label).toBe("Connect a provider");
+  await root.drive(byId(root, "agent-model").id, "click");
+  await Promise.resolve();
+  expect(chooserRows(asked[0]!).slice(3).map(([kind, label]) => [kind, label])).toEqual([
+    ["status", "Aero isn’t here."],
+    ["action", "Connect a provider…"],
+  ]);
+  root.dispose();
+});
 test("signed out: the pill reads Sign in to Powermove (Aero, with its mark) or Connect a provider, and opens the rail and one compact card; no line under the composer", async () => {
   for (const [harness, line, pillText, mark, action] of [
     ["aero", "Sign in to Powermove in Settings › Providers", "Sign in to Powermove", "provider.powermove", "Sign In to Powermove…"],

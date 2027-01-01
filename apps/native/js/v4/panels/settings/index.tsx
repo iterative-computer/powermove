@@ -1118,7 +1118,7 @@ function Extensions({ model, bindings, section }: SettingsPanelProps & { section
               <RowCopy title="Files" detail={detail.files.join("\n")} />
               <div metadata={{ settingsLayout: "line" }}>
                 <Button
-                  label="Show in Finder"
+                  label={model.publication.drawn ? "Show in Folder" : "Show in Finder"}
                   disabled={!model.services}
                   onClick={() => {
                     void model.perform({
@@ -1331,7 +1331,7 @@ function Extensions({ model, bindings, section }: SettingsPanelProps & { section
           ) : counts.all === 0 ? (
             <UI.EmptyState
               label="No Extensions Yet"
-              explanation={model.publication.extensionsEmpty || "There are none on this Mac."}
+              explanation={model.publication.extensionsEmpty || `There are none on this ${model.publication.drawn ? "computer" : "Mac"}.`}
               action={null}
             />
           ) : null}

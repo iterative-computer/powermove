@@ -4408,7 +4408,7 @@ fn an_exposure_averages_its_moments() {
 #[test]
 fn a_picture_takes_less_memory_than_is_asked_for_it() {
     use crate::{memory, oidn::Quality, scene};
-    assert!(memory::needed(8192, 4320).is_err());
+    assert!(memory::needed(8192, 4320, 0).is_err());
     let used = |w: u32, h: u32| {
         let mut r = Renderer::new(w, h).expect("GPU");
         let scene = scene::preset("hero", "blue", 0.).unwrap();
@@ -4419,7 +4419,7 @@ fn a_picture_takes_less_memory_than_is_asked_for_it() {
         }
         let report = r.device.generate_allocator_report().expect("Vulkan says what it gave");
         assert!(memory::fits(&r.device, w, h).is_ok());
-        (report.total_allocated_bytes, memory::needed(w, h).unwrap())
+        (report.total_allocated_bytes, memory::needed(w, h, 0).unwrap())
     };
     let (small, large) = (used(320, 180), used(640, 360));
     let a_pixel = (large.0 - small.0) as f64 / f64::from(640 * 360 - 320 * 180);

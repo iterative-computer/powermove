@@ -8,6 +8,8 @@ mod query;
 mod edges;
 mod convergence;
 mod compact;
+mod programs;
+pub use programs::THREAD as PROGRAM_THREAD;
 mod emitters;
 mod glow;
 mod glow_aim;
@@ -361,6 +363,8 @@ struct Rt {
     resampled_src: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     resampled: std::collections::HashMap<(bool, u32, u32, u32, u32), wgpu::ComputePipeline>,
     photons: std::collections::HashMap<Option<u32>, wgpu::ComputePipeline>,
+    /// Being made on other threads ([`programs`]).
+    ahead: Vec<programs::Ahead>,
     group: Option<wgpu::BindGroup>,
     tlas: Option<wgpu::Tlas>,
     blas: Vec<wgpu::Blas>,
@@ -540,6 +544,7 @@ const SPEC2_LIGHT_LINKS: u32 = 1 << 3;
 const SPEC2_GLOW_INLINE: u32 = 1 << 4;
 const SPEC2_GLOW_CROWD: u32 = 1 << 5;
 const SPEC2_GLOW_HAZE: u32 = 1 << 6;
+const SPEC2_GLOWS: u32 = SPEC2_GLOW_INLINE | SPEC2_GLOW_CROWD | SPEC2_GLOW_HAZE;
 /// Flat mirrors and lamps to see in them (`mirrored_lamps`, gpu/mirrors.rs).
 const SPEC2_MIRRORS: u32 = 1 << 7;
 // Guiding depends on this dispatch's actual sample budget and photon map,
@@ -3032,7 +3037,7 @@ impl Renderer {
                 #[cfg(feature = "oidn")]
                 guides_native: [None, None, None],
                 aovs_src: None, aovs: std::collections::HashMap::new(), resampled_src: None, resampled: Default::default(),
-                photons: Default::default(), group: None, tlas: None, blas: Vec::new(), parts: Vec::new(), instance_geometry: Vec::new(),
+                photons: Default::default(), ahead: Vec::new(), group: None, tlas: None, blas: Vec::new(), parts: Vec::new(), instance_geometry: Vec::new(),
             }
         });
         // Software-BVH pipelines compile lazily on hardware-RT devices so cold
@@ -4293,18 +4298,12 @@ impl Renderer {
                     rt.instance_geometry.clear();
                 }
                 if let Some((key, pipe)) = prebuilt_pipe {
-                    if rt.trace_specialized.len() >= 24 {
-                        rt.trace_specialized.clear();
-                    }
-                    rt.trace_specialized.insert(key, pipe);
+                    programs::insert(&mut rt.trace_specialized, 24, key, pipe);
                 }
                 if let Some((key, pair)) = prebuilt_aniso
                     && let Some(split) = rt.aniso_split.as_mut()
                 {
-                    if split.pipelines.len() >= 16 {
-                        split.pipelines.clear();
-                    }
-                    split.pipelines.insert(key, pair);
+                    programs::insert(&mut split.pipelines, 16, key, pair);
                 }
             }
             if self.rt.as_ref().is_some_and(|rt| rt.group.is_none()) {
@@ -5842,11 +5841,8 @@ impl Renderer {
         if split.pipelines.contains_key(&key) {
             return;
         }
-        if split.pipelines.len() >= 16 {
-            split.pipelines.clear();
-        }
         let pair = Self::compile_aniso_split_pair(&self.device, &split.pl, &split.module, mask, caps2, mode_opt);
-        split.pipelines.insert(key, pair);
+        programs::insert(&mut split.pipelines, 16, key, pair);
     }
 
     fn encode_aniso_split_passes(
@@ -5926,11 +5922,8 @@ impl Renderer {
             return existing;
         }
         let key = (mask, caps2, mode_opt);
-        if rt.trace_specialized.len() >= 24 {
-            rt.trace_specialized.clear();
-        }
         let pipe = Self::compile_specialized(&self.device, &rt.pl, &rt.module, mask, caps2, mode_opt);
-        rt.trace_specialized.insert(key, pipe);
+        programs::insert(&mut rt.trace_specialized, 24, key, pipe);
         mask
     }
 
@@ -5939,31 +5932,40 @@ impl Renderer {
         let Some(rt) = self.rt.as_mut() else { return };
         let slot = usize::from(caps2 != 0);
         if rt.opaque_native[slot].is_none() {
-            // can_trace_opaque_native excludes complex shadows, imported maps,
-            // procedural leaves, HDR environments and rigs with >8 emitters.
-            // Compile once for that entire class so edits to lights, lens or
-            // materials never have to wait for another Native pipeline.
-            // No pass adds the light of glowing meshes here, so SPEC_GLOW would
-            // lose what bounces find of those that glow.rs listed before.
-            let mask = !(SPEC_TRANSMISSION | SPEC_ALPHA_CUTOUT | SPEC_IMPORTED_EXT_MAPS
-                | SPEC_IMPORTED_NORMALS | SPEC_THIN_LEAF | SPEC_LIGHT_TREE | SPEC_ENV_TEX | SPEC_GLOW);
-            rt.opaque_native[slot] = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("studio native opaque shadows"),
-                layout: Some(&rt.pl),
-                module: &rt.module,
-                entry_point: Some("main"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[
-                        ("opaque_native", 1.0),
-                        ("trace_mode", 3.0),
-                        ("cap_mask", f64::from(mask)),
-                        ("cap_mask2", f64::from(caps2 | SPEC2_TRANSFORMED_INSTANCES)),
-                    ],
-                    ..Default::default()
-                },
-                cache: None,
-            }));
+            rt.opaque_native[slot] = Some(Self::compile_opaque_native(&self.device, &rt.pl, &rt.module, caps2));
         }
+    }
+
+    fn compile_opaque_native(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        caps2: u32,
+    ) -> wgpu::ComputePipeline {
+        // can_trace_opaque_native excludes complex shadows, imported maps,
+        // procedural leaves, HDR environments and rigs with >8 emitters.
+        // Compile once for that entire class so edits to lights, lens or
+        // materials never have to wait for another Native pipeline.
+        // No pass adds the light of glowing meshes here, so SPEC_GLOW would
+        // lose what bounces find of those that glow.rs listed before.
+        let mask = !(SPEC_TRANSMISSION | SPEC_ALPHA_CUTOUT | SPEC_IMPORTED_EXT_MAPS
+            | SPEC_IMPORTED_NORMALS | SPEC_THIN_LEAF | SPEC_LIGHT_TREE | SPEC_ENV_TEX | SPEC_GLOW);
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("studio native opaque shadows"),
+            layout: Some(layout),
+            module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[
+                    ("opaque_native", 1.0),
+                    ("trace_mode", 3.0),
+                    ("cap_mask", f64::from(mask)),
+                    ("cap_mask2", f64::from(caps2 | SPEC2_TRANSFORMED_INSTANCES)),
+                ],
+                ..Default::default()
+            },
+            cache: None,
+        })
     }
 
     #[cfg(feature = "oidn")]
@@ -6019,31 +6021,39 @@ impl Renderer {
         if let Some(existing) = rt.find_specialized_photons(mask) {
             return existing;
         }
+        let pipeline = Self::compile_photons(&self.device, &rt.pl, &rt.module, mask, self.photon_replay.is_some());
+        programs::insert(&mut rt.photons, 8, mask, pipeline);
+        mask
+    }
+
+    fn compile_photons(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        module: &wgpu::ShaderModule,
+        mask: Option<u32>,
+        replay: bool,
+    ) -> wgpu::ComputePipeline {
         // Only specialize the temporal path. Other modes and scenes without
         // validated capabilities keep the general photon kernel.
         let constants = mask.map(|m| [
             ("cap_mask", f64::from(m)), ("trace_mode", 2.),
-            ("photon_replay", f64::from(self.photon_replay.is_some() as u8)),
+            ("photon_replay", f64::from(replay as u8)),
         ]);
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("photons"),
-            layout: Some(&rt.pl),
-            module: &rt.module,
+            layout: Some(layout),
+            module,
             entry_point: Some("photons"),
             compilation_options: wgpu::PipelineCompilationOptions {
                 constants: constants.as_ref().map_or(&[], |values| values.as_slice()),
                 ..Default::default()
             },
             cache: None,
-        });
-        if rt.photons.len() >= 8 {
-            rt.photons.clear();
-        }
-        rt.photons.insert(mask, pipeline);
-        mask
+        })
     }
 
-    fn ensure_rt_resampled(&mut self, key: (bool, u32, u32, u32, u32)) {
+    /// The source and layout of the tracer that reuses light.
+    fn ensure_resampled_source(&mut self) {
         let (Some(rt), Some(resampling)) = (self.rt.as_mut(), self.resampling.as_ref()) else {
             return;
         };
@@ -6060,17 +6070,19 @@ impl Renderer {
             });
             rt.resampled_src = Some((ris_module, ris_layout));
         }
-        let (ris_module, ris_layout) = rt.resampled_src.as_ref().unwrap();
+    }
+
+    fn ensure_rt_resampled(&mut self, key: (bool, u32, u32, u32, u32)) {
+        self.ensure_resampled_source();
+        let Some(rt) = self.rt.as_mut() else { return };
+        let Some((ris_module, ris_layout)) = rt.resampled_src.as_ref() else { return };
         // Use the same material specialization for reused and fresh lighting.
         // Otherwise every live bounce still runs the full general shader.
         if rt.resampled.contains_key(&key) {
             return;
         }
-        if rt.resampled.len() >= 16 {
-            rt.resampled.clear();
-        }
         let pipe = Self::compile_resampled(&self.device, ris_layout, ris_module, key);
-        rt.resampled.insert(key, pipe);
+        programs::insert(&mut rt.resampled, 16, key, pipe);
     }
 
     fn compile_resampled(
@@ -6353,8 +6365,8 @@ impl Renderer {
         if self.live { 1 } else if self.instant_cycles { 3 } else if self.instant_neural { 2 } else { 0 }
     }
 
-    /// Choose how to trace the current scene and compile what that needs.
-    fn prepare_trace(&mut self, mode_opt: u32, photons: bool, bounces: u32, path_guiding: bool) -> TraceKernel {
+    /// Choose how to trace the current scene.
+    fn choose_trace(&mut self, mode_opt: u32, photons: bool, bounces: u32, path_guiding: bool) -> TraceKernel {
         let use_rt = self.uses_hardware_rt();
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         if mode_opt == 2 {
@@ -6394,7 +6406,7 @@ impl Renderer {
         };
         let opaque_native = mode_opt == 3 && self.can_trace_opaque_native();
         let mask = self.trace_mask(photons, mode_opt);
-        let mut kernel = TraceKernel {
+        TraceKernel {
             mode_opt,
             use_rt,
             opaque_native,
@@ -6408,7 +6420,13 @@ impl Renderer {
             gi,
             glow_add: None,
             lean: None,
-        };
+        }
+    }
+
+    /// Choose how to trace the current scene and compile what that needs.
+    fn prepare_trace(&mut self, mode_opt: u32, photons: bool, bounces: u32, path_guiding: bool) -> TraceKernel {
+        let mut kernel = self.choose_trace(mode_opt, photons, bounces, path_guiding);
+        let TraceKernel { use_rt, opaque_native, mask, .. } = kernel;
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
         if mode_opt == 2 && self.trace_with_stand_in(&mut kernel) {
             return kernel;
@@ -6424,7 +6442,7 @@ impl Renderer {
                 let resolved = self.ensure_rt_trace_specialized(mask, kernel.caps2, mode_opt);
                 kernel.mask = Some(resolved);
                 if mode_opt == 3 && self.glow_aim.splits() {
-                    let caps2 = kernel.caps2 & !(SPEC2_GLOW_INLINE | SPEC2_GLOW_CROWD | SPEC2_GLOW_HAZE);
+                    let caps2 = kernel.caps2 & !SPEC2_GLOWS;
                     kernel.lean = Some((self.ensure_rt_trace_specialized(mask, caps2, mode_opt), caps2));
                 }
             } else {
@@ -6639,6 +6657,12 @@ impl Renderer {
         {
             self.plan_floor_light();
             self.ensure_floor_light();
+        }
+        let gives_way = || cancelled() || progress.is_some_and(|p| !p(0, spp));
+        if !self.trace_programs_come(mode_opt, photons, bounces, path_guiding, &gives_way) {
+            self.film_reset = film_reset;
+            self.note_doubt = note_doubt;
+            return start.elapsed().as_secs_f64() * 1000.;
         }
         let kernel = self.prepare_trace(mode_opt, photons, bounces, path_guiding);
         let use_reservoirs = kernel.uses_reservoirs();
@@ -6971,11 +6995,10 @@ impl Renderer {
         let caps2 = self.effective_scene_caps2(0);
         // Compile a single RT pipeline (`main_compact`) for BOTH base and
         // compacted adaptive passes, cutting cold Metal shader compile time in half.
-        while interrupt.is_some() && !self.compact_pipeline_comes(specialize_mask, caps2, opaque_native) {
-            if cancelled() {
-                return Err(crate::SUPERSEDED.into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        if interrupt.is_some()
+            && !programs::wait_for(&cancelled, || self.compact_pipeline_comes(specialize_mask, caps2, opaque_native))
+        {
+            return Err(crate::SUPERSEDED.into());
         }
         self.ensure_compact_pipeline(specialize_mask, caps2, opaque_native);
         let glow_add = self.ensure_glow_add(specialize_mask.filter(|_| use_rt));

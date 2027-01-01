@@ -10,6 +10,12 @@ pub fn here() -> bool {
     DRAWS.get()
 }
 
+/// Whether the thread makes the tracer's programs ahead. Who waits for one
+/// tells of that itself.
+pub fn ahead() -> bool {
+    std::thread::current().name() == Some(pm_studio::gpu::PROGRAM_THREAD)
+}
+
 /// Until it is dropped.
 pub(crate) struct Drawing {
     before: bool,

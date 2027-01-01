@@ -34,6 +34,23 @@ pub(super) struct Search {
     dismiss: Rc<RefCell<Option<String>>>,
 }
 
+/// A key typed at the end of a menu's search. False when it isn't text.
+pub(super) fn typed(query: &mut String, key: &str, text: Option<&str>) -> bool {
+    match key {
+        "backspace" => {
+            query.pop();
+        }
+        "space" => query.push(' '),
+        _ => {
+            let Some(text) = text.filter(|s| !s.chars().any(char::is_control)) else {
+                return false;
+            };
+            query.push_str(text);
+        }
+    }
+    true
+}
+
 impl Search {
     pub fn width(&self) -> f32 {
         if self.palette { 492. } else { 300. }
@@ -108,21 +125,11 @@ impl Search {
 
     pub fn edit(&mut self, key: &str, text: Option<&str>) -> bool {
         let mut query = self.model.query.clone();
-        match key {
-            "backspace" => {
-                query.pop();
-            }
-            "space" => query.push(' '),
-            _ => {
-                if let Some(text) = text.filter(|s| !s.chars().any(char::is_control)) {
-                    query.push_str(text);
-                } else {
-                    return false;
-                }
-            }
+        let changed = typed(&mut query, key, text);
+        if changed {
+            self.model.search(query);
         }
-        self.model.search(query);
-        true
+        changed
     }
 
     pub fn choose(&self, key: &str, window: &mut Window, _: &mut App) -> bool {
