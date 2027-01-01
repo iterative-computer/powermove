@@ -4372,6 +4372,14 @@ impl Controller {
                             if let Ok(ticket) = shown {
                                 let _ = ticket.await;
                             }
+                            // Reopening the same page need not change the
+                            // model. Ask it for its sidebar before we draw.
+                            #[cfg(not(target_os = "macos"))]
+                            if id_show == "settings"
+                                && let Ok(ticket) = told.panel_act("settings", &json!({ "tell": true }))
+                            {
+                                let _ = ticket.await;
+                            }
                         })
                         .await;
                     let _ = this.update(cx, |v, cx| {
