@@ -5778,15 +5778,16 @@ impl Render for StoreWindow {
         let search_width = SEARCH_MAX.min(sheet - SEARCH_ROOM).max(CARD_LEAST);
         let search = match self.search.clone() {
             Some(field) => div()
-                .flex_none()
                 .flex()
                 .items_center()
                 .h(px(m.control))
                 .child(field),
             None => self.kit().search(None, Some(SEARCH_KEY)),
         }
-        .w(px(search_width));
-        let side = || div().flex().flex_1().min_w(px(0.)).items_center();
+        .w(px(search_width))
+        .flex_shrink_1()
+        .min_w(px(0.));
+        let side = || div().flex().flex_1().items_center();
         // A page over another leads back to it; each page names itself.
         let back = (publishing || self.detail.is_some()).then(|| {
             let page = self.page.title();

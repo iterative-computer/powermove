@@ -255,7 +255,7 @@ impl Render for TasksWindow {
                 ))
             })
             .children(rows);
-        kit.utility_window(TITLE, body.into_any_element(), vec![])
+        kit.utility_window(TITLE, [0.; 2], body.into_any_element(), vec![])
     }
 }
 
