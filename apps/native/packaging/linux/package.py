@@ -14,6 +14,13 @@ APP = "com.zellzoi.powermove"
 # The system supplies glibc, its loader and hardware drivers.
 SYSTEM = re.compile(r"lib(c|m|mvec|dl|pthread|rt|util|resolv|anl)\.so\.|lib(nvidia-|cuda\.)")
 
+# What the graphics driver and the sound plugins load too. Theirs may need a
+# newer one than ours, and whichever is loaded first serves both: the system's
+# own goes first, ours only stands in for what it hasn't got (the launcher).
+SHARED = re.compile(
+    r"lib(stdc\+\+|gcc_s|z|expat|ffi|drm|gbm|EGL|GLdispatch|vulkan|asound|X11|Xau|Xdmcp|Xext|xcb|bsd|md"
+    r"|wayland-(client|server|egl))\.so\.")
+
 
 def command(*args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs)
@@ -84,9 +91,15 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
         rpath = "$ORIGIN" if binary.parent == lib else "$ORIGIN/../lib"
         command("patchelf", "--force-rpath", "--set-rpath", rpath, binary)
 
-    for binary in binaries + list(lib.iterdir()):
+    stand_ins = [file for file in lib.iterdir() if SHARED.match(file.name)]
+    for file in stand_ins:
+        command("patchelf", "--remove-rpath", file)
+        (lib / "stand-in" / file.name).mkdir(parents=True)
+        file.rename(lib / "stand-in" / file.name / file.name)
+
+    for binary in binaries + [file for file in lib.iterdir() if file.is_file()]:
         for name, source in dependencies(binary, dict(os.environ, LD_LIBRARY_PATH="")):
-            if source.resolve().parent != lib.resolve():
+            if not SHARED.match(name) and source.resolve().parent != lib.resolve():
                 raise SystemExit(f"{binary.name} still loads {name} outside the package")
     copy(HERE / "install-desktop", root / "install-desktop")
     copy(HERE / f"{APP}.desktop", root / f"share/applications/{APP}.desktop")

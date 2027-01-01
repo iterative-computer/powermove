@@ -20,4 +20,16 @@ fi
 if [ -z "${XKB_CONFIG_ROOT:-}" ] && [ ! -d /usr/share/X11/xkb ]; then
     export XKB_CONFIG_ROOT="$bin/../share/X11/xkb"
 fi
+
+# Ours stand in only for what this system hasn't got: its graphics driver may
+# need newer ones than we built with.
+tab=$(printf '\t')
+have=$(PATH="$PATH:/usr/sbin:/sbin" ldconfig -p 2>/dev/null | grep x86-64 || true)
+for dir in "$bin"/../lib/stand-in/*; do
+    case $have in
+    *"${tab}${dir##*/} ("*) ;;
+    *) LD_LIBRARY_PATH=${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$dir ;;
+    esac
+done
+[ -z "${LD_LIBRARY_PATH:-}" ] || export LD_LIBRARY_PATH
 exec "$bin/powermove-native.bin" "$@"
