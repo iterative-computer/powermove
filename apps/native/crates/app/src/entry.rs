@@ -401,6 +401,15 @@ pub(crate) fn note_active(window: AnyWindowHandle, cx: &mut App) {
     cx.default_global::<Entries>().last = Some(window);
 }
 
+/// The editor window someone was in last, else any that is still open.
+#[cfg(target_os = "linux")]
+pub(crate) fn last_editor(cx: &App) -> Option<AnyWindowHandle> {
+    let open = editor_windows(cx);
+    let last = cx.try_global::<Entries>()?.last;
+    let mut windows = open.iter().map(|(_, window)| *window);
+    windows.clone().find(|window| Some(*window) == last).or_else(|| windows.next())
+}
+
 /// The editor in the window with this id, if it is still open.
 pub fn editor(window: u64, cx: &App) -> Option<Entity<Controller>> {
     cx.try_global::<Entries>()?

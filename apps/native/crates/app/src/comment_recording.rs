@@ -4,7 +4,7 @@
 //!
 //! The picture comes from this app's own window. The desktop handles
 //! access to the microphone. The window has no pointer in it, so one
-//! is drawn on each frame. A worker fits and pipes frames to FFmpeg at
+//! is drawn on each frame. A worker fits and encodes frames at
 //! the clock's rate, repeating the last if the next one isn't ready.
 #[cfg(target_os = "macos")]
 use objc2::rc::{Allocated, Retained};
@@ -15,6 +15,7 @@ use objc2::{class, msg_send};
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSBundle, NSError, NSNumber, NSString, NSURL};
 use pm_shell::window_capture::Area;
+#[cfg(target_os = "macos")]
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,8 +30,6 @@ use pm_audio::device::input::Microphone;
 
 #[cfg(target_os = "macos")]
 const VIDEO: &[&str] = &["h264_videotoolbox", "-allow_sw", "1"];
-#[cfg(target_os = "linux")]
-const VIDEO: &[&str] = &["h264_nvenc", "-profile:v", "high"];
 #[cfg(target_os = "macos")]
 const AUDIO: &[&str] = &["-c", "copy"];
 #[cfg(target_os = "linux")]
@@ -356,14 +355,21 @@ fn run(ffmpeg: &Path, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 /// Films until `stop`, keeping as many frames as the clock has passed.
 fn film(
     ffmpeg: &Path,
-    out: &Path,
+    #[cfg(target_os = "macos")] out: &Path,
+    #[cfg(target_os = "linux")] mut video: linux::Video,
     shot: &Mutex<Shot>,
     stop: &AtomicBool,
     began: Instant,
     camera: impl Fn(Shot) -> Option<image::RgbaImage> + Send + 'static,
 ) -> Result<(), String> {
     let first = lock(shot).area;
+    #[cfg(target_os = "linux")]
+    let (w, h) = video.size();
+    #[cfg(target_os = "linux")]
+    let mut append = |frame: &[u8]| video.write(frame);
+    #[cfg(target_os = "macos")]
     let (w, h) = dimensions(first.w, first.h);
+    #[cfg(target_os = "macos")]
     let mut encoder = Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
         .arg(format!("{w}x{h}"))
@@ -379,13 +385,16 @@ fn film(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| NOT_STARTED.to_owned())?;
+    #[cfg(target_os = "macos")]
     let mut pipe = encoder.stdin.take().ok_or(NOT_STARTED)?;
+    #[cfg(target_os = "macos")]
+    let mut append = |frame: &[u8]| pipe.write_all(frame).map_err(|_| NOT_SAVED.to_owned());
     let mut written = 0u64;
     let mut frame: Option<Vec<u8>> = None;
     // The comment's card leaves the screen as the take starts: the picture
     // without it is the take's from its first frame.
     std::thread::sleep(CLEARED);
-    let result = loop {
+    let result = 'capture: loop {
         let ending = stop.load(Ordering::Acquire);
         let mut now = *lock(shot);
         // Whole points, as the size is: an exact fit is never resampled.
@@ -399,16 +408,11 @@ fn film(
         }
         let due = (began.elapsed().as_secs_f64() * f64::from(FPS)) as u64 + 1;
         if let Some(frame) = &frame {
-            let mut failed = false;
             while written < due {
-                if pipe.write_all(frame).is_err() {
-                    failed = true;
-                    break;
+                if let Err(error) = append(frame) {
+                    break 'capture Err(error);
                 }
                 written += 1;
-            }
-            if failed {
-                break Err(NOT_SAVED.to_owned());
             }
         }
         if ending {
@@ -417,9 +421,14 @@ fn film(
         let next = began + Duration::from_secs_f64(due as f64 / f64::from(FPS));
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     };
-    drop(pipe);
-    let ended = encoder.wait().is_ok_and(|s| s.success());
-    result.and_then(|()| ended.then_some(()).ok_or_else(|| NOT_SAVED.to_owned()))
+    #[cfg(target_os = "linux")]
+    return result.and_then(|()| video.finish(ffmpeg));
+    #[cfg(target_os = "macos")]
+    {
+        drop(pipe);
+        let ended = encoder.wait().is_ok_and(|s| s.success());
+        result.and_then(|()| ended.then_some(()).ok_or_else(|| NOT_SAVED.to_owned()))
+    }
 }
 
 /// Puts the picture and the voice in one file, small enough to attach.
@@ -435,6 +444,18 @@ fn join(ffmpeg: &Path, video: &Path, audio: &Path, out: &Path, seconds: f64) -> 
     if std::fs::metadata(out).map_err(|_| NOT_SAVED)?.len() <= FITS {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = seconds;
+        Err("The recording is too large to attach. Try a shorter take.".into())
+    }
+    #[cfg(target_os = "macos")]
+    shrink(ffmpeg, out, seconds)
+}
+
+#[cfg(target_os = "macos")]
+fn shrink(ffmpeg: &Path, out: &Path, seconds: f64) -> Result<(), String> {
+    let o = std::ffi::OsStr::new;
     let bits = (FITS as f64 * 8. * 0.9 / seconds.max(1.) - AUDIO_BITS).max(150_000.) as u64;
     let small = out.with_extension("small.mp4");
     let bitrate = bits.to_string();
@@ -483,21 +504,35 @@ impl Recorder {
         let microphone = Microphone::start(&parts.path().join("voice.m4a")).ok_or(NOT_STARTED)?;
         Self::film(ffmpeg, shot, parts, Some(microphone), window_camera)
     }
-    pub(crate) fn film(
+    #[cfg(test)]
+    pub(crate) fn test_film(
+        ffmpeg: PathBuf, shot: Shot, parts: tempfile::TempDir, camera: Camera,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        let video = linux::Video::open(parts.path(), shot, None)?;
+        Self::film(ffmpeg, shot, parts, None, #[cfg(target_os = "linux")] video, camera)
+    }
+    fn film(
         ffmpeg: PathBuf,
         shot: Shot,
         parts: tempfile::TempDir,
         microphone: Option<Microphone>,
+        #[cfg(target_os = "linux")] video: linux::Video,
         camera: impl Fn(Shot) -> Option<image::RgbaImage> + Send + 'static,
     ) -> Result<Self, String> {
         let (began, stop) = (Instant::now(), Arc::new(AtomicBool::new(false)));
         let shot = Arc::new(Mutex::new(shot));
         let worker = {
             let (ffmpeg, shot, stop) = (ffmpeg.clone(), shot.clone(), stop.clone());
-            let out = parts.path().join("picture.mp4");
+            #[cfg(target_os = "macos")]
+            let video = parts.path().join("picture.mp4");
             std::thread::Builder::new()
                 .name("pm-comment-recording".into())
-                .spawn(move || film(&ffmpeg, &out, &shot, &stop, began, camera))
+                .spawn(move || {
+                    #[cfg(target_os = "macos")]
+                    let video = video.as_path();
+                    film(&ffmpeg, video, &shot, &stop, began, camera)
+                })
                 .map_err(|_| NOT_STARTED)?
         };
         Ok(Self {
@@ -669,7 +704,7 @@ mod tests {
         let shot = Shot { window: 0, area: Area { x: 0., y: 0., w: 320., h: 180. } };
         let camera: Camera =
             |s| Some(image::RgbaImage::from_pixel(s.area.w as u32, s.area.h as u32, image::Rgba([9, 90, 200, 255])));
-        let mut take = Recorder::film(ffmpeg, shot, parts, None, camera).unwrap();
+        let mut take = Recorder::test_film(ffmpeg, shot, parts, camera).unwrap();
         std::thread::sleep(Duration::from_millis(30));
         for i in 0..10 {
             assert!(take.tick(Some(shot), view(f64::from(i) * 0.1, 1.)));

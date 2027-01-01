@@ -32,9 +32,9 @@ def openssl3():
 
 def npm(latest, **days):
     """{version: days since it was published}, as Claude Code's packages list
-    it and as Codex's one package does, a build for each Mac beside it."""
+    it and as Codex's one package does, a build for each machine beside it."""
     versions = {v.replace("_", ".").lstrip("v"): d for v, d in days.items()}
-    versions |= {f"{v}-darwin-{arch}": d for v, d in versions.items() for arch in tool.ARCHES}
+    versions |= {f"{v}-{tool.system(arch)}": d for v, d in versions.items() for arch in (*tool.ARCHES, tool.LINUX)}
     return {"dist-tags": {"latest": latest},
             "time": {v: (NOW - datetime.timedelta(days=d)).isoformat().replace("+00:00", "Z") for v, d in versions.items()},
             "versions": {v: {"dist": {"integrity": SUM, "tarball": tool.REGISTRY + "x.tgz"}} for v in versions}}
@@ -121,7 +121,52 @@ for line in sys.stdin:
                 self.unpack(CODEX, [(inside + "bin/codex", 0o755), (inside + path, 0o644)])
         self.assertEqual(list(outside.iterdir()), [])
 
-    def unpack(self, runtime, members):
+    def test_linux_takes_its_own_build(self):
+        inside = "package/vendor/x86_64-unknown-linux-musl/"
+        tree = self.unpack(CODEX, [(inside + "bin/codex", 0o755), (inside + "codex-resources/bwrap", 0o755),
+                                   ("package/vendor/x86_64-apple-darwin/bin/codex", 0o755)], tool.LINUX)
+        self.assertEqual(sorted(f.name for f in tree.rglob("*") if f.is_file()), ["bwrap", "codex"])
+        self.assertEqual(CLAUDE.package(tool.LINUX), "@anthropic-ai/claude-code-linux-x64")
+        self.assertEqual(CODEX.published("999.0.1", tool.LINUX), "999.0.1-linux-x64")
+
+    @unittest.skipUnless(shutil.which("gpg"), "needs GnuPG")
+    def test_a_linux_claude_code_needs_anthropics_word(self):
+        tree = self.unpack(CLAUDE, [("package/claude", 0o755)], tool.LINUX)
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        gpg = ["gpg", "--homedir", folder, "--batch", "--yes", "--passphrase", ""]
+        run = lambda *args: subprocess.run([*gpg, *args], check=True, capture_output=True, text=True).stdout
+        run("--quick-generate-key", "someone", "ed25519", "sign")
+        key = next(line.split(":")[9] for line in run("--list-keys", "--with-colons").splitlines() if line.startswith("fpr"))
+        sent = {"claude-code.asc": run("--armor", "--export").encode()}
+
+        def manifest(version, checksum):
+            said = json.dumps({"version": version, "platforms": {tool.LINUX: {"checksum": checksum}}})
+            (folder / "m").write_text(said)
+            run("--detach-sign", "--armor", "--output", folder / "s", folder / "m")
+            sent.update({"manifest.json": said.encode(), "manifest.json.sig": (folder / "s").read_bytes()})
+
+        def vouched(trusted=key):
+            with tempfile.TemporaryDirectory() as work, mock.patch.multiple(
+                    tool, ANTHROPIC_SIGNER=trusted,
+                    download=lambda url, target: Path(target).write_bytes(sent[url.rsplit("/", 1)[1]])), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                tool.vouched(CLAUDE, "999.0.1", tree, Path(work))
+
+        ours = tool.sha256(tree / "bin/claude")
+        manifest("999.0.1", ours)
+        vouched()
+        with self.assertRaises(SystemExit):
+            vouched("0" * 40)
+        sent["manifest.json"] += b" "
+        with self.assertRaises(SystemExit):
+            vouched()
+        for version, checksum in (("999.0.0", ours), ("999.0.1", "0" * 64)):
+            manifest(version, checksum)
+            with self.subTest(version), self.assertRaises(SystemExit):
+                vouched()
+
+    def unpack(self, runtime, members, arch="arm64"):
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)
         with tarfile.open(folder / "a.tgz", "w:gz") as tar:
@@ -130,7 +175,7 @@ for line in sys.stdin:
                 member.type, member.mode, member.linkname = (kind or [tarfile.REGTYPE])[0], mode, "/bin/ls"
                 member.size = 0 if kind else 2
                 tar.addfile(member, io.BytesIO(b"hi"))
-        tool.unpack(runtime, folder / "a.tgz", "arm64", folder / "tree")
+        tool.unpack(runtime, folder / "a.tgz", arch, folder / "tree")
         return folder / "tree"
 
     @unittest.skipUnless(sys.platform == "darwin", "needs codesign")
@@ -167,9 +212,10 @@ class Approving:
         self.runtime.key.write_text(base64.b64encode(public[-32:]).decode() + "\n")
         return private.decode()
 
-    def approve(self, version="", sums=SUM, **more):
+    def approve(self, version="", **more):
         doc = npm(version, **{"v" + version.replace(".", "_"): 2}) if version else {}
-        env = {self.runtime.secret: self.private, "VERSION": version, "ARM64": sums, "X64": sums, "MODELS": json.dumps(MODELS[self.runtime])}
+        env = {self.runtime.secret: self.private, "VERSION": version, "ARM64": SUM, "X64": SUM, "LINUX": SUM, "LINUX_SIZE": "9",
+               "MODELS": json.dumps(MODELS[self.runtime])}
         with mock.patch.object(tool, "packument", lambda runtime, arch: doc), mock.patch.dict(os.environ, env | more), \
                 contextlib.redirect_stdout(io.StringIO()):
             tool.approve(self.runtime)
@@ -178,7 +224,9 @@ class Approving:
     def test_each_approval_follows_the_last_and_going_back_pauses(self):
         self.assertEqual(tool.approved(self.runtime), (None, None))
         first = self.approve("999.0.1")
-        self.assertEqual((first["sequence"], first[self.runtime.name]["version"], first["paused"]), (1, "999.0.1", False))
+        self.assertEqual((first["sequence"], first["paused"]), (1, False))
+        self.assertEqual(first[self.runtime.name], {"version": "999.0.1", "arm64": SUM, "x64": SUM,
+                                                    "linux-x64": {"integrity": SUM, "size": 9}})
         self.assertEqual(self.approve("999.0.2")["sequence"], 2)
         back = self.approve("999.0.1")
         self.assertEqual((back["sequence"], back["paused"]), (3, True))
@@ -203,8 +251,9 @@ class Approving:
         self.assertIn("Paused", said.getvalue())
 
     def test_what_was_tested_is_what_is_signed(self):
-        with self.assertRaises(SystemExit):
-            self.approve("999.0.1", sums="sha512-other")
+        for build in ("ARM64", "X64", "LINUX"):
+            with self.subTest(build), self.assertRaises(SystemExit):
+                self.approve("999.0.1", **{build: "sha512-other"})
         self.assertEqual(tool.approved(self.runtime), (None, None))
 
     def test_another_keys_approval_is_refused(self):

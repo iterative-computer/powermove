@@ -3025,7 +3025,7 @@ for line in sys.stdin:
     /// `runtime` 999.0.0, which is `script`, approved: its key and its files.
     fn approved(runtime: Runtime, script: &str) -> (String, String, BTreeMap<String, Vec<u8>>) {
         let (integrity, mut files) = package(runtime, "999.0.0", script);
-        let release = json!({"version":"999.0.0","arm64":integrity,"x64":integrity});
+        let release = json!({"version":"999.0.0","arm64":integrity,"x64":integrity,"linux-x64":{"integrity":integrity}});
         let payload = json!({"sequence":1,(runtime.name()):release});
         let (key, approval) = crate::approved::tests::signed(runtime, &payload);
         files.insert(format!("{}-runtime/approved.json", runtime.name()), approval);
@@ -3108,7 +3108,7 @@ for line in sys.stdin:
     /// `version` of `runtime` approved: the variable for its key, the key,
     /// and the file.
     fn approval(runtime: Runtime, sequence: u64, version: &str, integrity: &str) -> (String, String, Vec<u8>) {
-        let release = json!({"version":version,"arm64":integrity,"x64":integrity});
+        let release = json!({"version":version,"arm64":integrity,"x64":integrity,"linux-x64":{"integrity":integrity}});
         let payload = json!({"sequence":sequence,(runtime.name()):release});
         let (key, file) = crate::approved::tests::signed(runtime, &payload);
         (format!("PM_{}_APPROVAL_KEY", runtime.name().to_uppercase()), key, file)

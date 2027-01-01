@@ -6596,7 +6596,7 @@ fn a_recording_over_the_viewer_goes_with_its_comment(cx: &mut TestAppContext) {
     let parts = tempfile::tempdir().unwrap();
     crate::comment_recording::test_voice(&ffmpeg, parts.path());
     let area = pm_shell::window_capture::Area { x: 0., y: 0., w: 320., h: 180. };
-    let take = Take::film(ffmpeg, Shot { window: 0, area }, parts, None, |s| {
+    let take = Take::test_film(ffmpeg, Shot { window: 0, area }, parts, |s| {
         Some(image::RgbaImage::from_pixel(s.area.w as u32, s.area.h as u32, image::Rgba([9, 90, 200, 255])))
     })
     .unwrap();

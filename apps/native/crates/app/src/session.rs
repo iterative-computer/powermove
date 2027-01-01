@@ -5713,7 +5713,7 @@ impl Controller {
     /// The launcher's task switch. The main thread never waits on the Agent
     /// panel's state (a launch can hold it while its completion waits behind
     /// an agent's project check): busy, it tries again on the next frame.
-    fn switch_agent_task(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn switch_agent_task(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let busy = self
             .builtins
             .runtime

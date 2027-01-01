@@ -6,6 +6,19 @@ use pm_kernel::{Published, project_io::MediaTable};
 use pm_model::{Node, NodeKind};
 use std::{collections::BTreeSet, sync::Arc};
 
+/// Projects can store their layers at the root or in composition nodes.
+#[cfg(target_os = "linux")]
+fn has_captions(root: &Node) -> bool {
+    let in_comp = |comp: &Node| {
+        pm_kernel::model::layers_of(comp)
+            .any(|layer| layer.get("type").and_then(crate::node_string) == Some("captions"))
+    };
+    in_comp(root) || matches!(
+        root.get("comps").map(Node::kind),
+        Some(NodeKind::Object(comps)) if comps.iter().any(|(_, comp)| in_comp(comp))
+    )
+}
+
 #[derive(Clone)]
 pub struct Inputs {
     document: u64,
@@ -370,10 +383,7 @@ impl Controller {
         };
         let root = self.published.as_ref().and_then(|p| p.snapshot.root());
         #[cfg(target_os = "linux")]
-        if root.is_some_and(|root| {
-            pm_kernel::model::layers_of(root)
-                .any(|layer| layer.get("type").and_then(crate::node_string) == Some("captions"))
-        }) {
+        if root.is_some_and(has_captions) {
             crate::transcription::prepare::likely();
         }
         let assets = root.and_then(|r| r.get("assets"));
@@ -482,6 +492,16 @@ impl Controller {
 mod tests {
     use super::*;
     use pm_kernel::project_io::{MediaEntry, MediaSource};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_speech_preparation_finds_caption_layers_in_either_project_layout() {
+        let has = |json: &str| has_captions(&Node::parse_bytes(json.as_bytes(), 1).unwrap());
+        assert!(has(r#"{"layers":[{"type":"captions"}]}"#));
+        assert!(has(r#"{"comps":{"A":{"layers":[]},"B":{"layers":[{"type":"captions"}]}}}"#));
+        assert!(!has(r#"{"comps":{"A":{"layers":[{"type":"audio","name":"captions"}]}}}"#));
+    }
+
     fn inputs(document: u64, asset: &str) -> Inputs {
         Inputs {
             document,

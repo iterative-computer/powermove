@@ -40,6 +40,7 @@ jobs:
       version: ${{ steps.pick.outputs.version }}
       arm64: ${{ steps.pick.outputs.arm64 }}
       x64: ${{ steps.pick.outputs.x64 }}
+      linux: ${{ steps.pick.outputs.linux }}
       models: ${{ steps.pick.outputs.models }}
       refs: ${{ steps.pick.outputs.refs }}
     steps:
@@ -95,13 +96,58 @@ jobs:
           export "$candidate=$RUNNER_TEMP/candidate/bin/$RUNTIME"
           cargo test --locked -p pm-agents --test "${RUNTIME}_release" -- --ignored
 
+  # The same release's Linux build, checked before it is run. No secret here
+  # either. With this commit only: no released Powermove for Linux has the test.
+  linux:
+    needs: candidate
+    if: needs.candidate.outputs.due == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      size: ${{ steps.check.outputs.size }}
+    env:
+      CANDIDATE: ${{ github.workspace }}/../candidate
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cosign, which checks OpenAI's signature
+        if: env.RUNTIME == 'codex'
+        run: |
+          set -euo pipefail
+          curl -fsSLo cosign https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64
+          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  cosign" | sha256sum -c
+          sudo install cosign /usr/local/bin/cosign
+          rm cosign
+      - name: Check its checksum and its maker's signature
+        id: check
+        env:
+          VERSION: ${{ needs.candidate.outputs.version }}
+          LINUX: ${{ needs.candidate.outputs.linux }}
+        run: python3 apps/native/packaging/runtime_updates.py "$RUNTIME" linux
+      # What the agents' own sandboxes need, as Powermove's package asks for.
+      - name: Bubblewrap and socat
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Sign in, and a whole turn in each access
+        working-directory: apps/native
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          candidate="PM_$(tr a-z A-Z <<< "$RUNTIME")_CANDIDATE"
+          export "$candidate=$(realpath "$CANDIDATE")/bin/$RUNTIME"
+          cargo test --locked -p pm-agents --test "${RUNTIME}_release" -- --ignored
+
   # Holds the key, so it never runs the candidate. It asks npm again and signs
   # only the checksums that were tested.
   approve:
-    needs: [candidate, test]
+    needs: [candidate, test, linux]
     if: >-
       ${{ !cancelled() && github.repository == 'iterative-computer/powermove' && github.ref == 'refs/heads/main'
-      && (needs.test.result == 'success' || (inputs.withdraw && needs.candidate.result == 'skipped')) }}
+      && ((needs.test.result == 'success' && needs.linux.result == 'success') || (inputs.withdraw && needs.candidate.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Each runtime's key is in an environment of its own; the other's is empty here.
@@ -118,5 +164,7 @@ jobs:
           VERSION: ${{ needs.candidate.outputs.version }}
           ARM64: ${{ needs.candidate.outputs.arm64 }}
           X64: ${{ needs.candidate.outputs.x64 }}
+          LINUX: ${{ needs.candidate.outputs.linux }}
+          LINUX_SIZE: ${{ needs.linux.outputs.size }}
           MODELS: ${{ needs.candidate.outputs.models }}
         run: python3 apps/native/packaging/runtime_updates.py "$RUNTIME" approve
