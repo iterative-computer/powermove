@@ -265,7 +265,7 @@ impl Draw<'_, '_> {
                     view = view.child(
                         div()
                             .mx(px(s.row_inset))
-                            .h(px(t.space.hair))
+                            .h(px(t.metrics.border))
                             .bg(rgb(c.hairline)),
                     );
                 }
