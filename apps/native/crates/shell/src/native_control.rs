@@ -2315,8 +2315,8 @@ impl FormControl {
         match &self.control {
             Control::Popup(popup) if !popup.pullsDown() => {
                 set_rows(&self.target, popup, options, value);
-                // The same rows can have another one chosen: a preset was.
-                self.control.value(value, options);
+                let shown = self.target.ivars().options.borrow().clone();
+                self.control.value(value, &shown);
             }
             Control::Search(field) if field.currentEditor().is_some() => {}
             Control::Text(field) if field.currentEditor().is_some() => {}

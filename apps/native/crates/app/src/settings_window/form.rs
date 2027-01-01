@@ -186,6 +186,8 @@ pub(crate) struct Form {
     scroll: Retained<NSScrollView>,
     document: Pile,
     widgets: HashMap<Id, Widget>,
+    /// The layout each container was made for.
+    layouts: HashMap<Id, String>,
     publication: Option<Publication>,
     reveal: Option<String>,
     recorder: Option<Id>,
@@ -293,6 +295,7 @@ impl Form {
             scroll: scroll.retain(),
             document,
             widgets: HashMap::new(),
+            layouts: HashMap::new(),
             publication: None,
             reveal: None,
             recorder: None,
@@ -484,6 +487,7 @@ impl Form {
             of: self.of,
             surface,
             widgets: &mut self.widgets,
+            layouts: &mut self.layouts,
             seen: HashSet::new(),
             scroll: &self.scroll,
             generation: publication.generation,
@@ -511,6 +515,7 @@ impl Form {
         } = render;
         self.lazy_groups = lazy_groups;
         self.widgets.retain(|id, _| seen.contains(id));
+        self.layouts.retain(|id, _| seen.contains(id));
         self.page
             .ivars()
             .relayout
@@ -584,6 +589,7 @@ impl Form {
                     of: self.of,
                     surface,
                     widgets: &mut self.widgets,
+                    layouts: &mut self.layouts,
                     seen: HashSet::new(),
                     scroll: &self.scroll,
                     generation: publication.generation,
@@ -2290,13 +2296,16 @@ impl DirectRow {
             if wrap {
                 // Its first line sits where a one-line title's would, and the
                 // band grows to hold the rest, with the same air under it.
+                let one = NSTextField::labelWithString(&NSString::from_str("X"), container.mtm());
+                one.setFont(l.downcast_ref::<NSTextField>().and_then(|l| l.font()).as_deref());
+                let air = (self.line_height - one.fittingSize().height) / 2.;
                 next.push(
                     l.topAnchor()
-                        .constraintEqualToAnchor_constant(&band.topAnchor(), title_air()),
+                        .constraintEqualToAnchor_constant(&band.topAnchor(), air),
                 );
                 next.push(
                     band.bottomAnchor()
-                        .constraintGreaterThanOrEqualToAnchor_constant(&l.bottomAnchor(), title_air()),
+                        .constraintGreaterThanOrEqualToAnchor_constant(&l.bottomAnchor(), air),
                 );
                 let snug = band.heightAnchor().constraintEqualToConstant(self.line_height);
                 snug.setPriority(NSLayoutPriorityDefaultLow);
@@ -3065,6 +3074,7 @@ struct Render<'a, 'cx> {
     of: Page,
     surface: &'a Surface,
     widgets: &'a mut HashMap<Id, Widget>,
+    layouts: &'a mut HashMap<Id, String>,
     seen: HashSet<Id>,
     scroll: &'a NSScrollView,
     generation: u64,
@@ -3116,6 +3126,14 @@ impl Render<'_, '_> {
             let view = widget.view().retain();
             self.mark_seen_subtree(id);
             return Some(view);
+        }
+        // A page that takes another's place keeps its nodes: a container made
+        // to stack one page's parts can be the next one's line.
+        if self.layouts.get(&id).is_none_or(|made| made != layout) {
+            self.layouts.insert(id, layout.to_owned());
+            if matches!(self.widgets.get(&id), Some(Widget::Pile(_) | Widget::Line(_) | Widget::Header { .. } | Widget::Row(_))) {
+                self.widgets.remove(&id);
+            }
         }
         let created = !self.widgets.contains_key(&id);
         let mut widget = self
@@ -3909,6 +3927,7 @@ fn text_label(
     // row's controls, which keep theirs (`hold_width`).
     let field = if let Some(lines) = row_copy.and_then(wrap_title).filter(|_| !heading) {
         let field = NSTextField::wrappingLabelWithString(&title, mtm);
+        field.setSelectable(false);
         field.setMaximumNumberOfLines(lines as isize);
         field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         if let Some(cell) = field.cell() {
