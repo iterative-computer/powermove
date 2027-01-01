@@ -6,7 +6,11 @@ Debian 13, Fedora 40 or newer).
 Use an x86-64 Ubuntu 24.04 build environment with Python 3, binutils and
 patchelf. Install libvulkan1, libwayland-client0, libwayland-server0,
 libwayland-egl1, libegl1, libgbm1, libdrm2, libxext6 and xkb-data. Build
-the app, the shader compiler and the media libraries there.
+the app, the shader compiler and the media libraries there. Package from
+that checkout with the Cargo cache, Rust standard library notices, installed
+JavaScript dependencies and Debian copyright files still present. The
+packager reads them offline. About Powermove opens the credits and licences
+in `share/doc/powermove/NOTICE.txt`.
 Set `PM_FFMPEG_DIR` and `OIDN_DIR` to the library prefixes. For video
 thumbnails, filmstrips and skim previews in the Project panel, build
 `ffmpeg` and `ffprobe` under `$PM_FFMPEG_DIR/bin` with the `scale`,
