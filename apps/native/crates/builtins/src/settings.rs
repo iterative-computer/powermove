@@ -115,7 +115,10 @@ impl Backend {
         rows.splice(last..last, macs);
         rows.extend(self.workspace_rows("workspaces"));
         rows.extend(self.providers_rows());
-        rows.push(notification_row());
+        // Only the Mac's are sent so far.
+        if cfg!(target_os = "macos") {
+            rows.push(notification_row());
+        }
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
         let on = self.kernel.state().settings.get("agentUserMcpServers")
             == Some(&pm_model::Value::Bool(true));
