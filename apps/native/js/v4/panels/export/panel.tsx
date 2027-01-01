@@ -2,7 +2,7 @@ import { useLayoutEffect, useReducer } from "preact/hooks";
 import type { SurfaceEvent } from "../../src";
 import * as UI from "../../src/components";
 import { LinkLine } from "./link-page";
-import { RenderQueue } from "./queue";
+import { besideCurrent, RenderQueue } from "./queue";
 import { ExportModel, progress } from "./model";
 import { Settings } from "./settings";
 import { kinds } from "./spec";
@@ -174,8 +174,8 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
   const currentName = rendering?.name ?? p.name;
   const currentProgress =
     (active && s.run.phase !== "choosingDestination") || !!rendering;
-  // The queue's own page has a bar for each.
-  const queueIndicator = running && !model.queueOpen ? (
+  // An export's own page and the queue's have their bars.
+  const queueIndicator = running && !currentProgress && !model.queueOpen ? (
     <UI.ProgressRow
       id="export.queue.indicator"
       label="Export in progress"
@@ -199,7 +199,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
       metadata={{ settingsLayout: "page" }}
       style={form}
     >
-      <RenderQueue model={model} watch={watch} />
+      <RenderQueue model={model} watch={watch} beside={currentProgress} />
     </div>
   );
   return (
@@ -334,7 +334,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               }}
             />
             <div style={line}>
-              <text style={text}>
+              <text style={{ ...text, paddingLeft: token("space.lg") }}>
                 {active
                   ? progress(s.run).leading
                   : `${Math.round((fraction ?? 0) * 100)} %`}
@@ -356,7 +356,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               />
             </div>
           </div>
-          {queue}
+          {besideCurrent(model).length ? queue : null}
         </>
       ) : model.queueOpen ? (
         queue
@@ -410,7 +410,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               role="status"
               style={{ ...line, gap: token("space.md"), flexShrink: 0 }}
             >
-              <text style={text}>Export complete</text>
+              <text style={{ ...text, paddingLeft: token("space.lg") }}>Export complete</text>
               <div style={cluster}>
                 <Action
                   id="export.showInFinder"
@@ -435,6 +435,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                   ...detail,
                   color: token("colors.warning"),
                   flexGrow: 1,
+                  paddingLeft: token("space.lg"),
                 }}
               >
                 {s.run.message}
@@ -475,12 +476,11 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
         }}
       >
         <div style={actions}>
-          {model.queueOpen ? null : (
+          {currentProgress || model.queueOpen ? null : (
             <UI.PushButton
               id="export.queue.open"
               label={jobs.length ? `Queue (${jobs.length})` : "Queue"}
               title="Show queue and history"
-              disabled={currentProgress}
               onClick={() => model.showQueue()}
             />
           )}

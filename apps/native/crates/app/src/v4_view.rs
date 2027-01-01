@@ -6790,7 +6790,7 @@ impl SurfaceView {
                 // what the screen has beside the sheet's other parts.
                 let m = &self.table.tokens.metrics;
                 let screen = window.display(cx).map_or(f32::MAX, |on| f32::from(on.bounds().size.height));
-                tall = Some(form.read(cx).tall.min((screen - m.sheet_body_max / 2. - m.toolbar).max(m.form_row)));
+                tall = Some(form.read(cx).tall(node.id).min((screen - m.sheet_body_max / 2. - m.toolbar).max(m.form_row)));
                 children.push(form.into_any_element());
             } else {
                 children.push(

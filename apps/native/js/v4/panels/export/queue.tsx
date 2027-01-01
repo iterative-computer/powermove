@@ -151,7 +151,7 @@ function JobRow({
 /** A card of jobs under its name, and what does something to all of them. */
 function Jobs(props: {
   label: string;
-  action: { id: string; label: string; title: string; disabled?: boolean; run: () => void };
+  action?: { id: string; label: string; title: string; disabled?: boolean; run: () => void };
   children: ComponentChildren;
 }) {
   const { label, action } = props;
@@ -159,28 +159,36 @@ function Jobs(props: {
     <div role="group" label={label} metadata={{ settingsLayout: "group" }}>
       <div metadata={{ settingsLayout: "headingLine" }}>
         <text role="heading" metadata={{ settingsLayout: "heading" }}>{label}</text>
-        <UI.PushButton
-          id={action.id}
-          label={action.label}
-          title={action.title}
-          disabled={action.disabled}
-          onClick={action.run}
-        />
+        {action ? (
+          <UI.PushButton
+            id={action.id}
+            label={action.label}
+            title={action.title}
+            disabled={action.disabled}
+            onClick={action.run}
+          />
+        ) : null}
       </div>
       <UI.FormGroup label={label}>{props.children}</UI.FormGroup>
     </div>
   );
 }
-/** What waits, runs and is done, in the form the sheet's settings are in. */
+/** What is left beside the export the sheet is showing. */
+export const besideCurrent = (model: ExportModel) =>
+  model.activeQueueJobs.filter((job) => job.link || job.status !== "Rendering");
+/** What waits, runs and is done, in the form the sheet's settings are in;
+ * under an export's own progress, only what is left beside it. */
 export function RenderQueue({
   model,
   watch,
+  beside = false,
 }: {
   model: ExportModel;
   watch: (p: Promise<unknown>) => void;
+  beside?: boolean;
 }) {
-  const jobs = model.state.queue ?? [];
-  const pending = model.activeQueueJobs;
+  const jobs = beside ? [] : model.state.queue ?? [];
+  const pending = beside ? besideCurrent(model) : model.activeQueueJobs;
   const waiting = pending.filter((job) => job.status === "Pending" && !job.link);
   const firstWaiting = waiting[0]?.id;
   const lastWaiting = waiting.at(-1)?.id;
@@ -204,7 +212,7 @@ export function RenderQueue({
       {pending.length ? (
         <Jobs
           label="Up Next"
-          action={{
+          action={beside ? undefined : {
             id: "export.queue.render",
             label: "Render Pending",
             title: "Render pending jobs",

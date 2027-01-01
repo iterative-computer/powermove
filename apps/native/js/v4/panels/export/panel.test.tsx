@@ -328,12 +328,7 @@ const RUNNING = (progress: string[], cancel: string, value = "") => [
   `ProgressIndicator "Export progress"${value}`,
   ...progress.map((line) => JSON.stringify(line)),
   `Button ${cancel}`,
-  'Group "Render queue and history"',
-  'Group "Queue"',
-  'Group "No exports yet"',
   'Group "Export actions"',
-  'Button "Queue" disabled (Show queue and history)',
-  `ProgressIndicator "Export in progress"${value}`,
   'Button "Close"',
 ];
 test.each<[ExportSnapshot["run"], string[]]>([
@@ -589,15 +584,6 @@ test("accessibility exposes dialog, exact control labels, units and actual progr
     export: { valueDescription: "40 percent, frame 120 of 300" },
   });
   expect(progress.props.metadata).not.toHaveProperty("pmKit.queueProgress");
-  const queueIndicator = named(g.root, "export.queue.indicator");
-  expect(queueIndicator.props.metadata).toMatchObject({
-    pmKit: { progressRing: true },
-  });
-  expect(native.ax.find((n: any) => n.id === queueIndicator.id)).toMatchObject({
-    role: "ProgressIndicator",
-    label: "Export in progress",
-    numericValue: 0.4,
-  });
   await g.root.dispose();
 });
 test("drag/drop, multi-select and 60k rows are N/A; the sheet declares no list or drag listeners", async () => {
@@ -801,6 +787,7 @@ test("queue shows progress, pending controls, failed history and completed Finde
       name: "Opening",
       format: "mp4",
       path: "/Exports/Opening.mp4",
+      link: "Opening · V2",
       status: "Rendering",
       progress: 0.42,
       error: "",
@@ -850,7 +837,6 @@ test("queue shows progress, pending controls, failed history and completed Finde
 
 test("each queue status has exactly its actions, each a symbol with its name", async () => {
   const seed = initial();
-  seed.run = { phase: "rendering", frame: 42, total: 100, elapsed: 2 };
   seed.queue = (
     ["Pending", "Rendering", "Done", "Failed", "Cancelled"] as const
   ).map((status, index) => ({
@@ -859,6 +845,8 @@ test("each queue status has exactly its actions, each a symbol with its name", a
     format: "mp4",
     path: `/Exports/Job-${index + 1}.mp4`,
     status,
+    // A file's export has the sheet's own progress page while it renders.
+    ...(status === "Rendering" ? { link: `Job ${index + 1}` } : {}),
     progress: 0.42,
     error: "",
     finishedAt:
@@ -1039,7 +1027,7 @@ test("empty Queue and History sections are hidden; both empty show one compact m
     await f.root.dispose();
   }
 });
-test("the active run shows progress and preview above the queue, then returns to setup", async () => {
+test("the active run shows progress and preview above what is left, then returns to setup", async () => {
   const seed = initial();
   seed.queue = [...queueFixture(), {
     id: 4, name: "Credits", format: "mp4", path: "/Exports/Credits.mp4",
@@ -1065,10 +1053,10 @@ test("the active run shows progress and preview above the queue, then returns to
       image.props.resource === "fixture/frame-42",
     ),
   ).toBe(true);
-  expect(has(f.root, "export.queue.indicator")).toBe(true);
-  expect(inside(f.root, "queue.job.1", "export.queue.rows")).toBe(true);
+  // What it shows itself isn't said again under it.
+  for (const id of ["export.queue.indicator", "export.queue.open", "export.queue.render", "queue.job.1", "queue.job.3"])
+    expect(has(f.root, id)).toBe(false);
   expect(inside(f.root, "queue.job.2", "export.queue.rows")).toBe(true);
-  expect(named(f.root, "export.queue.open").props.label).toBe("Queue (3)");
   expect(has(f.root, "export.options")).toBe(false);
   const children = named(f.root, "export.sheet").children;
   expect(children.indexOf(current)).toBeLessThan(children.indexOf(named(f.root, "export.queue.rows")));
