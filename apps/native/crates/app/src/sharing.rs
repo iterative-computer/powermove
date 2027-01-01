@@ -418,7 +418,7 @@ fn new_keys(_: &Path, account: &str) -> Keys {
     in_the_keyring(account)
 }
 #[cfg(target_os = "linux")]
-fn in_the_keyring(account: &str) -> Keys {
+pub(crate) fn in_the_keyring(account: &str) -> Keys {
     use pm_cloud_client::person::{Kept, Polkit};
     Keys { person: Arc::new(Kept::new(account, Polkit::of_the_system())), sync: Arc::new(Kept::quiet(account)) }
 }
@@ -432,13 +432,17 @@ fn new_keys(profile: &Path, account: &str) -> Keys {
     use pm_cloud_client::person::Enclave;
     Keys { person: Arc::new(Enclave::new(profile, account)), sync: Arc::new(Enclave::quiet(profile, account)) }
 }
+#[cfg(all(debug_assertions, target_os = "linux"))]
+pub(crate) fn asks_here() -> bool {
+    std::env::var_os("PM_NATIVE_ASK").is_some()
+}
 /// `PM_NATIVE_PRETEND_KEYS=<folder>` keeps those of each account there, so a
 /// scratch profile is the same Mac at every launch. `PM_NATIVE_ASK=1` has
 /// Linux's own keys and questions, to look at them in a desktop made for it.
 #[cfg(debug_assertions)]
 fn new_keys(_: &Path, account: &str) -> Keys {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("PM_NATIVE_ASK").is_some() {
+    if asks_here() {
         return in_the_keyring(account);
     }
     use pm_cloud_client::person::Pretend;
