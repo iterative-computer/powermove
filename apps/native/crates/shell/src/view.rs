@@ -3119,7 +3119,11 @@ impl Editor {
             if let (Some(token), Some(host)) = (cmd.token, &self.host) {
                 host.borrow_mut().resolve(token, true);
             }
-            cx.notify();
+            // The drawn Settings window has its own first frame. Resolving
+            // its command doesn't change the editor underneath it.
+            if cfg!(target_os = "macos") || cmd.name != "settings" {
+                cx.notify();
+            }
             return;
         }
         if cmd.name.starts_with("shellTest:") {
