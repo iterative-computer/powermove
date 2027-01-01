@@ -229,6 +229,8 @@ pub struct Store {
     /// Signalled under `state` whenever a download worker finishes.
     finished: Arc<Condvar>,
     changed: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(target_os = "linux")]
+    installed: Option<fn(&Path)>,
     /// Where other apps keep models; `None` looks nowhere.
     places: Arc<Option<Places>>,
 }
@@ -257,6 +259,8 @@ impl Store {
             })),
             finished: Arc::new(Condvar::new()),
             changed,
+            #[cfg(target_os = "linux")]
+            installed: None,
             places: Arc::new(None),
         };
         let unopened =
@@ -436,6 +440,12 @@ impl Store {
         if spawned.is_err() {
             self.state.lock().unwrap().scanning = false;
         }
+    }
+    /// Called once the files for a newly downloaded speech model are in place.
+    #[cfg(target_os = "linux")]
+    pub fn on_install(mut self, installed: fn(&Path)) -> Self {
+        self.installed = Some(installed);
+        self
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -789,6 +799,8 @@ impl Store {
             .name("pm-transcription-download".into())
             .spawn(move || {
                 let outcome = store.fetch(&model, &received, &cancel);
+                #[cfg(target_os = "linux")]
+                let installed = outcome.is_ok() && !model.is_aligner();
                 let mut state = store.state.lock().unwrap();
                 state.downloads.remove(&model.id);
                 let mut next = None;
@@ -821,6 +833,10 @@ impl Store {
                 store.finished.notify_all();
                 drop(state);
                 (store.changed)();
+                #[cfg(target_os = "linux")]
+                if installed && let Some(notify) = store.installed && let Some(file) = model.files.first() {
+                    notify(&store.model_dir(&model.id).join(&file.name));
+                }
                 if let Some((aligner, received, cancel)) = next
                     && let Err(error) = store.spawn_fetch(aligner, received, cancel)
                 {
@@ -1346,6 +1362,10 @@ mod tests {
             Arc::new(|| {}),
         )
         .unwrap();
+        #[cfg(target_os = "linux")]
+        static INSTALLED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        #[cfg(target_os = "linux")]
+        let store = store.on_install(|file| INSTALLED.lock().unwrap().push(file.to_owned()));
         store.download_in_turn(vec!["cohere-transcribe-2.0-nano".into()]);
         for _ in 0..500 {
             if store.aligner_file().is_some() {
@@ -1359,6 +1379,11 @@ mod tests {
         assert_eq!(status["activeModelId"], "cohere-transcribe-2.0-nano", "{status}");
         assert_eq!(status["activeModelChosen"], false);
         assert!(store.aligner_file().is_some(), "{status}");
+        #[cfg(target_os = "linux")]
+        {
+            let (model, dir) = store.active().unwrap();
+            assert_eq!(*INSTALLED.lock().unwrap(), [dir.join(&model.files[0].name)]);
+        }
         // The aligner's own landing brings nothing more.
         assert!(store.state.lock().unwrap().downloads.is_empty());
         std::fs::remove_dir_all(root).unwrap();

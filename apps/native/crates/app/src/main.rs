@@ -507,6 +507,11 @@ fn main() -> Result<()> {
         }
     }
     #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == transcription::prepare::FLAG) {
+        let path = args.get(1).context("Missing speech model")?;
+        return transcription::prepare::probe(std::path::Path::new(path), args.get(2).is_some_and(|a| a == "check"));
+    }
+    #[cfg(target_os = "linux")]
     if args.first().is_some_and(|a| a == agent_clients::LEAVE) {
         return agent_clients::leave().map_err(anyhow::Error::msg);
     }
