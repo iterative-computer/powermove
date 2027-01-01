@@ -286,3 +286,89 @@ async fn moving<T>(quiet: Duration, work: impl Future<Output = T>) -> Result<T> 
     let late = |_| Error::Host("Request timed out".into());
     tokio::time::timeout(quiet, work).await.map_err(late)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, copy},
+        net::{TcpListener, TcpStream},
+        process::{Command, Stdio},
+        sync::{Arc, atomic::{AtomicUsize, Ordering}},
+    };
+
+    /// Passes each CONNECT on to `server`, whatever name it asks for.
+    fn proxy(server: u16) -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut client = stream.unwrap();
+                let mut head = BufReader::new(client.try_clone().unwrap());
+                let mut line = String::new();
+                head.read_line(&mut line).unwrap();
+                assert!(line.starts_with("CONNECT proxied.example:443 "), "{line}");
+                while line != "\r\n" {
+                    line.clear();
+                    head.read_line(&mut line).unwrap();
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut there = TcpStream::connect(("127.0.0.1", server)).unwrap();
+                std::io::Write::write_all(&mut client, b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                let (mut back, mut to) = (there.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || copy(&mut back, &mut to));
+                std::thread::spawn(move || copy(&mut head, &mut there));
+            }
+        });
+        (port, asked)
+    }
+    /// The proxy and the certificates are the process's: each look is a
+    /// process of its own, this test again with `PM_TEST_FETCH` set.
+    #[test]
+    fn https_goes_through_the_systems_proxy_and_no_proxy_is_obeyed() {
+        if let Ok(wanted) = std::env::var("PM_TEST_FETCH") {
+            let reply = super::super::get("https://proxied.example/", 1 << 20, 10);
+            assert_eq!(reply.map(|r| r.status).ok(), wanted.parse().ok());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let config = "[req]\ndistinguished_name=n\nx509_extensions=e\nprompt=no\n[n]\nCN=Synthetic\n\
+                      [e]\nbasicConstraints=CA:FALSE\nsubjectAltName=DNS:proxied.example\n";
+        std::fs::write(file("config"), config).unwrap();
+        let made = Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config"])
+            .arg(file("config"))
+            .arg("-keyout").arg(file("key")).arg("-out").arg(file("cert"))
+            .stderr(Stdio::null())
+            .status();
+        assert!(made.unwrap().success());
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut server = Command::new("openssl")
+            .args(["s_server", "-quiet", "-www", "-accept", &format!("127.0.0.1:{port}"), "-cert"])
+            .arg(file("cert")).arg("-key").arg(file("key"))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(server.try_wait().unwrap().is_none());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (proxy, asked) = proxy(port);
+        for (no_proxy, answer, through) in [("", "200", 1), ("proxied.example", "none", 1)] {
+            let look = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "net::system::tests::https_goes_through_the_systems_proxy_and_no_proxy_is_obeyed"])
+                .env("PM_TEST_FETCH", answer)
+                .env("SSL_CERT_FILE", file("cert"))
+                .env("https_proxy", format!("http://127.0.0.1:{proxy}"))
+                .env("no_proxy", no_proxy)
+                .output()
+                .unwrap();
+            assert!(look.status.success(), "{}", String::from_utf8_lossy(&look.stdout));
+            assert_eq!(asked.load(Ordering::SeqCst), through, "no_proxy={no_proxy}");
+        }
+        server.kill().unwrap();
+        server.wait().unwrap();
+    }
+}
