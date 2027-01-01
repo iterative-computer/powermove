@@ -195,6 +195,9 @@ pub enum Message {
     Recent(RecentEnd),
     /// The agent's thread on the interface asked for, as it stands.
     Interface(pm_builtins::InterfaceFeed),
+    /// The library couldn't open for that request, which waits for the end of
+    /// setup.
+    InterfaceLater(u64),
     /// The editor working behind setup, as its window draws now.
     Live(pm_shell::welcome::LiveImage),
 }
@@ -710,6 +713,10 @@ impl Flow {
                 }
                 vec![]
             }
+            Message::InterfaceLater(number) => {
+                self.ask.later(number);
+                vec![]
+            }
             Message::Live(live) => {
                 self.ask.live = Some(live);
                 vec![]
@@ -1105,7 +1112,7 @@ impl Flow {
                 Some(vec![Effect::UndoInterface])
             }
             "edit" if step == Onboard::Building => {
-                let stop = self.ask.build == Build::Working;
+                let stop = matches!(self.ask.build, Build::Working | Build::Later);
                 self.ask.edit();
                 self.leave_request();
                 Some(if stop { vec![Effect::StopInterface(self.ask.sent)] } else { vec![] })
@@ -1711,6 +1718,10 @@ pub(crate) fn step_frame(
                     "Couldn’t Start Building",
                     "Your request is saved in Agent. Keep setting up, or edit it and try again.",
                 ),
+                Build::Later => (
+                    "Building Starts After Setup",
+                    "Your library isn’t ready yet. Your request starts when you finish.",
+                ),
                 _ => (
                     "Building Your Editor",
                     "This can take a few minutes. Finish setting up while it works.",
@@ -1827,11 +1838,12 @@ pub(crate) fn step_frame(
             Frame {
                 back: (!opening).then(|| "Back".into()),
                 title: format!("Welcome to {}", pm_environment::NAME),
-                line: if ask.build == Build::Working {
-                    "Your new editor is still being built. It’ll switch over when it’s ready.".into()
-                } else {
-                    String::new()
-                },
+                line: match ask.build {
+                    Build::Working => "Your new editor is still being built. It’ll switch over when it’s ready.",
+                    Build::Later => "Your new editor starts building when Powermove opens.",
+                    _ => "",
+                }
+                .into(),
                 busy: opening,
                 buttons: primary("Open Powermove"),
                 default: Some("continue".into()),
@@ -2198,6 +2210,7 @@ pub fn gate(
         let (tx, rx) = async_channel::unbounded();
         let driver = Driver {
             started: Default::default(),
+            starting: Default::default(),
             library: Library {
                 plan: plan.clone(),
                 kernel,
@@ -2254,6 +2267,8 @@ struct Driver {
     /// The app's first window opened early, for the interface asked for
     /// (`start_interface`): the end of setup opens no other.
     started: Rc<std::cell::Cell<bool>>,
+    /// The library is being opened for it.
+    starting: Rc<std::cell::Cell<bool>>,
     library: Library,
     finish: pm_shell::Finish,
     pause: Arc<AtomicBool>,
@@ -2711,10 +2726,9 @@ impl Driver {
             }
             return;
         }
-        // Sent again before the library had opened: that open takes it.
-        let opening = request::request_waits();
         request::note_request(asked);
-        if opening {
+        // Sent again before the library had opened: that open takes it.
+        if self.starting.replace(true) {
             return;
         }
         let library = self.library.during_setup();
@@ -2730,6 +2744,7 @@ impl Driver {
         cx.spawn(async move |cx| {
             let result = work.await;
             shown.await;
+            driver.starting.set(false);
             cx.update(|cx| match result {
                 Ok(_) if driver.started.replace(true) => {}
                 Ok(_) => {
@@ -2747,21 +2762,15 @@ impl Driver {
                             .borrow_mut()
                             .push("Library", &format!("{error:#}"));
                     }
-                    // Setup goes on; its end tries the library again.
-                    if let Some(asked) = request::take_request() {
-                        driver.failed_interface(asked.number, cx);
+                    // Setup goes on; its end tries the library again, and the
+                    // editor that opens then takes the request.
+                    if let Some(number) = request::waiting_request() {
+                        driver.step(|flow| flow.message(Message::InterfaceLater(number)), cx);
                     }
                 }
             });
         })
         .detach();
-    }
-    fn failed_interface(&self, number: u64, cx: &mut gpui::App) {
-        let feed = pm_builtins::InterfaceFeed {
-            number,
-            state: pm_builtins::InterfaceState::Failed,
-        };
-        self.step(|flow| flow.message(Message::Interface(feed)), cx);
     }
     /// How the agent's thread stands, read into the steps until setup ends;
     /// and, once the editor is made and in sight, its window as it draws.

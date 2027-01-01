@@ -1384,6 +1384,10 @@ impl Controller {
         facts["look"] = flip::fact(self);
         facts["agentStarters"] = self.builtins.interface_mods["agentStarters"].clone();
         facts["agentChanges"] = self.agent_changes.fact();
+        facts["textSelection"] = self.builtins.gizmos.as_ref()
+            .and_then(|gizmo| gizmo.read(cx).text_selection())
+            .map(|(layer, start, end)| json!({ "layer": layer, "start": start, "end": end }))
+            .unwrap_or(Value::Null);
         facts["vectorEdit"] = vector_edit;
         facts["vectorGhosts"] = vector_ghosts;
         (facts, io)
@@ -7496,6 +7500,12 @@ impl crate::gizmo::Host for ControllerDelegate {
     }
     fn command(&self, name: &str, cx: &mut App) {
         crate::timeline_surface::Delegate::command(self, name, cx);
+    }
+    fn text_selection_changed(&self, cx: &mut App) {
+        let controller = self.0.clone();
+        cx.defer(move |cx| {
+            let _ = controller.update(cx, |v, cx| v.update_view_builtins(cx));
+        });
     }
     fn vector_changed(&self, cx: &mut App) {
         let controller = self.0.clone();

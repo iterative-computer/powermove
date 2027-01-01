@@ -604,9 +604,11 @@ function Field({
           style={menuWell}
           menu
           children={menuValue(
-            typeof control.value === "string" && control.value
-              ? control.value
-              : null,
+            control.mixed
+              ? "Mixed"
+              : typeof control.value === "string" && control.value
+                ? control.value
+                : null,
           )}
           onActivate={(event) =>
             session.nativeRequest({
@@ -614,7 +616,7 @@ function Field({
               row: row.id,
               anchor: event.currentTarget,
               current:
-                typeof control.value === "string" ? control.value : undefined,
+                !control.mixed && typeof control.value === "string" ? control.value : undefined,
             })
           }
         />
@@ -631,6 +633,7 @@ function Field({
               label={`${row.label} Hex`}
               binding={control.hexBinding.handle}
               value={control.hex}
+              mixed={control.mixed}
               disabled={disabled(control.hexBinding)}
               style={{ fontVariantNumeric: "tabular-nums" }}
             />
@@ -3251,12 +3254,12 @@ export function InspectorPanel({
   );
   // Keep the newest animator in reach when adding from a scrolled timeline.
   if (target.kind === "layers" && target.first.type === "text") {
-    const priority = (part: Part) => ["transform", "content", "animators"].indexOf(part.id);
-    const rank = (part: Part) => priority(part) < 0 ? 3 : priority(part);
+    const priority = (part: Part) => ["characters", "transform", "content", "animators"].indexOf(part.id);
+    const rank = (part: Part) => priority(part) < 0 ? 4 : priority(part);
     parts.sort((a,b) => rank(a) - rank(b));
     const character = parts.find(part => part.id === "content");
     if (character) {
-      character.title = "Character";
+      character.title = parts.some(part => part.id === "characters") ? "Text Layer" : "Character";
       // Keep secondary alignment, flip and skew tools available below the
       // five primary rows without displacing Character or Text Animators.
       const transform = parts.find(part => part.id === "transform");
