@@ -552,7 +552,7 @@ impl ProjectLibrary {
             views.update(open, form, action);
         }
         match action {
-            "cancel" | "close" => {
+            "cancel" => {
                 drop(sheet);
                 self.controller.escape();
                 if let Some(open) = self.sheet.borrow_mut().take() {
