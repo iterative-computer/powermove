@@ -10,7 +10,7 @@
 
 mod encoder;
 
-pub use encoder::prepare_openh264;
+pub use encoder::{openh264_mbps, prepare_openh264};
 mod mux;
 mod reader;
 pub mod recording;

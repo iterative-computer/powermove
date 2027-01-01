@@ -184,6 +184,8 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
     copy(HERE / f"{APP}.policy", root / f"share/polkit-1/actions/{APP}.policy")
     copy(HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg",
          root / f"share/icons/hicolor/scalable/apps/{APP}.svg")
+    copy(HERE.parents[1] / "bundle/little-victory-deep.wav",
+         root / "share/sounds/powermove/little-victory-deep.wav")
     shutil.copytree(oidn / "share/doc/oidn", root / "share/doc/oidn")
     fonts = HERE.parents[3] / "engine/crates/pm-text/fonts"
     copy(HERE / "powermove-native", root / "bin/powermove-native")

@@ -75,8 +75,8 @@ pic before
 screens "$first" off
 measure "$edge"
 until_so "a window stayed behind" eval '! windows | awk -v e="$edge" "\$3 > 0 && \$1 >= e { found = 1 } END { exit !found }"'
-key Escape
-until_so "the file window is still there" eval '! file_window'
+# A key pressed just after the screens changed can get lost on GNOME.
+until_so "the file window is still there" eval 'key Escape; sleep 1; ! file_window'
 pic unplugged
 look Settings # partly behind the editor now: a click brings it forward
 go $((X + W - 90)) $((Y + 28))

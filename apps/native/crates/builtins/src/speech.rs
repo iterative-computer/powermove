@@ -14,6 +14,8 @@ static STORE: OnceLock<Store> = OnceLock::new();
 static REVISION: AtomicU64 = AtomicU64::new(0);
 /// The saved ElevenLabs key, masked (`sk_…a1b2`), as the app last read it.
 static CLOUD_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Why the key wasn't saved or removed just now, until it is.
+static CLOUD_KEY_PROBLEM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Powermove's plan as transcription needs it: signed in, and on a paid,
 /// active plan (Aerolite) whose credits Powermove Cloud spends.
@@ -101,6 +103,11 @@ pub const CLOUD_LINE: &str = "Most accurate. Uses your Aerolite credits.";
 /// The app reports whether a cloud key is saved (masked) after reading it.
 pub fn set_cloud_key(masked: Option<String>) {
     *CLOUD_KEY.lock().unwrap_or_else(|e| e.into_inner()) = masked;
+    *CLOUD_KEY_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    changed();
+}
+pub fn set_cloud_key_problem(why: String) {
+    *CLOUD_KEY_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
     changed();
 }
 pub fn cloud_key() -> Option<String> {
@@ -477,15 +484,18 @@ fn cloud_rows(on: bool) -> Vec<Value> {
         "label":"Use Your Own ElevenLabs Key","control":"switch","value": on && key.is_some(),
         "disabled": key.is_none() && !on,
         "detail": format!("Sends the audio of every transcription, including clips transcribed on import, to {} with your key instead of Powermove Cloud. It keeps every um and restart.", pm_transcribe::cloud::SCRIBE_NAME)});
+    let problem = CLOUD_KEY_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let key_row = match key {
         Some(masked) => json!({"id":"speech.cloudKey","section":"transcription","group":"Advanced",
             "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key.remove",
             "actionLabel":"Remove","target":masked,
-            "detail":format!("{masked} · Saved in your Keychain. Billed to your ElevenLabs account.")}),
+            "detail":format!("{masked} · {} Billed to your ElevenLabs account.",
+                problem.as_deref().unwrap_or("Saved in your Keychain."))}),
         None => json!({"id":"speech.cloudKey","section":"transcription","group":"Advanced",
             "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key",
             "actionLabel":"Add Key…",
-            "detail":"Not added. Cloud transcription uses your own ElevenLabs account."}),
+            "detail":format!("{} Cloud transcription uses your own ElevenLabs account.",
+                problem.as_deref().unwrap_or("Not added."))}),
     };
     vec![switch, key_row]
 }

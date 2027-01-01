@@ -73,8 +73,12 @@ pub fn anthropic_service(env: &Environment) -> String {
     format!("{} Anthropic API Key", env.keychain_prefix)
 }
 pub fn anthropic_key(secrets: &dyn Secrets, env: &Environment) -> Option<String> {
-    let bytes = secrets.read(&anthropic_service(env), "api-key").ok()??;
-    String::from_utf8(bytes).ok().filter(|k| !k.is_empty())
+    read_anthropic_key(secrets, env).ok()?
+}
+/// The saved key, none, or why the store couldn't say.
+pub fn read_anthropic_key(secrets: &dyn Secrets, env: &Environment) -> Result<Option<String>, String> {
+    let bytes = secrets.read(&anthropic_service(env), "api-key")?;
+    Ok(bytes.and_then(|b| String::from_utf8(b).ok()).filter(|k| !k.is_empty()))
 }
 /// A plausible key: what a person pasted, trimmed, one line, no spaces.
 pub fn valid_key(key: &str) -> bool {

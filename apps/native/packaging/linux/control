@@ -1,12 +1,13 @@
 Package: powermove
 Architecture: amd64
 Depends: libc6 (>= 2.39), curl, ca-certificates, xdg-desktop-portal
-Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde, shared-mime-info, desktop-file-utils, gnome-keyring | kwalletmanager, polkitd
+Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde, shared-mime-info, desktop-file-utils, gnome-keyring | kwalletmanager, polkitd, bubblewrap, socat
 Description: Powermove
  What the app calls or reads outside its own folder, by Debian's names.
  curl fetches agents and speech models. ca-certificates is the list of
  authorities every secure connection is checked against. xdg-desktop-portal
  shows the file chooser, opens links and moves files to the trash. The
  desktop's keyring holds the account's sign-in, and polkit asks for the
- person's password before Powermove shares or spends for them. The
- graphics driver and the sound system are the system's own too.
+ person's password before Powermove shares or spends for them. bubblewrap
+ and socat keep an agent's commands to its project. The graphics driver and
+ the sound system are the system's own too.

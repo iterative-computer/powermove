@@ -234,8 +234,8 @@ impl Controller {
             }
             "speechCloudKeyRemove" => {
                 std::thread::spawn(|| {
-                    if let Err(e) = crate::transcription::remove_cloud_key() {
-                        eprintln!("[transcription] cloud key not removed: {e}");
+                    if let Err(why) = crate::transcription::remove_cloud_key() {
+                        pm_builtins::speech::set_cloud_key_problem(why);
                     }
                 });
             }

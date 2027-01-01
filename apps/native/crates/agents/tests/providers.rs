@@ -849,6 +849,27 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
     accounts.close();
 }
 
+/// A store that is closed (no keyring, or a locked one): saving says why, and
+/// nothing counts as saved.
+#[test]
+fn a_closed_store_says_why_a_key_was_not_kept() {
+    let _serial = serial();
+    let f = fakes(3600);
+    let why = "Your desktop’s keyring is locked. Unlock it and try again.";
+    let env = Environment {
+        secrets: Some(Arc::new(pm_agents::edge::RefusedKeychain(why.into()))),
+        ..f.env.clone()
+    };
+    let accounts = Accounts::new(env.clone(), browser(), Arc::new(|| {}));
+    let refused = accounts.set_anthropic_key("sk-ant-fake-abcdef12".into()).unwrap_err();
+    assert_eq!(refused, why);
+    accounts.anthropic_problem(refused);
+    let key = accounts.anthropic();
+    assert_eq!((key.masked, key.detail.as_deref()), (None, Some(why)));
+    assert_eq!(keys::anthropic_key(env.secrets.as_deref().unwrap(), &env), None);
+    accounts.close();
+}
+
 /// A project session for a Powermove turn with nothing to edit.
 struct Quiet;
 impl aero::Session for Quiet {

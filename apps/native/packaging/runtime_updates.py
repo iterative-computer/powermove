@@ -4,6 +4,7 @@ The app side is crates/agents/src/approved.rs; the job is
 .github/workflows/runtime-updates.yml; docs/native/runtime-updates.md explains both.
 
   runtime_updates.py <claude|codex> candidate   choose a release, check it, say whether it is due
+  runtime_updates.py <claude|codex> linux       check the Linux build of that release
   runtime_updates.py <claude|codex> approve     sign it and publish it to the runtime's branch
   runtime_updates.py <claude|codex> setup       once, on the owner's Mac: the key and environment
 """
@@ -29,10 +30,15 @@ PINS = NATIVE / "crates/agents/fixtures/runtime-pins.json"
 FILE = "approved.json"
 REGISTRY = "https://registry.npmjs.org/"
 ARCHES = ("arm64", "x64")
+LINUX = "linux-x64"
+# The folder of Codex's archive that holds each.
+FOLDERS = {"arm64": "aarch64-apple-darwin", "x64": "x86_64-apple-darwin", LINUX: "x86_64-unknown-linux-musl"}
 # A release the npm registry pulls is usually pulled within hours.
 SETTLE = datetime.timedelta(days=1)
 # Each version is a large download for everyone: without new models, this often.
 AT_MOST_EVERY = datetime.timedelta(days=14)
+# The public fingerprint of "Anthropic Claude Code Release Signing".
+ANTHROPIC_SIGNER = "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
 HOMEBREW = "/opt/homebrew/opt/openssl@3/bin/openssl"
 OPENSSL = os.environ.get("PM_OPENSSL") or (HOMEBREW if Path(HOMEBREW).exists() else "openssl")
 
@@ -72,17 +78,17 @@ class Runtime:
         return f"apps/native/crates/agents/tests/{self.name}_release.rs"
 
     def package(self, arch):
-        return f"@anthropic-ai/claude-code-darwin-{arch}" if self.name == "claude" else "@openai/codex"
+        return f"@anthropic-ai/claude-code-{system(arch)}" if self.name == "claude" else "@openai/codex"
 
     def published(self, version, arch):
-        """How npm numbers the build for this Mac."""
-        return version if self.name == "claude" else f"{version}-darwin-{arch}"
+        """How npm numbers the build for this machine."""
+        return version if self.name == "claude" else f"{version}-{system(arch)}"
 
     def installs(self, member, arch):
         """Where the app puts an archive's file (runtime.rs, `extract`), or None."""
         if self.name == "claude":
             return "bin/claude" if member == "package/claude" else None
-        inside = f"package/vendor/{'aarch64' if arch == 'arm64' else 'x86_64'}-apple-darwin/"
+        inside = f"package/vendor/{FOLDERS[arch]}/"
         path = member.removeprefix(inside)
         voice = path == "codex-resources/voice" or path.startswith("codex-resources/voice/")
         return path if path and path != member and not voice else None
@@ -91,6 +97,10 @@ class Runtime:
 CLAUDE = Runtime("claude", "Claude Code", "com.anthropic.claude-code", "Q6L2SF6YDW")
 CODEX = Runtime("codex", "Codex", "codex", "2DC432GLL2")
 RUNTIMES = {runtime.name: runtime for runtime in (CLAUDE, CODEX)}
+
+
+def system(arch):
+    return arch if arch == LINUX else f"darwin-{arch}"
 
 
 def number(version):
@@ -115,7 +125,7 @@ def when(text):
 
 
 def choose(runtime, packuments, now):
-    """The newest release up to npm's `latest`, out a day, on both kinds of Mac."""
+    """The newest release up to npm's `latest`, out a day, on each kind of machine."""
     def ready(arch, doc, version):
         published = runtime.published(version, arch)
         entry = doc["versions"].get(published)
@@ -162,6 +172,7 @@ def fetch(url, expected, target):
             out.write(chunk)
     if "sha512-" + base64.b64encode(digest.digest()).decode() != expected:
         fail("the archive doesn't match its npm checksum")
+    return size
 
 
 def unpack(runtime, archive, arch, target):
@@ -186,15 +197,67 @@ def unpack(runtime, archive, arch, target):
         fail(wrong)
 
 
+def runnable(tree):
+    """The executable and every helper."""
+    return sorted(f for f in tree.rglob("*") if f.is_file() and f.stat().st_mode & 0o111)
+
+
 def signed(runtime, tree):
     """Its maker signed the executable and every helper, as the app requires."""
     main = tree / "bin" / runtime.name
-    for file in sorted(f for f in tree.rglob("*") if f.is_file() and f.stat().st_mode & 0o111):
+    for file in runnable(tree):
         requirement = f'=anchor apple generic and certificate leaf[subject.OU] = "{runtime.team}"'
         if file == main:
             requirement += f' and identifier "{runtime.identifier}"'
         if subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R", requirement, "--", file]).returncode:
             fail(f"{file.relative_to(tree)} isn't signed by its maker")
+
+
+def sha256(file):
+    with open(file, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def download(url, target):
+    with urllib.request.urlopen(url, timeout=60) as reply, open(target, "wb") as out:
+        shutil.copyfileobj(reply, out, 1 << 20)
+
+
+def vouched(runtime, version, tree, folder):
+    """A Linux program has no signature inside it. Its maker signs the
+    checksums (Claude Code) or the same files as a package (Codex) instead."""
+    if runtime is CLAUDE:
+        for name in ("manifest.json", "manifest.json.sig"):
+            download(f"https://downloads.claude.ai/claude-code-releases/{version}/{name}", folder / name)
+        download("https://downloads.claude.ai/keys/claude-code.asc", folder / "key")
+        home = folder / "gnupg"
+        home.mkdir(mode=0o700)
+        gpg = ["gpg", "--homedir", home, "--batch", "--status-fd", "1"]
+        subprocess.run([*gpg, "--import", folder / "key"], capture_output=True)
+        said = subprocess.run([*gpg, "--verify", folder / "manifest.json.sig", folder / "manifest.json"],
+                              capture_output=True, text=True)
+        # VALIDSIG ends with the fingerprint of the key's owner.
+        valid = [line.split()[-1] for line in said.stdout.splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]
+        if said.returncode or valid != [ANTHROPIC_SIGNER]:
+            fail("the release's checksums aren't signed by Anthropic")
+        manifest = json.loads((folder / "manifest.json").read_text())
+        named = {"bin/claude": manifest["platforms"][LINUX]["checksum"]} if manifest["version"] == version else {}
+    else:
+        package = f"codex-package-{FOLDERS[LINUX]}.tar.gz"
+        for name in (package, f"{package}.sigstore"):
+            download(f"https://github.com/openai/codex/releases/download/rust-v{version}/{name}", folder / name)
+        who = f"https://github.com/openai/codex/.github/workflows/rust-release.yml@refs/tags/rust-v{version}"
+        if subprocess.run(["cosign", "verify-blob", "--bundle", folder / f"{package}.sigstore",
+                           "--certificate-identity", who, "--certificate-oidc-issuer",
+                           "https://token.actions.githubusercontent.com", folder / package]).returncode:
+            fail("the release isn't signed by OpenAI")
+        with tarfile.open(folder / package) as tar:
+            named = {member.name.removeprefix("./"): hashlib.file_digest(tar.extractfile(member), "sha256").hexdigest()
+                     for member in tar if member.isreg()}
+    for file in runnable(tree):
+        path = str(file.relative_to(tree))
+        if named.get(path) != sha256(file):
+            fail(f"{path} isn't the one its maker signed")
 
 
 def models(runtime, binary):
@@ -321,7 +384,7 @@ def candidate(runtime):
         print(f"::notice::{runtime.title} updates aren't set up: run runtime_updates.py {runtime.name} setup")
         return output(due="false")
     now = datetime.datetime.now(datetime.timezone.utc)
-    docs = {arch: packument(runtime, arch) for arch in ARCHES}
+    docs = {arch: packument(runtime, arch) for arch in (*ARCHES, LINUX)}
     asked = os.environ.get("VERSION", "").strip()
     if asked and not number(asked):
         fail("VERSION is not a release")
@@ -333,7 +396,7 @@ def candidate(runtime):
     if not asked and not newer(runtime, version, current):
         print(f"Nothing newer than what apps run ({version})")
         return output(due="false")
-    sums = {}
+    sums = {"linux": integrity(runtime, docs[LINUX], LINUX, version)[0]}
     with tempfile.TemporaryDirectory() as folder:
         folder = Path(folder)
         for arch in ARCHES:
@@ -349,6 +412,22 @@ def candidate(runtime):
     print(json.dumps(offers, indent=2))
     output(due=str(bool(asked) or due(offers, current, now)).lower(), version=version,
            models=json.dumps(offers, separators=(",", ":")), refs=json.dumps(refs(runtime)), **sums)
+
+
+def linux(runtime):
+    """The Linux build of the release `candidate` chose, unpacked in CANDIDATE."""
+    version, expected, tree = os.environ["VERSION"], os.environ["LINUX"], Path(os.environ["CANDIDATE"])
+    if not number(version):
+        fail("VERSION is not a release")
+    found, url = integrity(runtime, packument(runtime, LINUX), LINUX, version)
+    if found != expected:
+        fail("npm's checksum has changed")
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        size = fetch(url, expected, folder / "archive.tgz")
+        unpack(runtime, folder / "archive.tgz", LINUX, tree)
+        vouched(runtime, version, tree, folder)
+    output(size=size)
 
 
 def refs(runtime):
@@ -372,10 +451,12 @@ def approve(runtime):
         if not number(version):
             fail("VERSION is not a release")
         release = {"version": version}
-        for arch in ARCHES:
+        tested = {"arm64": os.environ["ARM64"], "x64": os.environ["X64"], LINUX: os.environ["LINUX"]}
+        for arch, checksum in tested.items():
             release[arch], _ = integrity(runtime, packument(runtime, arch), arch, version)
-            if release[arch] != os.environ[arch.upper()]:
+            if release[arch] != checksum:
                 fail(f"{arch}: npm's checksum isn't the one that was tested")
+        release[LINUX] = {"integrity": release[LINUX], "size": int(os.environ["LINUX_SIZE"])}
         offers = clean(runtime, json.loads(os.environ["MODELS"]))
         before = ((current or {}).get(runtime.name) or {}).get("version") or (current or {}).get("withdrew")
         paused = bool(before) and number(version) < number(before)
@@ -419,7 +500,7 @@ def setup(runtime):
 
 if __name__ == "__main__":
     asked, does = (RUNTIMES.get(sys.argv[1]), sys.argv[2]) if len(sys.argv) == 3 else (None, "")
-    step = {"candidate": candidate, "approve": approve, "setup": setup}.get(does)
+    step = {"candidate": candidate, "linux": linux, "approve": approve, "setup": setup}.get(does)
     if not asked or not step:
         sys.exit(__doc__)
     step(asked)

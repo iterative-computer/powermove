@@ -327,6 +327,16 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
     });
   const most = s.send?.most;
   const cpu = s.capabilities.mp4.needsOpenH264;
+  const rates = cpu && o.format === "mp4" && o.codec === "h264" && !hdr
+    ? s.capabilities.mp4.processorMbps
+    : undefined;
+  const qualityOptions = rates
+    ? qualities.map((q) => {
+        if (q.v === "high") return { ...q, label: `High · ${rates.high} Mbps` };
+        if (q.v === "max") return { ...q, label: `Max · ${rates.max} Mbps` };
+        return q;
+      })
+    : qualities;
   const openH264 = s.openH264 !== undefined && o.format === "mp4" && o.codec !== "hevc" && !hdr ? (
     <Row
       key="openH264"
@@ -489,7 +499,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
                 ),
               )
             : null}
-          {shows(o, "quality") ? select("quality", qualities) : null}
+          {shows(o, "quality") ? select("quality", qualityOptions) : null}
           {shows(o, "depth") ? select("depth", depths) : null}
           {shows(o, "scale")
             ? select("scale", [
