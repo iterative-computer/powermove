@@ -6,4 +6,7 @@ bin=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
 if [ -z "${FONTCONFIG_FILE:-}" ] && [ ! -r /etc/fonts/fonts.conf ]; then
     export FONTCONFIG_FILE="$bin/../share/fontconfig/fonts.conf"
 fi
+if [ -z "${XKB_CONFIG_ROOT:-}" ] && [ ! -d /usr/share/X11/xkb ]; then
+    export XKB_CONFIG_ROOT="$bin/../share/X11/xkb"
+fi
 exec "$bin/powermove-native.bin" "$@"
