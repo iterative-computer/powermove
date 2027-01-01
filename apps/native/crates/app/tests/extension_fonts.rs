@@ -53,6 +53,10 @@ const EXTENSION: &str = "export default function(api: any){
     return {cv:c,w:640,h:320,anchorX:320,anchorY:160}})}";
 
 fn main() {
+    // Extensions of this kind run only on the Mac so far.
+    if !cfg!(target_os = "macos") {
+        return;
+    }
     let broker = FontBroker::new();
     broker.set_wake(Arc::new(|| {}));
     let mut fonts = FontService::new().expect("the main thread's font service");
@@ -61,8 +65,11 @@ fn main() {
         move || an_extensions_text_is_in_its_projects_fonts(broker)
     });
     while !scenario.is_finished() {
-        let until = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.005);
-        objc2_foundation::NSRunLoop::mainRunLoop().runUntilDate(&until);
+        #[cfg(target_os = "macos")]
+        {
+            let until = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.005);
+            objc2_foundation::NSRunLoop::mainRunLoop().runUntilDate(&until);
+        }
         serve(&mut fonts, broker.take_asks());
         std::thread::sleep(Duration::from_millis(1));
     }

@@ -3668,6 +3668,23 @@ fn easing_handle_release_is_one_real_undo_step(cx: &mut TestAppContext) {
     );
 }
 
+pub(crate) fn assert_project_grid_contiguous(model: &[String], first: usize, end: usize, painted: &[String]) {
+    assert!(first <= end && end <= model.len(), "painted range outside model");
+    assert_eq!(painted, &model[first..end], "painted cards must be the contiguous model slice at this scroll offset");
+}
+
+#[test]
+#[should_panic(expected = "painted cards must be the contiguous model slice")]
+fn project_grid_contiguity_rejects_a_skipped_card() {
+    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 0, 3, &["a".into(), "c".into()]);
+}
+
+#[test]
+#[should_panic(expected = "painted cards must be the contiguous model slice")]
+fn project_grid_contiguity_rejects_a_card_at_the_wrong_position() {
+    assert_project_grid_contiguous(&["a".into(), "b".into(), "c".into()], 1, 3, &["c".into(), "b".into()]);
+}
+
 /// A second culler must not measure a virtual page from zero: its leading
 /// spacer is not a surface node. Republishing must keep the offset and rows.
 #[gpui::test]
@@ -3729,7 +3746,7 @@ fn project_virtual_page_keeps_rows_and_offset_after_refresh(cx: &mut TestAppCont
         let first = (offset / 160.).floor() as usize * 2;
         let last = ((offset + f32::from(viewport.size.height)) / 160.).ceil() as usize * 2;
         let model: Vec<_> = (0..60).map(|i| format!("card-item-{i}")).collect();
-        crate::project_capture_tests::assert_project_grid_contiguous(&model, first, last, &painted);
+        assert_project_grid_contiguous(&model, first, last, &painted);
     };
     assert_sequence(&mut vcx);
     let visible = (f32::from(viewport.size.height) / 160.).ceil() as usize;
@@ -4082,6 +4099,7 @@ fn conversation_page(rig: &Rig, rows: usize, tick: usize) -> Publication {
 
 /// Use the first frame drawn by each publication, before another layout can
 /// restore a row that was left out. The optional captures are those same frames.
+#[cfg(target_os = "macos")]
 #[test]
 fn streaming_conversation_never_paints_empty() {
     use gpui::HeadlessAppContext;

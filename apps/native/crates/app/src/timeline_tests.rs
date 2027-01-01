@@ -5537,6 +5537,7 @@ fn g3_ruler_click_seeks_without_horizontal_scroll(cx: &mut TestAppContext) {
 
 /// Synthetic review crops use GPUI's TestPlatform, with show(false) and
 /// focus(false) supplied by HeadlessAppContext. No native profile or window.
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes headless G3 review crops"]
 fn g3_capture_trim_review() {
@@ -5813,6 +5814,7 @@ fn g3_speed_keeps_automatically_packed_track_and_ripples_only_its_suffix(cx: &mu
     );
 }
 
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes headless G6 review crops"]
 fn g6_capture_split_review() {

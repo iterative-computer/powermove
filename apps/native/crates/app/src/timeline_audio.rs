@@ -1135,6 +1135,7 @@ mod captures {
     use crate::v4_view_tests::{PROJECT, publication, rig_project};
     /// Uses HeadlessAppContext's TestPlatform, with focus(false), show(false).
     /// A real Playback on a simulated device supplies output-mix meter taps.
+    #[cfg(target_os = "macos")]
     #[::core::prelude::v1::test]
     #[ignore = "writes headless audio playback review crops; set PM_AUDIO_CAPTURE and PM_AUDIO_CAPTURE_SOURCE"]
     fn capture_timeline_audio_light_dark() {

@@ -565,6 +565,7 @@ fn create_opens_a_library_project_with_the_forms_format_and_saves_it() {
 
 /// Headless pictures of Home with and without the newer-work line. Run on
 /// demand: `PM_WELCOME_CAPTURE=<dir> cargo test -p pm-native-app capture_home_recent_work -- --ignored`
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 #[ignore = "writes PNGs; set PM_WELCOME_CAPTURE"]
 fn capture_home_recent_work() {

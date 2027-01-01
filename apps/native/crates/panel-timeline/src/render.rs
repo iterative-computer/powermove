@@ -2834,11 +2834,10 @@ fn span(a: f64, b: f64, y: f64, h: f64, v: Viewport) -> Option<Rect> {
     let end = b.min(v.width);
     (end > x).then_some(Rect::new(x, y, end - x, h.max(0.)))
 }
-/// Width of an offline clip's "Offline" lead, in `minimum` ems. Inter, which
-/// draws it off the Mac, is the wider font.
-const OFFLINE_ADVANCE: f64 = if cfg!(target_os = "macos") { 3.6 } else { 3.9 };
+/// Width of an offline clip's "Offline" lead, in `minimum` ems.
+const OFFLINE_ADVANCE: f64 = 3.6;
 /// Width of the "Missing effect" badge, in `minimum` ems.
-const MISSING_EFFECT_ADVANCE: f64 = if cfg!(target_os = "macos") { 6.6 } else { 7.2 };
+const MISSING_EFFECT_ADVANCE: f64 = 6.6;
 /// The strip state a clip draws in: a hidden layer is disabled, selection is
 /// the bright rim, and the clip whose edge is under the pointer is hovered
 /// (it also shows the trim grip). A surface that drags a clip paints it with

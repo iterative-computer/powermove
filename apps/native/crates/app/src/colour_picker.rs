@@ -1773,6 +1773,7 @@ mod tests {
                 .child(self.picker.clone())
         }
     }
+    #[cfg(target_os = "macos")]
     #[test]
     fn colour_picker_headless_captures() {
         let Ok(dir) = std::env::var("PM_COLOR_PICKER_CAPTURE") else {

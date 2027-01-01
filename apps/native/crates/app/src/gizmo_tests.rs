@@ -10,9 +10,9 @@ use gpui::{
     App, AppContext, Bounds, CursorStyle, Entity, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px, size,
 };
-use gpui_macos::native_text::TextEvent;
 use pm_engine_service::OverlayLine;
 use pm_kernel::{Call, Caller, HistoryCall, Request, SelectionCall};
+use pm_shell::text::TextEvent;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -6187,6 +6187,7 @@ fn a_drawn_comment_keeps_its_frame_and_files_on_the_thread(cx: &mut TestAppConte
     assert!(red[0] > 200 && red[2] < 120, "{red:?}");
     assert_eq!(s.recorder.posted.get(), 1);
 }
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn pasted_images_and_files_stay_with_the_comment(cx: &mut TestAppContext) {
     use crate::platform::AttachmentPaste;
@@ -6227,6 +6228,7 @@ fn pasted_images_and_files_stay_with_the_comment(cx: &mut TestAppContext) {
     assert_eq!(s.recorder.posted.get(), 1);
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn reply_attachments_stay_with_their_message_across_retry_and_discard(cx: &mut TestAppContext) {
     use crate::platform::AttachmentPaste;

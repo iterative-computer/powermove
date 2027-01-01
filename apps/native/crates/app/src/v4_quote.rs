@@ -485,6 +485,7 @@ mod shaped_tests {
                 )
         }
     }
+    #[cfg(target_os = "macos")]
     #[test]
     fn shaped_prose_hit_testing_and_positions_cover_wrapping_and_two_blocks() {
         objc2::rc::autoreleasepool(|_| {
