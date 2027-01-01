@@ -4590,6 +4590,63 @@ fn the_mouse_wheel_zooms_in_blenders_steps_and_pans_with_ctrl_or_shift(cx: &mut 
     // The shot never moved.
     assert_eq!(applied(&s), h);
 }
+/// The real AppKit events behind it: a smoothed wheel has no scroll phases, a
+/// trackpad has, and a scripted scroll isn't the event AppKit handled last.
+#[test]
+fn appkit_tells_a_smoothed_wheel_from_a_trackpad() {
+    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+    let event = |field: Option<CGEventField>| {
+        let e = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, -12, 3, 0)
+            .unwrap();
+        if let Some(field) = field {
+            CGEvent::set_integer_value_field(Some(&e), field, 2);
+        }
+        let e = objc2_app_kit::NSEvent::eventWithCGEvent(&e).unwrap();
+        assert!(e.hasPreciseScrollingDeltas());
+        e
+    };
+    let from = crate::gizmo::studio3d::from_wheel;
+    let wheel = event(None);
+    let delta = point(px(wheel.scrollingDeltaX() as f32), px(wheel.scrollingDeltaY() as f32));
+    assert_eq!(delta.y, px(-12.));
+    assert!(from(&wheel, delta), "a smoothed wheel");
+    assert!(!from(&event(Some(CGEventField::ScrollWheelEventScrollPhase)), delta), "a trackpad");
+    assert!(!from(&event(Some(CGEventField::ScrollWheelEventMomentumPhase)), delta), "its glide");
+    assert!(!from(&wheel, point(px(0.), px(-300.))), "a scripted scroll");
+}
+/// A mouse wheel its driver smooths (Logi Options+) reports points, as a
+/// trackpad does: it still zooms, out toward the hand and in away from it.
+#[gpui::test]
+fn a_smoothed_mouse_wheel_zooms_instead_of_orbiting(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    in_3d(&mut s, cx);
+    let h = applied(&s);
+    let points = |x: f32, y: f32| gpui::ScrollDelta::Pixels(point(px(x), px(y)));
+    let heading = |p: pm_scene3d::navigation::Pose| {
+        pm_scene3d::navigation::normalize(pm_scene3d::navigation::sub(p.position, p.target))
+    };
+    let same = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6);
+    crate::gizmo::studio3d::SMOOTH_WHEEL.with(|w| w.set(Some(true)));
+    let a = view(&s);
+    for _ in 0..4 {
+        scroll(&mut s, cx, points(0., -10.), Modifiers::none());
+    }
+    let b = view(&s);
+    assert!((reach(b) / reach(a) - 1.2).abs() < 1e-6, "a notch out: {} {}", reach(a), reach(b));
+    assert!(b.target == a.target && same(heading(a), heading(b)), "no orbit");
+    scroll(&mut s, cx, points(0., 40.), Modifiers::none());
+    assert!((reach(view(&s)) - reach(a)).abs() < 1e-6, "and back in");
+    // macOS turns ⇧+wheel sideways; it pans up and down, as a stepped wheel.
+    let c = view(&s);
+    scroll(&mut s, cx, points(40., 0.), Modifiers::shift());
+    let d = view(&s);
+    assert!(d.target[1] != c.target[1] && (reach(d) - reach(c)).abs() < 1e-6, "⇧ pans");
+    // The thumb wheel turns the view.
+    scroll(&mut s, cx, points(40., 0.), Modifiers::none());
+    assert!(!same(heading(view(&s)), heading(d)), "the thumb wheel orbits");
+    crate::gizmo::studio3d::SMOOTH_WHEEL.with(|w| w.set(None));
+    assert_eq!(applied(&s), h, "the 3D view writes nothing");
+}
 /// A trackpad's two-finger scroll orbits, ⇧ pans, ⌃ zooms; a pinch zooms.
 #[gpui::test]
 fn the_trackpad_orbits_pans_with_shift_and_zooms_with_ctrl_or_a_pinch(cx: &mut TestAppContext) {

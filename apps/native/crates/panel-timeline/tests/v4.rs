@@ -1276,8 +1276,10 @@ fn delete_groups_expanded_property_click_exits_empty_key_mode() {
     )
     .unwrap();
     assert!(!c.model.key_selection_active);
+    // As in After Effects, Delete is the property's: its keyframes go.
     dispatch(&mut c, json!({"type":"command","command":"delete"})).unwrap();
-    assert!(c.model.index.layer("a:[]").is_none());
+    assert!(c.model.index.channel("a:[]", "opacity").unwrap().keys.is_empty());
+    assert!(c.model.index.layer("a:[]").is_some());
 }
 
 /// Tracks mode with a clip's properties revealed: the outline (the header

@@ -1174,6 +1174,7 @@ impl TimelineModel {
             .layer(id)
             .ok_or_else(|| ModelError::UnknownId(id.into()))?;
         self.key_selection_active = false;
+        self.clear_row_selection();
         let mut ids = self.selection.layers().to_vec();
         let selected = ids.iter().any(|i| i == id);
         let drag = if modifiers.shift || modifiers.command() {
