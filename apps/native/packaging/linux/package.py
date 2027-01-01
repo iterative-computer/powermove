@@ -5,6 +5,7 @@ import lzma
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -74,8 +75,16 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
     devices = list((oidn / "lib").glob("libOpenImageDenoise_device_*.so.*"))
     if not devices or not (ffmpeg / "lib/libavcodec.so").exists():
         raise SystemExit("Missing OIDN devices or FFmpeg shared libraries")
+    # Keep the original paths until the package manager has identified
+    # each library, including the ones moved to stand-in below.
+    sources = {}
+
+    def library(name, source):
+        sources[name] = source.resolve()
+        copy(source, lib / name)
+
     for device in devices:
-        copy(device, lib / device.name)
+        library(device.name, device)
     # GPUI and wgpu use dlopen. A bare system may have the GPU driver
     # without the loader, Wayland client or X libraries the driver needs.
     cache = command("ldconfig", "-p")
@@ -86,12 +95,12 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
         source = re.search(rf"^\s*{re.escape(name)} \([^)]*x86-64[^)]*\) => (/.+)$", cache, re.M)
         if not source:
             raise SystemExit(f"Missing runtime library: {name}")
-        copy(Path(source[1]), lib / name)
+        library(name, Path(source[1]))
     env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(map(str, [lib, ffmpeg / "lib", oidn / "lib"])))
     for binary in binaries + list(lib.iterdir()):
         for name, source in dependencies(binary, env):
             if not (lib / name).exists():
-                copy(source, lib / name)
+                library(name, source)
 
     for binary in binaries + list(lib.iterdir()):
         strip(binary, debug if binary in binaries[:2] and not local else None)
@@ -128,6 +137,12 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
     copy(fonts / "inter/InterVariable.ttf", root / "share/fonts/InterVariable.ttf")
     for license_path in fonts.glob("*/*.txt"):
         copy(license_path, root / "share/doc/powermove/fonts" / license_path.relative_to(fonts))
+    # Desktop tests can assemble a throwaway folder on a bare system from
+    # binaries alone. A distribution archive always needs the full notices.
+    if local and not shutil.which("cargo"):
+        print("No Cargo on this test desktop. This local folder lacks notices and cannot be distributed.")
+    else:
+        runpy.run_path(str(HERE / "notices.py"))["write"](root, sources, ffmpeg, oidn)
 
 
 def main():

@@ -71,6 +71,7 @@ impl Frame {
                     y: line.y,
                     baseline: line.baseline,
                     width: line.width,
+                    height: Some(line.height),
                     boundaries: caret.clone(),
                 })
                 .collect(),

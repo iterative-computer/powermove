@@ -19,10 +19,7 @@ pub(crate) fn raise_if_active(window: &pm_shell::OsWindowRef, cx: &mut gpui::App
     }
     #[cfg(not(target_os = "macos"))]
     if cx.active_window().is_some() {
-        let window = window.handle();
-        cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, _| window.activate());
-        });
+        pm_shell::bring_forward(window);
     }
 }
 

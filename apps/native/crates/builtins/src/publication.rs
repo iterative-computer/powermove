@@ -404,7 +404,7 @@ impl Inputs {
 
     pub(crate) fn read(backend: &Backend) -> Option<Self> {
         let facts = match backend.panel_id.as_str() {
-            "inspector" => &["playing", "layerFailures", "focusPart", "vectorEdit", "vectorGhosts"][..],
+            "inspector" => &["playing", "layerFailures", "focusPart", "textSelection", "vectorEdit", "vectorGhosts"][..],
             "viewer" => &[
                 "stage",
                 "look",

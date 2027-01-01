@@ -121,6 +121,7 @@ pub struct Host {
     pub canvas_focus: Cell<bool>,
     pub studio_flying: Rc<Cell<bool>>,
     commenting: Cell<bool>,
+    pub(super) comment_ground: super::comment_ground::CommentGround,
     pub tokens: Tokens,
     /// The look the window shows (`Editor::apply_look`).
     pub look: crate::theme::Look,
@@ -202,6 +203,7 @@ impl Host {
             canvas_focus: Cell::default(),
             studio_flying: Rc::default(),
             commenting: Cell::default(),
+            comment_ground: Default::default(),
             tokens,
             look: Default::default(),
             contributed_choices: vec![],
@@ -239,7 +241,7 @@ impl Host {
             pointer: Cell::default(),
         }));
         if matches!(window.window_decorations(), Decorations::Client { .. }) {
-            window.set_outer_margin(px(MARGIN));
+            window.set_outer_margin(px(MARGIN), px(REACH[0]));
         }
         host.borrow().follow(window);
         let one = Open { window: handle, host: Rc::downgrade(&host), id, sender, active, app: cx.to_async() };
@@ -845,8 +847,15 @@ impl Host {
     }
     pub fn close_versions(&mut self) {}
     /// The Comment tool is in hand or not, and whether a comment is open.
-    pub fn set_commenting(&self, on: bool, _writing: bool) {
+    pub fn set_commenting(&self, on: bool, _writing: bool, list: Option<Rect>) {
         self.commenting.set(on);
+        self.comment_ground.list.set(list);
+        if !on {
+            self.comment_ground.clear();
+        }
+    }
+    pub(crate) fn comment_crosshair(&self, x: f32, y: f32) -> bool {
+        self.comment_ground.crosshair(x, y, false)
     }
     pub fn commenting(&self) -> bool {
         self.commenting.get()

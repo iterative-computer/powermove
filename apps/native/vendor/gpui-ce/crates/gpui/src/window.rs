@@ -1344,6 +1344,7 @@ pub struct Window {
     /// The window that takes this one's place when it closes
     /// ([`Self::set_heir`]).
     pub(crate) heir: Option<AnyWindowHandle>,
+    opened_from: Option<AnyWindowHandle>,
     display_id: Option<DisplayId>,
     is_resizable: bool,
     is_minimizable: bool,
@@ -1469,6 +1470,8 @@ pub struct Window {
     /// Whether the client inset is kept out of the window's coordinates
     /// ([`Self::set_outer_margin`]), and what it takes on each side now.
     outer_margin: bool,
+    /// How far into the margin the pointer is still the window's.
+    reach: Pixels,
     /// What draws the window's frame with its root in it
     /// (`App::set_window_frame`).
     pub(crate) frame: Option<AnyView>,
@@ -2035,6 +2038,7 @@ impl Window {
             parent,
             ..
         } = options;
+        let opened_from = parent;
         let parent = parent
             .and_then(|parent| cx.windows.get(parent.window_id())?.as_ref())
             .and_then(|parent| parent.platform_window.window_handle().ok())
@@ -2064,6 +2068,8 @@ impl Window {
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
                 parent,
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                parent_window: opened_from,
             },
         )?;
 
@@ -2273,6 +2279,7 @@ impl Window {
             links,
             a11y_callbacks,
             heir: None,
+            opened_from,
             display_id,
             is_resizable,
             is_minimizable,
@@ -2368,6 +2375,7 @@ impl Window {
             prompt: None,
             client_inset: None,
             outer_margin: false,
+            reach: px(0.),
             frame: None,
             margin: Edges::default(),
             image_cache_stack: Vec::new(),
@@ -3158,6 +3166,18 @@ impl Window {
             width: (size.width - self.margin.left - self.margin.right).max(px(0.)),
             height: (size.height - self.margin.top - self.margin.bottom).max(px(0.)),
         };
+        if self.outer_margin {
+            self.platform_window.set_pointer_bounds(self.pointer_bounds());
+        }
+    }
+
+    /// The window and the edges around it to resize it by, on its surface;
+    /// none where there is no margin.
+    fn pointer_bounds(&self) -> Option<Bounds<Pixels>> {
+        let reach = if self.is_resizable { self.reach } else { px(0.) };
+        (self.margin != Edges::default()).then(|| {
+            Bounds::new(self.origin(), self.viewport_size).extend(self.margin.map(|side| reach.min(*side)))
+        })
     }
 
     /// Where the window starts on its surface.
@@ -3427,12 +3447,14 @@ impl Window {
     /// shadow around it: the margin stays outside the window. Sizes, places
     /// and the pointer are the window's own as with a system's frame, and the
     /// shadow and the edges to resize it by are drawn and hit at negative
-    /// places and past the viewport.
-    pub fn set_outer_margin(&mut self, margin: Pixels) {
-        if self.outer_margin && self.client_inset == Some(margin) {
+    /// places and past the viewport. The pointer is the window's as far as
+    /// `reach` into the margin, and whose it is behind it further out.
+    pub fn set_outer_margin(&mut self, margin: Pixels, reach: Pixels) {
+        if self.outer_margin && self.client_inset == Some(margin) && self.reach == reach {
             return;
         }
         self.outer_margin = true;
+        self.reach = reach;
         self.set_client_inset(margin);
         self.measure();
         self.mouse_position = self.platform_window.mouse_position() - self.origin();
@@ -8305,6 +8327,11 @@ impl Window {
         }));
     }
 
+    /// The window it was opened from, [`WindowOptions::parent`].
+    pub fn opened_from(&self) -> Option<AnyWindowHandle> {
+        self.opened_from
+    }
+
     /// The window that takes this one's place on the screen when it closes:
     /// the next tab of the same window. See [`App::exchange_windows`].
     pub fn set_heir(&mut self, heir: Option<AnyWindowHandle>) {
@@ -10316,7 +10343,7 @@ mod tests {
             ..Default::default()
         });
         let full = platform.content_size();
-        cx.update_window(window.into(), |_, window, _| window.set_outer_margin(px(24.)))
+        cx.update_window(window.into(), |_, window, _| window.set_outer_margin(px(24.), px(10.)))
             .unwrap();
         platform.simulate_frame_request(RequestFrameOptions::default());
         platform.simulate_input(press(10., 34.));
@@ -10326,6 +10353,11 @@ mod tests {
                 assert_eq!(view.0, [point(px(10.), px(10.))], "the left side is tiled");
                 assert_eq!(window.outer_margin().left, px(0.));
                 assert_eq!(window.surface_bounds().size, full);
+                let takes = Bounds::from_corners(
+                    point(px(0.), px(14.)),
+                    point(full.width - px(14.), full.height - px(14.)),
+                );
+                assert_eq!(window.pointer_bounds(), Some(takes));
                 let platform = window.platform_window.bounds();
                 assert_eq!(window.bounds().size, view.1);
                 assert_eq!(window.bounds().origin, platform.origin + point(px(0.), px(24.)));
@@ -10335,7 +10367,10 @@ mod tests {
         platform.0.lock().client_decorations = Some(crate::Tiling::tiled());
         platform.simulate_resize(full);
         window
-            .update(cx, |_, window, _| assert_eq!(window.viewport_size(), full))
+            .update(cx, |_, window, _| {
+                assert_eq!(window.viewport_size(), full);
+                assert_eq!(window.pointer_bounds(), None);
+            })
             .unwrap();
     }
 

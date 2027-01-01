@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What to run before a release: check.sh in its three parts on every desktop,
+# What to run before a release: check.sh in its parts on every desktop,
 # at 1, 1.25 and 2, and screens.sh on two screens. Ends with a table and with 1
 # when a step broke; the picture of it is BROKEN.png in that run's folder.
 #
@@ -38,7 +38,7 @@ one() { # <system> <desktop[-window manager]> <scale> <part>
 }
 export -f one
 for desktop in "ubuntu gnome" "ubuntu kde" "ubuntu x11-xfwm4" "ubuntu x11-kwin_x11" "fedora gnome" "fedora kde"; do
-  for part in window menus projects; do
+  for part in window edges menus projects beside; do
     for scale in 1 1.25 2; do echo "$desktop $scale $part"; done
   done
   [[ $desktop = *x11* ]] || echo "$desktop 1 screens"

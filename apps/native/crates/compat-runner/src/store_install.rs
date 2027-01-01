@@ -61,6 +61,14 @@ pub fn origin() -> &'static str {
         lane_launch(),
     )
 }
+/// The Store is asked for nothing where its extensions have no walls to run
+/// behind yet. One on this computer (a test's, a development stack's) is.
+pub fn open_here(origin: &str) -> Result<()> {
+    if cfg!(target_os = "macos") || origin.starts_with("http://127.0.0.1:") {
+        return Ok(());
+    }
+    Err(Error::Host("The Powermove Store isn’t on Linux yet.".into()))
+}
 /// Whether this build may run on a local development cloud.
 pub const LOCAL_CLOUD: bool = cfg!(debug_assertions) || cfg!(feature = "dev-cloud-origin");
 /// The local development cloud `PM_CLOUD_ORIGIN` names, when this build may
@@ -1352,6 +1360,7 @@ pub fn install_from(
         return Err(Error::Invalid("Store release id"));
     }
     let (origin, trust) = (source.origin, &source.trust);
+    open_here(origin)?;
     let base = origin.trim_end_matches('/');
     if !source.signed {
         return install_registered(origin, kernel, profile, namespace, request);
@@ -1453,6 +1462,7 @@ pub fn listed(release: &str) -> Result<Listed> {
 /// The registry's record of a release: its repository, version, commit,
 /// tree and archive hashes, and the manifest's id.
 fn release_record(origin: &'static str, release: &str) -> Result<serde_json::Value> {
+    open_here(origin)?;
     let base = origin.trim_end_matches('/');
     read(net::get_within(
         origin,
@@ -1463,6 +1473,7 @@ fn release_record(origin: &'static str, release: &str) -> Result<serde_json::Val
 }
 /// A release's archive as the Store sends it; the caller checks it.
 fn fetch_archive(origin: &'static str, release: &str) -> Result<Vec<u8>> {
+    open_here(origin)?;
     let base = origin.trim_end_matches('/');
     let archive = net::get_within(
         origin,
@@ -1507,6 +1518,7 @@ pub fn archived_files(
 /// A release's git objects as the Store sends them (`None`: this Store
 /// doesn't serve them).
 fn fetch_objects(origin: &'static str, release: &str) -> Result<Option<Vec<u8>>> {
+    open_here(origin)?;
     let base = origin.trim_end_matches('/');
     let response = net::get_within(
         origin,

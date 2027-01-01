@@ -15,6 +15,7 @@ pub fn ghost_shows(v: &Controller, id: &str) -> bool {
         landed: v.session.is_some(),
         settling: v.settling.is_some(),
         ready: v.builtins.ready.contains(id),
+        starting: v.builtins.starting(id) && !v.extensions.panel_replacements.contains_key(id),
         // The viewer stays opening while the project waits for effects its
         // extensions are still loading: it never shows them bypassed.
         waiting: v.sync.arriving || id == "viewer" && v.extensions.settle_after.is_some(),

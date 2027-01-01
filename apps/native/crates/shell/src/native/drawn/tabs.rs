@@ -942,7 +942,10 @@ impl Chrome {
                 MenuEntry::item(&name[from..], tab.window.to_string()).checked(tab.selected)
             })
             .collect();
-        self.menu("shell.toolbar.tabs.all", rows, window, cx, |number, _, cx| {
+        // Window ▸ Show All Tabs works even when every tab fits on the strip.
+        let more = "shell.toolbar.tabs.all";
+        let anchor = if self.place(more).is_some() { more } else { "shell.toolbar.menu" };
+        self.menu(anchor, rows, window, cx, |number, _, cx| {
             if let Ok(number) = number.parse() {
                 choose(number, cx);
             }
@@ -1407,8 +1410,11 @@ impl Chrome {
         let pad = t.space.md;
         let join = TITLE_JOIN - pad;
         let state_wide = wide(&state, small, t.typography.regular_weight, window);
+        const MIN_BRANCH: f32 = 56.;
         let branch_wide = branch.as_ref().map_or(0., |(name, _)| {
-            2. * pad + 12. + t.space.xs + wide(name, small, medium, window) + CHEVRON + t.space.xs
+            // A short name still needs the minimum width of the branch button.
+            (2. * pad + 12. + t.space.xs + wide(name, small, medium, window) + CHEVRON + t.space.xs)
+                .max(MIN_BRANCH)
         });
         let chevron = menu && config.show_chevron != Some(false);
         let tail = if chevron { CHEVRON + DOT_GAP } else { 0. };
@@ -1421,7 +1427,7 @@ impl Chrome {
         let state_wide = if shows_state { state_wide } else { 0. };
         let after = if shows_state { join + state_wide } else { 0. };
         let branch_wide = branch_wide.min((room - whole - after).max(0.));
-        let branch_wide = if branch_wide < 56. { 0. } else { branch_wide.ceil() };
+        let branch_wide = if branch_wide < MIN_BRANCH { 0. } else { branch_wide.ceil() };
         let width = whole.min((room - branch_wide - after).max(tab::MIN)).floor();
 
         let id = SharedString::from("shell.toolbar.project");

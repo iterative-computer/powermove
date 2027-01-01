@@ -35,6 +35,9 @@ use pm_shell::{
 };
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
+#[cfg(not(target_os = "macos"))]
+mod drawn;
+
 /// How many of them are drawn before anybody opens the list.
 const FEW: usize = 4;
 
@@ -784,6 +787,7 @@ impl Controller {
         self.sync.branches.as_mut().filter(|open| open.open).map(|open| &mut open.known)
     }
     /// Shows them, or no longer; `naming` writes a name at once.
+    #[cfg(target_os = "macos")]
     pub(super) fn open_branches(&mut self, naming: Option<Written>, cx: &mut Context<Self>) {
         let open = self.listed().is_some();
         if open && naming.is_some() {

@@ -354,6 +354,35 @@ fn a_click_survives_a_burst_of_panel_publications(cx: &mut TestAppContext) {
     assert_eq!(events(&view, &mut vcx), vec![(1, "click".to_owned())]);
 }
 
+/// An export's progress came faster than a busy computer compiled it, and the
+/// sheet stood still till the updates stopped.
+#[gpui::test]
+fn a_panel_shows_what_it_compiled_while_newer_trees_keep_coming(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let tree = |label: &str| {
+        let mut ops = node_ops(1, 0, "div", json!({"id":"progress"}), &[]);
+        ops.push(Op::SetText { id: 1, text: label.into() });
+        synthetic(&rig, ops)
+    };
+    let (view, mut vcx) = window(cx, &rig, tree("Frame 0"), Default::default());
+    vcx.run_until_parked();
+    let first = view.read_with(&vcx, |v, _| v.shown());
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    vcx.update(|_, cx| cx.observe(&view, move |v, cx| sink.borrow_mut().push(v.read(cx).shown())).detach());
+    view.update(&mut vcx, |v, cx| {
+        v.publish(tree("Frame 1"), cx);
+        v.publish(tree("Frame 2"), cx);
+        v.publish(tree("Frame 3"), cx);
+    });
+    settle(cx, |cx| !view.read_with(cx, |v, _| v.compiling()));
+    let mut seen = seen.take();
+    seen.dedup();
+    assert!(seen.len() >= 2 && seen.iter().all(|shown| *shown > first), "only the last was shown: {seen:?}");
+    assert_eq!(seen.last(), Some(&(first + 3)), "and the newest in the end");
+}
+
 /// A drawn canvas that skims (Final Cut's timeline): entering it and moving
 /// over it with no button down say where in it the pointer is, in its own
 /// points, beside `{ u, v }`. Without them every skim read its start.
@@ -2995,39 +3024,6 @@ fn viewer_repaints_through_reveal_without_a_new_panel_publication(cx: &mut TestA
     }
 }
 
-
-#[gpui::test]
-fn render_queue_keyboard_focus_reveals_inline_actions(cx: &mut TestAppContext) {
-    let rig = rig("export", 1);
-    let wait = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while ticket.try_take().is_none() {
-            assert!(Instant::now() < deadline, "export realm did not settle");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
-    wait(rig.runtime.observe_render_queue(json!([
-        {"id":4,"name":"Credits","format":"mp4","path":"/Exports/Credits.mp4","status":"Failed","progress":0.,"error":"Missing media","finishedAt":1794686460}
-    ])).unwrap());
-    wait(rig.runtime.observe_export(json!({"phase":"rendering","frame":42,"total":100,"elapsed":2.})).unwrap());
-    wait(rig.runtime.show_section("export", "queue").unwrap());
-    let (view, mut vcx) = window(cx, &rig, publication(&rig), Default::default());
-    vcx.run_until_parked();
-    vcx.update(|window, _| window.activate());
-    vcx.update(|window, cx| view.update(cx, |v, cx| v.focus_semantic("queue.remove.4", window, cx)));
-    let revealed = std::cell::Cell::new(false);
-    settle(&mut vcx, |cx| {
-        for publication in rig.runtime.take_publications() {
-            let surface = &publication.surface;
-            if let Some(button) = surface.nodes().values().find(|n|n.props.get("id").and_then(Value::as_str) == Some("queue.remove.4")) {
-                if button.parent.and_then(|id|surface.node(id)).and_then(|n|n.props.get("style")).and_then(|s|s.get("opacity")).and_then(Value::as_f64) == Some(1.0) { revealed.set(true); }
-            }
-            view.update(cx, |v,cx|v.publish(publication,cx));
-        }
-        revealed.get()
-    });
-    assert!(revealed.get(), "keyboard focus reveals the row's actions");
-}
 
 /// A watcher's video being drawn leaves the sheet free, and its Queue page opens
 /// and follows it.

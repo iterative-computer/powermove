@@ -55,6 +55,13 @@ look() { # [title]
 sized() { look && (($(math "abs($W - $1)") <= ${3:-3} && $(math "abs($H - $2)") <= ${3:-3})); }
 rests() { look && local was="$X $Y $W $H" && sleep 1.5 && look && [[ $was = "$X $Y $W $H" ]]; }
 stands() { look && (($(math "abs($X - $1)") <= 8 && $(math "abs($Y - $2)") <= 8)); }
+# One window opened over the middle of another. GNOME leaves a third of the free
+# height above it.
+over() { # <title> <the title of the one under it>
+  look "$2" || return 1
+  local x=$((X + W / 2)) y=$((Y + H / 2)) h=$H
+  look "$1" && ((X + W / 2 - x <= 20 && x - X - W / 2 <= 20 && Y + H / 2 - y <= 30 && y - Y - H / 2 <= (h - H) / 6 + 20))
+}
 # The app's words, each with its place.
 find_words() { # <regex> [x0 y0 x1 y1]
   local box=""
@@ -110,6 +117,16 @@ fi
 # GNOME shows its first hints over the window.
 quiet() { [[ $desktop != gnome ]] || evaluate "Main.messageTray.getSources().forEach(s => s.destroy())" >/dev/null; }
 
+# Keys, down for as long as a slow answer takes: GNOME gives another window the
+# keyboard only for the last thing a person did.
+hold() {
+  if [[ $desktop = x11 ]]; then key "$@"; return; fi
+  say down "$1"
+  say down "$2"
+  sleep 1
+  say up "$2"
+  say up "$1"
+}
 go() { move "$(math "$1 * $UNIT")" "$(math "$2 * $UNIT")"; } # the screen's points
 point() { # <x> <y> [button]: clicks there
   look
@@ -127,14 +144,17 @@ on() { # <regex> [box]: clicks the words
   click
 }
 pull() { # <x> <y> <dx> <dy>: takes the window there and lets go that much further
-  local i
   point "$1" "$2" only
+  drag "$3" "$4"
+}
+drag() { # <dx> <dy>: from PX PY, where the pointer is
+  local i
   press
   sleep 0.25
   # A window manager takes the window up after a few points, and from there.
-  go $((PX + ($3 > 0) * 6 - ($3 < 0) * 6)) $((PY + ($4 > 0) * 6 - ($4 < 0) * 6))
+  go $((PX + ($1 > 0) * 6 - ($1 < 0) * 6)) $((PY + ($2 > 0) * 6 - ($2 < 0) * 6))
   sleep 0.1
-  for i in 1 2 3 4 5 6 7 8 9 10; do go $((PX + $3 * i / 10)) $((PY + $4 * i / 10)); sleep 0.06; done
+  for i in 1 2 3 4 5 6 7 8 9 10; do go $((PX + $1 * i / 10)) $((PY + $2 * i / 10)); sleep 0.06; done
   sleep 0.5
   release
   sleep 0.5

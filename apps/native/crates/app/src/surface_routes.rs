@@ -37,7 +37,6 @@ impl Controller {
         }
         match name {
             "newProject" => self.new_project(cx),
-            #[cfg(target_os = "macos")]
             "newExtension" => {
                 let (owner, tokens) = {
                     let host = self.host.borrow();
@@ -51,12 +50,15 @@ impl Controller {
                     cx,
                     move |cx| {
                         let _ = this.update(cx, |v, cx| {
+                            #[cfg(target_os = "macos")]
                             if let Some(store) = v.store.clone() {
                                 store.update(cx, |store, cx| store.set_page(crate::store_window::Page::MadeByYou, cx));
                             }
                             v.note(
-                                "Extension created. Find it in Store Library under Made by You."
-                                    .into(),
+                                #[cfg(target_os = "macos")]
+                                "Extension created. Find it in Store Library under Made by You.".into(),
+                                #[cfg(not(target_os = "macos"))]
+                                "Starter files created. Extensions can’t run on this system yet.".into(),
                                 cx,
                             );
                         });
@@ -979,12 +981,16 @@ impl Controller {
     /// isn't opening one (launch with nothing to reopen, the last project
     /// closed).
     pub(crate) fn home_shown(&self) -> bool {
-        self.home
-            || (self.session.is_none()
-                && !self.opening
-                && !self.reopening
-                && self.opening_name.is_none()
-                && !self.recovery_pending)
+        self.home || self.vacant()
+    }
+    /// Whether the window has no project and isn't opening one, nor about to
+    /// reopen the one it had.
+    pub(crate) fn vacant(&self) -> bool {
+        self.session.is_none()
+            && !self.opening
+            && !self.reopening
+            && self.opening_name.is_none()
+            && !self.recovery_pending
     }
     /// The workspace the person is in: the open project's, or Home's where
     /// Home is what they look at or the project isn't in one.

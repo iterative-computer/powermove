@@ -19,8 +19,11 @@ pub fn read_frame(_: &Path, _: usize, _: &FramePool, format: ImageFormat) -> Res
     needs_mac(&format!("this {format:?} picture"))
 }
 
-pub fn read_still(_: &Path, _: &FramePool, format: ImageFormat, _: bool) -> Result<StillImage> {
-    needs_mac(&format!("this {format:?} picture"))
+pub fn read_still(path: &Path, pool: &FramePool, format: ImageFormat, _: bool) -> Result<StillImage> {
+    match format {
+        ImageFormat::Psd | ImageFormat::Tga => super::ffmpeg_picture(path, pool, format),
+        _ => needs_mac(&format!("this {format:?} picture")),
+    }
 }
 
 pub fn has_gain_map(_: &Path) -> Result<bool> {

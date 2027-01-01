@@ -438,6 +438,30 @@ fn opened_assets(p: &pm_kernel::Published) -> std::collections::BTreeSet<String>
 }
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
+/// What the window last said about its media. Kept, so a panel that starts
+/// after it was said has it too (`Broker::tell_all`).
+#[derive(Clone, Default)]
+struct WindowMedia {
+    originals: BTreeMap<String, std::path::PathBuf>,
+    observed: pm_panel_media::readiness::ObservedRuntime,
+    /// Show Missing was asked for and no Project panel was up to hear it.
+    show_missing: bool,
+}
+impl WindowMedia {
+    fn tell(&self, backend: &mut Backend) {
+        if backend.native.originals != self.originals {
+            backend.native.originals.clone_from(&self.originals);
+            if matches!(backend.panel_id.as_str(), "inspector" | "outliner") {
+                backend.last_publication = None;
+            }
+        }
+        if backend.native.media_runtime != self.observed {
+            backend.native.media_runtime = self.observed.clone();
+            backend.native.media_sequence += 1;
+        }
+    }
+}
+
 type AnchorLookup = fn(&pm_kernel::Published, &[String], f64) -> Option<[u8; 2]>;
 
 struct Broker {
@@ -469,6 +493,7 @@ struct Broker {
     anchor_lookup: Mutex<Option<AnchorLookup>>,
     errors: Mutex<Vec<String>>,
     facts: Mutex<Arc<Value>>,
+    media: Mutex<Arc<WindowMedia>>,
     status_bar: Mutex<Value>,
     panel_header_regions: Mutex<panel_header::HeaderRegions>,
     screens: Mutex<BTreeMap<String, Value>>,
@@ -2035,6 +2060,7 @@ impl Builtins {
             anchor_lookup: Default::default(),
             errors: Default::default(),
             facts: Mutex::new(Arc::new(json!({}))),
+            media: Default::default(),
             status_bar: Mutex::new(Value::Null),
             panel_header_regions: Default::default(),
             screens: Default::default(),
@@ -3023,27 +3049,21 @@ impl Builtins {
                 }
             }
         }
-        for entry in self.broker.all_entries() {
-            let backend = entry.shared().backend.clone();
-            let mut backend = backend.shared();
-            if backend.native.originals != originals {
-                backend.native.originals.clone_from(&originals);
-                if matches!(backend.panel_id.as_str(), "inspector" | "outliner") {
-                    backend.last_publication = None;
-                }
-            }
-            let mut observed = observed.clone();
-            observed.folders = backend.native.media_runtime.folders.clone();
-            if backend.native.media_runtime != observed {
-                backend.native.media_runtime = observed.clone();
-                backend.native.media_sequence += 1;
-            }
-        }
+        self.broker.tell_media(|media| {
+            let folders = std::mem::take(&mut media.observed.folders);
+            media.originals = originals;
+            media.observed = observed;
+            media.observed.folders = folders;
+        });
     }
     /// The Project panel lists only missing files from its next request; the
     /// media sequence moves so it asks again at the next publication. Takes
     /// every panel's locks: call it on a worker, as `update_media` is.
     pub fn show_missing_media(&self) {
+        {
+            let mut media = self.broker.media.shared();
+            Arc::make_mut(&mut media).show_missing = self.broker.entry("assets").is_none();
+        }
         for entry in self.broker.all_entries() {
             let backend = entry.shared().backend.clone();
             let mut backend = backend.shared();
@@ -4057,13 +4077,6 @@ impl EngineProxy for Broker {
             if let Some(model) = backend_value.model.as_mut() {
                 model.clipboard = self.effect_clipboard.shared().clone();
             }
-            let facts = self.facts.shared().clone();
-            if !facts.is_null() && facts.as_object().is_some_and(|m| !m.is_empty()) {
-                backend_value.native.facts = match builtin_panel(panel) {
-                    Some(_) => facts,
-                    None => extension_facts(&facts),
-                };
-            }
             let writer = backend_value.caller.writer;
             let live_agent = if panel == "agent" {
                 backend_value.native.agent.clone()
@@ -4117,7 +4130,7 @@ impl EngineProxy for Broker {
                 Arc::new(Mutex::new(Entry {
                     generation: generation.number,
                     revoked: false,
-                    backend,
+                    backend: backend.clone(),
                     router,
                     surface: Arc::new(Surface::default()),
                     transfer: Default::default(),
@@ -4127,6 +4140,8 @@ impl EngineProxy for Broker {
                     interaction: Interaction::default(),
                 })),
             );
+            drop(entries);
+            self.tell_all(panel, &backend);
             return Ok(serde_json::to_value(identity).unwrap());
         }
         let entry = self.entry(panel).ok_or(Error::StaleGeneration)?;
@@ -4994,6 +5009,39 @@ impl KernelHooks for Broker {
     fn seal_open_gestures(&self, _: &Generation) {}
 }
 impl Broker {
+    /// Everything the window has said so far, to a panel that just started.
+    /// Call it once the panel is in `entries`: what is said before reaches it
+    /// from here, what is said after as it does every panel, and the locks
+    /// keep the older of the two from landing last.
+    fn tell_all(&self, panel: &str, backend: &Mutex<Backend>) {
+        {
+            let facts = self.facts.shared();
+            if facts.as_object().is_some_and(|m| !m.is_empty()) {
+                backend.shared().native.facts = match builtin_panel(panel) {
+                    Some(_) => facts.clone(),
+                    None => extension_facts(&facts),
+                };
+            }
+        }
+        let mut media = self.media.shared();
+        let mut backend = backend.shared();
+        media.tell(&mut backend);
+        if panel == "assets" && media.show_missing {
+            Arc::make_mut(&mut media).show_missing = false;
+            backend.native.show_missing = true;
+        }
+    }
+    fn tell_media(&self, change: impl FnOnce(&mut WindowMedia)) {
+        let media = {
+            let mut media = self.media.shared();
+            change(Arc::make_mut(&mut media));
+            media.clone()
+        };
+        for entry in self.all_entries() {
+            let backend = entry.shared().backend.clone();
+            media.tell(&mut backend.shared());
+        }
+    }
     fn entry(&self, panel: &str) -> Option<Arc<Mutex<Entry>>> {
         self.entries.shared().get(panel).cloned()
     }
@@ -5297,14 +5345,7 @@ impl Builtins {
                 }
             }
         }
-        for entry in self.broker.all_entries() {
-            let backend = entry.shared().backend.clone();
-            let mut backend = backend.shared();
-            if backend.native.media_runtime.folders != folders {
-                backend.native.media_runtime.folders = folders.clone();
-                backend.native.media_sequence += 1;
-            }
-        }
+        self.broker.tell_media(|media| media.observed.folders = folders);
         (self.broker.wake)();
     }
 }
@@ -5355,6 +5396,7 @@ pub enum InterfaceState {
     Failed,
 }
 /// The last interface request as it stands, once a window has taken it.
+/// Read off the main thread, as this waits for the panel.
 pub fn interface_feed() -> Option<InterfaceFeed> {
     let (agent, thread, number, sent) = {
         let run = INTERFACE.lock().ok()?;
@@ -5364,7 +5406,9 @@ pub fn interface_feed() -> Option<InterfaceFeed> {
     if !sent {
         return Some(InterfaceFeed { number, state: InterfaceState::Failed });
     }
-    let state = agent.try_shared()?;
+    // The panel often republishes just after Send. Its lock being held
+    // doesn't mean the request is gone.
+    let state = agent.shared();
     let session = state.panel.session(&thread).ok()?;
     let last = session.conversation.values().filter(|m| m["role"] == "assistant").last();
     let state = if session.run.is_some() {

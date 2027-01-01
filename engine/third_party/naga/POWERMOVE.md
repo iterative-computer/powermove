@@ -5,7 +5,7 @@ Upstream: crates.io `naga` 30.0.1 (gfx-rs/wgpu, `naga/`), MIT OR Apache-2.0
 workspaces that build the engine, `engine/Cargo.toml` and
 `apps/native/Cargo.toml`, like `third_party/wgpu`.
 
-Three changes for Vulkan and one for Metal.
+Three changes for Vulkan and two for Metal.
 
 On Vulkan, `!(a > b)` of two floats (and the other five comparisons) is written
 as the one comparison that is its opposite, for a NaN too, `negated_comparison` in
@@ -29,7 +29,15 @@ constants and read from memory, and wants the same answers.
 `PM_KEEP_SWITCHED_OFF=1` turns this off, to compare the two after a new driver
 or a new naga.
 
-On Metal, a ray query that only wants the nearest (or any)
+On Metal, a loop is written `while(loop_on)` instead of `while(true)`, where `loop_on` is a
+`true` read once, before the loop, from a `volatile` variable. Metal's compiler
+(macOS 27.0, M4 Max) gets some loops wrong when it can count their turns: one in
+twelve of our random loops with a `continue` or `break` on a setting gave another
+number than the same loop worked out in Rust, and none of 120,000 programs did
+written this way. Typical 4K effects run within 4% of the time they took.
+`pm-gpu`'s `loops` test holds some of them.
+
+Also on Metal, a ray query that only wants the nearest (or any)
 opaque triangle is written as one `intersector::intersect` call. Upstream writes
 every query as an `intersection_query`, which Metal must be able to stop at each
 candidate and resume. For Studio's 3D that made every ray dearer than it had to be.

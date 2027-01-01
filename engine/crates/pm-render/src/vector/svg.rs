@@ -19,7 +19,23 @@ use pm_vector::render::svg::SvgDocument;
 use super::{VectorQuad, VectorSource};
 
 /// A file's identity for caching: its length and modification time (ns).
+#[cfg(not(target_os = "linux"))]
 pub type Stamp = (u64, u128);
+/// Desktop SVG pixels also depend on installed and project fonts.
+#[cfg(target_os = "linux")]
+pub type Stamp = (u64, u128, (u64, u64));
+
+pub(super) fn hash_stamp(hash: &mut sha2::Sha256, stamp: Stamp) {
+    use sha2::Digest;
+    hash.update(stamp.0.to_le_bytes());
+    hash.update(stamp.1.to_le_bytes());
+    #[cfg(target_os = "linux")]
+    {
+        let (system, project) = stamp.2;
+        hash.update(system.to_le_bytes());
+        hash.update(project.to_le_bytes());
+    }
+}
 
 /// The stamp of `path`.
 pub fn stamp(path: &Path) -> Result<Stamp, String> {
@@ -29,7 +45,12 @@ pub fn stamp(path: &Path) -> Result<Stamp, String> {
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    Ok((m.len(), modified))
+    Ok((
+        m.len(),
+        modified,
+        #[cfg(target_os = "linux")]
+        crate::text::host::svg_fonts::version(),
+    ))
 }
 
 struct Cached {

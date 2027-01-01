@@ -1045,6 +1045,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         WindowControls::default()
     }
     fn set_client_inset(&self, _inset: Pixels) {}
+    /// Powermove: where on its surface the window takes the pointer, from its
+    /// next frame on; what lies around it is for the windows behind. All of
+    /// it without one.
+    fn set_pointer_bounds(&self, _bounds: Option<Bounds<Pixels>>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     /// Returns the GPU context for this window's renderer.
@@ -2832,6 +2836,10 @@ pub struct WindowParams {
     /// The native handle of [`WindowOptions::parent`].
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub parent: Option<raw_window_handle::RawWindowHandle>,
+
+    /// [`WindowOptions::parent`] itself: these platforms know their windows by it.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub parent_window: Option<AnyWindowHandle>,
 }
 
 /// Represents the status of how a window should be opened.

@@ -155,6 +155,10 @@ impl SvgDocument {
             return Err(SvgError("SVGZ (gzip) is not read".into()));
         }
         let text = std::str::from_utf8(data).map_err(|_| SvgError("not UTF-8".into()))?;
+        #[cfg(not(target_os = "macos"))]
+        let failed = std::sync::Arc::new(std::sync::OnceLock::new());
+        #[cfg(not(target_os = "macos"))]
+        let selector = DESKTOP_FONTS.get().map(|select| select(failed.clone()));
         let (tree, unsupported, filter_res) = with_stack(depth, || {
             let xml =
                 |e: usvg::roxmltree::Error| SvgError(format!("SVG data parsing failed cause {e}"));
@@ -176,20 +180,19 @@ impl SvgDocument {
                 .descendants()
                 .any(|n| n.is_element() && n.tag_name().name() == "text");
             #[cfg(not(target_os = "macos"))]
-            if text_nodes && DESKTOP_FONTS.get().is_none() {
+            if text_nodes && selector.is_none() {
                 // Another machine's fonts are other letters.
                 return Err(SvgError(
-                    "its text was not turned into shapes on a Mac".into(),
+                    "convert SVG text to outlines before rendering without fonts".into(),
                 ));
             }
             let options = options(text_nodes);
             #[cfg(not(target_os = "macos"))]
             let (options, failed) = {
                 let mut options = options;
-                let failed = std::sync::Arc::new(std::sync::OnceLock::new());
-                if let Some(select) = DESKTOP_FONTS.get() {
+                if let Some(select) = selector {
                     options.font_family = "Inter".into();
-                    options.font_resolver.select_font = select(failed.clone());
+                    options.font_resolver.select_font = select;
                 }
                 (options, failed)
             };

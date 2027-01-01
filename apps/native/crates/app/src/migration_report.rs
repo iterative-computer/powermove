@@ -4,7 +4,7 @@ use pm_first_launch::surfaces::migration::{Report, about_native_files};
 use pm_shell::{
     kit::{Button, Kit, Recipes},
     motion::Motion,
-    tokens,
+    side_window, tokens,
 };
 use std::path::PathBuf;
 
@@ -116,22 +116,29 @@ impl Render for ReportWindow {
 }
 const UNREADABLE: &str = "The Migration Report couldn’t be read.";
 pub fn open(profile: PathBuf, cx: &mut App) {
-    if let Some(window) = cx
-        .windows()
-        .into_iter()
-        .find(|w| w.downcast::<ReportWindow>().is_some())
-    {
-        let _ = window.update(cx, |_, w, _| w.activate());
+    if side_window::forward::<ReportWindow>(cx) {
         return;
     }
+    let asked = cx.active_window();
     let work = cx.background_executor().spawn({
         let profile = profile.clone();
-        async move { pm_first_launch::report::load(&profile) }
+        async move {
+            // A library created here can have no migration to report.
+            #[cfg(target_os = "linux")]
+            if matches!(profile.join("migration.json").try_exists(), Ok(false)) {
+                return None;
+            }
+            Some(pm_first_launch::report::load(&profile))
+        }
     });
     cx.spawn(async move |cx| {
         let report = match work.await {
-            Ok(report) => report,
-            Err(error) => {
+            None => {
+                crate::alert::note("Migration Report", "This library has no migration report.");
+                return;
+            }
+            Some(Ok(report)) => report,
+            Some(Err(error)) => {
                 eprintln!("Could not read the Migration Report: {error:#}");
                 cx.update(|cx| {
                     crate::error_log::shared(cx)
@@ -145,7 +152,7 @@ pub fn open(profile: PathBuf, cx: &mut App) {
         let t = cx.update(|_| tokens());
         let _ = cx.update(|cx| {
             cx.open_window(
-                WindowOptions::new()
+                side_window::options(WindowOptions::new(), asked)
                     .titlebar(Some(TitlebarOptions {
                         title: Some("Migration Report".into()),
                         ..Default::default()

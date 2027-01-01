@@ -1588,10 +1588,10 @@ impl SurfaceView {
                 v.compile_out = false;
                 if ticket != v.latest {
                     v.start_compile(cx);
-                    return None;
+                } else {
+                    v.compile_wanted = None;
                 }
-                v.compile_wanted = None;
-                Some(v.window)
+                (!v.overtaken(compiled.as_ref()?)).then_some(v.window)
             }) else {
                 return;
             };
@@ -1612,8 +1612,20 @@ impl SurfaceView {
         })
         .detach();
     }
+    /// A newer tree is on its way and this one isn't worth showing first. It
+    /// is where it only says something newer than what is shown: an export's
+    /// progress comes faster than a busy computer compiles it, and its sheet
+    /// stood still when each tree waited for the last. Not in another theme,
+    /// nor where a panel keeps step with others (the timeline, a selection).
+    fn overtaken(&self, compiled: &Compiled) -> bool {
+        compiled.ticket != self.latest
+            && (compiled.ticket <= self.shown
+                || compiled.outline.is_some()
+                || follows_selection(&compiled.publication.panel)
+                || !Arc::ptr_eq(&compiled.table, self.desired_table()))
+    }
     fn install(&mut self, compiled: Compiled, window: &mut Window, cx: &mut Context<Self>) {
-        if compiled.ticket != self.latest {
+        if self.overtaken(&compiled) {
             return;
         }
         let timeline = self
@@ -6866,7 +6878,7 @@ impl SurfaceView {
                 if let Ok(form) = view.clone().downcast::<crate::export_form::Place>() {
                     let m = &self.table.tokens.metrics;
                     let screen = window.display(cx).map_or(f32::MAX, |on| f32::from(on.bounds().size.height));
-                    tall = Some(form.read(cx).tall.min((screen - m.sheet_body_max / 2. - m.toolbar).max(m.form_row)));
+                    tall = Some(form.read(cx).tall(node.id).min((screen - m.sheet_body_max / 2. - m.toolbar).max(m.form_row)));
                 }
                 children.push(view.clone().into_any_element());
             } else {
@@ -8071,43 +8083,29 @@ impl SurfaceView {
                         .into_any_element()
                 });
             }
-            Kit::QueueProgress { value, ring } => {
-                if *ring {
-                    let value = *value;
-                    let accent = t.look_ink(Slot::ProgressFill, Host::V4).rgb;
-                    let track = t.look_ink(Slot::ProgressTrack, Host::V4).rgb;
-                    let stroke = t.metrics.export_job_progress_height;
-                    let side = t.metrics.symbol_panel;
-                    element = element.child(canvas(|_,_,_|(), move |bounds,_,window,_| {
-                        let center = bounds.center();
-                        let radius = side / 2. - stroke;
-                        for (fraction, color) in [(1., track), (value, accent)] {
-                            let mut path = PathBuilder::stroke(px(stroke));
-                            for step in 0..=48 {
-                                let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * fraction * step as f32 / 48.;
-                                let p = center + point(px(radius * angle.cos()), px(radius * angle.sin()));
-                                if step == 0 { path.move_to(p); } else { path.line_to(p); }
-                            }
-                            if let Ok(path) = path.build() { window.paint_path(path, rgb(color)); }
+            Kit::ProgressRing(value) => {
+                let value = *value;
+                let accent = t.look_ink(Slot::ProgressFill, Host::V4).rgb;
+                let track = t.look_ink(Slot::ProgressTrack, Host::V4).rgb;
+                let stroke = t.metrics.progress_ring_stroke;
+                let side = t.metrics.symbol_panel;
+                element = element.child(canvas(|_,_,_|(), move |bounds,_,window,_| {
+                    let center = bounds.center();
+                    let radius = side / 2. - stroke;
+                    for (fraction, color) in [(1., track), (value, accent)] {
+                        let mut path = PathBuilder::stroke(px(stroke));
+                        for step in 0..=48 {
+                            let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * fraction * step as f32 / 48.;
+                            let p = center + point(px(radius * angle.cos()), px(radius * angle.sin()));
+                            if step == 0 { path.move_to(p); } else { path.line_to(p); }
                         }
-                    }).size(px(side)).flex_none());
-                } else {
-                    let (track, fill) = (t.look_ink(Slot::ProgressTrack, Host::V4).rgb, t.look_ink(Slot::ProgressFill, Host::V4).rgb);
-                    element = element.child(div().h(px(t.metrics.export_job_progress_height)).w_full()
-                        .rounded(px(t.metrics.border)).overflow_hidden().bg(rgb(track))
-                        .child(div().h_full().w(relative(*value)).bg(rgb(fill))));
-                }
+                        if let Ok(path) = path.build() { window.paint_path(path, rgb(color)); }
+                    }
+                }).size(px(side)).flex_none());
             }
             // Track and fill are the look's progress family.
             Kit::Progress(Some(value)) => {
-                let track = div()
-                    .h(px(t.metrics.inner_radius))
-                    .w_full()
-                    .rounded(px(t.metrics.inner_radius / 2.))
-                    .overflow_hidden()
-                    .bg(rgb(t.look_ink(Slot::ProgressTrack, Host::V4).rgb))
-                    .child(div().h_full().w(relative(*value)).bg(rgb(t.look_ink(Slot::ProgressFill, Host::V4).rgb)));
-                element = element.child(track);
+                element = element.child(pm_shell::kit::progress_bar(t, *value));
             }
             Kit::Gizmo {
                 position,

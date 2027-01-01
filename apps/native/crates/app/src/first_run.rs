@@ -196,6 +196,9 @@ pub enum Message {
     Recent(RecentEnd),
     /// The agent's thread on the interface asked for, as it stands.
     Interface(pm_builtins::InterfaceFeed),
+    /// The library couldn't open for that request, which waits for the end of
+    /// setup.
+    InterfaceLater(u64),
     /// The editor working behind setup, as its window draws now.
     Live(pm_shell::welcome::LiveImage),
 }
@@ -711,6 +714,10 @@ impl Flow {
                 }
                 vec![]
             }
+            Message::InterfaceLater(number) => {
+                self.ask.later(number);
+                vec![]
+            }
             Message::Live(live) => {
                 self.ask.live = Some(live);
                 vec![]
@@ -1106,7 +1113,7 @@ impl Flow {
                 Some(vec![Effect::UndoInterface])
             }
             "edit" if step == Onboard::Building => {
-                let stop = self.ask.build == Build::Working;
+                let stop = matches!(self.ask.build, Build::Working | Build::Later);
                 self.ask.edit();
                 self.leave_request();
                 Some(if stop { vec![Effect::StopInterface(self.ask.sent)] } else { vec![] })
@@ -1712,6 +1719,10 @@ pub(crate) fn step_frame(
                     "Couldn’t Start Building",
                     "Your request is saved in Agent. Keep setting up, or edit it and try again.",
                 ),
+                Build::Later => (
+                    "Building Starts After Setup",
+                    "Your library isn’t ready yet. Your request starts when you finish.",
+                ),
                 _ => (
                     "Building Your Editor",
                     "This can take a few minutes. Finish setting up while it works.",
@@ -1828,11 +1839,12 @@ pub(crate) fn step_frame(
             Frame {
                 back: (!opening).then(|| "Back".into()),
                 title: format!("Welcome to {}", pm_environment::NAME),
-                line: if ask.build == Build::Working {
-                    "Your new editor is still being built. It’ll switch over when it’s ready.".into()
-                } else {
-                    String::new()
-                },
+                line: match ask.build {
+                    Build::Working => "Your new editor is still being built. It’ll switch over when it’s ready.",
+                    Build::Later => "Your new editor starts building when Powermove opens.",
+                    _ => "",
+                }
+                .into(),
                 busy: opening,
                 buttons: primary("Open Powermove"),
                 default: Some("continue".into()),
@@ -2226,6 +2238,12 @@ struct Opened {
 }
 const LATER_FAILED: &str = "Recent changes from the original app couldn’t be brought in. Powermove will try again next launch.";
 impl Library {
+    fn stop_agent(&self) {
+        let profile = self.plan.profile.clone();
+        std::thread::spawn(move || {
+            pm_mcp::transport::stop_headless_host(&profile, pm_mcp::transport::STOP_WAIT);
+        });
+    }
     /// Nothing on the steps of setup says that an agent is waited for, or can
     /// stop it: the end of setup does both, and asks again.
     fn during_setup(&self) -> Self {

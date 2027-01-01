@@ -3483,6 +3483,10 @@ fn row_title(option: &Value) -> Retained<NSString> {
             .unwrap_or(""),
     )
 }
+/// A line between groups of rows: an item of its own that can't be chosen.
+fn is_line(option: &Value) -> bool {
+    option.get("separator") == Some(&Value::Bool(true))
+}
 /// One menu item a row, in order. (`addItemWithTitle:` would drop an
 /// earlier row of the same title, and an action's index would then name
 /// another row.)
@@ -3502,6 +3506,10 @@ fn add_items(popup: &NSPopUpButton, options: &[Value]) {
         menu.addItem(&title);
     }
     for option in options {
+        if is_line(option) {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        }
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -3518,10 +3526,9 @@ fn add_items(popup: &NSPopUpButton, options: &[Value]) {
 /// A row's second line (a quality's promise, a sky's look): the menu item's
 /// own subtitle, under its title, as in System Settings.
 fn subtitle(item: &NSMenuItem, option: &Value) {
-    let Some(detail) = option.get("detail").and_then(Value::as_str) else {
-        return;
-    };
-    let _: () = unsafe { msg_send![item, setSubtitle: &*NSString::from_str(detail)] };
+    // A row that has lost its line (a check that is done) loses it here too.
+    let detail = option.get("detail").and_then(Value::as_str).map(NSString::from_str);
+    let _: () = unsafe { msg_send![item, setSubtitle: detail.as_deref()] };
 }
 /// Rows marked `checked` show a checkmark: a pull-down that reports several
 /// settings at once (the viewer's collapsed 3D menu).
@@ -3561,7 +3568,7 @@ fn set_rows(target: &Target, popup: &NSPopUpButton, next: &[Value], value: &Valu
         state.pending.take();
         if shown.as_slice() != next {
             let first = isize::from(popup.pullsDown());
-            for (index, option) in next.iter().enumerate() {
+            for (index, option) in next.iter().enumerate().filter(|(_, o)| !is_line(o)) {
                 let title = row_title(option);
                 if let Some(item) = popup.itemAtIndex(index as isize + first) {
                     if item.title() != title {

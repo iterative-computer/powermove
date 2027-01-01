@@ -32,7 +32,8 @@ use super::durable::{
     dispose, dispose_captured, folder_sync, head_held_back, holds_hash, is_backup_name, is_uuid_v4,
     local_stamp, lstat_file, place_new, probing, rename_private, sync_file, trash_or_leave,
 };
-use crate::error::{ProjectIoError, io_err};
+use crate::error::{HERE, ProjectIoError, io_err};
+use crate::system::{computer_name, host_id, started_of};
 
 /// Extensions of the private names a save uses beside a project file
 /// (`.<file name>.<uuid>.<extension>`).
@@ -52,8 +53,8 @@ pub struct Owner {
     pub computer: String,
     pub user: String,
     pub pid: u32,
-    /// When that process started (microseconds since 1970): what tells it
-    /// from a later process that was given the same number.
+    /// When that process started, as the system counts it: what tells it from
+    /// a later process that was given the same number.
     pub started: u64,
     /// The profile folder of that instance of the app.
     pub profile: String,
@@ -108,66 +109,6 @@ impl Owner {
             profile: text("profile")?,
         })
     }
-}
-
-#[cfg(target_os = "macos")]
-fn host_id() -> String {
-    unsafe extern "C" {
-        fn gethostuuid(id: *mut u8, wait: *const libc::timespec) -> libc::c_int;
-    }
-    let mut id = [0u8; 16];
-    let wait = libc::timespec {
-        tv_sec: 1,
-        tv_nsec: 0,
-    };
-    // SAFETY: a 16-byte buffer and a valid timeout, as the call asks.
-    if unsafe { gethostuuid(id.as_mut_ptr(), &wait) } == 0 {
-        super::durable::hex(&id)
-    } else {
-        computer_name()
-    }
-}
-#[cfg(not(target_os = "macos"))]
-fn host_id() -> String {
-    computer_name()
-}
-
-fn computer_name() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: a buffer of the stated length; the name is NUL-terminated
-    // when it fits.
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
-        return String::new();
-    }
-    let len = buf.iter().position(|b| *b == 0).unwrap_or(0);
-    let name = String::from_utf8_lossy(&buf[..len]).into_owned();
-    name.strip_suffix(".local").unwrap_or(&name).to_owned()
-}
-
-/// When the process `pid` of this machine started, if it runs.
-#[cfg(target_os = "macos")]
-fn started_of(pid: u32) -> Option<u64> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: output storage of the stated size, read only when filled.
-    let info = unsafe {
-        if libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        ) != size
-        {
-            return None;
-        }
-        info.assume_init()
-    };
-    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-}
-#[cfg(not(target_os = "macos"))]
-fn started_of(pid: u32) -> Option<u64> {
-    crate::locks::pid_alive(pid).then_some(1)
 }
 
 /// How a save gives the project its new file.
@@ -1922,10 +1863,9 @@ fn use_leftover_now(
     }
     // A save that is going on right now is not for anyone to choose from.
     if held_by_another(record) == Some(Undecided::Active) {
-        return Err(ProjectIoError::Invalid(
-            "This project is being saved right now by another copy of Powermove on this Mac."
-                .into(),
-        ));
+        return Err(ProjectIoError::Invalid(format!(
+            "This project is being saved right now by another copy of Powermove on {HERE}."
+        )));
     }
     // What the chosen file must hold to be the version it is offered as.
     let version = |record: &Record| match proves(chosen, record) {

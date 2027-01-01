@@ -3891,6 +3891,89 @@ fn a_closed_panel_parks_its_isolate_and_starts_again_when_opened() {
     actor.shutdown();
 }
 
+/// A panel starts when it is first shown, which can be long after the window
+/// said what it knows. Each panel that starts late is told all of it, so the
+/// order of the two never shows.
+#[test]
+fn a_panel_that_starts_late_knows_what_the_window_said_before() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let project = pm_model::json::parse(r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{"clip":{"id":"clip","name":"clip.mov","kind":"video","w":640,"h":360,"dur":5,"size":10,"sourcePath":"/synthetic/offline/clip.mov"}},"comps":{},"layers":[]}"##).unwrap();
+    actor.handle().open("synthetic", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let late: Vec<&str> = BUILTIN_PANELS
+        .iter()
+        .filter(|p| p.parks && panels.defer_mount(&p.id))
+        .map(|p| p.id.as_str())
+        .collect();
+    assert!(["assets", "fxbrowser", "outliner", "agent"].iter().all(|id| late.contains(id)));
+
+    let published = actor.handle().published("synthetic").unwrap();
+    let stamp = pm_panel_media::Stamp {
+        project: "synthetic".into(),
+        document: published.snapshot.doc_id,
+        revision: published.revision(),
+    };
+    let offline = pm_panel_media::RuntimeState {
+        availability: pm_panel_media::Availability::Offline,
+        ..Default::default()
+    };
+    let originals = BTreeMap::from([("clip".to_owned(), "/synthetic/offline/clip.mov".into())]);
+    panels.update_facts(json!({"time": 2.5, "playing": false, "stage": [640., 360.], "light": true}));
+    panels.update_folder_sync(BTreeMap::from([("folder".to_owned(), pm_panel_media::FolderSync::Synced)]));
+    panels.update_media(
+        originals.clone(),
+        pm_panel_media::readiness::ObservedRuntime::new(
+            stamp,
+            BTreeMap::from([("clip".to_owned(), offline)]),
+        ),
+    );
+    panels.show_missing_media();
+
+    for id in late {
+        finish(panels.unpark(id).expect("deferred").unwrap());
+        let backend = panels.backend(id).unwrap();
+        let native = &backend.shared().native;
+        assert_eq!(native.facts["time"], 2.5, "{id}");
+        assert_eq!(native.originals, originals, "{id}");
+        assert!(native.media_runtime.folders.contains_key("folder"), "{id}");
+        assert_eq!(native.media_runtime.missing(["clip"]), 1, "{id}");
+    }
+    // Its very first picture, with nothing said since.
+    let first = publication(&panels, |p| p.panel == "assets");
+    let shown = format!("{:?}", first.surface.nodes());
+    assert!(shown.contains("clip.mov") && shown.contains("Missing"), "{shown}");
+    panels.close();
+    actor.shutdown();
+}
+/// A start that is cut off leaves a panel that is neither up nor parked:
+/// showing it again doesn't start it, `restart` does.
+#[test]
+fn a_panel_whose_start_was_cut_off_comes_up_when_restarted() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    assert!(panels.defer_mount("assets"));
+    // The project isn't there yet: the panel is refused halfway.
+    let cut = panels.unpark("assets").expect("deferred").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let cut = loop {
+        if let Some(result) = cut.try_take() {
+            break result;
+        }
+        assert!(Instant::now() < deadline, "v4 ticket timed out");
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert!(cut.is_err());
+    assert!(panels.unpark("assets").is_none());
+
+    let project = pm_model::json::parse(r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{"clip":{"id":"clip","name":"clip.mov","kind":"video","w":640,"h":360,"dur":5,"size":10}},"comps":{},"layers":[]}"##).unwrap();
+    actor.handle().open("synthetic", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    finish(panels.restart("assets").unwrap());
+    let first = publication(&panels, |p| p.panel == "assets");
+    assert!(format!("{:?}", first.surface.nodes()).contains("clip.mov"));
+    panels.close();
+    actor.shutdown();
+}
+
 /// A synthetic v4 extension's module graph from its `index.tsx`.
 fn graph_of(index: &str) -> Value {
     json!({
@@ -10077,6 +10160,19 @@ fn models_a_project_opens_with_are_not_new_imports() {
     panels.close();
     actor.shutdown();
 }
+
+/// Without the Store sandbox a confined graph must fail before it gets a
+/// realm, even with grants. Never substitute a local run for that graph.
+fn assert_store_refused(panels: &Builtins, id: &str, graph: &Value) {
+    assert!(matches!(
+        panels.mount_extension(id, graph, None),
+        Err(Error::Invalid("Store confinement isn't available on this system"))
+    ));
+    assert!(matches!(panels.realm_of(id), Err(Error::Closed)));
+    assert!(!panels.broker.extensions.shared().contains(id));
+    assert!(!panels.broker.confined.shared().contains(id));
+}
+
 /// The same source draws the same surface tree whether it runs here or in a
 /// confined helper: only where the JavaScript runs differs.
 #[test]
@@ -10133,13 +10229,16 @@ fn a_confined_store_extension_commits_the_same_surface_tree_as_a_local_one() {
         publication.surface.nodes().clone()
     };
     let local = drawn(&mut panels, false);
-    let confined = drawn(&mut panels, true);
     assert!(
         local
             .values()
             .any(|n| n.props.get("control") == Some(&json!("section")))
     );
-    assert_eq!(local, confined);
+    if cfg!(target_os = "macos") {
+        assert_eq!(local, drawn(&mut panels, true));
+    } else {
+        assert_store_refused(&panels, "tally", &graph(true));
+    }
     panels.close();
     actor.shutdown();
 }
@@ -10199,6 +10298,13 @@ fn a_confined_store_extension_draws_natively_and_calls_only_what_it_was_granted(
             })
         })
     });
+    if !cfg!(target_os = "macos") {
+        assert_store_refused(&panels, "tally", &graph);
+        assert!(asked.lock().unwrap().is_empty());
+        panels.close();
+        actor.shutdown();
+        return;
+    }
     finish(panels.mount_extension("tally", &graph, None).unwrap());
     let text = |publication: &Publication| -> Vec<String> {
         let surface = &publication.surface;
@@ -10640,6 +10746,12 @@ fn a_confined_extension_without_grants_reaches_only_allowlisted_routes() {
             "index.tsx": {"powermove/jsx-runtime":"runtime:powermove/jsx-runtime"}
         }
     });
+    if !cfg!(target_os = "macos") {
+        assert_store_refused(&panels, "probe", &graph);
+        panels.close();
+        actor.shutdown();
+        return;
+    }
     finish(panels.mount_extension("probe", &graph, None).unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);
     let reached: Vec<String> = loop {
@@ -10757,6 +10869,15 @@ fn web_fetch_works_locally_and_confined_under_network() {
         note
     };
     assert_eq!(note(&mut panels, false), "fetched pong");
+    if !cfg!(target_os = "macos") {
+        assert_store_refused(&panels, "pinger", &graph(true));
+        *network.lock().unwrap() = false;
+        assert_store_refused(&panels, "pinger", &graph(true));
+        assert_eq!(*asked.lock().unwrap(), [("https://example.com/ping".to_owned(), false)]);
+        panels.close();
+        actor.shutdown();
+        return;
+    }
     assert_eq!(note(&mut panels, true), "fetched pong");
     *network.lock().unwrap() = false;
     let refused = note(&mut panels, true);

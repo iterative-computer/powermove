@@ -21,6 +21,7 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
+        shape::{self, ConnectionExt as _},
         sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
@@ -516,7 +517,16 @@ impl X11WindowState {
                     | xproto::EventMask::VISIBILITY_CHANGE,
             );
 
-        let mut bounds = params.bounds.to_device_pixels(scale_factor);
+        let mut bounds = params.bounds;
+        // Some window managers put a window that belongs to another over its middle, some where
+        // it asks to be.
+        if params.kind == WindowKind::Floating
+            && let Some(parent) = &parent_window
+        {
+            let under = parent.state.borrow().bounds;
+            bounds.origin = under.center() - Point::from(bounds.size) / 2.;
+        }
+        let mut bounds = bounds.to_device_pixels(scale_factor);
         if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
             log::warn!(
                 "Window bounds contain a zero value. height={}, width={}. Falling back to defaults.",
@@ -2002,6 +2012,27 @@ impl PlatformWindow for X11Window {
                 self.make_room(stood, insets);
             }
         }
+    }
+
+    fn set_pointer_bounds(&self, bounds: Option<Bounds<Pixels>>) {
+        let scale = self.0.state.borrow().scale_factor;
+        let (xcb, window) = (&self.0.xcb, self.0.x_window);
+        let (set, input) = (shape::SO::SET, shape::SK::INPUT);
+        let shaped = match bounds {
+            Some(bounds) => {
+                let [x, y] = [bounds.left(), bounds.top()].map(|at| (f32::from(at) * scale).floor());
+                let [right, bottom] = [bounds.right(), bounds.bottom()].map(|at| (f32::from(at) * scale).ceil());
+                let area = xproto::Rectangle {
+                    x: x as i16,
+                    y: y as i16,
+                    width: (right - x) as u16,
+                    height: (bottom - y) as u16,
+                };
+                xcb.shape_rectangles(set, input, xproto::ClipOrdering::UNSORTED, window, 0, 0, &[area])
+            }
+            None => xcb.shape_mask(set, input, window, 0, 0, x11rb::NONE),
+        };
+        check_reply(|| "X11 input shape failed.", shaped).log_err();
     }
 
     fn request_decorations(&self, decorations: gpui::WindowDecorations) {

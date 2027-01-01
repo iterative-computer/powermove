@@ -529,6 +529,18 @@ impl WaylandClientStatePtr {
         true
     }
 
+    /// The window with the keyboard and the last press or key: what a desktop goes by when one
+    /// window asks for another to come forward.
+    pub fn asking(&self) -> (Option<wl_surface::WlSurface>, Option<u32>) {
+        let client = self.get_client();
+        let state = client.borrow();
+        let focused = state.keyboard_focused_window.as_ref();
+        (
+            focused.map(|window| window.surface()),
+            state.serial_tracker.selection_serial().map(|serial| serial.as_raw()),
+        )
+    }
+
     pub fn set_pending_activation(&self, window: ObjectId) {
         self.0.upgrade().unwrap().borrow_mut().pending_activation =
             Some(PendingActivation::Window(window));
@@ -1051,7 +1063,8 @@ impl LinuxClient for WaylandClient {
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
 
-        // Popups name their parent explicitly. Other kinds are parented to the focused window.
+        // Popups name their parent explicitly. Dialogs and floating windows belong to the window
+        // that asked for them, else to the focused one; the others stand on their own.
         let (parent, popup_grab) = match &params.kind {
             WindowKind::AnchoredPopup(options) => {
                 let parent = state
@@ -1073,7 +1086,13 @@ impl LinuxClient for WaylandClient {
                 });
                 (Some(parent), popup_grab.flatten())
             }
-            _ => (state.keyboard_focused_window.clone(), None),
+            WindowKind::Dialog | WindowKind::Floating => {
+                let asked = params
+                    .parent_window
+                    .and_then(|asked| state.windows.values().find(|window| window.handle() == asked));
+                (asked.or(state.keyboard_focused_window.as_ref()).cloned(), None)
+            }
+            _ => (None, None),
         };
 
         let target_output = params.display_id.and_then(|display_id| {
