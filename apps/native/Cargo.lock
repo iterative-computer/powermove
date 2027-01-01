@@ -7733,6 +7733,7 @@ dependencies = [
  "libc",
  "libloading",
  "matrixmultiply",
+ "pm-environment",
  "realfft",
  "serde",
  "serde_json",

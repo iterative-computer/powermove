@@ -1050,7 +1050,7 @@ impl Store {
                 // app quits or dies, curl's next write fails and it exits, so
                 // a relaunch never finds a second writer on the same file.
                 let offset = size_of(part).unwrap_or(0);
-                let mut child: Child = Command::new("/usr/bin/curl")
+                let mut child: Child = pm_environment::curl().map_err(|e| e.to_string())?
                     .args([
                         "-q",
                         "--silent",

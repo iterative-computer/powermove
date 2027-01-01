@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::{
     io::Write,
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -313,7 +313,7 @@ fn curl(
     config: &str,
     cancel: &AtomicBool,
 ) -> Result<(u16, Vec<u8>, String), String> {
-    let mut command = Command::new("/usr/bin/curl");
+    let mut command = pm_environment::curl().map_err(|e| e.to_string())?;
     command
         .args(["--silent", "--show-error", "--max-time", "3600", "--config", "-"])
         .args(["--write-out", "\n%{http_code}"])

@@ -370,7 +370,7 @@ fn run_fetch(input: &Value) -> Result<Value, String> {
     let header_file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let body_out = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
 
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = pm_environment::curl().map_err(|e| e.to_string())?;
     cmd.arg("-sS")
         .arg("-L")
         .arg("--max-time")
