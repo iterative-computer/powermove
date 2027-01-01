@@ -173,7 +173,7 @@ impl Muxer {
         Ok(self.samples)
     }
 
-    fn close(&mut self) -> Result<(), Error> {
+    pub(super) fn close(&mut self) -> Result<(), Error> {
         unsafe {
             let mut closed = 0;
             if !self.fmt.is_null() {
