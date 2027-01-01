@@ -39,6 +39,10 @@ pub(crate) const FAILED: Ended = false;
 /// A timed picture shows in the window's frame this near its time (seconds):
 /// the two clocks tick together, but never to the microsecond.
 const EARLY: f64 = 0.004;
+/// A second window's clock is its own screen's. Having shown one picture, it
+/// takes the next up to this early (seconds): held for a frame, the next would
+/// be passed over in the one after, again and again while the clocks drift by.
+const AHEAD: f64 = 0.012;
 /// Display pictures of one viewer: more than this held is a leak.
 const PICTURES: usize = 12;
 /// A second window that leaves a picture lying this long (seconds) can't be
@@ -428,6 +432,8 @@ struct Slots {
     shown: Option<Shown>,
     /// Finished before their turn.
     waiting: VecDeque<Shown>,
+    /// Whether the window has the one shown.
+    taken: bool,
     pool: Vec<Arc<Shared>>,
     /// Since when a picture could have been taken and wasn't.
     left: Option<f64>,
@@ -436,13 +442,16 @@ struct Slots {
 }
 impl Slots {
     fn turn(&mut self, now: f64) {
-        while self
-            .waiting
-            .front()
-            .is_some_and(|next| next.due.is_none_or(|due| due <= now + EARLY))
-        {
+        while self.comes(now + EARLY) {}
+    }
+    /// The next one is shown if its turn is by `time`.
+    fn comes(&mut self, time: f64) -> bool {
+        let comes = self.waiting.front().is_some_and(|next| next.due.is_none_or(|due| due <= time));
+        if comes {
             self.shown = self.waiting.pop_front();
+            self.taken = false;
         }
+        comes
     }
 }
 impl Slot {
@@ -480,6 +489,7 @@ impl Slot {
         let mut slots = self.0.lock().unwrap();
         slots.turn(now());
         slots.left = None;
+        slots.taken = true;
         let shown = slots.shown.as_mut()?;
         if shown.lent.as_ref().is_none_or(|(on, _)| on != device) {
             let opened = shown.picture.on(device);
@@ -518,8 +528,14 @@ impl Default for Second {
     }
 }
 impl Second {
-    /// As [`crate::Viewer::screen_picture`].
+    /// As [`crate::Viewer::screen_picture`], for a window of another screen.
     pub fn picture(&self, device: &wgpu::Device) -> Option<ScreenPicture> {
+        let mut slots = self.slot.0.lock().unwrap();
+        slots.turn(now());
+        if slots.taken {
+            slots.comes(now() + AHEAD);
+        }
+        drop(slots);
         self.slot.picture(device)
     }
     /// Whether a finished picture waits for its turn.

@@ -577,6 +577,42 @@ fn five_seconds_of_4k_play_without_a_frame_left_out() {
 fn five_seconds_play_in_two_windows_without_a_frame_left_out() {
     plays(Size::new(3840, 2160), 30, 60, true);
 }
+/// The popout's screen ticks a little faster than the viewer's, and not evenly:
+/// in five seconds their frames pass each other once. Only there a picture may
+/// be left out.
+#[test]
+fn a_second_screen_out_of_step_shows_every_picture() {
+    let (size, fps, last) = (Size::new(960, 540), 60, 300);
+    let (service, window) = (service(), Window::new());
+    let viewer = viewer(&service, &project(size, fps), size, fps);
+    let second = Second::default();
+    viewer.beside(Some(second.sized(output(size), OverlayGeometry::default()))).unwrap();
+    taking(&second, &window, || settled(&viewer, &window, Ticks::ZERO));
+    viewer.command(C::Play { rate: PlaybackRate::NORMAL }).unwrap();
+    let done = AtomicBool::new(false);
+    let (seen, mut beside) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| {
+            let (start, mut times) = (now(), Vec::new());
+            for frame in 0.. {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let uneven = f64::from(frame % 3 - 1) * 0.002;
+                let wait = start + f64::from(frame) / 60.2 + uneven - now();
+                std::thread::sleep(Duration::from_secs_f64(wait.max(0.)));
+                times.extend(second.picture(&window.gpu.device).map(|picture| picture.time));
+            }
+            times
+        });
+        let seen = look(&viewer, &window, 60, fps, |s| s.frames.last().is_some_and(|f| *f >= last));
+        done.store(true, Ordering::Relaxed);
+        (seen, theirs.join().unwrap())
+    });
+    beside.dedup();
+    println!("{} of {} pictures on the second screen", beside.len(), seen.frames.len());
+    assert!(beside.is_sorted());
+    assert!(beside.len() + 4 >= seen.frames.len());
+}
 
 /// By hand, alone on the card: what the window's frames take at 120 Hz while
 /// nothing is drawn, and while each frame of the engine is a heavy one.
