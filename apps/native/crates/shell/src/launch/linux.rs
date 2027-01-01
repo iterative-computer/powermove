@@ -45,19 +45,9 @@ fn launch(
     let platform = gpui_linux::current_platform(false);
     PLATFORM.set(Some(platform.clone()));
     let app = Application::with_platform(platform);
-    let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<String>>();
-    app.on_open_urls(move |urls| {
-        let _ = urls_tx.try_send(urls);
-    });
+    let urls_rx = super::listen_for_urls(&app);
     app.run(move |cx| {
-        if let Some(open_urls) = open_urls {
-            cx.spawn(async move |cx| {
-                while let Ok(urls) = urls_rx.recv().await {
-                    cx.update(|cx| open_urls(urls, cx));
-                }
-            })
-            .detach();
-        }
+        super::open_pending_urls(urls_rx, open_urls, cx);
         cx.set_global(integration::AppIntegration(factory));
         native::install_menus();
         let finish: Finish = Rc::new(restore_session);
