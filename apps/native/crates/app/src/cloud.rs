@@ -1063,12 +1063,12 @@ pub fn init(profile: PathBuf, cx: &mut App) {
     );
 }
 /// A locked keyring is asked for once the app's window is up, or the window
-/// would cover the desktop's question.
+/// would cover the desktop's question: `main` has it wait, as some of the app
+/// reads its keys before this.
 #[cfg(target_os = "linux")]
 fn ask_under_no_window(cx: &mut App) {
     use pm_cloud_client::keyring;
     use std::time::Duration;
-    keyring::starting();
     cx.spawn(async move |cx| {
         for _ in 0..50 {
             cx.background_executor().timer(Duration::from_millis(200)).await;
