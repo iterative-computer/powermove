@@ -2441,6 +2441,8 @@ impl Engine {
                 if let Some(kept) = kept {
                     kept.save();
                 }
+                // The driver's compiler leaves hundreds of megabytes behind.
+                crate::memory::pressure_relief();
             });
         }
     }
