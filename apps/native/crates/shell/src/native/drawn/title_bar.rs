@@ -25,7 +25,7 @@ use std::{
 /// Between two single glyphs, between two tools of one set, and between what
 /// belongs apart.
 const GAP: f32 = 6.;
-const GROUP_GAP: f32 = 2.;
+const GROUP_GAP: f32 = 5.;
 const SPACE_GAP: f32 = 8.;
 /// From the window's side to the first bare glyph.
 const SIDE: f32 = 12.;
@@ -43,13 +43,26 @@ const CLEAR: f32 = 16.;
 /// From a button's end to its words, and from its glyph to them.
 const WORDS_PAD: f32 = 12.;
 const WORDS_GAP: f32 = 6.;
-/// The part of a button that opens its variants.
+/// What a button's variants add to its width, and their chevron, this far
+/// from the button's end.
 const VARIANTS: f32 = 12.;
-const CHEVRON: f32 = 8.;
+const CHEVRON: f32 = 12.;
+const CHEVRON_END: f32 = 5.;
+/// What the chevron of a button that is its menu adds.
+const OPENS: f32 = 9.;
+/// A filled glyph's square reads as large as a symbol of the toolbar's size
+/// when it is this much larger, as on the Mac. One matched on its own (Home)
+/// keeps its size.
+const GLYPH: f32 = 1.4;
 /// The least of the project's name that always shows.
 const TITLE_MIN: f32 = 132.;
 const RING: f32 = 13.;
 
+/// How large a toolbar item draws its glyph.
+fn points(glyph: &str, t: &Tokens) -> f32 {
+    let own = crate::icons::glyph(glyph).is_some_and(|g| g.size != 1.);
+    t.metrics.symbol_toolbar * if own { 1. } else { GLYPH }
+}
 /// How high the bar is.
 pub(super) fn height(t: &Tokens) -> f32 {
     t.metrics.toolbar
@@ -275,8 +288,6 @@ impl Chrome {
             "right" => self.focus_at((at + 1) % count, window, cx),
             "home" => self.focus_at(0, window, cx),
             "end" => self.focus_at(count - 1, window, cx),
-            "tab" if m.shift => window.focus_prev(cx),
-            "tab" => window.focus_next(cx),
             "escape" => window.focus(back, cx),
             "down" | "menu" => self.open_at(at, window, cx),
             "f10" if m.shift => self.open_at(at, window, cx),
@@ -475,7 +486,7 @@ impl Chrome {
             stop.menu = b.menu.clone();
         }
         let hover = key(&id);
-        let (high, points) = (seat.height(t), t.metrics.symbol_toolbar);
+        let (high, points) = (seat.height(t), points(&b.glyph, t));
         let radius = high / 2.;
         let front = window.is_window_active();
         let lit = b.lit || self.open.as_ref() == Some(&id);
@@ -525,7 +536,8 @@ impl Chrome {
             .when(!b.enabled, |d| d.opacity(0.4))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         d = if b.words.is_empty() {
-            d.pl(px((glyph_width(seat, t) - points) / 2.))
+            let room = glyph_width(seat, t) - if opens_under(b) { CHEVRON_END } else { 0. };
+            d.pl(px((room - points) / 2.))
         } else {
             d.px(px(WORDS_PAD))
         };
@@ -562,7 +574,7 @@ impl Chrome {
             )
         });
         if opens_under(b) {
-            d = d.child(div().absolute().right(px(10.)).child(symbol(
+            d = d.child(div().absolute().right(px(CHEVRON_END)).child(symbol(
                 "chevron.down",
                 CHEVRON,
                 Weight::Semibold,
@@ -591,7 +603,7 @@ impl Chrome {
                 .top_0()
                 .bottom_0()
                 .right_0()
-                .w(px(VARIANTS + 10.))
+                .w(px(CHEVRON + 2. * CHEVRON_END))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -692,7 +704,7 @@ fn button_width(b: &Button, seat: Seat, t: &Tokens, window: &Window) -> f32 {
     let variants = match b.menu.is_empty() {
         true => 0.,
         false if b.act != Act::Open => VARIANTS,
-        false if opens_under(b) => CHEVRON,
+        false if opens_under(b) => OPENS,
         false => 0.,
     };
     if b.words.is_empty() {
@@ -701,7 +713,7 @@ fn button_width(b: &Button, seat: Seat, t: &Tokens, window: &Window) -> f32 {
     let lead = match b.lead {
         Lead::Ring(_) => RING + WORDS_GAP,
         Lead::Glyph if b.glyph.is_empty() => 0.,
-        Lead::Glyph => t.metrics.symbol_toolbar + WORDS_GAP,
+        Lead::Glyph => points(&b.glyph, t) + WORDS_GAP,
     };
     let words = wide(&b.words, t.typography.label, t.typography.medium_weight, window);
     (2. * WORDS_PAD + lead + words).ceil() + variants
@@ -977,12 +989,6 @@ impl Chrome {
                     }
                 }),
             )
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.held = false))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, _| {
-                if std::mem::take(&mut this.held) && e.dragging() && !window.is_fullscreen() {
-                    window.start_window_move();
-                }
-            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -995,24 +1001,33 @@ impl Chrome {
             .children(row.into_iter().map(|(x, element)| {
                 div().absolute().top_0().bottom_0().left(px(x.round())).flex().items_center().child(element)
             }))
-            .children(self.press.is_some().then(|| self.follow_press(cx)))
+            .child(self.follow_press(cx))
     }
-    /// A pressed tab hears the pointer wherever it goes until it is let go.
+    /// What is pressed here hears the pointer wherever it goes until it is let
+    /// go. Always listening: a tap is over before the next frame.
     fn follow_press(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let weak = cx.weak_entity();
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 let this = weak.clone();
-                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                     if phase.capture() {
-                        let _ = this.update(cx, |this, cx| this.carry(e.position, cx));
+                        let _ = this.update(cx, |this, cx| {
+                            if std::mem::take(&mut this.held) && e.dragging() && !window.is_fullscreen() {
+                                window.start_window_move();
+                            }
+                            this.carry(e.position, cx);
+                        });
                     }
                 });
                 let this = weak.clone();
                 window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
                     if phase.capture() && e.button == MouseButton::Left {
-                        let _ = this.update(cx, |this, cx| this.release(window, cx));
+                        let _ = this.update(cx, |this, cx| {
+                            this.held = false;
+                            this.release(window, cx);
+                        });
                     }
                 });
                 let this = weak.clone();
