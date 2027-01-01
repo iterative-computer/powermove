@@ -318,7 +318,9 @@ fn a_changed_file_a_relinked_file_or_another_model_is_transcribed_again() {
     std::fs::write(&a, b"second cut, longer").unwrap();
     ask(&service, &a);
     assert_eq!(fake.runs.lock().unwrap().len(), 2);
-    // Same length, other bytes, written later.
+    // Same length, other bytes, written later: Linux marks a file's time in
+    // steps of some milliseconds.
+    std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&a, b"third  cut, longer").unwrap();
     ask(&service, &a);
     assert_eq!(fake.runs.lock().unwrap().len(), 3);
