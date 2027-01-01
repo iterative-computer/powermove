@@ -339,7 +339,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
             }
             if weak.update(cx, |v,cx| {
                 v.sync_easing_preview(cx);
-                // A client's video, or the editor's own picture.
+                // A watcher's video, or the editor's own picture.
                 let film = flip::shows_film(v);
                 let Some(viewer)=&flip::viewer(v).cloned() else{
                     link.set_paused(true); *current.borrow_mut()=None; binding=None; placeholder=None;
@@ -694,7 +694,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         } else {
                             geometry.and_then(|(r, _)| {
                                 let head = gpui::point(gpui::px(r.x), gpui::px(r.y));
-                                // A client's timeline has no slot of its own: the time stays where the
+                                // A watcher's timeline has no slot of its own: the time stays where the
                                 // open edit's shows it, as far as the outline is wide enough.
                                 if crate::review::flip::is_on(v) {
                                     let slot_at = time_slot? + head;

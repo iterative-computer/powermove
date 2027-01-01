@@ -131,7 +131,7 @@ export async function requireHosting(tx: Db, workspaceId: string): Promise<void>
 export async function requireMembers(tx: Db, workspaceId: string): Promise<void> {
   if (!canHaveMembers(await workspacePlan(tx, workspaceId))) throw new V2Error(402, 'plan_required');
 }
-/** The same for sending videos to clients. What was sent stays, as any storage does without a plan (lapse.ts). */
+/** The same for sending videos to review links. What was sent stays, as any storage does without a plan (lapse.ts). */
 export async function requireLinks(tx: Db, workspaceId: string): Promise<void> {
   if (!canLink(await workspacePlan(tx, workspaceId))) throw new V2Error(402, 'plan_required');
 }

@@ -46,7 +46,7 @@ async function film(name: string, hue: number): Promise<Film> {
 
 try {
   const { token, workspaceId } = await kit(), signed = { Authorization: `Bearer ${token}` }, links = `${workerUrl}/v2/reviews`;
-  const make = (client: string, title: string, more: object = {}) => ask<Review>(`${workerUrl}/v2/workspaces/${workspaceId}/reviews`, json({ id: randomUUID(), documentId: DOCUMENT, comp: 'main', client, title, ...more }, signed));
+  const make = (title: string, more: object = {}) => ask<Review>(`${workerUrl}/v2/workspaces/${workspaceId}/reviews`, json({ id: randomUUID(), documentId: DOCUMENT, comp: 'main', title, ...more }, signed));
   const announce = async (review: Review, done: string[] = []) => {
     const id = randomUUID();
     await ask(`${links}/${review.id}/videos`, json({ id, width: WIDTH, height: HEIGHT, frameRate: { num: FPS, den: 1 }, frames: FPS * SECONDS, audio: true, commit: null, comp: 'main', range: { start: 0, end: SECONDS * 1000 }, done }, signed));
@@ -65,7 +65,7 @@ try {
   };
 
   const [first, second] = await Promise.all([film('v1', 0), film('v2', 150)]);
-  const open = await make('Nova', 'Spring film', { download: true }), v1 = await send(open, first), page = `${reviewUrl}/api/${open.url!.split('/').at(-1)}`;
+  const open = await make('Spring film', { download: true }), v1 = await send(open, first), page = `${reviewUrl}/api/${open.url!.split('/').at(-1)}`;
   const { token: visitor } = await ask<{ token: string }>(`${page}/enter`, json({ name: 'Nova' })), there = { 'X-Visitor': visitor };
   const write = (videoId: string, frame: number | null, text: string, ink: [number, number][][] = []) => ask<PageNote>(`${page}/notes`, json({ id: randomUUID(), videoId, frame, text, ink }, there));
   const title = await write(v1, 36, 'The title could stay a little longer here.');
@@ -77,9 +77,9 @@ try {
   const seen = await ask<Page>(page, { headers: there });
   if (seen.videos.length !== 2 || seen.notes.length !== 4) throw new Error('The link does not show what was sent.');
 
-  const locked = await make('Theo', 'Teaser', { password: 'open sesame' });
+  const locked = await make('Teaser', { password: 'open sesame' });
   await send(locked, first);
-  const waiting = await make('Ada', 'Second cut');
+  const waiting = await make('Second cut');
   await announce(waiting);
 
   console.log(`
