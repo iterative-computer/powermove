@@ -104,8 +104,10 @@ impl Render for Frame {
             d.absolute().inset_0()
         };
         let high = px(height(&t));
-        // A bar above the content, or only its buttons over it.
-        let above = self.titlebar.as_ref().filter(|bar| !bar.appears_transparent);
+        // A bar above the content, or only its buttons over it. None on a full
+        // screen.
+        let titlebar = self.titlebar.as_ref().filter(|_| !window.is_fullscreen());
+        let above = titlebar.filter(|bar| !bar.appears_transparent);
         let title = above.and_then(|bar| bar.title.clone()).map(|title| {
             div()
                 .absolute()
@@ -120,7 +122,7 @@ impl Render for Frame {
                 .text_color(rgb(inks.text))
                 .child(title)
         });
-        let sides = self.titlebar.as_ref().map(|_| {
+        let sides = titlebar.map(|_| {
             let sides = cx.button_layout().unwrap_or_else(WindowButtonLayout::linux_default);
             [
                 self.buttons(&sides.left, &kit, &inks, &t, window).left(px(SIDE)),
