@@ -35,6 +35,18 @@ inherits = "release"
 debug-assertions = true
 strip = false
 
+# The app under tools/dev-ui. This workspace's crates are incremental, so an edit
+# recompiles what it touched and not the whole crate. The engine, GPUI and every
+# dependency cannot be patched: they are optimised, or playback and audio fall
+# behind, and keep no incremental data (2 GB of it).
+[profile.hot-reload]
+inherits = "dev"
+incremental = true
+
+[profile.hot-reload.package."*"]
+opt-level = 2
+incremental = false
+
 # The engine's work counters (texture, buffer, pipeline and bind-group
 # creations, passes, draws, uploads, readbacks) reach a traced viewer's rows
 # through the same wgpu front crate the engine workspace builds with:

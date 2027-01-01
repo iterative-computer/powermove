@@ -255,6 +255,8 @@ build/dev/Powermove.app/Contents/MacOS/powermove-native --profile "$HOME/Powermo
 
 `bundle-dev.sh` assembles a development `Powermove.app` with helpers, bundle resources, and your installed `claude` and `codex` CLIs. Development builds require an explicit `--profile` directory so they never touch your real library.
 
+To see UI edits without restarting, run the app under `tools/dev-ui` instead. It builds the app, opens it on the same `Powermove Dev` profile, and puts each saved Rust change into the running window in about 20 seconds. Changed struct fields, startup code, the engine, and GPUI still need a full rebuild: press `r` in its terminal. It uses [Dioxus' experimental hot patching](https://docs.rs/subsecond), which release builds never include.
+
 Each worktree keeps its own build folders, several gigabytes each. `tools/clean-builds` lists the ones no build has touched for three days, and `tools/clean-builds --delete` removes them.
 
 ### Tests and other workspaces

@@ -276,9 +276,11 @@ impl Application {
         #[cfg(all(
             feature = "hot-patching",
             debug_assertions,
-            not(target_family = "wasm")
+            not(any(target_family = "wasm", target_os = "macos"))
         ))]
         dioxus_devtools::connect_subsecond();
+        #[cfg(all(feature = "hot-patching", debug_assertions, target_os = "macos"))]
+        crate::hot_patch::connect(&self.foreground_executor());
 
         let this = self.0.clone();
         let platform = self.0.borrow().platform.clone();

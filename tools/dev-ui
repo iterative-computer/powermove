@@ -1,0 +1,161 @@
+#!/bin/bash
+# Runs Powermove and swaps edited Rust UI code into it while it stays open.
+#   tools/dev-ui                          open the app on its own test profile
+#   tools/dev-ui path/to/project.pmv      extra arguments go to the app
+#
+# Save a file and the running window takes the change in about 20 seconds:
+# layout, colours, text, design tokens. An error keeps the
+# last good version on screen; the compiler's message appears here (a file that
+# does not even parse is skipped without one).
+#
+# Press r here for a full rebuild and restart after changing what a struct
+# holds, startup code, a task or timer that is already running, the engine or
+# GPUI, and whenever a patched app misbehaves or crashed.
+#
+# The first run compiles every dependency and takes several gigabytes.
+#
+#   PM_DEV_PROFILE            profile folder (default ~/Powermove Dev)
+#   POWERMOVE_GLSL_COMPILER   a built pm-glsl-compiler, to skip building it
+#   PM_STORE_HELPER_BIN       a built pm-store-helper, to skip building it
+#   DX                        a Dioxus CLI to use in place of the pinned one
+set -euo pipefail
+
+# The CLI calls this script as $CARGO, which it uses only to read the crate
+# graph, and gets the app's own. It patches a crate by compiling everything that
+# depends on it, and gives up at crates the app does not hold (pm-acceptance)
+# and at test-only dependencies (pm-shell has one on itself).
+if [ -n "${PM_DEV_UI_GRAPH:-}" ] && [ "${1:-}" = metadata ]; then
+  cargo "$@" | python3 -c '
+import json, sys
+graph = json.load(sys.stdin)
+for package in graph["packages"]:
+    package["dependencies"] = [d for d in package["dependencies"] if d["kind"] != "dev"]
+nodes = {node["id"]: node for node in graph["resolve"]["nodes"]}
+for node in nodes.values():
+    for dep in node["deps"]:
+        dep["dep_kinds"] = [k for k in dep["dep_kinds"] if k["kind"] != "dev"]
+    node["deps"] = [d for d in node["deps"] if d["dep_kinds"]]
+    node["dependencies"] = [d["pkg"] for d in node["deps"]]
+held, todo = set(), [p["id"] for p in graph["packages"] if p["name"] == "pm-native-app"]
+while todo:
+    one = todo.pop()
+    if one not in held:
+        held.add(one)
+        todo += nodes[one]["dependencies"]
+graph["packages"] = [p for p in graph["packages"] if p["id"] in held]
+graph["resolve"]["nodes"] = [n for n in nodes.values() if n["id"] in held]
+for key in ("workspace_members", "workspace_default_members"):
+    graph[key] = [m for m in graph.get(key, []) if m in held]
+json.dump(graph, sys.stdout)'
+  exit
+fi
+
+case "${1:-}" in -h | --help) sed -n '2,/^set /s/^# \{0,1\}//p' "$0"; exit 0 ;; esac
+[ "$(uname)" = Darwin ] || { echo "dev-ui: Powermove builds on macOS only." >&2; exit 64; }
+
+# The CLI splits the app's arguments at spaces and has no quoting, so the
+# profile goes by environment and a path with a space in it cannot go at all.
+export PM_NATIVE_PROFILE=${PM_DEV_PROFILE:-$HOME/Powermove Dev}
+args=()
+for arg; do
+  [ -e "$arg" ] && arg=$(cd "$(dirname "$arg")" && pwd)/$(basename "$arg")
+  case $arg in *[[:space:]]*)
+    echo "dev-ui: cannot pass \"$arg\", it has a space in it. Open it from the app." >&2
+    exit 64 ;;
+  esac
+  args+=("$arg")
+done
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+native=$repo/apps/native
+command -v cargo >/dev/null || PATH=$HOME/.cargo/bin:$PATH
+# The CLI reports usage to its makers unless told not to.
+export DX_TELEMETRY_ENABLED=false TELEMETRY=false
+
+# The CLI and the crates GPUI pins speak one version of the patch format.
+version=0.7.10
+grep -q "^subsecond = { version = \"=$version\"" "$native/vendor/gpui-ce/crates/gpui/Cargo.toml" || {
+  echo "dev-ui: GPUI pins another subsecond than $version; update version and checksums in $0." >&2
+  exit 78
+}
+case $(uname -m) in
+  arm64) triple=aarch64-apple-darwin sum=342c92bc33dca60dadd725ed5e249923f049ae2e1e50b7477f4968d56695b425 ;;
+  *) triple=x86_64-apple-darwin sum=e3edbba285fa23a834aa7ceb558c9d8088cb3fbdcb48fb8c619532ed4d91cab7 ;;
+esac
+if [ -z "${DX:-}" ]; then
+  # Not looked up on PATH: Deno installs a `dx` of its own.
+  cache=$HOME/Library/Caches/powermove-dev/dioxus-$version
+  DX=$cache/dx
+  if [ ! -x "$DX" ]; then
+    echo "dev-ui: downloading the Dioxus CLI $version" >&2
+    mkdir -p "$cache"
+    part=$(mktemp -d "$cache/part.XXXXXX")
+    trap 'rm -rf "$part"' EXIT
+    curl -fsSL -o "$part/dx.tar.gz" \
+      "https://github.com/DioxusLabs/dioxus/releases/download/v$version/dx-$triple.tar.gz"
+    echo "$sum  $part/dx.tar.gz" | shasum -a 256 -c - >/dev/null
+    tar -xzf "$part/dx.tar.gz" -C "$part" dx
+    mv "$part/dx" "$DX"
+    rm -rf "$part"
+    trap - EXIT
+  fi
+fi
+
+# A hot patch links against the rlibs, and the CLI only takes those it finds
+# inside the workspace, so this build never goes to a shared folder.
+export CARGO_TARGET_DIR=$native/target
+# Cargo marks the folders it creates, and tools/clean-builds removes only those.
+# The CLI can be the one to create this folder.
+if [ ! -e "$CARGO_TARGET_DIR/CACHEDIR.TAG" ]; then
+  mkdir -p "$CARGO_TARGET_DIR"
+  echo "Signature: 8a477f597d28d172789f06886806bc55" > "$CARGO_TARGET_DIR/CACHEDIR.TAG"
+fi
+if [ -z "${PM_STORE_HELPER_BIN:-}" ]; then
+  (cd "$native" && "$repo/tools/heavy-build" cargo build --locked --profile hot-reload --target "$triple" \
+    -p pm-runtime-v8 --features macos-sandbox --bin pm-store-helper)
+  export PM_STORE_HELPER_BIN=$CARGO_TARGET_DIR/$triple/hot-reload/pm-store-helper
+fi
+if [ -z "${POWERMOVE_GLSL_COMPILER:-}" ]; then
+  (cd "$repo/engine" && "$repo/tools/heavy-build" cargo build --locked -p pm-glsl --bin pm-glsl-compiler)
+  export POWERMOVE_GLSL_COMPILER=$CARGO_TARGET_DIR/debug/pm-glsl-compiler
+fi
+
+export CARGO=$repo/tools/dev-ui PM_DEV_UI_GRAPH=1
+build=(--macos --package pm-native-app --bin powermove-native --profile hot-reload
+  --features hot-reload --target "$triple" --skip-assets --locked)
+cd "$native"
+# Opening a built app again relinks it and compiles what changed, which needs
+# far less room than the first build.
+out=$CARGO_TARGET_DIR/$triple/hot-reload
+if [ -x "$out/powermove-native" ]; then
+  export PM_BUILD_MIN_FREE_GB=${PM_BUILD_MIN_FREE_GB:-2}
+fi
+# The long compile holds the build lock; the session after it does not. At a
+# commit that was built before, the session's own build is short enough.
+app=$CARGO_TARGET_DIR/dx/powermove-native/debug/macos/PowermoveNative.app/Contents
+head=$(git -C "$repo" rev-parse HEAD)
+if [ ! -x "$out/powermove-native" ] || [ "$(cat "$app/built" 2>/dev/null)" != "$head" ]; then
+  "$repo/tools/heavy-build" "$DX" build --fat-binary "${build[@]}"
+fi
+
+# The CLI links the app itself, without the library paths build scripts add.
+ffmpeg=$(ls -dt "$out"/build/pm-media-*/out/ffmpeg-lib | head -1)
+rm -rf "$app/Frameworks"
+ln -s "$ffmpeg" "$app/Frameworks"
+# The entry point agents connect through.
+mkdir -p "$app/Helpers"
+ln -sf ../MacOS/powermove-native "$app/Helpers/pm-mcp"
+# The accent colour and sounds of a real bundle (see bundle-dev.sh).
+if [ ! -e "$app/Resources/Assets.car" ]; then
+  mkdir -p "$app/Resources"
+  cp bundle/little-victory-deep.wav bundle/Credits.rtf bundle/icon.icns bundle/document.icns "$app/Resources/"
+  xcrun actool "$native/bundle/Assets.xcassets" "$native/bundle/Powermove.icon" --compile "$app/Resources" \
+    --platform macosx --minimum-deployment-target 26.0 --accent-color AccentColor \
+    --app-icon Powermove --output-partial-info-plist "$app/assets-info.plist" >/dev/null
+fi
+echo "$head" > "$app/built"
+
+# What earlier sessions left: each patch is over 100 MB, each archive 500 MB.
+rm -f "$app"/MacOS/lib*-patch-* "$out"/libdeps-*.a
+
+exec "$DX" serve --hot-patch --always-on-top false "${build[@]}" "--args=${args[*]-}"
