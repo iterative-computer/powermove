@@ -32,7 +32,8 @@ pub use probes::{
 use crate::rolling::{Lead, Pill, Rolling, pill_in};
 use coedit_presence::CoeditPresence;
 pub use comment_press::click_through;
-use tab_scroll::{TabLayout, TabScroll};
+use super::tab_layout::{DRAG_EDGE, TabLayout, wheel_delta};
+use tab_scroll::TabScroll;
 
 use super::shared::*;
 use crate::{

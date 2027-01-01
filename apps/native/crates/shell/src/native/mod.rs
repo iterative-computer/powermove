@@ -3,6 +3,8 @@
 pub(crate) mod chooser_rows;
 mod shared;
 pub use shared::*;
+mod tab_layout;
+mod toolbar_items;
 pub(crate) mod version_rows;
 #[cfg(not(target_os = "macos"))]
 mod drawn;

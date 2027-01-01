@@ -546,6 +546,15 @@ impl Editor {
         };
         this.hydrate_interface_mod();
         this.interface_mods_fact();
+        // Its panels are kept between frames (`render`): what changes the
+        // editor draws them again, but for a panel's drag.
+        #[cfg(not(target_os = "macos"))]
+        cx.observe_self(|editor, cx| {
+            if !editor.dragging_panel() {
+                editor.scene.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
         this
     }
 
@@ -5280,7 +5289,8 @@ impl Render for Editor {
         let scene = self.scene.clone();
         // Cache the workspace as a sibling of the chip. Pointer and preview
         // frames replace only the overlay; edge scrolling can refresh the scene.
-        let scene = if dragging && !scrolling {
+        // Off the Mac the picture and what plays over it are overlays too.
+        let scene = if !scrolling && (dragging || cfg!(not(target_os = "macos"))) {
             scene.cached(div().size_full().style().clone()).into_any_element()
         } else {
             scene.into_any_element()
@@ -5301,13 +5311,19 @@ impl Render for Editor {
         let pointer = commenting.then(|| {
             canvas(|_, _, _| (), |_, _, w, _| w.set_window_cursor_style(CursorStyle::Crosshair)).absolute().size_0()
         });
-        div()
+        let content = div()
             .relative()
             .size_full()
             .child(scene)
             .children(keep)
             .children(pointer)
-            .children(self.drag_overlay(w, cx))
+            .children(self.drag_overlay(w, cx));
+        // The window's own bar and edges, where the system draws none.
+        #[cfg(not(target_os = "macos"))]
+        if let Some(host) = &self.host {
+            return crate::native::Host::around(host, content.into_any_element(), &self.focus, w, cx);
+        }
+        content.into_any_element()
     }
 }
 

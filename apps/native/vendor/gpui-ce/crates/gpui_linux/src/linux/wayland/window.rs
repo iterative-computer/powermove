@@ -1987,6 +1987,10 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().background_appearance
     }
 
+    fn set_handle(&self, handle: AnyWindowHandle) {
+        self.borrow_mut().handle = handle;
+    }
+
     fn set_visible(&self, visible: bool) {
         let mut state = self.borrow_mut();
         if state.visible == visible {

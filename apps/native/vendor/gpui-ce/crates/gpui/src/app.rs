@@ -1981,6 +1981,63 @@ impl App {
             .or_insert(window);
     }
 
+    /// `a` and `b` trade places on the screen: each goes on in the other's
+    /// system window, so tabs that are windows of their own can take turns in
+    /// one. For a turn of its own, never within an update of either.
+    pub fn exchange_windows(&mut self, a: AnyWindowHandle, b: AnyWindowHandle) -> Result<()> {
+        let there = |handle: AnyWindowHandle| {
+            self.windows
+                .get(handle.window_id())
+                .is_some_and(Option::is_some)
+        };
+        anyhow::ensure!(
+            a != b && there(a) && there(b),
+            "both windows must be open, and neither being updated"
+        );
+        let mut take = |handle: AnyWindowHandle| self.windows.get_mut(handle.window_id())?.take();
+        let (Some(first), Some(second)) = (take(a), take(b)) else {
+            unreachable!("both are there");
+        };
+        let traded = self.trade(first, second);
+        for (handle, window) in [a, b].into_iter().zip(traded) {
+            if let Some(slot) = self.windows.get_mut(handle.window_id()) {
+                slot.replace(window);
+            }
+        }
+        for handle in [a, b] {
+            handle.update(self, |_, window, cx| window.exchanged(cx))?;
+        }
+        Ok(())
+    }
+
+    fn trade(&self, mut a: Box<Window>, mut b: Box<Window>) -> [Box<Window>; 2] {
+        a.exchange(&mut b, self);
+        [a, b]
+    }
+
+    /// A closed window leaves its place on the screen to its heir.
+    fn inherit(&mut self, window: Box<Window>, heir: AnyWindowHandle) {
+        // The system's callback that closed it may still be running.
+        self.spawn(async move |cx| {
+            cx.update(|cx| {
+                let Some(next) = cx
+                    .windows
+                    .get_mut(heir.window_id())
+                    .and_then(Option::take)
+                else {
+                    return;
+                };
+                let [closed, next] = cx.trade(window, next);
+                if let Some(slot) = cx.windows.get_mut(heir.window_id()) {
+                    slot.replace(next);
+                }
+                drop(closed);
+                heir.update(cx, |_, window, cx| window.exchanged(cx)).ok();
+            })
+        })
+        .detach();
+    }
+
     pub(crate) fn update_window_id<T, F>(&mut self, id: WindowId, update: F) -> Result<T>
     where
         F: FnOnce(AnyView, &mut Window, &mut App) -> T,
@@ -2025,6 +2082,8 @@ impl App {
 
                     if quit_on_empty && cx.windows.is_empty() {
                         cx.quit();
+                    } else if let Some(heir) = window.heir {
+                        cx.inherit(window, heir);
                     }
                 } else {
                     cx.windows.get_mut(id)?.replace(window);

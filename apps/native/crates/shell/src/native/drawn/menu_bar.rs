@@ -38,8 +38,6 @@ pub(super) fn available(command: &str) -> bool {
                 | "welcomeIntro"
                 | "panelLibrary"
                 | "look.reset"
-                | "moveTabToNewWindow"
-                | "mergeAllWindows"
         )
 }
 

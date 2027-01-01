@@ -978,8 +978,7 @@ mod tests {
             match command {
                 "" | "newFile" | "checkForUpdates" | "whatsNew" | "native.saveTake" | "share"
                 | "reviewLink" | "sync" | "newBranch" | "generateCaptions" | "agent"
-                | "toolComment" | "store" | "welcomeIntro" | "panelLibrary" | "look.reset"
-                | "moveTabToNewWindow" | "mergeAllWindows" => {}
+                | "toolComment" | "store" | "welcomeIntro" | "panelLibrary" | "look.reset" => {}
                 "openRecent" => commands.push("openRecentProject:one".into()),
                 "panels" => commands.push("panel:toggle:timeline".into()),
                 "workspaces" => commands.extend(

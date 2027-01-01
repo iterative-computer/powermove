@@ -19,7 +19,10 @@ use std::{
 mod menu_bar;
 mod palette;
 pub(crate) mod popup;
-mod preferences;
+pub(crate) mod preferences;
+mod tabs;
+mod title_bar;
+mod toolbar;
 mod viewer_slot;
 pub(crate) use popup::show_choices;
 pub use popup::{PopupAt, menu_overlay, popup, show_popup, show_popup_with_icons};
@@ -53,6 +56,18 @@ thread_local! {
     /// What Undo and Redo would undo in the project in front.
     static HISTORY: RefCell<[Option<String>; 2]> = const { RefCell::new([None, None]) };
     static EXTENSION_MENUS: RefCell<Vec<ExtensionMenuSection>> = const { RefCell::new(Vec::new()) };
+}
+/// The shadow's room around a window that floats, and how far into it and into
+/// the window its edges can be taken to resize it.
+const MARGIN: f32 = 32.;
+const REACH: [f32; 2] = [10., 4.];
+/// Along an edge from a corner, where the corner is meant.
+const CORNER: f32 = 18.;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 /// The editor windows that are still there, the one in front first.
 fn open<T>(of: impl Fn(&Open) -> Option<T>) -> Vec<T> {
@@ -123,8 +138,18 @@ pub struct Host {
     pub restored_name: Option<String>,
     menu_state: RefCell<Option<MenuState>>,
     keys: menu_bar::Keys,
+    /// The bar, and what its tools were told.
+    chrome: Option<Entity<title_bar::Chrome>>,
+    bar: RefCell<toolbar::Bar>,
+    /// A frame of the bar is asked for and not drawn yet.
+    stale: Rc<Cell<bool>>,
+    ink: Cell<f64>,
+    controls: ControlStyleRegistry,
     /// The document's name and state line (`document_subtitle`).
     document: RefCell<(String, String)>,
+    edited: Cell<bool>,
+    file: RefCell<Option<String>>,
+    attention: Cell<bool>,
     home: Cell<bool>,
     pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
     agent_status: AgentStatus,
@@ -185,7 +210,15 @@ impl Host {
             restored_name: None,
             menu_state: RefCell::default(),
             keys: Default::default(),
+            chrome: None,
+            bar: RefCell::default(),
+            stale: Rc::default(),
+            ink: Cell::new(1.),
+            controls: ControlStyleRegistry::default(),
             document: RefCell::default(),
+            edited: Cell::default(),
+            file: RefCell::default(),
+            attention: Cell::default(),
             home: Cell::default(),
             pages: RefCell::default(),
             agent_status: AgentStatus::default(),
@@ -197,9 +230,16 @@ impl Host {
             scale: Cell::new(1.),
             pointer: Cell::default(),
         }));
+        if matches!(window.window_decorations(), Decorations::Client { .. }) {
+            window.set_outer_margin(px(MARGIN));
+        }
         host.borrow().follow(window);
         let one = Open { window: handle, host: Rc::downgrade(&host), id, sender, active, app: cx.to_async() };
         OPEN.with_borrow_mut(|open| open.push(one));
+        tabs::opened(tabs::number(handle));
+        let weak = Rc::downgrade(&host);
+        let chrome = cx.new(|cx| title_bar::Chrome::new(weak, window, cx));
+        host.borrow_mut().chrome = Some(chrome);
         (host, receiver)
     }
     /// Takes in where the window stands, for whoever asks without having it.
@@ -212,30 +252,181 @@ impl Host {
         self.pointer.set(window.mouse_position());
     }
     /// What the window shows: the editor's `content`, with the window's own
-    /// bar, edges and menus around it.
+    /// bar, edges and menus around it. `back` has the keyboard when nothing
+    /// else does.
     pub fn around(
         host: &Rc<RefCell<Self>>,
         content: AnyElement,
+        back: &FocusHandle,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        host.borrow().follow(window);
-        let (ground, overlay) = {
+        // Another window has the keyboard: it hears the keys come up.
+        if host.borrow().active.get() && !window.is_window_active() {
+            menu_bar::release_all(&mut host.borrow_mut());
+        }
+        let (ground, overlay, chrome, tokens, aside, ink) = {
             let host = host.borrow();
-            (host.tokens.ground().0, host.overlay.clone())
+            host.follow(window);
+            let chrome = host.chrome.clone();
+            let ink = host.ink.get() as f32;
+            (host.tokens.ground().0, host.overlay.clone(), chrome, host.tokens.clone(), host.aside(), ink)
         };
+        if window.focused(cx).is_none() {
+            let back = back.clone();
+            window.defer(cx, move |window, cx| {
+                if window.focused(cx).is_none() {
+                    window.focus(&back, cx);
+                }
+            });
+        }
         let (under, over) = overlay.unzip();
         let layer = |view: AnyView| div().absolute().size_full().child(view);
-        div()
-            .relative()
+        let tiling = match window.window_decorations() {
+            Decorations::Client { tiling } if !window.is_fullscreen() && !window.is_maximized() => tiling,
+            _ => Tiling::tiled(),
+        };
+        // Concentric with the panels, a dock's gap inside it.
+        let radius = px(tokens.metrics.panel_radius + tokens.metrics.dock_gap);
+        let corner = |a: bool, b: bool| if a || b { Pixels::ZERO } else { radius };
+        let corners = Corners {
+            top_left: corner(tiling.top, tiling.left),
+            top_right: corner(tiling.top, tiling.right),
+            bottom_right: corner(tiling.bottom, tiling.right),
+            bottom_left: corner(tiling.bottom, tiling.left),
+        };
+        let rounded = |mut d: Div| {
+            d.style().corner_radii = CornersRefinement {
+                top_left: Some(corners.top_left.into()),
+                top_right: Some(corners.top_right.into()),
+                bottom_right: Some(corners.bottom_right.into()),
+                bottom_left: Some(corners.bottom_left.into()),
+            };
+            d
+        };
+        // Home and the pages stand on every window's ground, their sidebar's
+        // column the bar's.
+        let ground = if aside { crate::theme::window_tokens(&tokens).ground().0 } else { ground };
+        let bar = chrome.clone().map(|chrome| {
+            let height = px(title_bar::height(&tokens));
+            let place = div().absolute().top_0().left_0().w_full().h(height).style().clone();
+            div().absolute().size_full().when(ink < 1., |d| d.opacity(ink)).child(AnyView::from(chrome).cached(place))
+        });
+        let surround = host.borrow().viewer_rect.get().filter(|_| !aside);
+        let inside = rounded(div())
+            .absolute()
             .size_full()
-            .bg(rgb(ground))
-            .child(watch_button())
+            .overflow_hidden()
+            .children(surround.map(|r| {
+                div()
+                    .absolute()
+                    .left(px(r.x))
+                    .top(px(r.y))
+                    .w(px(r.w))
+                    .h(px(r.h))
+                    .bg(rgb(tokens.colors.viewer))
+            }))
             .children(under.map(layer))
             .child(content)
             .children(over.map(layer))
+            .children(bar);
+        let (keys, ups, back) = (host.clone(), host.clone(), back.clone());
+        div()
+            .relative()
+            .size_full()
+            .capture_key_down(move |event, window, cx| {
+                if Self::key_down(&keys, event, &back, window, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .capture_key_up(move |event, window, cx| {
+                if menu_bar::key_up(&ups, event, window, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .child(rounded(div()).absolute().size_full().bg(rgb(ground)).when(
+                tiling != Tiling::tiled(),
+                |d| d.shadow(window_shadow(&tokens, window.is_window_active())),
+            ))
+            .child(watch_button())
+            .child(inside)
+            .children(edges(tiling, window))
             .child(menu_overlay(window, cx))
             .into_any_element()
+    }
+    /// A key, before whatever has the keyboard hears it: an open menu's, the
+    /// bar's own, the tabs', then the window's shortcuts.
+    fn key_down(
+        host: &Rc<RefCell<Self>>,
+        event: &KeyDownEvent,
+        back: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if !popup::is_open(window) {
+            let chrome = host.borrow().chrome.clone();
+            if chrome.is_some_and(|c| c.update(cx, |c, cx| c.key(event, back, window, cx)))
+                || tabs::key_down(host, event, cx)
+            {
+                return true;
+            }
+            // Return and Space press the control they are on.
+            let on_bar = host.borrow().chrome.as_ref().is_some_and(|c| c.read(cx).focused(window).is_some());
+            if on_bar && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                return false;
+            }
+        }
+        menu_bar::key_down(host, event, window, cx)
+    }
+    /// Asks for a frame of the bar.
+    fn changed(&self) {
+        let Some(chrome) = self.chrome.clone() else {
+            return;
+        };
+        if !self.stale.replace(true) {
+            let stale = self.stale.clone();
+            self.app
+                .spawn(async move |cx| {
+                    stale.set(false);
+                    cx.update(|cx| chrome.update(cx, |_, cx| cx.notify()));
+                })
+                .detach();
+        }
+    }
+    /// Changes what the bar's tools were told.
+    fn tell(&self, change: impl FnOnce(&mut toolbar::Bar)) {
+        change(&mut self.bar.borrow_mut());
+        self.changed();
+    }
+    /// The number the window goes by among the tabs.
+    fn number(&self) -> isize {
+        tabs::number(self.window.handle())
+    }
+    /// Home or a page shows over the project.
+    fn aside(&self) -> bool {
+        self.home.get() || self.pages.borrow().1.is_some()
+    }
+    /// The project behind Home, for the way back to it.
+    fn back(&self) -> Option<String> {
+        self.shown_project_name().filter(|_| self.home.get())
+    }
+    fn facts(&self) -> tabs::Facts {
+        let title = self.document.borrow().0.clone();
+        tabs::Facts {
+            project: (!title.is_empty() && title != "Home").then_some(title),
+            edited: self.edited.get(),
+            file: self.file.borrow().clone(),
+            attention: self.attention.get(),
+            pages: self.pages.borrow().0.clone(),
+        }
+    }
+    /// The desktop's own name for the window: the project it shows.
+    fn say_title(&self) {
+        let (title, edited) = (self.document.borrow().0.clone(), self.edited.get());
+        self.later(move |window, _| {
+            window.set_window_title(&title);
+            window.set_window_edited(edited);
+        });
     }
     /// Does `act` to the window once nobody has it: most callers hold the
     /// window, the editor or this host.
@@ -264,40 +455,89 @@ impl Host {
 
     // The toolbar.
 
-    pub fn apply_control_styles(&mut self, _registry: &ControlStyleRegistry) {}
-    pub fn set_open_panels(&mut self, _open: BTreeSet<String>) {}
-    pub fn set_export_progress(&mut self, _activity: Option<ExportActivity>) {}
-    pub fn set_sync(&mut self, _status: Option<SyncStatus>) {}
-    pub fn set_branch(&self, _name: Option<String>, _opens: bool) {}
-    pub fn set_agent_launcher(&mut self, _snapshot: crate::agent_launcher::Snapshot) {}
-    pub fn set_agent_button_context(&self, _has_project: bool, _panel_visible: bool) {}
-    pub fn set_toolbar_declaration(&mut self, _declaration: Option<Vec<serde_json::Value>>) {}
+    pub fn apply_control_styles(&mut self, registry: &ControlStyleRegistry) {
+        self.controls = registry.clone();
+        self.changed();
+    }
+    pub fn set_open_panels(&mut self, open: BTreeSet<String>) {
+        self.tell(|bar| bar.open_panels = open);
+    }
+    pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {
+        self.tell(|bar| bar.export = activity);
+    }
+    pub fn set_sync(&mut self, status: Option<SyncStatus>) {
+        self.tell(|bar| bar.sync = status);
+    }
+    pub fn set_branch(&self, name: Option<String>, opens: bool) {
+        self.tell(|bar| bar.branch = name.map(|name| (name, opens)));
+    }
+    pub fn set_agent_launcher(&mut self, snapshot: crate::agent_launcher::Snapshot) {
+        self.tell(|bar| bar.launcher.update(snapshot, now()));
+    }
+    pub fn set_agent_button_context(&self, has_project: bool, panel_visible: bool) {
+        self.tell(|bar| bar.agent = (has_project, panel_visible));
+    }
+    pub fn set_toolbar_declaration(&mut self, declaration: Option<Vec<serde_json::Value>>) {
+        self.tell(|bar| bar.declaration = declaration);
+    }
     /// What of the toolbar shows after overrides, context and overflow.
     pub fn interface_toolbar_visibility(&self) -> BTreeMap<String, bool> {
-        BTreeMap::new()
+        let shown = self.interface_toolbar_bounds();
+        TOOLBAR.iter().map(|id| ((*id).to_owned(), shown.contains_key(*id))).collect()
     }
     /// Where the toolbar's items stand, in window points.
     pub fn interface_toolbar_bounds(&self) -> BTreeMap<String, serde_json::Value> {
-        BTreeMap::new()
+        let app = &self.app;
+        self.chrome.as_ref().map_or_else(BTreeMap::new, |chrome| {
+            chrome.read_with(app, |chrome, _| chrome.items()).into_iter().map(|(id, b)| {
+                let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
+                (id, serde_json::json!({"x": x, "y": y, "w": w, "h": h}))
+            }).collect()
+        })
     }
-    pub fn set_extension_toolbar(&mut self, _items: &[ExtensionToolbarItem]) {}
-    pub fn set_extension_toolbar_mods(&mut self, _mods: &[ExtensionToolbarMod]) {}
-    pub fn set_toolbar_ink(&self, _alpha: f64) {}
-    pub fn apply_toolbar_override(&mut self, _override: &crate::control_plane::ToolbarOverride) {}
-    pub fn set_extension_add_items(&mut self, _entries: &[ExtensionAddMenuItem]) {}
-    pub fn focus_toolbar(&self, _reverse: bool) -> bool {
-        false
+    pub fn set_extension_toolbar(&mut self, items: &[ExtensionToolbarItem]) {
+        self.tell(|bar| bar.items = items.to_vec());
+    }
+    pub fn set_extension_toolbar_mods(&mut self, mods: &[ExtensionToolbarMod]) {
+        self.tell(|bar| bar.mods = mods.to_vec());
+    }
+    /// The bar fades with the interface as its look changes.
+    pub fn set_toolbar_ink(&self, alpha: f64) {
+        self.ink.set(alpha);
+    }
+    pub fn apply_toolbar_override(&mut self, over: &crate::control_plane::ToolbarOverride) {
+        self.tell(|bar| bar.over = over.clone());
+    }
+    pub fn set_extension_add_items(&mut self, entries: &[ExtensionAddMenuItem]) {
+        self.tell(|bar| bar.add = entries.to_vec());
+    }
+    pub fn focus_toolbar(&self, reverse: bool) -> bool {
+        let Some(chrome) = self.chrome.clone() else {
+            return false;
+        };
+        self.later(move |window, cx| chrome.update(cx, |chrome, cx| chrome.focus(reverse, window, cx)));
+        true
     }
     /// Checks the timeline's edit tool in the Select segment's menu.
-    pub fn select_timeline_tool(&self, _tool: &str) {}
-    pub fn select_tool(&self, _command: &str) {}
-    pub fn set_shape_variant(&self, _variant: &str) {}
-    pub fn set_task(&mut self, _status: Option<TaskStatus>) {}
-    /// Nothing is dropped here as a promise: a dropped file is one.
-    pub fn set_receiving_drops(&mut self, _pending: usize) {}
+    pub fn select_timeline_tool(&self, tool: &str) {
+        self.tell(|bar| bar.timeline_tool = tool.into());
+    }
+    pub fn select_tool(&self, command: &str) {
+        self.tell(|bar| bar.tool = command.into());
+    }
+    pub fn set_shape_variant(&self, variant: &str) {
+        self.tell(|bar| bar.shape = variant.into());
+    }
+    pub fn set_task(&mut self, status: Option<TaskStatus>) {
+        self.tell(|bar| bar.task = status.filter(|status| !status.title.is_empty()));
+    }
+    /// Files dropped are files already here; nothing is waited for.
+    pub fn set_receiving_drops(&mut self, pending: usize) {
+        self.tell(|bar| bar.receiving = pending);
+    }
     /// How much of the window's top the bar takes.
     pub fn toolbar_inset(&self) -> f32 {
-        self.tokens.metrics.toolbar
+        title_bar::height(&self.tokens)
     }
 
     // The agent's marks.
@@ -352,6 +592,7 @@ impl Host {
         }
         self.agent_presence_generation += 1;
         self.agent_status = status;
+        self.changed();
     }
 
     // The window, its title and its tabs.
@@ -375,27 +616,43 @@ impl Host {
         (!title.is_empty() && title != "Untitled" && title != "Home").then_some(title)
     }
     /// Marks this window's tab while its project asks something.
-    pub fn set_attention(&self, _on: bool) {}
+    pub fn set_attention(&self, on: bool) {
+        if self.attention.replace(on) != on {
+            self.tell_tabs();
+        }
+    }
+    /// Every tab beside this one shows it as it is now.
+    fn tell_tabs(&self) {
+        for number in tabs::group_of(self.number()).tabs {
+            tabs::route(number, "syncTabs");
+        }
+    }
     pub fn set_document_metadata(
         &self,
         title: &str,
         subtitle: &str,
         edited: bool,
-        _path: Option<&Path>,
+        path: Option<&Path>,
     ) {
         let next = (title.to_owned(), subtitle.to_owned());
-        if self.document.replace(next.clone()) != next {
-            self.later(move |window, _| {
-                window.set_window_title(&next.0);
-                window.set_window_edited(edited);
-            });
-            self.sync_tabs();
+        let changed = self.document.replace(next.clone()) != next;
+        let path = path.map(|path| path.display().to_string());
+        let moved = self.file.replace(path.clone()) != path;
+        if self.edited.replace(edited) != edited || changed || moved {
+            // The system window is the front tab's.
+            if tabs::group_of(self.number()).front == self.number() {
+                self.say_title();
+            }
+            self.changed();
+            self.tell_tabs();
         }
     }
     pub fn document_title(&self) -> (String, String) {
         self.document.borrow().clone()
     }
-    pub fn sync_tabs(&self) {}
+    pub fn sync_tabs(&self) {
+        self.changed();
+    }
     /// The pages open in the strip (id and title) and the one showing over
     /// the project.
     pub fn set_pages(&self, pages: Vec<(String, String)>, shown: Option<usize>) {
@@ -403,6 +660,8 @@ impl Host {
         if self.pages.replace(next.clone()) != next {
             // The session records which pages are open (a relaunch opens them).
             self.send_command("persistSession", vec![]);
+            self.changed();
+            self.tell_tabs();
         }
     }
     pub fn page_ids(&self) -> Vec<String> {
@@ -410,7 +669,9 @@ impl Host {
     }
     /// Home over the window: the document's own controls step aside.
     pub fn set_home(&self, home: bool) {
-        self.home.set(home);
+        if self.home.replace(home) != home {
+            self.changed();
+        }
     }
     /// The width of the sidebar column under Home or the page showing.
     pub fn sidebar_width(&self) -> f32 {
@@ -425,6 +686,7 @@ impl Host {
             update(&tokens, &self.look);
         }
         self.tokens = tokens;
+        self.changed();
         self.later(|window, _| window.refresh());
     }
     /// Where the window stands: left, top, width and height, in points.
@@ -432,7 +694,12 @@ impl Host {
         let Bounds { origin, size } = self.bounds.get();
         [origin.x, origin.y, size.width, size.height].map(|side| f64::from(f32::from(side)))
     }
-    pub fn persist_other_tabs(&self) {}
+    pub fn persist_other_tabs(&self) {
+        let own = self.number();
+        for number in tabs::group_of(own).tabs.into_iter().filter(|number| *number != own) {
+            tabs::route(number, "persistSession");
+        }
+    }
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen.get()
     }
@@ -444,10 +711,15 @@ impl Host {
     }
     /// This window's place in its tab group's strip (0 when alone).
     pub fn tab_index(&self) -> usize {
-        0
+        let own = self.number();
+        tabs::group_of(own).tabs.iter().position(|number| *number == own).unwrap_or(0)
     }
+    /// The session id of the first tab of this one's window, when it is
+    /// another one's.
     pub fn tab_leader(&self) -> Option<u64> {
-        None
+        let group = tabs::group_of(self.number());
+        let first = *group.tabs.first().filter(|_| group.tabs.len() > 1)?;
+        tabs::id_of(first).filter(|id| *id != 0)
     }
     /// The window's size when the app last ran. Where it stood is the
     /// desktop's to say.
@@ -462,16 +734,25 @@ impl Host {
     }
     /// The desktop places a new window.
     pub fn cascade_from(&self, _from: [f64; 4]) {}
-    pub fn join_tabs(&self, _leader: u64) {}
+    /// This window becomes a tab of the one with the session id `leader`.
+    pub fn join_tabs(&self, leader: u64) {
+        let own = self.number();
+        self.later(move |window, cx| match tabs::with_id(leader) {
+            Some(leader) => tabs::join_group(leader, own, None, cx),
+            None => window.set_visible(true),
+        });
+    }
     /// How many windows share this one's tabs, and whether their strip shows.
     pub fn tab_info(&self) -> (usize, bool) {
-        (1, false)
+        let count = tabs::group_of(self.number()).tabs.len();
+        (count, count > 1 || crate::tabs_mode())
     }
     /// What the menus and the palette read of the editor.
     pub fn publish_menu_state(&self, state: &MenuState) {
         self.sync_tabs();
         if self.menu_state.borrow().as_ref() != Some(state) {
             *self.menu_state.borrow_mut() = Some(state.clone());
+            self.changed();
         }
     }
     /// Queues a command for this window's editor, as a menu row would.
@@ -485,6 +766,18 @@ impl Host {
             "quit" => quit(&self.app),
             "closeWindow" | "closeTab" => request_close(&self.window),
             "syncTabs" => self.sync_tabs(),
+            "nextTab" | "previousTab" => {
+                let (own, by) = (self.number(), if name == "nextTab" { 1 } else { -1 });
+                self.later(move |_, cx| tabs::select_beside(own, by, cx));
+            }
+            "moveTabToNewWindow" => {
+                let own = self.number();
+                self.later(move |_, cx| tabs::detach(own, cx));
+            }
+            "mergeAllWindows" => {
+                let own = self.number();
+                self.later(move |_, cx| tabs::merge_all(own, cx));
+            }
             _ => return false,
         }
         true
@@ -562,6 +855,92 @@ impl Host {
     pub fn view_tree(&self) -> String {
         String::new()
     }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        tabs::closed(self.number());
+    }
+}
+
+/// The shadow of a window that floats, and the hairline that parts it from
+/// what is behind it; both step back with the window.
+fn window_shadow(t: &Tokens, active: bool) -> Vec<BoxShadow> {
+    let shade = |alpha: f32, y: f32, blur: f32, spread: f32| BoxShadow {
+        color: crate::kit::ink(0x000000, alpha).into(),
+        offset: point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset: false,
+    };
+    let dark = t.scheme == pm_design::Scheme::Dark;
+    let line = if dark { 0.5 } else { 0.14 };
+    let (near, far) = if active { (0.16, 0.24) } else { (0.1, 0.1) };
+    vec![shade(line, 0., 0., 1.), shade(near, 2., 6., 0.), shade(far, 8., 24., -2.)]
+}
+/// The edges and corners the window is resized by, half in it and half in the
+/// shadow's room. None on a side the desktop holds.
+fn edges(tiling: Tiling, window: &Window) -> Vec<AnyElement> {
+    if !window.is_resizable() || tiling == Tiling::tiled() {
+        return vec![];
+    }
+    let margin = window.outer_margin();
+    let size = window.viewport_size();
+    let (w, h) = (f32::from(size.width), f32::from(size.height));
+    let out = |margin: Pixels| REACH[0].min(f32::from(margin));
+    let [l, t, r, b] = [out(margin.left), out(margin.top), out(margin.right), out(margin.bottom)];
+    let (inside, c) = (REACH[1], CORNER);
+    use ResizeEdge::*;
+    [
+        (Top, c, -t, w - 2. * c, t + inside),
+        (Bottom, c, h - inside, w - 2. * c, b + inside),
+        (Left, -l, c, l + inside, h - 2. * c),
+        (Right, w - inside, c, r + inside, h - 2. * c),
+        // The corners over the sides, an L of two each.
+        (TopLeft, -l, -t, l + c, t + inside),
+        (TopLeft, -l, -t, l + inside, t + c),
+        (TopRight, w - c, -t, r + c, t + inside),
+        (TopRight, w - inside, -t, r + inside, t + c),
+        (BottomLeft, -l, h - inside, l + c, b + inside),
+        (BottomLeft, -l, h - c, l + inside, b + c),
+        (BottomRight, w - c, h - inside, r + c, b + inside),
+        (BottomRight, w - inside, h - c, r + inside, b + c),
+    ]
+    .into_iter()
+    .filter(|(edge, ..)| {
+        let held = |one: bool, other: bool| one || other;
+        !match edge {
+            Top => tiling.top,
+            Bottom => tiling.bottom,
+            Left => tiling.left,
+            Right => tiling.right,
+            TopLeft => held(tiling.top, tiling.left),
+            TopRight => held(tiling.top, tiling.right),
+            BottomLeft => held(tiling.bottom, tiling.left),
+            BottomRight => held(tiling.bottom, tiling.right),
+        }
+    })
+    .map(|(edge, x, y, w, h)| {
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w.max(0.)))
+            .h(px(h.max(0.)))
+            .occlude()
+            .cursor(match edge {
+                Top | Bottom => CursorStyle::ResizeUpDown,
+                Left | Right => CursorStyle::ResizeLeftRight,
+                TopLeft | BottomRight => CursorStyle::ResizeUpLeftDownRight,
+                TopRight | BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                window.start_window_resize(edge);
+            })
+            .into_any_element()
+    })
+    .collect()
 }
 
 /// Tells the launch side when the left button goes down and comes up over the
@@ -666,9 +1045,10 @@ pub fn bring_forward(window: &OsWindowRef) {
     in_window(window, |window, _| window.activate());
 }
 pub fn show_in_tab_group(window: &OsWindowRef) {
-    bring_forward(window);
+    let number = tabs::number(window.handle());
+    in_window(window, move |_, cx| tabs::select(number, cx));
 }
-/// Asks `window` to close, as its close button does.
+/// Asks `window` to close, a tab without the others of its window.
 pub fn request_close(window: &OsWindowRef) {
     in_window(window, |window, cx| window.request_close(cx));
 }
@@ -686,12 +1066,27 @@ pub fn live_window_ids() -> Vec<u64> {
 pub fn window_shown(_window: &OsWindowRef) -> bool {
     true
 }
-pub fn restore_tab_index(_window: &OsWindowRef, _index: usize) {}
-pub(crate) fn join_restored_tab(_leader: u64, _member: u64) {}
+pub fn restore_tab_index(window: &OsWindowRef, index: usize) {
+    tabs::set_restored_index(tabs::number(window.handle()), index);
+}
+/// After a relaunch: `member` is a tab of `leader`'s window again, at the
+/// place it had.
+pub(crate) fn join_restored_tab(leader: u64, member: u64) {
+    if let Some(member) = tabs::with_id(member)
+        && let Some(window) = tabs::window_of(member)
+    {
+        in_window(&window.into(), move |window, cx| match tabs::with_id(leader) {
+            Some(leader) => tabs::join_restored(leader, member, cx),
+            None => window.set_visible(true),
+        });
+    }
+}
 /// After a relaunch: the window that was in front comes forward.
 pub fn bring_session_window(id: u64) {
-    if let Some(window) = open(|one| (one.id.get() == id).then_some(one.window)).first() {
-        bring_forward(&(*window).into());
+    if let Some(number) = tabs::with_id(id)
+        && let Some(window) = tabs::window_of(number)
+    {
+        show_in_tab_group(&window.into());
     }
 }
 /// The frame of the editor window in front, for the next one.
