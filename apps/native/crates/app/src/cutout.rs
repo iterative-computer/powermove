@@ -5,7 +5,7 @@
 //! off main, as a Background Tasks row with Cancel; the agent's
 //! `pm.media.cutout` cuts with the same engine.
 use crate::{
-    captions_generate::{Target, clip_timing, open_comp, originals},
+    captions_generate::{Target, clip_timing, originals},
     session::Controller,
 };
 use gpui::Context;
@@ -78,14 +78,19 @@ impl Clip {
     }
 }
 
-/// The unlocked video and image clips among `ids`, in the order they stack.
-fn clips(published: &Published, ids: &[String]) -> Vec<Clip> {
-    let Some((_, comp)) = open_comp(published) else {
+/// The unlocked video and image clips among `ids` in the composition `of`
+/// (`Snapshot::open_comp`, which another may have taken over since), in the
+/// order they stack.
+fn clips(published: &Published, of: Option<&str>, ids: &[String]) -> Vec<Clip> {
+    let root = published.snapshot.root();
+    let Some(comp) = root.and_then(|r| pm_kernel::model::comp_node(r, of)).and_then(|comp| {
+        serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(&comp.to_value())).ok()
+    }) else {
         return vec![];
     };
     let locked: std::collections::HashSet<String> = published
         .snapshot
-        .layers(None)
+        .layers(of)
         .iter()
         .filter(|l| l.effectively_locked)
         .map(|l| l.id.clone())
@@ -114,7 +119,8 @@ fn clips(published: &Published, ids: &[String]) -> Vec<Clip> {
         let timing = json!([layer["from"], layer["dur"], d["trim"], d["speed"], d["timeRemap"], d["sourceTime"]]);
         let unread = video
             .then(|| crate::captions_generate::targets(&comp, &[id.to_owned()]).into_iter().next())
-            .flatten();
+            .flatten()
+            .map(|target| Target { comp: of.map(str::to_owned), ..target });
         let constant = unread.as_ref().is_some_and(|t| t.linear.is_some());
         let mut clip = Clip { layer: id.into(), name, asset: asset.into(), record, timing, shown: None, unread };
         if constant {
@@ -277,7 +283,8 @@ impl Controller {
             return self.note("A subject is already being cut out.".into(), cx);
         }
         let ids = published.selection.layers().to_vec();
-        let mut clips = clips(&published, &ids);
+        let comp = published.snapshot.open_comp();
+        let mut clips = clips(&published, comp.as_deref(), &ids);
         if clips.is_empty() {
             return self.note("Select an unlocked video or image clip to cut its subject out.".into(), cx);
         }
@@ -355,7 +362,7 @@ impl Controller {
                 let result = match result {
                     // Pressed as the last file was being written.
                     _ if cancel.load(Ordering::Acquire) || gone => Err(Failure::Cancelled),
-                    result => result.and_then(|made| v.still_covered(&clips, made)),
+                    result => result.and_then(|made| v.still_covered(comp.as_deref(), &clips, made)),
                 };
                 if let Some(task) = task {
                     task.finish(match &result {
@@ -410,12 +417,13 @@ impl Controller {
     /// only what was cut out.
     fn still_covered(
         &self,
+        comp: Option<&str>,
         cut: &[Clip],
         made: Vec<Result<Made, String>>,
     ) -> Result<(Vec<(Clip, Made)>, Vec<String>), Failure> {
         let ids: Vec<String> = cut.iter().map(|c| c.layer.clone()).collect();
         let Some(published) = &self.published else { return Err(Failure::Cancelled) };
-        let mut now = clips(published, &ids);
+        let mut now = clips(published, comp, &ids);
         // Only one retimed meanwhile has to be read again.
         for (now, cut) in now.iter_mut().filter_map(|n| cut.iter().find(|c| c.layer == n.layer).map(|c| (n, c))) {
             if now.timing != cut.timing {
@@ -469,7 +477,7 @@ fn keep(
                     clip.name
                 )),
                 None => failed.push(format!(
-                    "“{}” is locked or no longer in the open composition, so its cutout wasn’t added.",
+                    "“{}” is locked or no longer in its composition, so its cutout wasn’t added.",
                     clip.name
                 )),
             },
@@ -493,6 +501,10 @@ mod tests {
             shown,
             unread: None,
         }
+    }
+
+    fn in_open(published: &Published, ids: &[String]) -> Vec<Clip> {
+        clips(published, published.snapshot.open_comp().as_deref(), ids)
     }
 
     #[test]
@@ -577,16 +589,16 @@ mod tests {
         });
         let desk = crate::parity_tests::Desk::new(project);
         let ids = |ids: &[&str]| ids.iter().map(|i| (*i).to_owned()).collect::<Vec<_>>();
-        let found = clips(&desk.published(), &ids(&["talk", "photo", "locked", "slow", "sound"]));
+        let found = in_open(&desk.published(), &ids(&["talk", "photo", "locked", "slow", "sound"]));
         let shown: Vec<_> = found.iter().map(|c| (c.layer.as_str(), c.shown)).collect();
         // Double speed from 1.5 s in, an interpreted rate's seconds too.
         assert_eq!(
             shown,
             [("photo", None), ("talk", Some((1.5, 9.5))), ("slow", Some((1.5, 9.5)))]
         );
-        assert!(clips(&desk.published(), &ids(&["locked", "sound"])).is_empty());
+        assert!(in_open(&desk.published(), &ids(&["locked", "sound"])).is_empty());
         // One that can't be cut out doesn't cost the others.
-        let found = clips(&desk.published(), &ids(&["frames", "photo"]));
+        let found = in_open(&desk.published(), &ids(&["frames", "photo"]));
         let Ok(made) = cut(&found, &Default::default(), Path::new("/"), &|_| {}, &|| false) else { panic!() };
         let why: Vec<_> = made.into_iter().map(|m| m.err().unwrap()).collect();
         assert!(why[0].contains("“photo”. Its media is offline"), "{why:?}");
@@ -600,7 +612,7 @@ mod tests {
         let mut project = crate::parity_tests::project(vec![layer]);
         project["assets"] = json!({"talk":{"id":"talk","name":"talk.mov","kind":"video","dur":20}});
         let desk = crate::parity_tests::Desk::new(project);
-        let clip = || clips(&desk.published(), &["talk".to_owned()]).remove(0);
+        let clip = || in_open(&desk.published(), &["talk".to_owned()]).remove(0);
         let plain = clip();
         assert_eq!(plain.shown, Some((2., 6.)));
         desk.select(&["talk"]);
@@ -613,6 +625,30 @@ mod tests {
         assert_eq!(cut.shown, Some((3., 3.)));
         assert!(covered(&cut, &now), "timed as it was, it isn't read again");
         assert!(!covered(&plain, &now));
+    }
+
+    #[test]
+    fn a_clip_is_found_in_its_composition_when_another_is_open() {
+        let layer = json!({"id":"talk","name":"Talk","type":"video","from":0,"dur":4,"p":{},
+            "d":{"asset":"talk","trim":2,"speed":{"v":1,"kf":[{"t":0,"v":1},{"t":4,"v":2}]}}});
+        let comp = |id: &str, layers: Value| json!({"id":id,"name":id,"w":640,"h":360,"fps":30,"dur":10,"layers":layers});
+        let desk = crate::parity_tests::Desk::new(json!({"id":"p","name":"Film","compId":"main","w":640,"h":360,
+            "fps":30,"dur":10,"assets":{"talk":{"id":"talk","name":"talk.mov","kind":"video","dur":20}},
+            "comps":{"main":comp("main", json!([layer])),"other":comp("other", json!([]))}}));
+        let read = |comp: Option<&str>| {
+            let mut found = clips(&desk.published(), comp, &["talk".to_owned()]);
+            found.iter_mut().for_each(|c| c.read_timing(&desk.published()));
+            found
+        };
+        let started = desk.published().snapshot.open_comp();
+        let cut = read(started.as_deref());
+        assert!(cut[0].shown.is_some());
+        let document = desk.published().snapshot.doc_id;
+        desk.call(pm_kernel::Call::OpenComposition { comp_id: "other".into(), document });
+        assert!(in_open(&desk.published(), &["talk".to_owned()]).is_empty(), "another is open");
+        let now = read(started.as_deref());
+        assert!(covered(&cut[0], &now[0]));
+        assert_eq!(cut[0].shown, now[0].shown);
     }
 
     #[test]
