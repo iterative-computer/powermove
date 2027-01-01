@@ -554,7 +554,7 @@ impl Lock {
     /// For the viewer's present sync: holds the lock weakly, so a retired
     /// viewer's last frame never keeps the layers alive off the main thread.
     #[cfg(any(target_os = "macos", test))]
-    pub fn sync(&self) -> pm_engine_service::PresentSync {
+    pub fn sync(&self) -> Arc<dyn Fn(pm_engine_service::Stamp, pm_protocol::common::Ticks) + Send + Sync> {
         let lock: std::sync::Weak<(Mutex<Locked>, Condvar)> = Arc::downgrade(&self.0);
         Arc::new(move |stamp, time| {
             if let Some(lock) = lock.upgrade() {

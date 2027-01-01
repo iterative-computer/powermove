@@ -941,7 +941,11 @@ impl Kit {
         // The chosen step is held by a hairline: a shade darker in the
         // editor, lit on every other light ground.
         let lit = !t.aqua() && t.scheme == pm_design::Scheme::Light;
-        let step_fill = if lit { ink(0xffffff, 0.5) } else { ink(c.text, t.translucency.selected) };
+        let (step_fill, step_line) = if lit {
+            (ink(0xffffff, 0.5), 0.2)
+        } else {
+            (ink(c.text, t.translucency.selected), t.translucency.selected)
+        };
         let widths: Option<Vec<f32>> = options.iter().map(|o| o.width).collect();
         // Where the brighter step is: it glides from choice to choice.
         let step = chosen.filter(|i| *i < options.len()).map(|i| {
@@ -949,7 +953,7 @@ impl Kit {
                 .h_full()
                 .rounded(px(inner))
                 .bg(resolved.selected_fill.map_or(step_fill, rgb))
-                .shadow(vec![shadow(ink(c.text, t.translucency.selected), 0., 0., t.metrics.border / 2., true)]);
+                .shadow(vec![shadow(ink(c.text, step_line), 0., 0., t.metrics.border / 2., true)]);
             let glide = |part: &str, to: f32| {
                 self.animate(key(&format!("{id}.{part}")), to, Some(Preset::Layout))
             };

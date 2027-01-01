@@ -2243,6 +2243,7 @@ mod shelf_geometry_tests {
 mod capture_tests {
     use super::PanelLibrary;
     use gpui::{AppContext, HeadlessAppContext, ScrollHandle, px, size};
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "writes review PNGs; set PM_LIBRARY_CAPTURE"]
     fn capture_panel_library() {

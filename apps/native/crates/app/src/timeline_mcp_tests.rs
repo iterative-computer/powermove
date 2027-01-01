@@ -935,6 +935,7 @@ fn timeline_mcp_composition_switch_retires_the_previous_scene_immediately(cx: &m
 
 /// Replays the same stages into two offscreen Metal textures. The input and
 /// row assertions live in the GPUI tests above and do not depend on pixels.
+#[cfg(target_os = "macos")]
 #[::core::prelude::v1::test]
 fn timeline_mcp_capture_publication_sequence() {
     use gpui::{HeadlessAppContext, KeyDownEvent, Keystroke, size};
