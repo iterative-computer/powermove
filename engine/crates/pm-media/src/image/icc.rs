@@ -32,7 +32,7 @@ fn s15(b: &[u8], at: usize) -> Option<f64> {
     Some(be32(b, at)? as i32 as f64 / 65536.0)
 }
 
-fn tag<'a>(icc: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
+pub(super) fn tag<'a>(icc: &'a [u8], sig: &[u8; 4]) -> Option<&'a [u8]> {
     let n = be32(icc, 128)? as usize;
     for i in 0..n.min(1000) {
         let e = 132 + i * 12;
@@ -56,7 +56,7 @@ pub fn cicp(icc: &[u8]) -> Option<(u8, u8)> {
     }
 }
 
-fn xyz(icc: &[u8], sig: &[u8; 4]) -> Option<[f64; 3]> {
+pub(super) fn xyz(icc: &[u8], sig: &[u8; 4]) -> Option<[f64; 3]> {
     let t = tag(icc, sig)?;
     if t.get(..4)? != b"XYZ " {
         return None;
@@ -73,58 +73,61 @@ fn srgb(v: f64) -> f64 {
     }
 }
 
-/// Whether a `curv` or `para` tone curve is the sRGB curve (within 1/1024
-/// over the whole input range).
+/// Stored value to linear light.
+pub(super) type Curve = Box<dyn Fn(f64) -> f64>;
+
+/// A `curv` or `para` tone curve (ICC.1:2022, 10.6 and 10.18) as a function.
+/// Tables interpolate and stop at their ends; formulas go on past 1.
+pub(super) fn curve(t: &[u8]) -> Option<Curve> {
+    match t.get(..4)? {
+        b"curv" => match be32(t, 8)? as usize {
+            0 => Some(Box::new(|x| x)),
+            1 => {
+                let gamma = f64::from(u16::from_be_bytes([*t.get(12)?, *t.get(13)?])) / 256.0;
+                Some(Box::new(move |x| x.max(0.0).powf(gamma)))
+            }
+            n => {
+                let bytes = t.get(12..n.checked_mul(2)?.checked_add(12)?)?;
+                let table: Vec<f64> = bytes
+                    .chunks_exact(2)
+                    .map(|b| f64::from(u16::from_be_bytes([b[0], b[1]])) / 65535.0)
+                    .collect();
+                Some(Box::new(move |x| {
+                    let p = x.clamp(0.0, 1.0) * (n - 1) as f64;
+                    let i = (p as usize).min(n - 2);
+                    table[i] + (table[i + 1] - table[i]) * (p - i as f64)
+                }))
+            }
+        },
+        b"para" => {
+            let kind = usize::from(u16::from_be_bytes([*t.get(8)?, *t.get(9)?]));
+            let count = *[1, 3, 4, 5, 7].get(kind)?;
+            let v: Vec<f64> = (0..count).map(|i| s15(t, 12 + 4 * i)).collect::<Option<_>>()?;
+            let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
+            let (g, a, b) = (v[0], if kind == 0 { 1.0 } else { v[1] }, at(2));
+            // Above `d` the power, below it a line: of slope `c` from `f`.
+            let (c, d, e, f) = match kind {
+                0 => (0.0, 0.0, 0.0, 0.0),
+                1 => (0.0, -b / a, 0.0, 0.0),
+                2 => (0.0, -b / a, v[3], v[3]),
+                _ => (v[3], v[4], at(5), at(6)),
+            };
+            Some(Box::new(move |x| {
+                if x >= d { (a * x + b).max(0.0).powf(g) + e } else { c * x + f }
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a tone curve is the sRGB curve (within 1/1024 over the whole
+/// input range).
 fn is_srgb_curve(t: &[u8]) -> bool {
-    let eval: Box<dyn Fn(f64) -> Option<f64>> = match t.get(..4) {
-        Some(b"curv") => {
-            let Some(n) = be32(t, 8) else { return false };
-            let n = n as usize;
-            if n < 2 {
-                return false; // identity or a pure gamma: not sRGB
-            }
-            Box::new(move |x: f64| {
-                let p = x * (n - 1) as f64;
-                let i = (p.floor() as usize).min(n - 2);
-                let f = p - i as f64;
-                let a = u16::from_be_bytes(t.get(12 + 2 * i..14 + 2 * i)?.try_into().ok()?) as f64
-                    / 65535.0;
-                let b = u16::from_be_bytes(t.get(14 + 2 * i..16 + 2 * i)?.try_into().ok()?) as f64
-                    / 65535.0;
-                Some(a + (b - a) * f)
-            })
-        }
-        Some(b"para") => {
-            let Some(kind) = t.get(8..10).map(|k| u16::from_be_bytes([k[0], k[1]])) else {
-                return false;
-            };
-            if kind != 3 && kind != 4 {
-                return false;
-            }
-            let Some(g) = s15(t, 12) else { return false };
-            let (Some(a), Some(b), Some(c), Some(d)) =
-                (s15(t, 16), s15(t, 20), s15(t, 24), s15(t, 28))
-            else {
-                return false;
-            };
-            let (e, f) = if kind == 4 {
-                (s15(t, 32).unwrap_or(0.0), s15(t, 36).unwrap_or(0.0))
-            } else {
-                (0.0, 0.0)
-            };
-            Box::new(move |x: f64| {
-                Some(if x >= d {
-                    (a * x + b).max(0.0).powf(g) + e
-                } else {
-                    c * x + f
-                })
-            })
-        }
-        _ => return false,
-    };
-    (0..=256).all(|i| {
-        let x = i as f64 / 256.0;
-        eval(x).is_some_and(|y| (y - srgb(x)).abs() <= 1.0 / 1024.0)
+    curve(t).is_some_and(|curve| {
+        (0..=256).all(|i| {
+            let x = i as f64 / 256.0;
+            (curve(x) - srgb(x)).abs() <= 1.0 / 1024.0
+        })
     })
 }
 
@@ -265,6 +268,7 @@ mod tests {
         assert_eq!(cicp(&[0u8; 140]), None);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn system_profiles() {
         let dir = std::path::Path::new("/System/Library/ColorSync/Profiles");

@@ -9,6 +9,7 @@ pub const WORDMARK_SVG: &str = include_str!("../assets/brand/wordmark.svg");
 pub const AEROLITE_WORDMARK_SVG: &str = include_str!("../assets/brand/aerolite-wordmark.svg");
 pub const APP_ICON_DARK_SVG: &str = include_str!("../assets/brand/app-icon-dark.svg");
 pub const APP_ICON_LIGHT_SVG: &str = include_str!("../assets/brand/app-icon-light.svg");
+const GOOGLE_SVG: &str = include_str!("../icons/brands/google-g.svg");
 
 /// Wordmark viewBox dimensions (`assets/brand/wordmark.svg`).
 pub const WORDMARK_VB_W: f32 = 296.79;
@@ -72,6 +73,8 @@ pub enum Asset {
     AeroliteWordmark,
     AppIconDark,
     AppIconLight,
+    /// Google's G, for its sign-in button.
+    Google,
 }
 
 impl Asset {
@@ -84,6 +87,7 @@ impl Asset {
             Self::AeroliteWordmark => AEROLITE_WORDMARK_SVG,
             Self::AppIconDark => APP_ICON_DARK_SVG,
             Self::AppIconLight => APP_ICON_LIGHT_SVG,
+            Self::Google => GOOGLE_SVG,
         }
     }
 }

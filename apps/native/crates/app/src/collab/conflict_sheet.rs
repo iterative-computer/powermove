@@ -1,11 +1,9 @@
 //! What two people, or one on two Macs, changed at once: by layer and property, with both values,
 //! kept as mine or theirs, or handed to the agent. What didn't clash is
 //! merged already.
-use super::{form::Form, person::At, share_sheet::listed};
+use super::{form::{Form, blank_wide}, person::At, share_sheet::listed};
 use crate::dialogs::sheet_layout::native::Sheet;
 use gpui::App;
-#[cfg(target_os = "macos")]
-use objc2::MainThreadMarker;
 use std::{collections::BTreeMap, rc::Rc};
 
 /// Which answer a clash's choice becomes.
@@ -195,13 +193,11 @@ impl Between {
         format!("{who} {did} {a} {by}-second gap at {at} s. Move what {other} added after it too?")
     }
 }
-#[cfg(target_os = "macos")]
 fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sheet {
-    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let c = &tokens.colors;
     let ([mine, theirs], keep) = (&between.sides, between.keep.each_ref().map(String::as_str));
     let title = counted(clashes.len(), "Conflict");
-    let mut sheet = Sheet::new(&title, tokens, true, mtm);
+    let mut sheet = blank_wide(&title, tokens);
     sheet.line(&between.text, tokens.typography.body.into(), c.secondary);
     if clashes.iter().filter(|c| c.gap.is_none()).count() >= MANY {
         sheet.choice(ALL, "All of Them", &keep);
@@ -237,19 +233,7 @@ fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sh
     sheet.footer(&["cancel", "apply"], Some("agent"));
     sheet
 }
-/// Nothing asks this off the Mac yet, so nothing is settled.
-#[cfg(not(target_os = "macos"))]
-pub fn open(
-    _: Vec<Clash>,
-    _: &Between,
-    _: &At,
-    cx: &mut App,
-    settled: impl FnOnce(Settled, &mut App) + 'static,
-) {
-    cx.defer(|cx| settled(Settled::NotNow, cx));
-}
 /// Asks about `clashes`.
-#[cfg(target_os = "macos")]
 pub fn open(
     mut clashes: Vec<Clash>,
     between: &Between,

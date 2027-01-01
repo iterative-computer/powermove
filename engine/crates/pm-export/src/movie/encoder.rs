@@ -15,7 +15,7 @@ use crate::ff::{Dict, EAGAIN, check, cstr, rational};
 use crate::settings::{ChromaLocation, Codec, ExportSpec};
 use crate::{CardLacks, Error};
 
-type Prepare = Box<dyn Fn() -> Result<(), Error> + Send + Sync>;
+pub(super) type Prepare = Box<dyn Fn() -> Result<(), Error> + Send + Sync>;
 static PREPARE: std::sync::OnceLock<Prepare> = std::sync::OnceLock::new();
 
 /// An editor export runs in its own process. Only that process may fetch
@@ -66,7 +66,7 @@ impl Drop for Encoder {
 }
 
 impl Encoder {
-    pub fn new(spec: &ExportSpec) -> Result<Self, Error> {
+    pub fn new(spec: &ExportSpec, prepare: Option<&Prepare>) -> Result<Self, Error> {
         if cfg!(feature = "lossless") {
             return Self::open(spec, Backend::Ffv1);
         }
@@ -75,21 +75,21 @@ impl Encoder {
         if memory.is_ok() && let Ok(encoder) = Self::open(spec, Backend::Nvenc) {
             return Ok(encoder);
         }
-        if let Some(encoder) = Self::fallback(spec, Backend::Nvenc, memory.is_ok())? {
+        if let Some(encoder) = Self::fallback(spec, Backend::Nvenc, memory.is_ok(), prepare)? {
             return Ok(encoder);
         }
         memory?;
         Err(Error::Card(lacks(spec)))
     }
 
-    pub fn retry(&mut self, spec: &ExportSpec) -> Result<bool, Error> {
+    pub fn retry(&mut self, spec: &ExportSpec, prepare: Option<&Prepare>) -> Result<bool, Error> {
         if !self.hardware() {
             return Ok(false);
         }
         let previous = self.backend;
         // Release the driver's pinned frames before opening the next encoder.
         *self = Self::empty(previous);
-        match Self::fallback(spec, previous, true)? {
+        match Self::fallback(spec, previous, true, prepare)? {
             Some(next) => {
                 *self = next;
                 Ok(true)
@@ -98,7 +98,12 @@ impl Encoder {
         }
     }
 
-    fn fallback(spec: &ExportSpec, previous: Backend, try_card: bool) -> Result<Option<Self>, Error> {
+    fn fallback(
+        spec: &ExportSpec,
+        previous: Backend,
+        try_card: bool,
+        prepare: Option<&Prepare>,
+    ) -> Result<Option<Self>, Error> {
         let first = match previous {
             Backend::Vulkan(index) => index + 1,
             _ => 0,
@@ -110,12 +115,13 @@ impl Encoder {
             return Ok(None);
         }
         openh264_size(spec)?;
-        if let Some(prepare) = PREPARE.get() {
+        let prepare = prepare.or_else(|| PREPARE.get());
+        if let Some(prepare) = prepare {
             prepare()?;
         }
         match Self::open(spec, Backend::OpenH264) {
             Ok(encoder) => Ok(Some(encoder)),
-            Err(_) if PREPARE.get().is_none() => Err(Error::NeedsOpenH264),
+            Err(_) if prepare.is_none() => Err(Error::NeedsOpenH264),
             Err(_) => Err(Error::OpenH264("OpenH264 can’t export this video size or frame rate.".into())),
         }
     }

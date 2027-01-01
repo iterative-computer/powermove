@@ -627,6 +627,12 @@ pub fn capabilities(
                 .map_err(|e| e.to_string())?;
             use pm_export::CardLacks::{Encoder, Hevc, TenBit};
             match pm_export::OutputSink::new(&plan.spec) {
+                // A previous recording may have loaded the codec here.
+                #[cfg(target_os = "linux")]
+                Ok(pm_export::OutputSink::Movie(sink)) => {
+                    needs_cpu |= !sink.hardware_encoder();
+                    Ok(())
+                }
                 Ok(_) => Ok(()),
                 // Only an export can download the library. The sheet can
                 // offer it as soon as both graphics encoders have declined.

@@ -4,7 +4,7 @@
 //! account. Protocol state lives in `pm-services` (`agent_auth`); this is the
 //! host: the registry over the system HTTP stack (bearer only to the registry
 //! origin, never across a foreign redirect), the session in the macOS
-//! Keychain, AppKit sheets for the steps, and Settings › Account rows through
+//! Keychain or the Linux desktop's keyring, sheets for the steps, and Settings › Account rows through
 //! the built-in facts. Every request runs on one service worker, so an
 //! exchange, its save and the refresh never interleave.
 use crate::cloud_human::{self, HumanGate};
@@ -30,13 +30,20 @@ use std::path::{Path, PathBuf};
 
 /// Where the session token lives. Implementations never log what they hold.
 pub trait Vault: Send {
+    /// Before a sign-in begins: why it couldn't be kept.
+    fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn read(&self) -> Result<Option<Vec<u8>>, String>;
     fn write(&mut self, bytes: &[u8]) -> Result<(), String>;
     fn delete(&mut self) -> Result<(), String>;
 }
-/// Generic-password items by service and account (the macOS Keychain; a
-/// memory map in tests).
+/// Generic-password items by service and account (the macOS Keychain, the
+/// Linux desktop's keyring; a memory map in tests).
 pub trait Items: Send {
+    fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String>;
     fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String>;
     fn delete(&mut self, service: &str, account: &str) -> Result<(), String>;
@@ -55,13 +62,13 @@ pub struct Keychain {
     items: Box<dyn Items>,
 }
 impl Keychain {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn for_app(profile: &Path) -> Self {
         // The Sandbox and other ad-hoc signed builds (`profile-session`): every
         // rebuild is a new app to a Keychain item's access list, so macOS asks
         // for the login password on launch. They keep the session in the
         // profile instead; shipped Developer ID builds keep the Keychain.
-        if cfg!(feature = "profile-session") {
+        if cfg!(all(target_os = "macos", feature = "profile-session")) {
             let id =
                 crate::platform::bundle_id().unwrap_or_else(|| "com.powermove.native.dev".into());
             return Self::with_items(
@@ -81,14 +88,14 @@ impl Keychain {
         keychain
     }
     /// `<bundle id> <name>` / `account`.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn named(name: &str, account: &str) -> Self {
         let id = crate::platform::bundle_id().unwrap_or_else(|| "com.powermove.native.dev".into());
         Self::with_items(
             format!("{id} {name}"),
             account.into(),
             None,
-            Box::new(keychain::Mac),
+            Box::new(keychain::System),
         )
     }
     pub fn with_items(
@@ -122,6 +129,9 @@ impl Keychain {
     }
 }
 impl Vault for Keychain {
+    fn ready(&self) -> Result<(), String> {
+        self.items.ready()
+    }
     fn read(&self) -> Result<Option<Vec<u8>>, String> {
         if let Some(bytes) = self.items.read(&self.service, &self.account)? {
             return Ok(Some(bytes));
@@ -218,8 +228,23 @@ impl Items for ProfileItems {
     }
 }
 
+/// Every Keychain or keyring call goes through here first. A development build
+/// launched against the local fakes answers from their fake store, and a
+/// missing or invalid fake-store setting closes the Keychain instead of
+/// falling through to the real one (`pm_agents::edge::keychain_mode`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn fake() -> Option<Box<dyn pm_agents::edge::Secrets>> {
+    use pm_agents::edge::{KeychainMode, RefusedKeychain, keychain_mode};
+    let vars = std::env::vars().filter(|(k, _)| k.starts_with("PM_")).collect();
+    match keychain_mode(&vars) {
+        KeychainMode::Real => None,
+        KeychainMode::Fake(store) => Some(Box::new(store)),
+        KeychainMode::Refused(why) => Some(Box::new(RefusedKeychain(why))),
+    }
+}
 #[cfg(target_os = "macos")]
 pub(crate) mod keychain {
+    use super::fake;
     use std::{ffi::c_void, ptr};
     type Item = *mut c_void;
     #[link(name = "Security", kind = "framework")]
@@ -282,19 +307,6 @@ pub(crate) mod keychain {
         unsafe { SecKeychainItemFreeContent(ptr::null_mut(), data) };
         Ok(Some((bytes, item)))
     }
-    /// Every Keychain call goes through here first. A development build
-    /// launched against the local fakes answers from their fake store, and a
-    /// missing or invalid fake-store setting closes the Keychain instead of
-    /// falling through to the real one (`pm_agents::edge::keychain_mode`).
-    fn fake() -> Option<Box<dyn pm_agents::edge::Secrets>> {
-        use pm_agents::edge::{KeychainMode, RefusedKeychain, keychain_mode};
-        let vars = std::env::vars().filter(|(k, _)| k.starts_with("PM_")).collect();
-        match keychain_mode(&vars) {
-            KeychainMode::Real => None,
-            KeychainMode::Fake(store) => Some(Box::new(store)),
-            KeychainMode::Refused(why) => Some(Box::new(RefusedKeychain(why))),
-        }
-    }
     pub fn read(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
         use pm_agents::edge::Secrets as _;
         if let Some(fake) = fake() {
@@ -339,8 +351,8 @@ pub(crate) mod keychain {
         }
         Ok(())
     }
-    pub struct Mac;
-    impl super::Items for Mac {
+    pub struct System;
+    impl super::Items for System {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
             read(service, account)
         }
@@ -352,9 +364,56 @@ pub(crate) mod keychain {
         }
     }
 }
-/// No store for secrets off the Mac yet: nothing is found, and nothing is
+/// The desktop's keyring. Its errors are the sentence the person reads.
+#[cfg(target_os = "linux")]
+pub(crate) mod keychain {
+    use super::fake;
+    use pm_agents::edge::Secrets as _;
+    use pm_cloud_client::keyring::{self, Ask};
+    pub fn read(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        match fake() {
+            Some(fake) => fake.read(service, account),
+            None => keyring::read(service, account, Ask::IfThere).map_err(|why| why.to_string()),
+        }
+    }
+    pub fn write(service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        match fake() {
+            Some(fake) => fake.write(service, account, bytes),
+            None => keyring::write(service, account, bytes).map_err(|why| why.to_string()),
+        }
+    }
+    pub fn delete(service: &str, account: &str) -> Result<(), String> {
+        match fake() {
+            Some(fake) => fake.delete(service, account),
+            None => keyring::delete(service, account).map_err(|why| why.to_string()),
+        }
+    }
+    pub struct System;
+    impl super::Items for System {
+        fn ready(&self) -> Result<(), String> {
+            match fake() {
+                Some(_) => Ok(()),
+                None => keyring::ready().map_err(said),
+            }
+        }
+        fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+            read(service, account).map_err(said)
+        }
+        fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+            write(service, account, bytes).map_err(said)
+        }
+        fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
+            delete(service, account).map_err(said)
+        }
+    }
+    /// The account's own errors are codes: this one is a sentence.
+    fn said(why: impl std::fmt::Display) -> String {
+        format!("{}{why}", super::KEYRING)
+    }
+}
+/// No store for secrets on this system yet: nothing is found, and nothing is
 /// written in the open instead.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod keychain {
     const NONE: &str = "Powermove can’t keep secrets on this system yet";
     pub fn read(_: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
@@ -367,6 +426,8 @@ pub(crate) mod keychain {
         Ok(())
     }
 }
+/// What a failure begins with that is the keyring's own sentence.
+const KEYRING: &str = "keyring:";
 /// `{origin, token, expiresAt}`, as the shipped app sealed it.
 fn stored_token(vault: &dyn Vault, origin: &str) -> Option<Secret> {
     let bytes = vault.read().ok()??;
@@ -395,9 +456,8 @@ fn unix_seconds(iso: &str) -> Option<u64> {
 }
 use pm_kernel::locks::now_ms;
 
-/// Whether the cloud is asked for anything: not off the Mac, where nobody can
-/// sign in yet.
-const CLOUD_HERE: bool = cfg!(target_os = "macos");
+/// Whether the cloud is asked for anything: only where a sign-in can be kept.
+const CLOUD_HERE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 /// How long a registry request may take.
 const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Telling the registry about a sign-out the Mac has already done.
@@ -599,7 +659,7 @@ impl Http {
         deadline: std::time::Duration,
     ) -> pm_services::Result<pm_runtime_v8::FetchResponse> {
         if !CLOUD_HERE {
-            let closed = "A Powermove account can’t be used on Linux yet.";
+            let closed = "A Powermove account can’t be used on this system yet.";
             return Err(ServiceError::message(ServiceErrorCode::Unavailable, closed));
         }
         let mut headers = vec![(
@@ -715,6 +775,10 @@ impl Http {
             true,
         )
     }
+    /// Whether a sign-in could be kept here, before one begins.
+    fn can_keep(&self) -> pm_services::Result<()> {
+        self.vault.ready().map_err(|e| ServiceError::message(ServiceErrorCode::Unavailable, e))
+    }
     fn cache_path(&self) -> PathBuf {
         self.profile.join("cloud/account.json")
     }
@@ -823,6 +887,7 @@ impl CloudHost for Http {
             .map(SessionPayload::new)
     }
     fn send_email(&mut self, email: &str) -> pm_services::Result<()> {
+        self.can_keep()?;
         self.call(
             "POST",
             "/v1/auth/email/send",
@@ -995,12 +1060,12 @@ pub fn init(profile: PathBuf, cx: &mut App) {
         cx,
     );
 }
-/// Where the account's session is kept: nowhere but in memory off the Mac,
-/// which has no store for it yet, so nobody is signed in there.
+/// Where the account's session is kept: nowhere but in memory on a system
+/// without a store for it, so nobody is signed in there.
 fn session_vault(profile: &Path) -> Box<dyn Vault> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     return Box::new(Keychain::for_app(profile));
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = profile;
         Box::new(Memory(None))
@@ -1053,6 +1118,7 @@ pub(crate) fn init_with(
         checked: false,
     });
     crate::transcription::set_account(std::sync::Arc::new(aero));
+    #[cfg(target_os = "macos")]
     follow_activation(cx);
     // Any account call that finds the session refused (the account, billing,
     // Aero, the Store) lands here: one place says signed out, everywhere.
@@ -1550,6 +1616,9 @@ pub(crate) fn cancel_human(cx: &App) {
     }
 }
 pub(crate) fn code_error(code: &str, verifying: bool) -> String {
+    if let Some(why) = code.strip_prefix(KEYRING) {
+        return why.to_owned();
+    }
     if matches!(code, "api:human_unverified" | "api:human_cancelled") {
         return "Verification wasn’t completed. Try again.".into();
     }
@@ -1845,16 +1914,52 @@ pub(crate) fn sign_in_with_google(
     let Some(url) = cloud.browser.begin(origin, verifier, state, now_ms()) else {
         return Err(copy::auth_error(AuthError::Browser, "Google", ""));
     };
+    let file = cloud.profile.join("dev-sign-in-url.txt");
     // A development build reading a fixture Store never opens a browser over
     // the person's work: the review plays the browser from this file.
-    if store_install::is_dev() {
-        let _ = std::fs::write(cloud.profile.join("dev-sign-in-url.txt"), url.as_str());
-    } else if !crate::platform::open_url(url.as_str()) {
+    let open = move || match store_install::is_dev() {
+        true => {
+            let _ = std::fs::write(&file, url.as_str());
+            true
+        }
+        false => crate::platform::open_url(url.as_str()),
+    };
+    if cfg!(target_os = "macos") && !open() {
         cloud.browser.cancel();
         return Err(copy::auth_error(AuthError::Browser, "Google", ""));
     }
     cloud.google = Some(Box::new(done));
+    #[cfg(not(target_os = "macos"))]
+    open_if_kept(open, cx);
     Ok(())
+}
+/// Opens the browser once the keyring can take what comes back, which may
+/// first ask the person to unlock it.
+#[cfg(not(target_os = "macos"))]
+fn open_if_kept(open: impl FnOnce() -> bool + 'static, cx: &mut App) {
+    let Ok(pending) = cx.global::<Cloud>().worker.submit(|host| Ok(host.can_keep())) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let kept = wait(pending, cx).await.unwrap_or(Ok(()));
+        cx.update(|cx| {
+            // The sheet was closed meanwhile.
+            if cx.global::<Cloud>().google.is_none() {
+                return;
+            }
+            let why = match kept {
+                Ok(()) if open() => return,
+                Ok(()) => copy::auth_error(AuthError::Browser, "Google", ""),
+                Err(why) => code_error(&why.to_string(), true),
+            };
+            let cloud = cx.global_mut::<Cloud>();
+            cloud.browser.cancel();
+            if let Some(done) = cloud.google.take() {
+                done(Err(why), cx);
+            }
+        });
+    })
+    .detach();
 }
 /// The sheet closed or went back while Google was open: a late return link
 /// finds nothing waiting.
@@ -1899,7 +2004,10 @@ pub fn receive_link(state: &str, token: &str, cx: &mut App) -> bool {
                     CloudReply::Account(Some(account)) => account.email,
                     _ => String::new(),
                 })
-                .map_err(|_| copy::auth_error(AuthError::ReturnLink, "Google", "")),
+                .map_err(|why| match why.starts_with(KEYRING) {
+                    true => code_error(&why, true),
+                    false => copy::auth_error(AuthError::ReturnLink, "Google", ""),
+                }),
             cx,
         )
     });
@@ -1964,7 +2072,11 @@ fn explain_settings(code: &str) -> String {
     if code == "network" {
         "Can’t reach Powermove Cloud. Check your connection and try again.".into()
     } else if code == "keychain" {
-        "Powermove couldn’t remove your sign-in from the Keychain. Try again.".into()
+        if cfg!(target_os = "macos") {
+            "Powermove couldn’t remove your sign-in from the Keychain. Try again.".into()
+        } else {
+            "Powermove couldn’t remove your sign-in from your desktop’s keyring. Unlock it and try again.".into()
+        }
     } else {
         "Your account couldn’t be updated. Try again.".into()
     }
@@ -2220,29 +2332,29 @@ fn follow_activation(cx: &mut App) {
     std::mem::forget(token);
     cx.spawn(async move |cx| {
         while rx.recv().await.is_ok() {
-            cx.update(|cx| {
-                crate::sharing::look_at_all(cx);
-                crate::library_sync::look(cx);
-                crate::collab::settings::look_for_plan(cx);
-                let Some(cloud) = cx.try_global::<Cloud>() else {
-                    return;
-                };
-                let stale = cloud
-                    .billing
-                    .read_at
-                    .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
-                if account_unknown(cx) == Some(true) {
-                    read_account(cx);
-                } else if cloud.billing.page.is_some() || stale {
-                    refresh_billing(cx);
-                }
-            });
+            cx.update(came_forward);
         }
     })
     .detach();
 }
-#[cfg(not(target_os = "macos"))]
-fn follow_activation(_: &mut App) {}
+/// The app became active (off the Mac, one of its editors' windows did).
+pub(crate) fn came_forward(cx: &mut App) {
+    crate::sharing::look_at_all(cx);
+    crate::library_sync::look(cx);
+    crate::collab::settings::look_for_plan(cx);
+    let Some(cloud) = cx.try_global::<Cloud>() else {
+        return;
+    };
+    let stale = cloud
+        .billing
+        .read_at
+        .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
+    if account_unknown(cx) == Some(true) {
+        read_account(cx);
+    } else if cloud.billing.page.is_some() || stale {
+        refresh_billing(cx);
+    }
+}
 
 /// Settings › Account › Sign Out, and Home's account menu. Signing out is
 /// this Mac forgetting the session: it never depends on the registry's

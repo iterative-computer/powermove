@@ -922,6 +922,9 @@ pub fn headless(
 struct ProjectExtensions {
     v4: Option<Arc<pm_builtins::Builtins>>,
     surfaces: HashMap<String, String>,
+    /// Held by the call that mounts them: the opened project's own start and
+    /// a job can come together.
+    mounting: Arc<Mutex<()>>,
     project: String,
     host: Arc<pm_compat_runner::host::ExtensionHost>,
     /// Answers the raster overrides of this project's jobs, as a window's do.
@@ -1091,7 +1094,7 @@ impl EngineJobs {
             }
             return Ok(resources);
         }
-        let host = {
+        let (host, mounting) = {
             let mut hosts = self.extensions.lock().unwrap();
             hosts.retain(|doc, entry| {
                 // A closed/reopened document must not keep an old realm alive.
@@ -1141,6 +1144,7 @@ impl EngineJobs {
                 ProjectExtensions {
                     v4: None,
                     surfaces: HashMap::new(),
+                    mounting: Default::default(),
                     project: published.project.clone(),
                     host,
                     overrides,
@@ -1148,7 +1152,7 @@ impl EngineJobs {
             });
             // A window that had taken the project over may have closed since.
             entry.overrides.register();
-            entry.host.clone()
+            (entry.host.clone(), entry.mounting.clone())
         };
         // Cancel reaches this wait too; a load no realm will finish answers
         // with its failure instead of a minute's wait.
@@ -1165,6 +1169,8 @@ impl EngineJobs {
             })?;
         // Native v4 extensions have their own isolate. Windowless MCP needs
         // those isolates too: validation's temporary mounts are not providers.
+        // One call mounts them, the next finds them there.
+        let _mounting = mounting.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let wanted = host.surfaces();
         let (runtime, mounts) = {
             let mut hosts = self.extensions.lock().unwrap();
