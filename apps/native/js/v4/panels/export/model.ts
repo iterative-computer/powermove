@@ -683,6 +683,19 @@ export class ExportModel {
       (job) => job.status === "Pending" || job.status === "Rendering" || job.status === "Sending" || job.status === "Interrupted",
     );
   }
+  get rendering() {
+    // A link's video goes on by itself and leaves the sheet free.
+    return this.activeQueueJobs.find((job) => job.status === "Rendering" && !job.link);
+  }
+  /** The queue's job the sheet shows the progress of: another window's, or
+   * one from the queue, with no run of its own here. */
+  get elsewhere() {
+    return ["idle", "done", "failed", "cancelled"].includes(
+      this.current.run.phase,
+    )
+      ? this.rendering
+      : undefined;
+  }
   get locked() {
     return (
       this.busy ||
@@ -1137,6 +1150,15 @@ export class ExportModel {
       return true;
     }
     if (!this.open) return false;
+    const other = this.elsewhere;
+    if (other && meta && key === ".") {
+      await this.queueAction(other.id, "cancel");
+      return true;
+    }
+    if (other && !this.queueOpen && (key === "Escape" || key === "Enter")) {
+      await this.dismiss();
+      return true;
+    }
     if (
       !this.queueOpen &&
       this.current.run.phase === "done" &&

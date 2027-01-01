@@ -660,3 +660,22 @@ test("edits detach the selected preset without deleting it", async () => {
     expect(f.model.state.presets).toHaveLength(1);
   }
 });
+
+test("while the sheet shows another window's export, its keys are that export's", async () => {
+  const seed = initial();
+  seed.queue = [
+    { id: 7, name: "Opening", format: "mp4", path: "/Exports/Opening.mp4", status: "Rendering", progress: 0.4, error: "" },
+  ];
+  const f = fixture(seed);
+  await f.model.show();
+  expect(f.model.elsewhere?.id).toBe(7);
+  await f.model.key(".", true);
+  expect(f.requests.at(-1)!.operation).toMatchObject({
+    command: "export.queue.action",
+    args: { id: 7, action: "cancel" },
+  });
+  // Return never starts this window's own export under it.
+  await f.model.key("Enter");
+  expect(commands(f)).not.toContain("export.begin");
+  expect(f.model.open).toBe(false);
+});

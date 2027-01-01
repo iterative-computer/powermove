@@ -191,6 +191,10 @@ pub mod native {
                 )
             };
             window.setTitle(&NSString::from_str(title));
+            // The title is in the sheet. A development copy in the background
+            // shows the window by itself, where it would be there twice.
+            window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
+            window.setTitlebarAppearsTransparent(true);
             // Settings' page ground, painted by the sheet itself: AppKit
             // draws a sheet's own material over the window's background
             // colour, and the cards then barely showed on it in dark.

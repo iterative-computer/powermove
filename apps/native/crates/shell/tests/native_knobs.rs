@@ -53,6 +53,27 @@ fn main() {
         Picture { bytes, red, green }
     };
 
+    // A pop-up keeps its rows and follows the value: Export's preset chooses
+    // another format for it.
+    {
+        let (mp4, hevc) = (json!("mp4"), json!("hevc"));
+        let rows = vec![json!({"v": mp4, "label": "H.264"}), json!({"v": hevc, "label": "HEVC"})];
+        let spec = ControlSpec {
+            kind: Kind::Popup, label: "Format", identifier: "format", value: &mp4, options: rows.clone(),
+            disabled: false, default: false, destructive: false, inline: false, quiet: false, pull: false,
+            tint: None, symbol: None, glass: false, well: false,
+        };
+        let control = FormControl::new_callback(&spec, &Tokens::new(Scheme::Light, Accessibility::default()), |_| {});
+        let shown = || {
+            let popup = control.view().downcast_ref::<objc2_app_kit::NSPopUpButton>().expect("a pop-up");
+            popup.titleOfSelectedItem().map(|t| t.to_string()).unwrap_or_default()
+        };
+        control.update(&mp4, &rows, false);
+        assert_eq!(shown(), "H.264");
+        control.update(&hevc, &rows, false);
+        assert_eq!(shown(), "HEVC");
+    }
+
     for (scheme, appearance) in [(Scheme::Dark, unsafe { NSAppearanceNameDarkAqua }), (Scheme::Light, unsafe { NSAppearanceNameAqua })] {
         let tag = if scheme == Scheme::Dark { "dark" } else { "light" };
         let stock_tokens = Tokens::new(scheme, Accessibility::default());
