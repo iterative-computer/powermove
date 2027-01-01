@@ -1,4 +1,7 @@
-use super::{Item, Lead, MARGIN};
+use super::{
+    BLOCK_INSET, CARD_GAP, CARD_INSET, CARD_PAD, FACE, FADE, INSET, Item, LEAD, LEAD_GAP, Lead, MARGIN, PILL,
+    SYMBOL_SEGMENT, TAIL_GAP,
+};
 use crate::appkit::{gpui_view, native_color, native_color_alpha};
 use crate::rolling::{Lead as Before, Rolling, TAKES, glide};
 use gpui::{prelude::*, *};
@@ -29,40 +32,13 @@ fn in_ink(symbol: Retained<NSImage>, name: &str) -> Retained<NSImage> {
     image
 }
 
-/// The toolbar's glass pill (the tools group, the + pill), measured on
-/// macOS 26: the capsule's height.
-const PILL: f64 = 36.;
-/// The buttons' inset from the capsule's trailing end, and the label's lead.
-const INSET: f64 = 4.;
-const LEAD: f64 = 14.;
 /// How much of its own ground a bar has that lies over what is read, a clip or
 /// a name: its words stay clear, and it is still glass.
 const GROUND: f64 = 0.8;
-/// A symbol button's width: the toolbar's tool segment.
-const SYMBOL_SEGMENT: f64 = 34.;
 /// How much lower a titled button stands than a symbol one: the toolbar
 /// bezel draws its title above its middle, and this centres the title's
 /// capitals in the capsule, as the label's are.
 const TITLE_DROP: f64 = 0.5;
-/// How far a line's end fades when it is longer than its room (the
-/// timeline's text fade).
-const FADE: f64 = 20.;
-/// A two-line card's text block inset, top and bottom.
-const BLOCK_INSET: f64 = 7.;
-/// The room between a lead (spinner or symbol) and the label.
-const LEAD_GAP: f64 = 8.;
-/// The room between the label and what is said quietly after it.
-const TAIL_GAP: f64 = 12.;
-/// The side of a person's picture before the label.
-const FACE: f64 = 20.;
-/// A stacked card's text inset, and its buttons' inset from its edge (the
-/// card's radius is theirs plus this: concentric).
-const CARD_PAD: f64 = 14.;
-const CARD_INSET: f64 = 8.;
-/// The room between a stacked card's lines and its buttons.
-const CARD_GAP: f64 = 8.;
-
-
 
 struct TargetState {
     sender: async_channel::Sender<usize>,

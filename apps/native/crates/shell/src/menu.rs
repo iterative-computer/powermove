@@ -404,7 +404,7 @@ pub fn app_name() -> &'static str {
 #[cfg(target_os = "macos")]
 const ABSENT: [&str; 0] = [];
 #[cfg(not(target_os = "macos"))]
-const ABSENT: [&str; 30] = [
+const ABSENT: [&str; 28] = [
     "accountSettings",
     "agent",
     "approvedMacs",
@@ -413,9 +413,7 @@ const ABSENT: [&str; 30] = [
     "cloudSignIn",
     "generateCaptions",
     "look.reset",
-    "mergeAllWindows",
     "migrationReport",
-    "moveTabToNewWindow",
     "newBranch",
     "newExtension",
     "newFile",
