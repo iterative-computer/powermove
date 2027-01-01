@@ -293,6 +293,13 @@ fn tile_svg(id: &str, dark: bool) -> Option<String> {
 /// A section's tile as PNG bytes at `side` points drawn at `scale` (for a
 /// GPUI view: the sign-in sheet's Powermove tile), its shadow margin around it.
 pub fn tile_png(id: &str, dark: bool, side: f64, scale: f64) -> Option<Vec<u8>> {
+    let image = tile_pixels(id, dark, side, scale)?;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
+    Some(bytes.into_inner())
+}
+
+fn tile_pixels(id: &str, dark: bool, side: f64, scale: f64) -> Option<image::RgbaImage> {
     use resvg::{tiny_skia, usvg};
     let svg = tile_svg(id, dark)?;
     let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).ok()?;
@@ -311,10 +318,7 @@ pub fn tile_png(id: &str, dark: bool, side: f64, scale: f64) -> Option<Vec<u8>> 
         let c = px.demultiply();
         rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
     }
-    let image = image::RgbaImage::from_raw(w, h, rgba)?;
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
-    Some(bytes.into_inner())
+    image::RgbaImage::from_raw(w, h, rgba)
 }
 /// The room a tile's image keeps around the tile, in points.
 pub fn tile_image_size(side: f64) -> (f64, f64) {
