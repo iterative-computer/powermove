@@ -26,6 +26,8 @@ switches; Metal's compiler drops what is off at once, NVIDIA's works through all
 of it first: 62 to 88 s for a program that takes 2 to 6 s without those parts.
 `pm-gpu`'s `switched_off` test runs each form twice, with its switches as
 constants and read from memory, and wants the same answers.
+`PM_KEEP_SWITCHED_OFF=1` turns this off, to compare the two after a new driver
+or a new naga.
 
 On Metal, a ray query that only wants the nearest (or any)
 opaque triangle is written as one `intersector::intersect` call. Upstream writes

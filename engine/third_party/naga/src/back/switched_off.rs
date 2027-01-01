@@ -10,6 +10,9 @@
 //! Only whole numbers and truth values are followed, never a float: nothing is
 //! computed here that a card would have rounded.
 
+// Upstream's naga does without it; the switch below needs it.
+extern crate std;
+
 use alloc::{vec, vec::Vec};
 use core::mem;
 
@@ -19,8 +22,12 @@ use crate::{
 };
 
 /// The module without what its literals switch off. Its expressions have
-/// changed: it must be validated again.
+/// changed: it must be validated again. `PM_KEEP_SWITCHED_OFF=1` leaves the
+/// module whole, to compare the two.
 pub(super) fn leave_out(module: &mut Module) {
+    if std::env::var_os("PM_KEEP_SWITCHED_OFF").is_some_and(|v| v == "1") {
+        return;
+    }
     // What falls away in one round can settle a test in the next.
     for _ in 0..2 {
         let functions: Vec<_> = module.functions.iter().map(|(h, _)| h).collect();
