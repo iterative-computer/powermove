@@ -73,7 +73,7 @@ pub enum Access {
     Editor,
     Project,
     Computer,
-    /// A run that sees to a client's note, which is a stranger's text: it
+    /// A run that sees to a watcher's note, which is a stranger's text: it
     /// looks at and changes its one project and does nothing else. Never
     /// offered as a setting; `pm_mcp::held` answers for every tool.
     Held,

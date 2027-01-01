@@ -245,6 +245,9 @@ fn open_editor_window(
             editor.update(cx, |v, cx| {
                 cx.observe_window_appearance(window, |v, w, cx| v.follow_appearance(w, cx))
                     .detach();
+                #[cfg(not(target_os = "macos"))]
+                cx.observe_global_in::<theme::ProfileScheme>(window, view::Editor::follow_appearance)
+                    .detach();
                 cx.observe_window_bounds(window, |v, _, cx| v.schedule_session(cx))
                     .detach();
                 cx.observe_window_activation(window, |v, w, cx| {

@@ -23,10 +23,19 @@ pub struct Scratch(PathBuf);
 
 /// The machine's memory in bytes.
 pub fn memory() -> Result<u64> {
+    meminfo("MemTotal:")
+}
+
+/// What of it can still be taken.
+pub fn free() -> Result<u64> {
+    meminfo("MemAvailable:")
+}
+
+fn meminfo(name: &str) -> Result<u64> {
     let all = fs::read_to_string("/proc/meminfo")?;
-    let line = all.lines().find_map(|line| line.strip_prefix("MemTotal:"));
+    let line = all.lines().find_map(|line| line.strip_prefix(name));
     let kib = line.and_then(|line| line.trim().strip_suffix(" kB")).and_then(|n| n.parse::<u64>().ok());
-    kib.map(|n| n * 1024).ok_or_else(|| Error::other("no MemTotal"))
+    kib.map(|n| n * 1024).ok_or_else(|| Error::other(format!("no {name}")))
 }
 
 /// The most that is kept in memory, of a machine with `memory` bytes.

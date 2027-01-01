@@ -94,6 +94,13 @@ pub fn row_groove(t: &Tokens) -> Vec<BoxShadow> {
 pub fn level_edge(t: &Tokens) -> Vec<BoxShadow> {
     if t.aqua() { vec![] } else { well_edge(t) }
 }
+/// The flat shade a control of its own stands on: a button, a pop-up, a track.
+pub fn plate(t: &Tokens, more: f32) -> Rgba {
+    match t.scheme {
+        pm_design::Scheme::Light => ink(0x000000, 0.08 + more),
+        pm_design::Scheme::Dark => ink(0xffffff, 0.1 + more),
+    }
+}
 /// A value well's fill: the ink at the wash step, so every well (a field, a
 /// pop-up, a colour, a menu trigger) is one value on a translucent panel as
 /// on a solid one. An opaque `colors.field` nearly vanished on the panel's
@@ -388,6 +395,8 @@ pub struct ButtonSize {
     pub padding: f32,
     pub text: f32,
     pub weight: f32,
+    /// On a flat plate (`plate`), as a sheet's buttons are, not raised.
+    pub flat: bool,
 }
 impl ButtonSize {
     /// The size buttons have unless a surface asks for another.
@@ -399,6 +408,7 @@ impl ButtonSize {
             padding: if kind == Button::Quiet { t.space.md } else { t.space.lg },
             text: t.typography.label,
             weight: t.typography.medium_weight,
+            flat: false,
         }
     }
 }
@@ -444,6 +454,8 @@ pub(crate) fn even_digits() -> FontFeatures {
 type Hover = Rc<dyn Fn(u64, bool, [Preset; 2], &mut App)>;
 /// A slider's knob, across.
 pub const SLIDER_KNOB: f32 = 14.;
+/// A panel's own switch, wide and high.
+pub const CONTROL_SWITCH: (f32, f32) = (54., 24.);
 const WASH: [Preset; 2] = [Preset::HoverIn, Preset::HoverOut];
 
 /// `d` with the style's border, no thinner than `least`, drawn by `side`
@@ -888,8 +900,9 @@ impl Kit {
                         shadow(ink(edge, 0.9), 0., 0., 0.5, false),
                         shadow(ink(edge, 0.35), 1., 2., 0., false),
                     ])
-                    .when(t.aqua(), |d| d.shadow_none())
+                    .when(t.aqua() || size.flat, |d| d.shadow_none())
             }
+            Button::Neutral | Button::Destructive if size.flat => d.bg(plate(t, 0.)),
             Button::Neutral | Button::Destructive => {
                 d.bg(rgb(c.raised)).shadow(control_edge(t))
             }
@@ -898,38 +911,45 @@ impl Kit {
         let d = apply_resolved_interactive(d, resolved);
         let active = resolved.active_fill.map(rgb).unwrap_or(match kind {
             Button::Primary => rgb(pm_design::mix(c.accent, 0x000000, 0.12)),
+            Button::Neutral | Button::Destructive if size.flat => plate(t, pressed),
             Button::Neutral | Button::Destructive => rgb(pm_design::mix(c.raised, c.text, pressed)),
             Button::Quiet => ink(c.text, pressed),
         });
         let d = self.active(d, k, |s| s.bg(active));
         if resolved.hover_fill.is_some() { d } else { self.wash(d, k, resolved.radius_or(size.radius)) }
     }
-    /// A few exclusive choices as one well (language §9), `height` high: the
-    /// chosen one is a step brighter, concentric inside it, and the brighter
-    /// step glides to the next choice. With widths of their own the segments
-    /// stand side by side; without, they share the room the well is given.
+    /// A few exclusive choices on one track, `height` high with corners of
+    /// `radius`: the chosen one is a step of its own, concentric inside it, and
+    /// the step glides to the next choice. With widths
+    /// of their own the segments stand side by side; without, they share the
+    /// room the well is given.
     pub fn choices(
         &self,
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
         options: &[Choice],
         chosen: Option<usize>,
-        height: f32,
+        (height, radius): (f32, f32),
         resolved: &ResolvedControlStyle,
     ) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let (c, m) = (&t.colors, &t.metrics);
         let pad = choice_gap(t);
-        let radius = resolved.radius_or(if height < m.control { m.inner_radius } else { m.control_radius });
+        let radius = resolved.radius_or(radius);
         let inner = t.radius.nested(radius, pad);
         let n = options.len().max(1) as f32;
+        // The chosen step is held by a hairline: a shade darker in the
+        // editor, lit on every other light ground.
+        let lit = !t.aqua() && t.scheme == pm_design::Scheme::Light;
+        let step_fill = if lit { ink(0xffffff, 0.5) } else { ink(c.text, t.translucency.selected) };
         let widths: Option<Vec<f32>> = options.iter().map(|o| o.width).collect();
         // Where the brighter step is: it glides from choice to choice.
         let step = chosen.filter(|i| *i < options.len()).map(|i| {
             let lit = div()
                 .h_full()
                 .rounded(px(inner))
-                .bg(resolved.selected_fill.map_or(ink(c.text, t.translucency.selected), rgb));
+                .bg(resolved.selected_fill.map_or(step_fill, rgb))
+                .shadow(vec![shadow(ink(c.text, t.translucency.selected), 0., 0., t.metrics.border / 2., true)]);
             let glide = |part: &str, to: f32| {
                 self.animate(key(&format!("{id}.{part}")), to, Some(Preset::Layout))
             };
@@ -968,7 +988,8 @@ impl Kit {
             .gap(px(pad))
             .flex()
             .text_role(t, Text::Body)
-            .well(t, radius);
+            .rounded(px(radius))
+            .bg(plate(t, 0.));
         apply_resolved_box(d, &resolved.clone().with_stock_radius(radius))
             .children(step)
             .children(options.iter().enumerate().map(|(i, option)| {
@@ -980,7 +1001,7 @@ impl Kit {
                 } else if selected {
                     resolved.selected_text().unwrap_or(c.text)
                 } else {
-                    resolved.text().unwrap_or(c.secondary)
+                    resolved.text().unwrap_or(c.text)
                 };
                 let tip = option.tip.clone().or(option.symbol.is_some().then(|| option.label.clone()));
                 let d = div()
@@ -1143,28 +1164,32 @@ impl Kit {
     pub fn switch(&self, id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
         let id = id.into();
         let resolved = self.resolve_control("switch", "panel", "kit.switch", id.as_ref());
-        self.switch_with_resolved(id, on, &resolved)
+        self.switch_with_resolved(id, on, &resolved, None)
     }
     /// How wide and high a switch is.
     pub fn switch_size(t: &Tokens) -> (f32, f32) {
         if t.aqua() { (32., 18.) } else { (36., 19.) }
     }
+    /// With `control` it is a panel's own control: larger, its ground that
+    /// colour while it is on, its knob white.
     pub(crate) fn switch_with_resolved(
         &self,
         id: SharedString,
         on: bool,
         resolved: &ResolvedControlStyle,
+        control: Option<u32>,
     ) -> Stateful<Div> {
         let t = &self.t;
         let c = &t.colors;
         let k = key(&id);
-        let ((w, h), pad) = (Self::switch_size(t), 2.);
+        let pad = 2.;
+        let (w, h) = control.map_or(Self::switch_size(t), |_| CONTROL_SWITCH);
         let at = animate(&self.values, k, f32::from(on), t.spring(Preset::Layout)).clamp(-0.1, 1.1);
         let values = self.values.clone();
         let knob = h - 2. * pad;
-        let knob_w = if t.aqua() { knob } else { (w * 0.6).round() };
+        let knob_w = if t.aqua() && control.is_none() { knob } else { (w * 0.6).round() };
         let off_bg = resolved.fill.unwrap_or_else(|| pm_design::mix(c.panel, c.text, 0.18));
-        let on_bg = resolved.selected_fill.or(resolved.accent)
+        let on_bg = resolved.selected_fill.or(resolved.accent).or(control)
             .unwrap_or(if t.aqua() { 0xf86a19 } else { c.text });
         let track_bg = pm_design::mix(off_bg, on_bg, at.clamp(0., 1.));
         let track_bg = pm_design::mix(track_bg, if on { c.panel } else { c.text }, self.lift(k));
@@ -1174,7 +1199,7 @@ impl Kit {
             .left(px(pad + at * (w - knob_w - 2. * pad)))
             .w(px(knob_w))
             .h(px(knob))
-            .bg(rgb(if on && !t.aqua() { c.panel } else { 0xffffff }));
+            .bg(rgb(if on && !t.aqua() && control.is_none() { c.panel } else { 0xffffff }));
         if resolved.explicit_radius {
             knob_div = knob_div.rounded(px((resolved.radius - pad).max(0.)));
         } else {
@@ -1285,19 +1310,22 @@ impl Kit {
     pub fn slider(&self, id: impl Into<SharedString>, value: f32) -> Stateful<Div> {
         let id = id.into();
         let resolved = self.resolve_control("slider", "panel", "kit.slider", id.as_ref());
-        self.slider_with_resolved(id, value, &resolved)
+        self.slider_with_resolved(id, value, &resolved, None)
     }
+    /// With `control` it is a panel's own control: a knob of that colour, its
+    /// edge always drawn, on a thicker track.
     pub(crate) fn slider_with_resolved(
         &self,
         id: SharedString,
         value: f32,
         resolved: &ResolvedControlStyle,
+        control: Option<u32>,
     ) -> Stateful<Div> {
         let (t, c, k) = (&self.t, &self.t.colors, key(&id));
         let (knob, value) = (SLIDER_KNOB, value.clamp(0., 1.));
         let mut track = div()
             .w_full()
-            .h(px(4.))
+            .h(px(if control.is_some() { 8. } else { 4. }))
             .rounded_full()
             .bg(resolved.fill.map_or(ink(c.text, 0.14), rgb));
         let travelled = resolved.accent.or(resolved.active_fill).or(resolved.selected_fill);
@@ -1306,13 +1334,14 @@ impl Kit {
             .w(relative(value))
             .rounded_full()
             .bg(travelled.map_or(ink(c.text, 0.62 + self.lift(k)), rgb));
+        let edged = control.is_some() || !t.aqua();
         let mut knob_el = div()
             .absolute()
             .left(relative(value))
             .ml(px(-knob * value))
             .size(px(knob))
             .rounded_full()
-            .bg(rgb(if let Some(tc) = resolved.text_color {
+            .bg(rgb(if let Some(tc) = control.or(resolved.text_color) {
                 tc
             } else if t.aqua() || t.scheme == pm_design::Scheme::Dark {
                 c.text
@@ -1320,10 +1349,10 @@ impl Kit {
                 c.raised
             }))
             // The editor's knob has no line: its ink parts it from the track.
-            .when(!t.aqua(), |d| d.shadow(control_edge(t)))
+            .when(edged, |d| d.shadow(control_edge(t)))
             .when(self.is_pressed(k), |d| {
                 let halo = shadow(ink(c.text, t.translucency.pressed), 0., 0., 4., false);
-                let edge = if t.aqua() { vec![] } else { control_edge(t) };
+                let edge = if edged { control_edge(t) } else { vec![] };
                 d.shadow([vec![halo], edge].concat())
             });
         if resolved.explicit_radius {
@@ -2891,7 +2920,13 @@ struct Tip {
     controls: ControlStyleRegistry,
 }
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // A menu that is open has said it already. The Mac's own menus take
+        // the pointer, and the tip goes with it.
+        #[cfg(not(target_os = "macos"))]
+        if crate::native::popup::is_open(_window) {
+            return div();
+        }
         let t = &self.tokens;
         let resolved = self
             .controls

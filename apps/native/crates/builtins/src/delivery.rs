@@ -2,7 +2,7 @@
 //! codec or filesystem work belongs on the UI thread.
 use crate::LockShared;
 use pm_kernel::Snapshot;
-use pm_promedia::export_panel::{Format, Options};
+use pm_promedia::export_panel::{Codec, Format, Options};
 use pm_protocol::{
     color::{OutputColor, Precision},
     common::{FrameRate, Size, TickRange, Ticks},
@@ -546,6 +546,19 @@ pub fn portable_capability(snapshot: &Snapshot, originals: &BTreeMap<String, Pat
 /// The encoders [`capabilities`] checks (the portable project is `json`).
 pub const FORMATS: &[&str] = &["prores", "mp4", "webm", "png", "still"];
 
+/// What the sheet says of a format before its first check.
+pub fn unchecked(format: &str) -> Value {
+    if format == "prores" && cfg!(not(target_os = "macos")) {
+        return mac_only("ProRes is made on a Mac only");
+    }
+    json!({"available":false,"reason":"Checking…"})
+}
+
+/// A format no computer of this kind makes: the sheet's menu leaves it out.
+fn mac_only(reason: &str) -> Value {
+    json!({"available":false,"never":true,"reason":reason})
+}
+
 pub fn capabilities(
     snapshot: &Snapshot,
     options: &Options,
@@ -561,9 +574,13 @@ pub fn capabilities(
         ("still", Format::Still),
         ("json", Format::Json),
     ] {
-        let check = (|| -> Result<(), String> {
+        if unchecked(name)["never"] == true {
+            result[name] = unchecked(name);
+            continue;
+        }
+        let check = |codec: Codec| -> Result<(), String> {
             let mut options = options.clone();
-            options.format = format;
+            (options.format, options.codec) = (format, codec);
             let planned = plan(snapshot, &options, time)?;
             if format == Format::Json {
                 let root = snapshot.root().ok_or("Project closed")?;
@@ -605,11 +622,23 @@ pub fn capabilities(
                 .map_err(|e| e.to_string())?;
             let _encoder = pm_export::OutputSink::new(&plan.spec).map_err(|e| e.to_string())?;
             Ok(())
-        })();
-        result[name] = match check {
+        };
+        result[name] = match check(options.codec) {
             Ok(()) => json!({"available":true}),
             Err(reason) => unavailable(&reason),
         };
+        // A card that doesn't encode a picture this large in H.264 may in HEVC.
+        let other = match options.codec {
+            Codec::H264 => Codec::Hevc,
+            Codec::Hevc => Codec::H264,
+        };
+        if cfg!(not(target_os = "macos"))
+            && format == Format::Mp4
+            && result[name]["available"] == false
+            && check(other).is_ok()
+        {
+            result[name]["codec"] = json!(other);
+        }
     }
     result
 }
@@ -691,6 +720,10 @@ mod tests {
         );
         DocumentStore::new_untitled(pm_model::json::parse(&text).unwrap()).snapshot()
     }
+    /// Whether this kind of computer makes `format`: only a Mac makes ProRes.
+    fn made_here(format: &str) -> bool {
+        cfg!(target_os = "macos") || format != "prores"
+    }
     fn options() -> Options {
         serde_json::from_value(json!({"format":"mp4","scale":1,"width":640,"height":360,"fps":29.97,"range":"all","quality":"high","mblur":false,"audio":true,"alpha":false,"captionsBurn":true,"captionsSidecar":"none"})).unwrap()
     }
@@ -764,8 +797,8 @@ mod tests {
             fixture(r#","color":{"mode":"hdr"},"colorDepth":32"#),
         ] {
             let found = capabilities(&project, &o, 0., &BTreeMap::new());
-            for format in ["prores", "mp4", "webm", "png", "still"] {
-                assert_eq!(found[format]["available"], true, "{format}: {found}");
+            for format in FORMATS {
+                assert_eq!(found[format]["available"], made_here(format), "{format}: {found}");
             }
         }
         // What `export.plan` runs on the panel's options.
@@ -788,9 +821,22 @@ mod tests {
         )
         .snapshot();
         let found = capabilities(&project, &options(), 0., &BTreeMap::new());
-        for format in ["prores", "mp4", "webm", "png", "still"] {
-            assert_eq!(found[format]["available"], true, "{format}: {found}");
+        for format in FORMATS {
+            assert_eq!(found[format]["available"], made_here(format), "{format}: {found}");
         }
+    }
+    /// NVENC's H.264 ends at 4096: the sheet says so and still offers HEVC.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_picture_too_wide_for_h264_is_offered_in_hevc() {
+        let mut o = options();
+        (o.scale, o.width, o.height) = (pm_promedia::export_panel::Scale::Custom("custom".into()), 5000, 256);
+        let found = capabilities(&fixture(""), &o, 0., &BTreeMap::new());
+        assert_eq!(found["mp4"]["available"], false, "{found}");
+        assert_eq!(found["mp4"]["codec"], "hevc", "{found}");
+        o.codec = Codec::Hevc;
+        let found = capabilities(&fixture(""), &o, 0., &BTreeMap::new());
+        assert_eq!(found["mp4"], json!({"available":true}));
     }
     #[test]
     fn rational_work_range_and_frame_count_match_engine_half_up_rule() {
@@ -1148,7 +1194,8 @@ mod probe_tests {
             dolby_vision,
         };
         let originals = BTreeMap::from([
-            ("dv".to_owned(), write("dv.mov", hlg(true))),
+            // Only a Mac writes Dolby Vision.
+            ("dv".to_owned(), write("dv.mov", hlg(cfg!(target_os = "macos")))),
             ("hlg".to_owned(), write("hlg.mov", hlg(false))),
             ("sdr".to_owned(), write("sdr.mov", ColorTags::Rec709QuickTime)),
         ]);
@@ -1165,7 +1212,8 @@ mod probe_tests {
                 .unwrap();
         use pm_panel_media::MediaRuntime;
         let hdr = |id: &str| observed.state(&stamp, id).hdr;
-        assert_eq!(hdr("dv").as_deref(), Some("Dolby Vision 8.4"));
+        let dv = if cfg!(target_os = "macos") { "Dolby Vision 8.4" } else { "HLG" };
+        assert_eq!(hdr("dv").as_deref(), Some(dv));
         assert_eq!(hdr("hlg").as_deref(), Some("HLG"));
         assert_eq!(hdr("sdr"), None);
     }

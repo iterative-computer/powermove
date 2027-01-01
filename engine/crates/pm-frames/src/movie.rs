@@ -55,6 +55,8 @@ pub enum Code {
     Size = 44,
     /// The card has too little memory for the 3D in it.
     NoRoom = 45,
+    /// The machine has too little main memory free for the card's encoder.
+    NoMemory = 46,
     Encode = 50,
     DiskFull = 51,
     /// The file could not be written, for another reason than a full disk.
@@ -124,6 +126,7 @@ impl From<JobError> for Stopped {
                 Error::Card(CardLacks::Hevc) => Code::NoHevc,
                 Error::Card(CardLacks::TenBit) => Code::NoTenBit,
                 Error::Card(CardLacks::Size) => Code::Size,
+                Error::Memory { .. } => Code::NoMemory,
                 Error::DiskFull => Code::DiskFull,
                 Error::Exists(_) | Error::Io(_) | Error::Mux(_) => Code::Write,
                 Error::Verify(_) => Code::Check,

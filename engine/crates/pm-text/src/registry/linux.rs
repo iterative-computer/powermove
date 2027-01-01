@@ -16,10 +16,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-/// The app uses these same files for the interface.
+// Some advances differ between the designer’s Inter Variable and Google’s
+// Inter. Keep the latter for projects so existing titles wrap as before.
+const UI_INTER: &[&[u8]] = &[
+    include_bytes!("../../fonts/inter/InterVariable.ttf"),
+    include_bytes!("../../fonts/inter/InterVariable-Italic.ttf"),
+];
+
+/// GPUI shares the project registry's other families.
+pub fn interface_fonts() -> impl Iterator<Item = &'static [u8]> {
+    UI_INTER.iter().chain(&BUNDLED_FONTS[2..]).copied()
+}
+
+/// Files available for project text.
 pub const BUNDLED_FONTS: &[&[u8]] = &[
-    include_bytes!("../../fonts/inter/Inter.ttf"),
-    include_bytes!("../../fonts/inter/Inter-Italic.ttf"),
+    include_bytes!("../../fonts/inter-project/Inter.ttf"),
+    include_bytes!("../../fonts/inter-project/Inter-Italic.ttf"),
     include_bytes!("../../fonts/jetbrainsmono/JetBrainsMono.ttf"),
     include_bytes!("../../fonts/jetbrainsmono/JetBrainsMono-Italic.ttf"),
     include_bytes!("../../fonts/notosans/NotoSans.ttf"),

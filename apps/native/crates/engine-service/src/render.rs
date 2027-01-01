@@ -651,6 +651,9 @@ fn tone_id(tone: Option<pm_render::OutputTone>) -> u64 {
 pub struct Engine {
     pub mastering: crate::color::Mastering,
     gpu: Gpu,
+    /// Those that hold its device, and those of the engines before it
+    /// ([`Engine::rebuild`]).
+    pub(crate) threads: crate::threads::Threads,
     renderer: Renderer,
     /// Puts what was drawn on screen.
     pub(crate) display: Display,
@@ -746,6 +749,9 @@ pub struct Engine {
     pub definition_failure: Option<String>,
     /// The translated-shader folder, kept for a rebuilt engine.
     pub(crate) shader_cache: Option<std::path::PathBuf>,
+    /// The compiled pipelines kept beside them.
+    #[cfg(not(target_os = "macos"))]
+    pipelines: Option<Arc<crate::pipelines::Kept>>,
     /// Effects the document uses that no installed provider defines; the
     /// viewer draws their layers without them.
     pub missing_effects: Vec<pm_render::effects::versions::MissingEffect>,
@@ -981,6 +987,10 @@ impl Engine {
             self.release_idle_memory();
             maintained.released = true;
             maintained.idle = true;
+            #[cfg(not(target_os = "macos"))]
+            if let Some(kept) = self.pipelines.clone().filter(|kept| kept.grew()) {
+                let _ = self.threads.spawn("pm-pipelines", move || kept.save());
+            }
         }
         maintained
     }
@@ -1345,7 +1355,8 @@ impl Engine {
     /// carry over; every surface, cache and program is made again.
     pub fn rebuild(&self) -> Result<Self> {
         let gpu = Gpu::new("pm-engine-service").map_err(|e| anyhow!("{e}"))?;
-        let mut next = Self::without_definitions(gpu, self.shader_cache.clone())?;
+        let mut next =
+            Self::with_threads(gpu, self.shader_cache.clone(), self.threads.clone())?;
         next.set_waker(self.waker.lock().unwrap().clone());
         next.resources = self.resources.clone();
         next.mastering = self.mastering;
@@ -1411,6 +1422,13 @@ impl Engine {
         gpu: Gpu,
         shader_cache: Option<std::path::PathBuf>,
     ) -> Result<Self> {
+        Self::with_threads(gpu, shader_cache, Default::default())
+    }
+    fn with_threads(
+        gpu: Gpu,
+        shader_cache: Option<std::path::PathBuf>,
+        threads: crate::threads::Threads,
+    ) -> Result<Self> {
         let lost = Arc::new(AtomicBool::new(false));
         let waker = Waker::default();
         let (flag, wake) = (lost.clone(), waker.clone());
@@ -1433,7 +1451,10 @@ impl Engine {
                     wgpu::Error::Internal { .. } => lose(&flag, &wake),
                 }
             }));
+        #[cfg(target_os = "macos")]
         let display = Display::new(&gpu)?;
+        #[cfg(target_os = "linux")]
+        let display = Display::new(&gpu, &threads)?;
         let memory_request = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let pending = memory_request.clone();
         // A lease request or a pressure change wakes an idle worker: it
@@ -1477,12 +1498,19 @@ impl Engine {
             renderer.set_vector_batching(false);
         }
         renderer.set_program_cache_dir(shader_cache.clone());
+        #[cfg(not(target_os = "macos"))]
+        let pipelines = shader_cache
+            .as_deref()
+            .and_then(|dir| crate::pipelines::Kept::open(&gpu, dir));
         Ok(Self {
+            #[cfg(not(target_os = "macos"))]
+            pipelines,
             mastering: Default::default(),
             playing_frame: None,
             fonts: None,
             font_generation: None,
             gpu,
+            threads,
             renderer,
             display,
             pool: Vec::with_capacity(4),
@@ -2355,7 +2383,24 @@ impl Engine {
             self.renderer.prewarm(&scene.doc);
         }
         self.renderer.prewarm_programs_for(&scene.doc, &scene.comp);
+        #[cfg(not(target_os = "macos"))]
+        self.prewarm_sources(&Renderer::source_formats(&scene.doc, &scene.comp));
         self.prewarm_key = Some(key);
+    }
+    /// Has the pass that reads stills and video made for each of `formats`,
+    /// side by side and off this thread. A picture that needs one before it
+    /// is there waits for it.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn prewarm_sources(&self, formats: &[wgpu::TextureFormat]) {
+        for make in formats.iter().filter_map(|f| self.renderer.prewarm_source(*f)) {
+            let kept = self.pipelines.clone();
+            let _ = self.threads.spawn("pm-source-prewarm", move || {
+                make();
+                if let Some(kept) = kept {
+                    kept.save();
+                }
+            });
+        }
     }
     #[cfg(feature = "kernel")]
     fn drop_studio_source(&mut self) {
@@ -3290,6 +3335,7 @@ impl Engine {
         if self.settler.is_none() {
             self.settler = Some(crate::settle::Settler::spawn(
                 &self.gpu,
+                &self.threads,
                 self.renderer.effects().sibling(),
                 self.waker.clone(),
                 self.settle_budget,
@@ -3302,6 +3348,7 @@ impl Engine {
         if self.settler.as_ref().is_some_and(|settler| settler.dead()) {
             self.settler = Some(crate::settle::Settler::spawn(
                 &self.gpu,
+                &self.threads,
                 self.renderer.effects().sibling(),
                 self.waker.clone(),
                 self.settle_budget,
@@ -5409,13 +5456,17 @@ mod viewer_output_tests {
         };
         let d = absolute(&signal(&mut engine, unset), &hlg_file);
         eprintln!("HLG view against the HLG delivery's codes: {d:e}");
-        assert!(d < 0.5 / 1023., "HLG view {d:e}");
+        // And half a half float's step more where the card may round to
+        // either of two values (Vulkan).
+        let rounding = if cfg!(target_os = "macos") { 0. } else { 1. / 4096. };
+        assert!(d < 0.5 / 1023. + rounding, "HLG view {d:e}");
     }
     /// A gain-map still shows its HDR light on an HDR display: in an HDR
     /// project's EDR view (a display with 4× headroom) its bright half reads
     /// three times SDR white, as its gain map describes, and its 18 % grey
     /// stays 18 %; an SDR project's view shows the same still within white.
     /// Read back from the picture the view presents.
+    #[cfg_attr(not(target_os = "macos"), ignore = "a HEIC gain map is read on the Mac only")]
     #[test]
     fn a_gain_map_still_shows_its_light_above_white_in_the_edr_view() {
         let still = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

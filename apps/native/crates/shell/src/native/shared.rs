@@ -909,7 +909,7 @@ pub(super) fn entry_at(items: &[MenuEntry], index: usize) -> Option<&MenuEntry> 
 }
 /// The project name's menu in the bar (one project per window): Home, Open,
 /// New Project, a new window, Recent (names only, the one shown left out),
-/// Rename, Show in Finder and Close Project, which closes to Home.
+/// Rename, reveal and Close Project, which closes to Home.
 pub fn project_menu_entries(current: &str, recent: &[(String, String)]) -> Vec<MenuEntry> {
     project_menu_entries_with(current, recent, None)
 }
@@ -971,6 +971,9 @@ pub fn project_menu_entries_with(
                 "newProject" => ("New Project", "newProject"),
                 "newWindow" => ("New Window", "newWindow"),
                 "rename" => ("Rename Project…", "renameProject"),
+                #[cfg(not(target_os = "macos"))]
+                "revealInFinder" => ("Show in Folder", "revealProject"),
+                #[cfg(target_os = "macos")]
                 "revealInFinder" => ("Show in Finder", "revealProject"),
                 "projectHistory" => ("Project History…", "projectHistory"),
                 "projectSettings" => ("Project Settings…", "projectSettings"),

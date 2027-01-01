@@ -233,7 +233,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.settings_sidebar` | Settings sidebar width | 200 | 200 | 200 | 200 |
 | `metrics.settings_text_field` | Settings row text field width | 220 | 220 | 220 | 220 |
 | `metrics.settings_width` | Settings window width | 760 | 760 | 760 | 760 |
-| `metrics.sheet_body_max` | Tallest sheet option body before it scrolls | 440 | 440 | 440 | 440 |
+| `metrics.sheet_body_max` | Tallest sheet option body before it scrolls | 520 | 520 | 520 | 520 |
 | `metrics.sheet_inset` | Content inset inside sheets and Settings panes | 20 | 20 | 20 | 20 |
 | `metrics.sheet_value_column` | Shared value column in sheets | 240 | 240 | 240 | 240 |
 | `metrics.sheet_width` | Default sheet width | 480 | 480 | 480 | 480 |

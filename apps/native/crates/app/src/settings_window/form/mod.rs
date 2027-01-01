@@ -1,5 +1,5 @@
 //! Both windows read the same panel tree and dispatch through its listeners.
-use crate::session::Controller;
+use crate::{session::Controller, v4_compile::number_facts};
 use gpui::Context;
 use pm_shell::native_control::Kind;
 use pm_surface::{Id, Node, Surface, events::EventDetail, kit::Component};
@@ -14,6 +14,30 @@ pub(crate) use mac::*;
 mod drawn;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use drawn::*;
+
+/// Whose page a form shows.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Page {
+    #[default]
+    Settings,
+    /// The Export sheet's settings, between its title and its buttons.
+    Export,
+}
+impl Page {
+    fn panel(self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::Export => "export",
+        }
+    }
+    /// The node whose children the form shows.
+    fn root(self) -> &'static str {
+        match self {
+            Self::Settings => "settings.detail",
+            Self::Export => crate::export_form::PAGE,
+        }
+    }
+}
 
 pub(super) fn semantic(node: &Node) -> Option<&str> {
     node.props.get("id").and_then(Value::as_str)
@@ -39,6 +63,14 @@ fn disabled(node: &Node) -> bool {
         .get("disabled")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+fn field_value(node: &Node) -> String {
+    match node.props.get("value") {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) => number_facts(node).text(value.as_f64().unwrap_or_default()),
+        _ => String::new(),
+    }
 }
 
 fn button_title(surface: &Surface, node: &Node) -> String {
@@ -110,34 +142,36 @@ fn control_value(
 }
 
 impl Controller {
-    fn settings_node(&self, generation: u64, id: Id) -> Option<&Node> {
-        let publication = self.builtins.settings_form.as_ref()?.publication.as_ref()?;
+    fn form_node(&self, of: Page, generation: u64, id: Id) -> Option<&Node> {
+        let publication = self.builtins.form(of)?.publication.as_ref()?;
         (publication.generation == generation).then_some(())?;
         publication.surface.node(id)
     }
 
-    fn settings_control(
+    fn form_control(
         &mut self,
+        of: Page,
         generation: u64,
         id: Id,
         kind: Kind,
         value: Value,
         cx: &mut Context<Self>,
     ) {
-        let Some(node) = self.settings_node(generation, id) else {
+        let Some(node) = self.form_node(of, generation, id) else {
             return;
         };
         match kind {
-            Kind::Push => self.settings_event(id, "click", EventDetail::default(), cx),
+            Kind::Push => self.form_event(of, id, "click", EventDetail::default(), cx),
             Kind::Segmented => {
                 if let Some(&child) = value
                     .as_u64()
                     .and_then(|index| node.children.get(index as usize))
                 {
-                    self.settings_event(child, "click", EventDetail::default(), cx);
+                    self.form_event(of, child, "click", EventDetail::default(), cx);
                 }
             }
-            Kind::Search => self.settings_event(
+            Kind::Search => self.form_event(
+                of,
                 id,
                 "input",
                 EventDetail {
@@ -146,7 +180,8 @@ impl Controller {
                 },
                 cx,
             ),
-            _ => self.settings_event(
+            _ => self.form_event(
+                of,
                 id,
                 "change",
                 EventDetail {
@@ -158,8 +193,9 @@ impl Controller {
         }
     }
 
-    pub(super) fn settings_event(
+    pub(super) fn form_event(
         &mut self,
+        of: Page,
         id: Id,
         event: &str,
         detail: EventDetail,
@@ -170,8 +206,7 @@ impl Controller {
         };
         let Some(p) = self
             .builtins
-            .settings_form
-            .as_ref()
+            .form(of)
             .and_then(|form| form.publication.as_ref())
         else {
             return;
@@ -188,19 +223,19 @@ impl Controller {
             .map(str::to_owned);
         let ticket = if listen {
             runtime.queue_activation(
-                "settings", generation, revision, id, semantic, event, detail, false,
+                of.panel(), generation, revision, id, semantic, event, detail, false,
             )
         } else if event == "change"
             && let (Some(binding), Some(value)) = (binding, detail.value)
         {
-            runtime.write("settings", &binding, value)
+            runtime.write(of.panel(), &binding, value)
         } else {
             return;
         };
         cx.spawn(async move |this, cx| {
             if let Ok(ticket) = ticket {
                 if let Err(error) = ticket.await {
-                    eprintln!("Settings: {error}");
+                    eprintln!("{}: {error}", of.panel());
                 }
                 let _ = this.update(cx, |owner, cx| owner.drain_builtins(cx));
             }

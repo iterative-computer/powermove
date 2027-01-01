@@ -203,6 +203,11 @@ mod machine {
                 environment.push("LD_LIBRARY_PATH=/lib".into());
             }
             let memory = quarters(self.memory, if draws { 2 } else { 1 });
+            if draws {
+                // A card's encoder pins memory that no limit counts. It may
+                // have what is left when the box has used up its own.
+                environment.push(format!("PM_MEMORY_FREE={}", scratch::free()?.saturating_sub(memory)));
+            }
             Ok(Program {
                 run: vec![],
                 environment,

@@ -4096,7 +4096,8 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         let inspector_element = self.prepaint_inspector(_inspector_width, cx);
 
-        self.prepaint_deferred_draws(cx);
+        self.prepaint_deferred_draws(0, cx);
+        let deferred_by_root = self.next_frame.deferred_draws.len();
 
         let mut prompt_element = None;
         let mut active_drag_element = None;
@@ -4120,6 +4121,8 @@ impl Window {
         } else {
             tooltip_element = self.prepaint_tooltip(cx);
         }
+        // Powermove P-PROMPT-DEFERRED: what these defer is drawn over them.
+        self.prepaint_deferred_draws(deferred_by_root, cx);
 
         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
 
@@ -4131,7 +4134,8 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
 
-        self.paint_deferred_draws(cx);
+        let deferred = self.next_frame.deferred_draws.len();
+        self.paint_deferred_draws(0..deferred_by_root, cx);
 
         if let Some(mut prompt_element) = prompt_element {
             prompt_element.paint(self, cx);
@@ -4140,6 +4144,7 @@ impl Window {
         } else if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
+        self.paint_deferred_draws(deferred_by_root..deferred, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
@@ -4274,7 +4279,8 @@ impl Window {
         None
     }
 
-    fn prepaint_deferred_draws(&mut self, cx: &mut App) {
+    /// Prepaints the deferred draws from `round_start` on, and what they defer.
+    fn prepaint_deferred_draws(&mut self, mut round_start: usize, cx: &mut App) {
         assert!(self.element_id.is_empty());
 
         // Process deferred draws in multiple rounds to support nesting.
@@ -4287,7 +4293,6 @@ impl Window {
         // slices on the next frame. Moving the draws out and re-appending them
         // shifts the indices of nested draws, causing reused subtrees to graft
         // the wrong deferred draws and panic in the dispatch tree.
-        let mut round_start = 0;
         let mut depth = 0;
         loop {
             let round_end = self.next_frame.deferred_draws.len();
@@ -4354,12 +4359,12 @@ impl Window {
         }
     }
 
-    fn paint_deferred_draws(&mut self, cx: &mut App) {
+    fn paint_deferred_draws(&mut self, draws: Range<usize>, cx: &mut App) {
         assert!(self.element_id.is_empty());
 
-        // Paint all deferred draws in priority order.
+        // Paint these deferred draws in priority order.
         // Since prepaint has already processed nested deferreds, we just paint them all.
-        if self.next_frame.deferred_draws.len() == 0 {
+        if draws.is_empty() {
             return;
         }
 
@@ -4368,7 +4373,7 @@ impl Window {
         // backdrop's order from falling inside a content-filter order range left by the main scene.
         self.next_frame.scene.raise_order_floor();
 
-        let traversal_order = self.deferred_draw_traversal_order();
+        let traversal_order = self.deferred_draw_traversal_order(draws);
         let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
         for deferred_draw_ix in traversal_order {
             let mut deferred_draw = &mut deferred_draws[deferred_draw_ix];
@@ -4397,9 +4402,8 @@ impl Window {
         self.element_id = GlobalElementId::default();
     }
 
-    fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
-        let deferred_count = self.next_frame.deferred_draws.len();
-        let mut sorted_indices = (0..deferred_count).collect::<SmallVec<[_; 8]>>();
+    fn deferred_draw_traversal_order(&mut self, draws: Range<usize>) -> SmallVec<[usize; 8]> {
+        let mut sorted_indices = draws.collect::<SmallVec<[_; 8]>>();
         sorted_indices.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
         sorted_indices
     }
@@ -5606,7 +5610,12 @@ impl Window {
                 shadow.spread_radius
             };
 
-            let shadow_bounds = (bounds + shadow.offset).dilate(spread);
+            let mut shadow_bounds = self.cover_bounds((bounds + shadow.offset).dilate(spread));
+            // The hole of an inset line is rounded outwards, so a line thinner
+            // than a device pixel would be gone: it keeps one.
+            if inset && shadow.spread_radius > Pixels::ZERO && shadow.offset == Point::default() {
+                shadow_bounds = shadow_bounds.intersect(&element_bounds.dilate(ScaledPixels(-1.0)));
+            }
 
             let shadow_radii = if inset {
                 // Large inset spreads must not produce negative radii in the shader.
@@ -5618,7 +5627,7 @@ impl Window {
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
-                bounds: self.cover_bounds(shadow_bounds),
+                bounds: shadow_bounds,
                 content_mask,
                 corner_radii: shadow_radii.scale(scale_factor),
                 color: shadow.color,

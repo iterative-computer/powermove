@@ -683,7 +683,7 @@ impl Chrome {
                     .when(natural > text + 0.5, |d| d.overflow_fade(fade_end()))
                     .child(name_of.line()),
             )
-            .children(self.ring(&focus, t, window));
+            .children(self.ring(&focus, t.metrics.control_radius, t, window));
         (self.placed(button, &id).into_any_element(), width)
     }
 
@@ -1016,7 +1016,7 @@ impl Chrome {
                 )
             })
             .child(name.element(cell.width, cell.lead, over))
-            .children(self.ring(&focus, t, window))
+            .children(self.ring(&focus, t.metrics.control_radius, t, window))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 // A press of the mouse is `press`'s; this is the keyboard.
                 if matches!(e, ClickEvent::Keyboard(_)) || page.is_some() {
@@ -1451,7 +1451,7 @@ impl Chrome {
                 .role(Role::Button)
                 .track_focus(&focus)
                 .tooltip(kit.tooltip(name.clone()))
-                .children(self.ring(&focus, &t, window))
+                .children(self.ring(&focus, t.metrics.control_radius, &t, window))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, window, cx| this.project_menu(window, cx)));
             self.placed(kit.wash(title, key(&id), t.metrics.control_radius), &id)
@@ -1502,7 +1502,7 @@ impl Chrome {
                         ),
                 )
                 .child(symbol("chevron.down", CHEVRON, Weight::Medium, inks.secondary, window))
-                .children(self.ring(&focus, &t, window))
+                .children(self.ring(&focus, t.metrics.control_radius, &t, window))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, _| this.send("sync.branches", vec![])));
             kit.wash(button, key(&id), t.metrics.control_radius)

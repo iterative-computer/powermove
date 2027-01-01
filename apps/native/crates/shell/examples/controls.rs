@@ -1,7 +1,7 @@
 //! Every control in every state it stands in, and the symbols by name. Point
 //! at one, press it, or walk them with Tab; the line at the foot says what it
 //! said last.
-//! Run with `cargo run -p pm-shell --example controls -- [light|dark] [symbols|bars]`.
+//! Run with `cargo run -p pm-shell --example controls -- [light|dark] [plain] [symbols|bars]`.
 #[cfg(target_os = "linux")]
 fn main() {
     linux::run();
@@ -17,13 +17,14 @@ mod linux {
     use pm_shell::{
         avatar::Avatar,
         glass_bar::{GlassBar, Item, Lead},
+        kit,
         native_control::{ControlSpec, Kind, NativeControl},
         symbol::{Weight, symbol},
     };
     use serde_json::{Value, json};
 
     /// Inter, which the app registers from the same files.
-    const INTER: &[u8] = include_bytes!("../../../../../engine/crates/pm-text/fonts/inter/Inter.ttf");
+    const INTER: &[u8] = include_bytes!("../../../../../engine/crates/pm-text/fonts/inter/InterVariable.ttf");
 
     struct Row {
         name: &'static str,
@@ -103,7 +104,10 @@ mod linux {
     impl Page {
         fn new(window: &Window, cx: &mut Context<Self>) -> Self {
             let light = std::env::args().any(|a| a == "light");
-            let t = Tokens::new(if light { Scheme::Light } else { Scheme::Dark }, Default::default());
+            let scheme = if light { Scheme::Light } else { Scheme::Dark };
+            // The editor's own materials, or those of every other window.
+            let plain = std::env::args().any(|a| a == "plain");
+            let t = if plain { Tokens::new(scheme, Default::default()) } else { Tokens::editor(scheme, Default::default()) };
             let m = Made { t: &t, window };
             let as_is = |_: &mut NativeControl| {};
             let spec = Made::spec;
@@ -187,23 +191,23 @@ mod linux {
             right.push(Row {
                 name: "Pop-up",
                 controls: vec![
-                    m.one(spec(Kind::Popup, "Blend", "popup", &multiply, blends.clone()), as_is, cx),
-                    m.one(ControlSpec { disabled: true, ..spec(Kind::Popup, "Blend", "popup-off", &multiply, blends.clone()) }, as_is, cx),
+                    m.one(spec(Kind::Popup, "Blend", "popup", &multiply, blends.clone()), |c| c.popup_width(Some(148.), None), cx),
+                    m.one(ControlSpec { disabled: true, ..spec(Kind::Popup, "Blend", "popup-off", &multiply, blends.clone()) }, |c| c.popup_width(Some(148.), None), cx),
                 ],
             });
             right.push(Row {
                 name: "In a well, long",
                 controls: vec![
-                    m.one(ControlSpec { well: true, ..spec(Kind::Popup, "Blend", "popup-well", &multiply, blends.clone()) }, as_is, cx),
-                    m.one(spec(Kind::Popup, "Blend", "popup-long", &dodge, blends.clone()), as_is, cx),
+                    m.one(ControlSpec { well: true, ..spec(Kind::Popup, "Blend", "popup-well", &multiply, blends.clone()) }, |c| c.popup_width(Some(148.), None), cx),
+                    m.one(spec(Kind::Popup, "Blend", "popup-long", &dodge, blends.clone()), |c| c.popup_width(Some(148.), None), cx),
                 ],
             });
             right.push(Row {
                 name: "In a bar",
                 controls: vec![
                     m.one(ControlSpec { inline: true, ..spec(Kind::Popup, "Zoom", "popup-inline", &zoom, zooms.clone()) }, as_is, cx),
-                    m.one(ControlSpec { inline: true, quiet: true, ..spec(Kind::Popup, "Zoom", "popup-quiet", &zoom, zooms.clone()) }, as_is, cx),
-                    m.one(spec(Kind::PopupTrigger, "Inter Display", "trigger", &null, json!([])), as_is, cx),
+                    m.one(ControlSpec { inline: true, quiet: true, pull: true, ..spec(Kind::Popup, "Zoom", "popup-quiet", &zoom, zooms.clone()) }, as_is, cx),
+                    m.one(spec(Kind::PopupTrigger, "Font", "trigger", &null, json!([])), |c| c.display(Some("Inter Display")), cx),
                 ],
             });
             let (first, second) = (json!(0), json!(1));
@@ -322,10 +326,10 @@ mod linux {
                 table.lines().filter_map(|line| line.trim_start().split_once("\" => "))
             });
             let names = names.flat_map(|(names, _)| names.split('"').filter(|n| !n.is_empty() && *n != " | "));
-            div().flex().flex_wrap().gap(px(t.space.hair)).children(names.map(|name| {
+            div().flex().flex_wrap().gap_x(px(t.space.md)).children(names.map(|name| {
                 div()
-                    .w(px(88.))
-                    .h(px(44.))
+                    .w(px(58.))
+                    .h(px(38.))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -361,9 +365,19 @@ mod linux {
                         .gap(px(t.space.lg))
                         .child(div().w(px(104.)).flex_none().text_color(rgb(t.colors.muted)).child(row.name))
                         .children(row.controls.iter().map(|control| {
-                            // As the panel's rows give it room.
-                            let width = control.read(cx).width();
-                            div().w(px(width)).flex_none().child(control.clone())
+                            // As the panel's rows give it room, and the well.
+                            let (width, height) = control.read_with(cx, |c, _| (c.width(), c.height()));
+                            let slot = div().w(px(width)).flex_none().rounded(px(t.metrics.inner_radius));
+                            let slot = match control.read(cx) {
+                                c if c.is_search() && row.name == "Search" && t.aqua() => {
+                                    slot.bg(rgb(t.colors.panel)).shadow(kit::well_edge(t))
+                                }
+                                c if c.is_popup() && height == t.metrics.field => {
+                                    slot.bg(kit::value_fill(t)).shadow(kit::value_edge(t))
+                                }
+                                _ => slot,
+                            };
+                            slot.child(control.clone())
                         }))
                 }))
             };
@@ -380,7 +394,7 @@ mod linux {
                 .text_color(rgb(t.colors.text))
                 .font_family(pm_design::TEXT_FONT)
                 .text_size(px(t.typography.body))
-                .p(px(28.))
+                .p(px(if self.about == About::Symbols { 12. } else { 28. }))
                 .flex()
                 .flex_col()
                 .gap(px(t.space.xl))

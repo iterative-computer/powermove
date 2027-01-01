@@ -357,7 +357,7 @@ pub struct Controller {
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
     pub agent_changes: crate::agent_changes::State,
-    /// The edit with what an agent did about a client's note, while it is
+    /// The edit with what an agent did about a watcher's note, while it is
     /// looked at.
     pub fix_preview: crate::review::fix::Preview,
     pub transcript: crate::transcript_panel::State,
@@ -403,7 +403,7 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
-    /// The client's side of the viewer and the timeline (`review::flip`).
+    /// The watcher's side of the viewer and the timeline (`review::flip`).
     pub(crate) flip: crate::review::flip::Side,
     /// The agent overwrites the showing toast offers to undo, and that toast:
     /// another one lands in the same toast while it is still up.
@@ -1301,7 +1301,7 @@ impl pm_shell::integration::Integration for Bridge {
         if c.published.is_none() {
             return String::new();
         }
-        // Of what is looked at: a client's video too.
+        // Of what is looked at: a watcher's video too.
         let film = crate::review::flip::state(c);
         let presented = crate::review::flip::viewer(c).map_or(0, |v| v.status().presented);
         let playing = film.as_ref().map_or_else(|| c.playing(), |film| film.plays);
@@ -1474,8 +1474,14 @@ fn saved_where(path: &std::path::Path) -> String {
     let folder = path
         .parent()
         .and_then(std::path::Path::file_name)
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "your Mac".into());
+        .map(|n| n.to_string_lossy().into_owned());
+    if cfg!(target_os = "linux") {
+        return match folder {
+            Some(folder) => format!("Saved “{file}” in {folder}."),
+            None => format!("Saved “{file}”."),
+        };
+    }
+    let folder = folder.unwrap_or_else(|| "your Mac".into());
     format!("Saved “{file}” in {folder}. File ▸ Show in Finder shows it.")
 }
 #[cfg(test)]
@@ -1497,6 +1503,9 @@ mod first_save_tests {
     #[test]
     fn a_save_to_a_chosen_place_says_where() {
         let note = super::saved_where(std::path::Path::new("/Users/someone/Movies/Paper.pmv"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(note, "Saved “Paper.pmv” in Movies.");
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(note, "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it.");
     }
 }
@@ -1971,7 +1980,7 @@ impl Controller {
                                     v.notice(notice, cx);
                                 }
                                 // An edit of theirs while they look at what the
-                                // client saw: it wasn't made.
+                                // watcher saw: it wasn't made.
                                 KernelEvent::LooksOnly { project }
                                     if v.session.as_ref().is_some_and(|s| s.project == project) =>
                                 {
@@ -5039,7 +5048,7 @@ impl Controller {
             }
         }
         crate::review::flip::follow_shown(self, shown);
-        // The editor's own draws nothing while the client's side is looked at.
+        // The editor's own draws nothing while the watcher's side is looked at.
         let seen = shown && !crate::review::flip::is_on(self);
         let Some(viewer) = &self.viewer else {
             return;

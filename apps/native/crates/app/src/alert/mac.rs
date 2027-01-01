@@ -19,7 +19,7 @@ impl<A: Clone + 'static> Alert<A> {
         window: &pm_shell::OsWindowRef,
         cx: &gpui::App,
     ) -> async_channel::Receiver<Option<A>> {
-        if can_attach_background_sheet(window) || gpui_macos::child_window::would_hold() {
+        if can_attach_background_sheet(window, cx) || gpui_macos::child_window::would_hold() {
             return self.sheet(window);
         }
         let window = objc2::rc::Weak::from(window);
@@ -27,7 +27,7 @@ impl<A: Clone + 'static> Alert<A> {
         cx.spawn(async move |cx| {
             while !tx.is_closed() {
                 let Some(window) = window.load() else { break };
-                if can_attach_background_sheet(&window) {
+                if cx.update(|cx| can_attach_background_sheet(&window, cx)) {
                     let answer = self.sheet(&window);
                     drop(window);
                     let answer = answer.recv().await.ok().flatten();
@@ -121,7 +121,7 @@ impl<A: Clone + 'static> Alert<A> {
 
 /// AppKit orders the sheet's parent forward. The editor must already be
 /// key, visible and the selected project tab before a background sheet starts.
-pub fn can_attach_background_sheet(window: &pm_shell::OsWindowRef) -> bool {
+pub fn can_attach_background_sheet(window: &pm_shell::OsWindowRef, _: &gpui::App) -> bool {
     let app_active = MainThreadMarker::new().is_some_and(|mtm| {
         objc2_app_kit::NSApplication::sharedApplication(mtm).isActive()
     });

@@ -1,0 +1,9 @@
+#!/bin/sh
+# A minimal desktop may have neither a system font nor fonts.conf. Fontique
+# needs a generic family before the editor can register its embedded faces.
+set -eu
+bin=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
+if [ -z "${FONTCONFIG_FILE:-}" ] && [ ! -r /etc/fonts/fonts.conf ]; then
+    export FONTCONFIG_FILE="$bin/../share/fontconfig/fonts.conf"
+fi
+exec "$bin/powermove-native.bin" "$@"

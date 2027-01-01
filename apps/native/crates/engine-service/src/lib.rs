@@ -26,8 +26,11 @@ mod scopes;
 pub mod screen;
 mod settle;
 pub use scopes::ScopeResult;
+#[cfg(not(target_os = "macos"))]
+mod pipelines;
 pub mod studio;
 pub mod surface;
+mod threads;
 mod picker_sample;
 pub use surface::{SurfaceQueryKind, SurfaceReply};
 pub mod trace;
@@ -2115,6 +2118,8 @@ impl Viewer {
 pub struct EngineService {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(not(target_os = "macos"))]
+    threads: threads::Threads,
     compat: Arc<compat::CompatStores>,
     layer_rasters: Option<Arc<compat::LayerRasters>>,
 }
@@ -2137,6 +2142,12 @@ impl EngineService {
         jobs::set_font_broker(Some(fonts.broker.clone()));
         let mut engine = render::Engine::without_definitions(gpu, shader_cache)?;
         engine.set_fonts(fonts);
+        // What most projects' video is read with, before one opens.
+        #[cfg(not(target_os = "macos"))]
+        engine.prewarm_sources(&[
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ]);
         let mut service = Self::start_engine(engine)?;
         service.layer_rasters = Some(layer_rasters);
         Ok(service)
@@ -2273,6 +2284,8 @@ impl EngineService {
             }
         }));
         engine.set_compat(Some(compat.clone()));
+        #[cfg(not(target_os = "macos"))]
+        let threads = engine.threads.clone();
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name("pm-engine-service".into())
@@ -2293,6 +2306,8 @@ impl EngineService {
         Ok(Self {
             shared,
             thread: Some(thread),
+            #[cfg(not(target_os = "macos"))]
+            threads,
             compat,
             layer_rasters: None,
         })
@@ -2529,6 +2544,9 @@ impl Drop for EngineService {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // A program of its own being made can outlast any wait.
+        #[cfg(not(target_os = "macos"))]
+        self.threads.wait(Duration::from_secs(5));
     }
 }
 struct Runtime {
@@ -4009,8 +4027,26 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     && !t.cache_hit
                     && t.disk != 2
                     && f.spec.moment == Moment::Playing
+                    && !r.transport.undrawn()
                 {
                     r.judge_play(&t, f.spec.scale);
+                }
+                // The picture a Play waits for. What it took, with programs
+                // made for the first time, says nothing of those after it.
+                if r.transport.undrawn()
+                    && let Some(v) = state.views.get_mut(&f.id)
+                {
+                    let shows = r.transport.clock.picture_at((trace::now() * 1e6) as i64);
+                    if t.gpu_ok
+                        && f.spec.moment == Moment::Playing
+                        && f.stamp == v.stamp
+                        && f.spec.time.get() == r.transport.clock.snap(shows).max(0)
+                    {
+                        r.late = present::Lateness::default();
+                        r.transport.drawn((trace::now() * 1e6) as i64);
+                    } else {
+                        v.dirty = true;
+                    }
                 }
                 // Frames skipped between two played ones at normal speed
                 // didn't play in real time: background rendering renders
@@ -4391,9 +4427,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 engine.release_project_memory();
                 settling = None;
-                // Queues and encoders can retain their high-water storage
-                // even after the renderer's caches have emptied.
-                if last_view_closed || project_gpu_peak >= PROJECT_GPU_RENEWAL_BYTES
+                // Metal's queues and encoders can retain their high-water
+                // storage even after the renderer's caches have emptied. A
+                // Vulkan device is kept: NVIDIA's driver can wait for ever
+                // in destroying one while another device makes a pipeline.
+                if (cfg!(target_os = "macos") && last_view_closed)
+                    || project_gpu_peak >= PROJECT_GPU_RENEWAL_BYTES
                     || engine.display.allocated_bytes() >= PROJECT_GPU_RENEWAL_BYTES
                 {
                     match pm_gpu::autoreleasepool(|| {
@@ -4600,6 +4639,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 let now = (now * 1e6) as i64;
                 if cmd == TransportCommand::Pause {
                     r.transport.pause_at(pause_at.take().unwrap_or(now));
+                } else if let TransportCommand::Play { rate } = cmd
+                    && cfg!(not(target_os = "macos"))
+                    && !v.hidden
+                {
+                    r.transport.play_drawn(rate, now);
+                    v.dirty |= r.transport.undrawn();
                 } else {
                     r.transport.command(cmd, now);
                 }
@@ -4950,7 +4995,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             };
             let shown = plan.map(|p| p.shown);
             let capture = v.capture;
-            let moment = if playing {
+            let moment = if playing || r.transport.undrawn() {
                 Moment::Playing
             } else if r.scrub || (v.editing && !v.edit_rested) || v.recent_edit {
                 Moment::Scrub
@@ -5954,6 +5999,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     }
                     Err(e) => {
                         v.status.error = Some(e.to_string());
+                        // There will be no picture to wait for.
+                        if let Some(r) = runtime.get_mut(&id) {
+                            r.transport.drawn((trace::now() * 1e6) as i64);
+                        }
                         if capture {
                             v.capture_owed = false;
                             v.status.capture_failed =
@@ -6593,6 +6642,45 @@ mod worker_tests {
         assert_eq!(duplicate, first, "duplicate Pause does not queue more work");
         wait_for(&view, "paused frame", |status| status.frame.as_ref().is_some_and(|f| f.stamp == first));
         assert!(!view.running());
+    }
+
+    /// A first picture that takes long (its programs are made for the first
+    /// time) is waited for: the run starts with it and passes none over.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_play_starts_with_its_first_picture_however_long_that_takes() {
+        let (_shaders, service) = rebuilding_service("play-first-picture");
+        let view = shapes_viewer(&service, None);
+        wait_for(&view, "a settled picture", |s| s.frame.as_ref().is_some_and(|f| f.settled));
+        let (entered, blocked) = std::sync::mpsc::channel();
+        let (release, barrier) = std::sync::mpsc::channel();
+        *service.shared.before_submit.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            barrier.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        view.command(TransportCommand::Play { rate: pm_protocol::common::PlaybackRate::NORMAL }).unwrap();
+        blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        let waiting = view.status();
+        assert!(view.running(), "the button shows it playing");
+        assert_eq!(waiting.clock.unwrap().state, pm_protocol::clock::TransportState::Stopped);
+        let shown = trace::now();
+        release.send(()).unwrap();
+        let playing = wait_for(&view, "a running clock", |s| {
+            s.clock.is_some_and(|c| c.state != pm_protocol::clock::TransportState::Stopped)
+        });
+        let clock = playing.clock.unwrap();
+        let first = playing.frame.expect("the picture it waited for");
+        assert_eq!((first.moment, first.time), (Moment::Playing, Ticks::ZERO));
+        let at = pm_protocol::common::HostMicros::new((shown * 1e6) as u64).unwrap();
+        assert!(
+            clock.media_time_at(at).get() <= 0,
+            "the run began before its picture was there: {clock:?}"
+        );
+        wait_for(&view, "the next picture", |s| {
+            let _ = view.display_tick(trace::now() + 1. / 60., 1. / 60.);
+            s.frame.as_ref().is_some_and(|f| f.time > Ticks::ZERO)
+        });
     }
 
     #[test]

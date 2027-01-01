@@ -8,8 +8,9 @@ wgpu source). Each workspace's `Cargo.lock` then lists `wgpu` 30.0.1 without a
 registry source or checksum and with `pm-perf` among its dependencies.
 `wgpu-core`, `wgpu-hal` and `wgpu-types` are unchanged from crates.io.
 
-Two changes: a gate around `Queue::compact_blas` (last section), and
-deterministic work counters (`pm-perf`, `docs/engine/perfbench.md`).
+Three changes: a gate around `Queue::compact_blas`, one pipeline cache for a
+whole device (the last two sections), and deterministic work counters
+(`pm-perf`, `docs/engine/perfbench.md`).
 
 - `src/pm_counters.rs` (new): re-exports `pm_perf`'s counters and computes a
   texture descriptor's bytes.
@@ -46,8 +47,8 @@ Not counted: `create_texture_from_hal` and `create_buffer_from_hal` (they wrap
 memory made elsewhere, such as IOSurface imports), and anything done below
 wgpu (`wgpu-hal` or Metal directly, as `pm-gpu`'s `decode_in`, `bridge_out`
 and `device.rs` do). To move to a new wgpu: copy the new release's crate here, re-apply
-the marked lines (`grep -rn "Powermove:" src`), keep `pm_counters.rs` (and
-`pm_queue_gate.rs`, unless the lock order below is fixed by then), and
+the marked lines (`grep -rn "Powermove:" src`), keep `pm_counters.rs` and
+`pm_pipeline_cache.rs` (and `pm_queue_gate.rs`, unless the lock order below is fixed by then), and
 refresh both lock files (`cargo update -p wgpu` in `engine` and in `apps/native`):
 the two patch entries point at this one folder, so the update is made once.
 
@@ -64,3 +65,16 @@ read-write lock taken in `src/backend/wgpu_core.rs`: for writing by
 `map_async`, `on_submitted_work_done`, `present`). Submissions still pass each other, and a compaction only
 records commands, so it holds them up for microseconds.
 `apps/native/crates/studio3d-engine/tests/queue_locks.rs` hangs without it.
+
+## A device's pipeline cache
+
+The engine makes pipelines in some fifty places, and a driver can take seconds
+over one. `Device::set_pipeline_cache` gives a device one `PipelineCache` for
+every pipeline that names none of its own, so what was compiled can be kept
+between runs; `Device::cached_pipelines` counts those that are finished, which says when there is
+something new to keep. Without a call nothing changes.
+
+`src/pm_pipeline_cache.rs` (new; `mod pm_pipeline_cache;` in `src/lib.rs`), a
+field of `CoreDevice`, the three `cache:` lines and the three `count()` calls in
+`src/backend/wgpu_core.rs`, and the two methods in `src/api/device.rs`. The
+app's file is `apps/native/crates/engine-service/src/pipelines.rs`.

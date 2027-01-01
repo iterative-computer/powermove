@@ -84,10 +84,23 @@ impl core::fmt::Debug for SvgDocument {
     }
 }
 
+/// The desktop renderer supplies the same local font selector to both
+/// SVG readers. A process that only replays pictures has no selector.
+#[cfg(not(target_os = "macos"))]
+type DesktopFonts = fn(std::sync::Arc<std::sync::OnceLock<String>>) -> usvg::FontSelectionFn<'static>;
+#[cfg(not(target_os = "macos"))]
+static DESKTOP_FONTS: std::sync::OnceLock<DesktopFonts> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn set_desktop_fonts(fonts: DesktopFonts) {
+    let _ = DESKTOP_FONTS.set(fonts);
+}
+
 /// The system font database, loaded on first use (the first document with
 /// `<text>`), once per process, with Chrome's macOS generic families (CSS
 /// Fonts 4 §2 leaves them to the user agent). Text is laid out by usvg
 /// (fontdb matching, rustybuzz shaping) and drawn as its outlines.
+#[cfg(target_os = "macos")]
 fn fonts() -> std::sync::Arc<usvg::fontdb::Database> {
     static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
         std::sync::OnceLock::new();
@@ -105,7 +118,7 @@ fn fonts() -> std::sync::Arc<usvg::fontdb::Database> {
         .clone()
 }
 
-fn options(text: bool) -> usvg::Options<'static> {
+fn options(_text: bool) -> usvg::Options<'static> {
     let mut options = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
@@ -117,7 +130,8 @@ fn options(text: bool) -> usvg::Options<'static> {
     // without a text element. Loading font faces remains lazy.
     options.font_family = "Times".into();
     options.font_size = 16.0;
-    if text {
+    #[cfg(target_os = "macos")]
+    if _text {
         options.fontdb = fonts();
     }
     options
@@ -161,14 +175,30 @@ impl SvgDocument {
             let text_nodes = doc
                 .descendants()
                 .any(|n| n.is_element() && n.tag_name().name() == "text");
-            if text_nodes && !cfg!(target_os = "macos") {
+            #[cfg(not(target_os = "macos"))]
+            if text_nodes && DESKTOP_FONTS.get().is_none() {
                 // Another machine's fonts are other letters.
                 return Err(SvgError(
                     "its text was not turned into shapes on a Mac".into(),
                 ));
             }
-            let tree = usvg::Tree::from_xmltree(&doc, &options(text_nodes))
+            let options = options(text_nodes);
+            #[cfg(not(target_os = "macos"))]
+            let (options, failed) = {
+                let mut options = options;
+                let failed = std::sync::Arc::new(std::sync::OnceLock::new());
+                if let Some(select) = DESKTOP_FONTS.get() {
+                    options.font_family = "Inter".into();
+                    options.font_resolver.select_font = select(failed.clone());
+                }
+                (options, failed)
+            };
+            let tree = usvg::Tree::from_xmltree(&doc, &options)
                 .map_err(|e| SvgError(e.to_string()))?;
+            #[cfg(not(target_os = "macos"))]
+            if let Some(why) = failed.get() {
+                return Err(SvgError(why.clone()));
+            }
             let unsupported = edge_mode.or_else(|| unpaintable_group(tree.root()));
             Ok::<_, SvgError>((tree, unsupported, filter_res))
         })?;

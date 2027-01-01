@@ -100,6 +100,10 @@ fn output(width: u32, height: u32) -> Output {
     }
 }
 fn service(label: &str) -> EngineService {
+    // The card of an offline clip is an SVG with text, which Linux reads with
+    // the fonts of a live host only.
+    #[cfg(target_os = "linux")]
+    let _live = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
     EngineService::start(pm_gpu::Gpu::new(label).unwrap()).unwrap()
 }
 fn wait(v: &Viewer, why: &str, done: impl Fn(&ViewerStatus) -> bool) -> ViewerStatus {
