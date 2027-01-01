@@ -302,6 +302,10 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
+        // The system has the rest on the Mac.
+        #[cfg(not(target_os = "macos"))]
+        _ => crate::symbol::elsewhere(name),
+        #[cfg(target_os = "macos")]
         _ => None,
     }
 }

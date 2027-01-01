@@ -2006,8 +2006,10 @@ impl SurfaceView {
                         );
                     }
                 }
-                // Segmented controls own their Tab stop in the kit.
-                if !view.disabled
+                // Segmented controls own their Tab stop in the kit, and off the
+                // Mac every control does.
+                if cfg!(target_os = "macos")
+                    && !view.disabled
                     && view.tab_index.is_none_or(|t| t >= 0)
                     && !matches!(
                         kind,
@@ -5885,7 +5887,7 @@ impl SurfaceView {
             let child = if node.well && control.read(cx).is_popup() {
                 div()
                     .w_full()
-                    .ml(px(-t.space.hair))
+                    .when(cfg!(target_os = "macos"), |d| d.ml(px(-t.space.hair)))
                     .child(control.clone())
                     .into_any_element()
             } else if overhang > 0. {
