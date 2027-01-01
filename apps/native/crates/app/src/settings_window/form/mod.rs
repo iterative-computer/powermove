@@ -16,8 +16,9 @@ mod drawn;
 pub(crate) use drawn::*;
 
 /// Whose page a form shows.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum Page {
+    #[default]
     Settings,
     /// The Export sheet's settings, between its title and its buttons.
     Export,

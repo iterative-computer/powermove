@@ -275,8 +275,9 @@ impl TextField {
                 cx.stop_propagation();
                 window.prevent_default();
                 let _ = field.update(cx, |field, cx| {
-                    field.editor.history(key.key == "y" || key.modifiers.shift);
-                    field.changed(cx);
+                    if field.editor.history(key.key == "y" || key.modifiers.shift) {
+                        field.changed(cx);
+                    }
                 });
             }
         }));
