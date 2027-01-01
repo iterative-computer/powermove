@@ -18,6 +18,8 @@ use objc2_foundation::{NSDictionary, NSString};
 use objc2::{rc::Retained, runtime::AnyObject};
 
 pub(super) struct Played {
+    /// The number of the track that plays, in a file that numbers them.
+    pub track: Option<i32>,
     /// The file's time at the clip's 0.
     pub origin: CMTime,
     /// The file's time of its first picture. AVFoundation makes up a blank
@@ -99,7 +101,9 @@ impl Played {
                 ])
             })
             .flatten();
+        let stream = probed.video_stream.and_then(|v| probed.streams.get(v));
         Ok(Self {
+            track: stream.and_then(|s| i32::try_from(s.id).ok()),
             origin: start,
             first: time(at(video.start_pts)),
             pictures: pictures.seconds() - origin.seconds(),

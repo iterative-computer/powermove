@@ -631,9 +631,14 @@ fn write(
     progress: &dyn Fn(f64),
     stop: &dyn Fn() -> bool,
 ) -> Result<Cutout, Error> {
-    let (asset, track) = super::reader::video_track(source)
+    let (asset, first) = super::reader::video_track(source)
         .map_err(|_| Error::InvalidSpec("this video’s format can’t be read by macOS".into()))?;
     let played = Played::of(source, interp)?;
+    // Of several pictures, the one that plays.
+    let track = unsafe { asset.tracksWithMediaType(av(AVMediaTypeVideo)) }
+        .iter()
+        .find(|track| Some(unsafe { track.trackID() }) == played.track)
+        .unwrap_or(first);
     let whole = played.end;
     let length = played.rate.map_or(unsafe { whole.seconds() }, |rate| played.frames as f64 / rate);
     let (from, to) = (range.0.max(0.0), range.1.min(length));
