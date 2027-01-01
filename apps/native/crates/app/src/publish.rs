@@ -1045,25 +1045,18 @@ fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> (bool, Vec<V
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
     )
     .and_then(|mut f| f.write_all(after).and_then(|()| f.sync_all()));
-    // SAFETY: names are NUL-terminated; both are relative to the held folder.
     #[cfg(target_os = "macos")]
-    let swap = || unsafe {
-        libc::renameatx_np(
-            root.as_raw_fd(),
-            temporary.as_ptr(),
-            root.as_raw_fd(),
-            target.as_ptr(),
-            libc::RENAME_SWAP,
-        ) == 0
-    };
+    use libc::{RENAME_SWAP as SWAP, renameatx_np as rename_at};
     #[cfg(not(target_os = "macos"))]
+    use libc::{RENAME_EXCHANGE as SWAP, renameat2 as rename_at};
+    // SAFETY: names are NUL-terminated; both are relative to the held folder.
     let swap = || unsafe {
-        libc::renameat2(
+        rename_at(
             root.as_raw_fd(),
             temporary.as_ptr(),
             root.as_raw_fd(),
             target.as_ptr(),
-            libc::RENAME_EXCHANGE,
+            SWAP,
         ) == 0
     };
     // SAFETY: as above.
