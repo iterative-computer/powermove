@@ -12,7 +12,10 @@ fn main() {
     let t = Instant::now();
     let dir = std::env::var_os("PM_TRANSCRIBE_RUNTIME").expect("set PM_TRANSCRIBE_RUNTIME");
     let runtime = pm_transcribe::runtime::Runtime::load(std::path::Path::new(&dir)).expect("runtime");
+    let runtime_s = t.elapsed().as_secs_f64();
+    let weights = Instant::now();
     let aligner = Aligner::load(&runtime, args[1].as_ref(), false).expect("aligner");
+    let align_load_s = weights.elapsed().as_secs_f64();
     let load_s = t.elapsed().as_secs_f64();
     let bytes = std::fs::read(&args[2]).unwrap();
     let at = bytes.windows(4).position(|w| w == b"data").unwrap();
@@ -72,6 +75,7 @@ fn main() {
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     doc["words"] = serde_json::to_value(&words).unwrap();
     doc["align"] = serde_json::json!({"backend": aligner.backend(), "warm_s": warm_s,
+        "runtime_s": runtime_s, "align_load_s": align_load_s,
         "load_s": load_s, "emissions_s": emissions_s, "fit_s": fit_s,
         "x_realtime": samples.len() as f64 / 16000. / (emissions_s + fit_s),
         "peak_rss_mb": usage.ru_maxrss as f64 / if cfg!(target_os = "linux") { 1024. } else { 1048576. }});

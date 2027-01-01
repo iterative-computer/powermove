@@ -55,7 +55,9 @@ fn processor_seconds() -> f64 {
 }
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let start = Instant::now();
     let runtime = Runtime::load(&PathBuf::from(&args[1])).expect("runtime");
+    let runtime_s = start.elapsed().as_secs_f64();
     let loading = Instant::now();
     let mut model = runtime.model(&PathBuf::from(&args[2]), 6).expect("model");
     let load_s = loading.elapsed().as_secs_f64();
@@ -67,8 +69,10 @@ fn main() {
         [v[0], v[1], v[2]]
     });
     let cpu = std::env::var("TRANSCRIBE_BACKENDS").as_deref() == Ok("cpu");
+    let aligning = Instant::now();
     let aligner = std::env::var_os("PM_ALIGNER")
         .map(|p| pm_transcribe::align::Aligner::load(&runtime, p.as_ref(), cpu).expect("aligner"));
+    let align_load_s = aligner.as_ref().map(|_| aligning.elapsed().as_secs_f64());
     let language = std::env::var("PM_LANGUAGE").ok();
     let mut engine = Engine(&mut model, language, AtomicBool::new(false));
     let repeat: usize = std::env::var("PM_REPEAT").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
@@ -106,6 +110,8 @@ fn main() {
             "backend": engine.0.backend().expect("model backend"),
             "align_backend": aligner.as_ref().map(|a| a.backend()),
             "seconds": seconds,
+            "runtime_s": runtime_s,
+            "align_load_s": align_load_s,
             "load_s": load_s,
             "run_s": run_s,
             "run_seconds": runs,
