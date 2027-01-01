@@ -5,9 +5,14 @@
 //! the source's own, so the cutout sits exactly over the clip it came from.
 //! Times are the source's too: outside the range asked for, one empty frame is
 //! held, so a layer that plays the source plays the cutout with nothing but
-//! its media changed.
+//! its media changed. A still is cut out into a PNG ([`cut_out_still`]).
 
 #![allow(deprecated)]
+
+#[cfg(feature = "engine")]
+mod still;
+#[cfg(feature = "engine")]
+pub use still::cut_out_still;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
