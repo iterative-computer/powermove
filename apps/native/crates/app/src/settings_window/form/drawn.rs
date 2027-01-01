@@ -17,12 +17,11 @@ pub(crate) struct Form {
     controls: HashMap<Id, Entity<NativeControl>>,
     fields: HashMap<Id, Entity<TextField>>,
     scroll: ScrollHandle,
-    stops: HashMap<Id, FocusHandle>,
     focused: Option<Id>,
     reveal: Option<String>,
     recorder: Option<Id>,
     status: Option<(String, bool)>,
-    scheme: Option<pm_design::Scheme>,
+    appearance: Option<(pm_design::Scheme, pm_design::Accessibility)>,
 }
 
 impl Form {
@@ -50,8 +49,6 @@ impl Form {
         self.controls
             .retain(|id, _| publication.surface.node(*id).is_some());
         self.fields
-            .retain(|id, _| publication.surface.node(*id).is_some());
-        self.stops
             .retain(|id, _| publication.surface.node(*id).is_some());
         self.changed = true;
         if self.status.take().is_some() {
@@ -95,10 +92,12 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Controller>,
     ) -> AnyElement {
-        if self.scheme != Some(t.scheme) {
-            self.controls.clear();
-            self.changed = true;
-            self.scheme = Some(t.scheme);
+        let appearance = (t.scheme, t.accessibility);
+        if self.appearance != Some(appearance) {
+            for control in self.controls.values() {
+                control.update(cx, |control, cx| control.set_tokens(t, cx));
+            }
+            self.appearance = Some(appearance);
         }
         let s = t.settings;
         let mut page = div()
@@ -159,6 +158,7 @@ impl Form {
             let previous = self.recorder.take();
             let narrow = pm_shell::settings_window::compact(window, &s);
             let mut draw = Draw {
+                previous_focus: self.focused.take(),
                 form: self,
                 surface: &p.surface,
                 generation: p.generation,
@@ -171,9 +171,6 @@ impl Form {
                 page = page.child(draw.node(id));
             }
             self.changed = false;
-            if !self.stops.values().any(|h| h.contains_focused(window, cx)) {
-                self.focused = None;
-            }
             if previous != self.recorder
                 && let Some(control) = self.recorder.and_then(|id| self.controls.get(&id))
             {
@@ -192,6 +189,7 @@ struct Draw<'a, 'cx> {
     window: &'a mut Window,
     cx: &'a mut Context<'cx, Controller>,
     narrow: bool,
+    previous_focus: Option<Id>,
 }
 
 impl Draw<'_, '_> {
@@ -206,12 +204,12 @@ impl Draw<'_, '_> {
         let c = &t.colors;
         let style = layout(node);
         if let Some(kind) = kind {
-            let control = if matches!(kind, Kind::Search) {
+            let (control, focus) = if matches!(kind, Kind::Search) {
                 self.field(node, value.as_str().unwrap_or_default())
             } else {
                 self.control(node, kind, &value, options)
             };
-            return self.stop(id, control).into_any_element();
+            return self.stop(id, control, focus).into_any_element();
         }
         let mut view = div()
             .id(("settings-node", id))
@@ -307,17 +305,15 @@ impl Draw<'_, '_> {
 
     // Tab can land on a control beyond the viewport. Move only when focus
     // changes so scrolling away from a focused control is still possible.
-    fn stop(&mut self, id: Id, control: Div) -> Stateful<Div> {
-        let handle = self
-            .form
-            .stops
-            .entry(id)
-            .or_insert_with(|| self.cx.focus_handle());
-        let view = control.id(("settings-stop", id)).track_focus(handle);
-        if self.form.focused == Some(id) || !handle.contains_focused(self.window, self.cx) {
+    fn stop(&mut self, id: Id, control: Div, focus: FocusHandle) -> Stateful<Div> {
+        let view = control.id(("settings-stop", id));
+        if !focus.is_focused(self.window) {
             return view;
         }
         self.form.focused = Some(id);
+        if self.previous_focus == Some(id) {
+            return view;
+        }
         let scroll = self.form.scroll.clone();
         let margin = px(self.t.settings.row_padding);
         view.on_prepaint(move |info, window, _| {
@@ -333,7 +329,7 @@ impl Draw<'_, '_> {
         })
     }
 
-    fn field(&mut self, node: &Node, value: &str) -> Div {
+    fn field(&mut self, node: &Node, value: &str) -> (Div, FocusHandle) {
         let (id, generation, t) = (node.id, self.generation, self.t);
         let field = self.form.fields.entry(id).or_insert_with(|| {
             let field = self.cx.new(|cx| {
@@ -368,10 +364,19 @@ impl Draw<'_, '_> {
                 field.set_value(value, cx);
             }
         });
-        div().w_full().h(px(t.metrics.field)).child(field.clone())
+        (
+            div().w_full().h(px(t.metrics.field)).child(field.clone()),
+            field.focus_handle(self.cx),
+        )
     }
 
-    fn control(&mut self, node: &Node, kind: Kind, value: &Value, options: Vec<Value>) -> Div {
+    fn control(
+        &mut self,
+        node: &Node,
+        kind: Kind,
+        value: &Value,
+        options: Vec<Value>,
+    ) -> (Div, FocusHandle) {
         let (id, generation, t) = (node.id, self.generation, self.t);
         let title = if matches!(kind, Kind::Push) {
             button_title(self.surface, node)
@@ -412,6 +417,8 @@ impl Draw<'_, '_> {
                 if style == "nameButton" {
                     control.set_tab_index(-1);
                     control.fill = true;
+                } else if matches!(kind, Kind::Push) {
+                    control.small();
                 }
                 control
             });
@@ -433,11 +440,12 @@ impl Draw<'_, '_> {
         }
         let width = control.read(self.cx).width();
         let height = control.read(self.cx).height();
-        div()
+        let view = div()
             .h(px(height))
             .max_w_full()
             .when(style == "nameButton", |d| d.w_full())
             .when(style != "nameButton", |d| d.w(px(width)))
-            .child(control.clone())
+            .child(control.clone());
+        (view, control.focus_handle(self.cx))
     }
 }
