@@ -15,7 +15,9 @@ pub fn watch_pipelines(watch: impl Fn(&str, Option<Duration>) + Send + Sync + 's
     let _ = WATCH.set(Box::new(watch));
 }
 
-pub(crate) fn watched<T>(label: Option<&str>, make: impl FnOnce() -> T) -> T {
+/// Tells the watch of a pipeline as it is made, or as a thread waits for one
+/// that another thread makes.
+pub fn watched<T>(label: Option<&str>, make: impl FnOnce() -> T) -> T {
     let Some(watch) = WATCH.get() else { return make() };
     let (label, start) = (label.unwrap_or_default(), Instant::now());
     watch(label, None);
