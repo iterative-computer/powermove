@@ -46,8 +46,13 @@ pub fn wait_while_active(interval: std::time::Duration) -> bool {
 
 pub const DEPTH: usize = 48;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux;
+
 static MAIN: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "macos")]
 static STACK_LOW: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
 static STACK_HIGH: AtomicU64 = AtomicU64::new(0);
 static BEAT: AtomicU64 = AtomicU64::new(0);
 static QUEUE_BEAT: AtomicU64 = AtomicU64::new(0);
@@ -89,12 +94,29 @@ pub fn install() {
         STACK_HIGH.store(top, Ordering::Relaxed);
         MAIN.store(libc::pthread_mach_thread_np(me), Ordering::Relaxed);
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    MAIN.store(linux::install(), Ordering::Relaxed);
     beat();
     QUEUE_BEAT.store(now_ms(), Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     let _ = std::thread::Builder::new()
         .name("pm-main-queue-beat".into())
-        .spawn(post_queue_beats);
+        .spawn(|| {
+            post_queue_beats(|| {
+                extern "C" fn answered(_: *mut std::ffi::c_void) {
+                    queue_answered();
+                }
+                // SAFETY: libdispatch's main queue lives for the process; the
+                // callback takes no context.
+                unsafe {
+                    dispatch_async_f(
+                        std::ptr::addr_of!(_dispatch_main_q).cast_mut().cast(),
+                        std::ptr::null_mut(),
+                        answered,
+                    )
+                };
+            })
+        });
 }
 
 /// How long ago the main thread last drained its dispatch queue. The app's
@@ -106,25 +128,21 @@ pub fn since_queue_beat_ms() -> u64 {
     now_ms().saturating_sub(QUEUE_BEAT.load(Ordering::Relaxed))
 }
 
-#[cfg(target_os = "macos")]
-fn post_queue_beats() {
-    extern "C" fn answered(_: *mut std::ffi::c_void) {
-        QUEUE_BEAT.store(now_ms(), Ordering::Relaxed);
-        QUEUE_POSTED.store(false, Ordering::Relaxed);
-    }
+/// The main thread came to what [`post_queue_beats`] posted.
+pub fn queue_answered() {
+    QUEUE_BEAT.store(now_ms(), Ordering::Relaxed);
+    QUEUE_POSTED.store(false, Ordering::Relaxed);
+}
+
+/// Twice a second has `post` hand [`queue_answered`] straight to the main
+/// thread. Runs for as long as the program, on a thread of its own (off the
+/// Mac the app starts it, whose interface owns that queue).
+pub fn post_queue_beats(post: impl Fn()) {
     loop {
         crate::main_thread::wait_while_active(std::time::Duration::from_millis(500));
         // One post at a time: a hung main thread never gathers a backlog.
         if !QUEUE_POSTED.swap(true, Ordering::Relaxed) {
-            // SAFETY: libdispatch's main queue lives for the process; the
-            // callback takes no context.
-            unsafe {
-                dispatch_async_f(
-                    std::ptr::addr_of!(_dispatch_main_q).cast_mut().cast(),
-                    std::ptr::null_mut(),
-                    answered,
-                )
-            };
+            post();
         }
     }
 }
@@ -228,9 +246,10 @@ impl Drop for Suspended {
 }
 
 /// One stack of the main thread into `out`, innermost first; returns its
-/// depth (0 before [`install`] or off arm64 macOS). The thread is suspended
-/// only for the walk (no allocation, no lock), every read is a fallible Mach
-/// read, and it is resumed on every path.
+/// depth (0 before [`install`]). On the Mac the thread is suspended only for
+/// the walk (no allocation, no lock), every read is a fallible Mach read, and
+/// it is resumed on every path. On Linux the thread walks its own stack
+/// (`linux`).
 pub fn sample(out: &mut [u64; DEPTH]) -> usize {
     let thread = MAIN.load(Ordering::Relaxed);
     if thread == 0 {
@@ -279,9 +298,14 @@ pub fn sample(out: &mut [u64; DEPTH]) -> usize {
             )
         }
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return linux::sample(thread, out);
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
     {
-        let _ = (out, &STACK_LOW, &STACK_HIGH);
+        let _ = out;
         0
     }
 }

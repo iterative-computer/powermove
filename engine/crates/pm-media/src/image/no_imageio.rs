@@ -2,12 +2,16 @@
 //! they open are refused by name: the Mac opens those before it sends a
 //! project. No previews either; every still is read whole.
 
-use super::{Animation, ImageFormat, Rgba, StillImage, pool_rgba};
+use super::icc::IccClass;
+use super::raster::{tiff_icc, tiff_short};
+use super::{
+    Animation, ImageBackend, ImageColor, ImageFormat, Rgba, StillImage, orient, pool_rgba,
+};
 use crate::error::{MediaError, Result};
 use crate::frame::{DecodedFrame, Layout};
 use crate::pool::FramePool;
 use image::AnimationDecoder;
-use pm_protocol::color::AlphaMode;
+use pm_protocol::color::{AlphaMode, Transfer};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -16,8 +20,149 @@ fn needs_mac<T>(what: &str) -> Result<T> {
     Err(MediaError::unsupported(format!("{what} needs a Mac")))
 }
 
-pub fn read_frame(_: &Path, _: usize, _: &FramePool, format: ImageFormat) -> Result<StillImage> {
-    needs_mac(&format!("this {format:?} picture"))
+/// The TIFFs the `image` crate leaves: gray with alpha, and CMYK.
+pub fn read_frame(
+    path: &Path,
+    _: usize,
+    pool: &FramePool,
+    format: ImageFormat,
+) -> Result<StillImage> {
+    use tiff::ColorType;
+    use tiff::decoder::{Decoder, DecodingResult, Limits};
+    if format != ImageFormat::Tiff {
+        return needs_mac(&format!("this {format:?} picture"));
+    }
+    let broken = |e: tiff::TiffError| MediaError::Image(e.to_string());
+    let mut file = Decoder::new(BufReader::new(File::open(path)?))
+        .map_err(broken)?
+        .with_limits(Limits::unlimited());
+    let (w, h) = file.dimensions().map_err(broken)?;
+    let (w, h) = (w as usize, h as usize);
+    let kind = file.colortype().map_err(|_| refused(path))?;
+    let channels = match kind {
+        ColorType::Multiband { num_samples: 2, .. } => 2,
+        ColorType::CMYK(_) => 4,
+        _ => return Err(refused(path)),
+    };
+    // Planes one after the other come out as the first alone.
+    if tiff_short(path, 284)? == Some(2) || w * h * channels > super::opened::MAX_BYTES / 2 {
+        return Err(refused(path));
+    }
+    let profile = tiff_icc(path)?;
+    let orientation = match tiff_short(path, 274)? {
+        Some(o @ 1..=8) => o as u8,
+        _ => 1,
+    };
+    let bits = kind.bit_depth();
+    let samples = match file.read_image().map_err(broken)? {
+        // 255 · 257 = 65535: the same value in 16 bits.
+        DecodingResult::U8(v) => v.iter().map(|&v| u16::from(v) * 257).collect::<Vec<_>>(),
+        DecodingResult::U16(v) => v,
+        _ => return Err(refused(path)),
+    };
+    if channels == 4 {
+        if let Some(profile) = profile.filter(|p| p.get(16..20) == Some(b"CMYK")) {
+            let ink = samples.iter().map(|&v| f32::from(v) / 65535.0).collect();
+            let backend = ImageBackend::ImageCrate;
+            return inked(ink, (w, h), profile, format, backend, orientation, pool);
+        }
+        // Device CMYK: R = (1 − C)(1 − K), likewise G and B, read as sRGB.
+        let rgba: Vec<u16> = samples
+            .chunks_exact(4)
+            .flat_map(|p| {
+                let left = |v: u16| u64::from(65535 - v);
+                let v = |c| ((left(c) * left(p[3]) + 32767) / 65535) as u16;
+                [v(p[0]), v(p[1]), v(p[2]), u16::MAX]
+            })
+            .collect();
+        let (rgba, w, h) = orient(&rgba, w, h, 4, orientation);
+        let label = "device CMYK TIFF".into();
+        return Ok(StillImage {
+            frame: pool_rgba(pool, w, h, Rgba::U16(&rgba), false, 16, label)?,
+            format,
+            backend: ImageBackend::ImageCrate,
+            bit_depth: 16,
+            float: false,
+            color: ImageColor::plain(Transfer::DisplayE, AlphaMode::Opaque),
+            orientation,
+            oriented: true,
+        });
+    }
+    let rgba: Vec<u16> = samples.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect();
+    let (rgba, w, h) = orient(&rgba, w, h, 4, orientation);
+    let label = format!("tiff gray and alpha {bits}-bit");
+    let frame = if bits == 8 {
+        let eight: Vec<u8> = rgba.iter().map(|v| (v >> 8) as u8).collect();
+        pool_rgba(pool, w, h, Rgba::U8(&eight), false, 8, label)?
+    } else {
+        pool_rgba(pool, w, h, Rgba::U16(&rgba), false, 16, label)?
+    };
+    let alpha = if tiff_short(path, 338)? == Some(1) {
+        AlphaMode::Premultiplied
+    } else {
+        AlphaMode::Straight
+    };
+    Ok(StillImage {
+        frame,
+        format,
+        backend: ImageBackend::ImageCrate,
+        bit_depth: bits,
+        float: false,
+        color: ImageColor::plain(Transfer::DisplayE, alpha).with_icc(profile),
+        orientation,
+        oriented: true,
+    })
+}
+
+/// A TIFF's size as it is shown, from its header.
+pub fn tiff_size(file: &[u8]) -> Option<(usize, usize)> {
+    let mut file = tiff::decoder::Decoder::new(std::io::Cursor::new(file)).ok()?;
+    let (w, h) = file.dimensions().ok()?;
+    let turned = matches!(file.find_tag_unsigned::<u32>(tiff::tags::Tag::Orientation), Ok(Some(5..=8)));
+    Some(if turned { (h as usize, w as usize) } else { (w as usize, h as usize) })
+}
+
+/// A TIFF nobody here reads (a palette, Lab, planes), by name.
+fn refused(path: &Path) -> MediaError {
+    let what = match tiff_short(path, 262) {
+        Ok(Some(3)) => "a TIFF with a colour table",
+        Ok(Some(8..=10)) => "a Lab TIFF",
+        _ => "this TIFF",
+    };
+    MediaError::unsupported(format!("{what} needs a Mac"))
+}
+
+/// Ink (C, M, Y, K, 1 for full) through its CMYK profile, as ImageIO's
+/// drawing gives it: opaque linear sRGB in half float, nothing clipped, the
+/// profile kept for the facts only.
+pub(super) fn inked(
+    mut ink: Vec<f32>,
+    (w, h): (usize, usize),
+    profile: Vec<u8>,
+    format: ImageFormat,
+    backend: ImageBackend,
+    orientation: u8,
+    pool: &FramePool,
+) -> Result<StillImage> {
+    super::profile::to_linear_srgb(&profile, &mut ink)?;
+    let half: Vec<u16> = ink.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect();
+    let (half, w, h) = orient(&half, w, h, 4, orientation);
+    let label = format!("{format:?} cmyk").to_lowercase();
+    Ok(StillImage {
+        frame: pool_rgba(pool, w, h, Rgba::F16(&half), false, 16, label)?,
+        format,
+        backend,
+        bit_depth: 16,
+        float: true,
+        color: ImageColor {
+            icc_bytes: Some(profile.len()),
+            icc: Some(profile),
+            icc_class: Some(IccClass::ConvertedToSrgb),
+            ..ImageColor::plain(Transfer::Linear, AlphaMode::Opaque)
+        },
+        orientation,
+        oriented: true,
+    })
 }
 
 pub fn read_still(
@@ -27,7 +172,7 @@ pub fn read_still(
     _: bool,
 ) -> Result<StillImage> {
     if format == ImageFormat::Heif {
-        return super::ffmpeg_picture(path, pool, format);
+        return super::avif::heic(path, pool)?.map_or_else(|| super::ffmpeg_picture(path, pool, format), Ok);
     }
     if format == ImageFormat::Tga {
         return super::raster::read(path, pool, format);
@@ -111,11 +256,19 @@ pub fn has_gain_map(path: &Path) -> Result<bool> {
         return Ok(false);
     }
     let file = std::fs::read(path)?;
-    Ok(super::avif::heif_properties(&file).is_some_and(|(_, _, mapped)| mapped))
+    Ok(super::avif::has_tone_map(&file))
 }
 
-pub fn convert_to_linear_srgb(_: &StillImage, _: &FramePool, _: AlphaMode) -> Result<StillImage> {
-    needs_mac("a picture with a colour profile of its own")
+/// A still through its own profile into premultiplied linear sRGB.
+pub fn convert_to_linear_srgb(
+    still: &StillImage,
+    pool: &FramePool,
+    alpha: AlphaMode,
+) -> Result<StillImage> {
+    super::linear::through(still, pool, alpha, |profile, _, mut color| {
+        super::profile::to_linear_srgb(profile, &mut color)?;
+        Ok(color)
+    })
 }
 
 pub fn read_preview(_: &Path, _: &FramePool, _: u32) -> Result<StillImage> {

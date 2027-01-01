@@ -4682,6 +4682,10 @@ impl Controller {
                             v.builtins.settings_watch = Some(watch);
                         }
                         v.builtins.windows.insert(id, handle.into());
+                        #[cfg(not(target_os = "macos"))]
+                        if settings {
+                            crate::telemetry::settings_opened(handle.into());
+                        }
                         // Drawn Settings has just received its facts and
                         // mounted its page. Opening it changes no editor panel.
                         if settings && cfg!(not(target_os = "macos")) {

@@ -127,6 +127,7 @@ impl WgpuRenderer {
         if !self.target.is_configured() {
             return false;
         }
+        let asked = std::time::Instant::now();
         let frame = match self
             .resources()
             .surface
@@ -158,8 +159,10 @@ impl WgpuRenderer {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let waited = asked.elapsed();
         let rendered = self.render_to_view(scene, &view);
         if rendered {
+            crate::feel::observed_frame(waited);
             self.resources().queue.present(frame);
         } else {
             // Vulkan's native swapchain cannot release an acquired image just

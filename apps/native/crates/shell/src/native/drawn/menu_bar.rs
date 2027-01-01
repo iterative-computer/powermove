@@ -9,6 +9,7 @@ use crate::{
     native::MenuState,
 };
 use gpui::{App, Bounds, KeyDownEvent, KeyUpEvent, Pixels, PlatformInput, Window};
+use pm_telemetry::Via;
 use serde_json::Value;
 use std::{
     cell::RefCell,
@@ -213,8 +214,18 @@ pub(super) fn entries(state: &MenuState) -> Vec<MenuEntry> {
         .collect()
 }
 
-pub(super) fn send(sender: &async_channel::Sender<Command>, key: &str, window: &mut Window) {
+/// Sends what a person chose, and where, which is counted (`via`; `None`: not
+/// a command of theirs).
+pub(super) fn send(
+    sender: &async_channel::Sender<Command>,
+    key: &str,
+    via: Option<Via>,
+    window: &mut Window,
+) {
     let (name, args) = menu::split_palette_command(key);
+    if let Some(via) = via {
+        crate::telemetry::command(name, via);
+    }
     match name {
         "fullscreen" => window.toggle_fullscreen(),
         "minimize" => window.minimize_window(),
@@ -262,7 +273,7 @@ pub(super) fn open_at(
                     chrome.update(cx, |bar, cx| bar.all_tabs(window, cx));
                 }
             }
-            Some(key) => send(&sender, key, window),
+            Some(key) => send(&sender, key, Some(Via::Menu), window),
             None => {}
         }
     });
@@ -292,10 +303,10 @@ impl Host {
             },
             move |chosen, window, _| {
                 if let Some(key) = chosen {
-                    send(&sender, &key, window);
+                    send(&sender, &key, Some(Via::ContextMenu), window);
                 }
                 if let Some(key) = on_close {
-                    send(&sender, &key, window);
+                    send(&sender, &key, None, window);
                 }
             },
         );
@@ -605,6 +616,7 @@ impl Host {
                     args,
                     class,
                 } => {
+                    crate::telemetry::command(&command, Via::Shortcut);
                     let _ = self.sender.try_send(Command {
                         name: command,
                         args,

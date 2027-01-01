@@ -7162,6 +7162,7 @@ dependencies = [
  "image",
  "libc",
  "md-5",
+ "moxcms",
  "pm-color",
  "pm-perf",
  "pm-protocol",
@@ -7172,6 +7173,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "tiff",
 ]
 
 [[package]]

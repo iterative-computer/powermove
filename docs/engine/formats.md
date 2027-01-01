@@ -103,6 +103,13 @@ RGB) converts through ColorSync, relative colorimetric, from float samples
 into extended linear sRGB, unclipped. Floating-point stills are linear;
 integer stills without a profile read as sRGB (section 9).
 
+Without ColorSync (`image/profile.rs`) the same conversion is worked out
+here: gray and matrix profiles from their own curves and colorants, in
+float and unclipped (within half a step of 255 of LittleCMS over 37 real
+profiles), profiles made of tables through `moxcms` (0.25 of 255 on
+average over the printing conditions). CMYK JPEG and TIFF go the same way;
+palette, Lab and planar TIFFs are refused by name.
+
 Stills in another color model (CMYK, Lab, indexed) are converted by ImageIO
 when they are read: ColorSync draws them through the file's profile into
 16-bit sRGB, and the reader marks them `IccClass::ConvertedToSrgb`, so no

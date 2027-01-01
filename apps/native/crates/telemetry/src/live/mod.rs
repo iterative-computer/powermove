@@ -63,6 +63,9 @@ enum Msg {
     Event(Event, i64, u64),
     Launched(u64, u64, i64, u64),
     Identify(String, u64),
+    /// The screens, as the first window finds them.
+    #[cfg(not(target_os = "macos"))]
+    Screens(u32, f32, &'static str),
     /// Raw return addresses and a scrubbed location, from the panic hook,
     /// which waits on the sender until the record is on disk.
     Panic(Vec<u64>, Option<(String, u32)>, i64, u64, SyncSender<()>),
@@ -182,6 +185,11 @@ pub fn set_active(active: bool) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn screens(count: u32, scale: f32, server: &'static str) {
+    send(Msg::Screens(count, scale, server));
+}
+
 pub fn store_installed(id: &str, fresh: bool) {
     if let Some(id) = clean_id(id) {
         send(Msg::StoreInstalled(id, fresh, now_ms(), generation()));
@@ -214,7 +222,9 @@ struct Worker {
     mode: Mode,
     build: String,
     app_version: String,
-    displays: (u32, f32),
+    displays: Option<(u32, f32)>,
+    #[cfg(not(target_os = "macos"))]
+    graphics: Option<(String, String)>,
     bundle_id: String,
     metal: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     state: prefs::State,
@@ -255,6 +265,8 @@ impl Worker {
             build: config.build,
             app_version: config.app_version,
             displays: config.displays,
+            #[cfg(not(target_os = "macos"))]
+            graphics: config.graphics,
             bundle_id: config.bundle_id.unwrap_or_default(),
             metal: config.metal_bytes,
             state: prefs::State::default(),
@@ -289,7 +301,7 @@ impl Worker {
         let _ = prefs::store(&self.profile, &self.state);
     }
 
-    /// Off the main thread: the state, the Mac's facts, this session's record.
+    /// Off the main thread: the state, the computer's facts, this session's record.
     fn begin(&mut self) {
         self.state = prefs::load(&self.profile);
         crate::remember_store_extensions(&self.state.store_installs);
@@ -300,7 +312,7 @@ impl Worker {
             .install_id
             .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
             .clone();
-        let boot = system::boot_time();
+        let boot = system::boot();
         self.cold = boot.is_some() && self.state.last_boot != boot;
         self.state.last_boot = boot;
         self.state.session_open = true;
@@ -322,11 +334,14 @@ impl Worker {
             app_version: self.app_version.clone(),
             build: self.build.clone(),
             channel,
+            #[cfg(target_os = "macos")]
             macos_version: system::macos_version(),
+            #[cfg(not(target_os = "macos"))]
+            linux: system::linux(self.graphics.take()),
             chip: system::chip(),
             ram_bucket: ram_bucket(system::ram_bytes()),
-            display_count: self.displays.0,
-            display_max_scale: self.displays.1,
+            display_count: self.displays.map(|d| d.0),
+            display_max_scale: self.displays.map(|d| d.1),
             locale: language,
             region,
             is_internal: self.internal(),
@@ -393,7 +408,7 @@ impl Worker {
         }
         if CONSENT.load(Relaxed) == ON {
             if self.client.is_none() {
-                self.client = client();
+                self.client = client(host(self.internal()));
             }
             if std::mem::take(&mut self.was_off) {
                 let event = Event::SettingsChanged(SettingsChanged::Telemetry(true));
@@ -451,6 +466,12 @@ impl Worker {
                     crash_last_session: self.crash_last_session,
                 });
                 self.add(event, at, g);
+            }
+            #[cfg(not(target_os = "macos"))]
+            Msg::Screens(count, scale, server) => {
+                self.supers.insert("display_count".into(), count.into());
+                self.supers.insert("display_max_scale".into(), scale.into());
+                self.supers.insert("display_server".into(), server.into());
             }
             Msg::Identify(id, g) if self.current(g) => self.identify(id),
             Msg::Panic(addrs, location, at, g, written) if self.current(g) => {
@@ -596,43 +617,29 @@ impl Worker {
     }
 
     fn panic(&mut self, addrs: Vec<u64>, location: Option<(String, u32)>, at: i64) {
-        let mut frames = exception::resolve(&addrs, self.main.as_ref());
-        // The hook's own frames sit inside the panic dispatcher.
-        let name = |f: &exception::Frame| f.function.clone().unwrap_or_default();
-        if let Some(dispatcher) = frames
-            .iter()
-            .take(64)
-            .position(|f| name(f).contains("panic_with_hook"))
-        {
-            frames.drain(..dispatcher);
+        let mut record = self.record("$exception", Map::new(), at);
+        if let Some((file, line)) = &location {
+            record.properties.insert("$exception_panic_file".into(), file.as_str().into());
+            record.properties.insert("$exception_panic_line".into(), (*line).into());
         }
-        let value = match &location {
+        let value = match location {
             Some((file, line)) => format!("panic at {file}:{line}"),
             None => "panic".into(),
         };
-        let mut props = exception::properties(
-            exception::Kind {
-                exception_type: "Panic",
-                value,
-                mechanism: "panic",
-            },
-            &frames,
-            self.main.as_ref(),
-        );
-        if let Some((file, line)) = location {
-            props.insert("$exception_panic_file".into(), file.into());
-            props.insert("$exception_panic_line".into(), line.into());
-        }
-        let record = self.record("$exception", props, at);
+        let bare = addrs.iter().map(|&addr| exception::Frame { addr, function: None }).collect();
+        record.properties.extend(panic_properties(&value, bare, self.main.as_ref()));
         // On disk at once: a panic that aborts the app (any on the main
         // thread, under AppKit) ends the process before a send, and the next
         // launch sends what the outbox holds (2.0.9's crash left nothing).
-        if !self.may_write()
-            || self
-                .outbox
-                .write(&Outbox::batch_name("panic"), std::slice::from_ref(&record))
-                .is_err()
-        {
+        // First as addresses alone: looking up their names reads the whole
+        // program, longer than the app may live.
+        let batch = Outbox::batch_name("panic");
+        if self.may_write() {
+            let _ = self.outbox.write(&batch, std::slice::from_ref(&record));
+        }
+        let named = exception::resolve(&addrs, self.main.as_ref());
+        record.properties.extend(panic_properties(&value, named, self.main.as_ref()));
+        if !self.may_write() || self.outbox.write(&batch, std::slice::from_ref(&record)).is_err() {
             self.keep(record);
         }
         self.next_send = Instant::now();
@@ -678,7 +685,7 @@ impl Worker {
             playback_fps_target: playback.and_then(|p| p.1),
             peak_footprint_mb: peaks.footprint >> 20,
             peak_metal_mb: peaks.metal.map(|m| m >> 20),
-            thermal_state_max: perf::thermal_name(peaks.thermal),
+            thermal_state_max: peaks.thermal.map(perf::thermal_name),
             on_battery: peaks.on_battery,
             telemetry_dropped: DROPPED.swap(0, Relaxed),
         }));
@@ -768,7 +775,7 @@ impl Worker {
     /// Crash reports of recorded sessions that were sending, each once.
     fn read_crash_reports(&mut self) {
         self.crashes_read = true;
-        let Some(folder) = crash::reports_folder() else {
+        let Some(folder) = crash::reports_folder(&self.profile) else {
             return;
         };
         let now = now_ms() as f64 / 1000.;
@@ -856,22 +863,37 @@ fn sending_session(sessions: &[prefs::Session], pid: u64, launched: f64) -> Opti
         .cloned()
 }
 
-#[cfg(test)]
-pub static TEST_HOST: OnceLock<String> = OnceLock::new();
+/// A panic's exception, without the hook's own frames where their names are
+/// known: those sit inside the panic dispatcher.
+fn panic_properties(value: &str, mut frames: Vec<exception::Frame>, main: Option<&exception::Image>) -> Map<String, Value> {
+    let dispatcher = |f: &exception::Frame| f.function.as_ref().is_some_and(|name| name.contains("panic_with_hook"));
+    if let Some(dispatcher) = frames.iter().take(64).position(dispatcher) {
+        frames.drain(..dispatcher);
+    }
+    let kind = exception::Kind {
+        exception_type: "Panic",
+        value: value.to_owned(),
+        mechanism: "panic",
+    };
+    exception::properties(kind, &frames, main)
+}
+
+/// PostHog's own, always. Only a development check (`PM_TELEMETRY_DEV`) may
+/// name a stand-in for it, and only one on this computer.
+fn host(internal: bool) -> String {
+    let stand_in = std::env::var("PM_TELEMETRY_HOST").ok().filter(|host| {
+        let address = host.strip_prefix("http://").and_then(|a| a.parse::<std::net::SocketAddr>().ok());
+        internal && address.is_some_and(|a| a.ip().is_loopback())
+    });
+    stand_in.unwrap_or_else(|| crate::HOST.to_owned())
+}
 
 /// PostHog, with one attempt per request: retries are the worker's, under
 /// its consent checks.
-fn client() -> Option<posthog::Client> {
+fn client(host: String) -> Option<posthog::Client> {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    #[cfg(test)]
-    let host = TEST_HOST
-        .get()
-        .cloned()
-        .unwrap_or_else(|| crate::HOST.to_owned());
-    #[cfg(not(test))]
-    let host = crate::HOST.to_owned();
     let options = posthog::ClientOptionsBuilder::default()
         .api_key(crate::PROJECT_TOKEN.to_owned())
         .host(host)

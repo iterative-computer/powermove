@@ -4,7 +4,9 @@
 //! ImageIO for HEIF/HEIC, CMYK with a profile, the TIFF models the `image`
 //! crate does not read, animation frames, and anything else macOS reads;
 //! OpenEXR's C library for EXR; FFmpeg for DPX; resvg for SVG; and pictures
-//! the Mac opened for a machine that can't ([`opened`]).
+//! the Mac opened for a machine that can't ([`opened`]). Off the Mac
+//! (`no_imageio.rs`) FFmpeg, the `tiff` crate and `profile.rs` stand in for
+//! ImageIO and ColorSync; what they don't read is refused by name.
 //!
 //! Pixels are returned as they are stored, at the file's depth: an RGBA
 //! plane in pool memory (8 or 16-bit integer, half or float), or AVIF's
@@ -22,8 +24,11 @@ pub mod imageio;
 #[path = "no_imageio.rs"]
 pub mod imageio;
 pub mod jpeg;
+mod linear;
 pub mod opened;
 pub mod png_color;
+#[cfg(any(test, not(target_os = "macos")))]
+mod profile;
 pub mod raster;
 pub mod sequence;
 pub mod svg;
@@ -568,17 +573,8 @@ pub fn ffmpeg_still(path: &Path, pool: &FramePool) -> Result<StillImage> {
 
 fn ffmpeg_picture(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<StillImage> {
     let input = crate::ff::Input::open(path)?;
-    #[cfg(target_os = "linux")]
-    let properties = if format == ImageFormat::Heif {
-        avif::heif_properties(&std::fs::read(path)?)
-    } else {
-        None
-    };
-    #[cfg(not(target_os = "linux"))]
-    let properties: Option<(u32, u8, bool)> = None;
-    let v = properties
-        .and_then(|(id, _, _)| (0..input.streams()).find(|&i| input.stream_id(i) == u64::from(id)))
-        .or_else(|| input.best_video())
+    let v = input
+        .best_video()
         .ok_or_else(|| MediaError::invalid("no image stream"))?;
     let info = input.codec_info(v);
     let mut dec = crate::ff::decoder::FfDecoder::new(&input, v, None, pool.clone(), 1)?;
@@ -607,9 +603,7 @@ fn ffmpeg_picture(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<
     let transfer = crate::interpret::still_cicp(cicp).map_or(Transfer::DisplayE, |c| c.1);
     let mut color = ImageColor::plain(transfer, AlphaMode::Straight);
     color.cicp = Some(cicp);
-    let (_, orientation, mapped) = properties.unwrap_or((0, 1, false));
     if format == ImageFormat::Heif {
-        color.gain_map = mapped;
         if !frame.format.has_alpha() {
             color.alpha = AlphaMode::Opaque;
         }
@@ -621,8 +615,8 @@ fn ffmpeg_picture(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<
         bit_depth: bits,
         float: false,
         color,
-        orientation,
-        oriented: orientation == 1,
+        orientation: 1,
+        oriented: true,
         frame,
     })
 }

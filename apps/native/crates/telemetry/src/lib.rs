@@ -16,6 +16,8 @@
 pub mod crash_log;
 pub mod events;
 pub mod main_thread;
+#[cfg(target_os = "linux")]
+pub mod process;
 #[cfg(feature = "telemetry")]
 mod prefs;
 
@@ -59,7 +61,10 @@ pub struct Config {
     /// `cfg!(debug_assertions)` of the app.
     pub debug_build: bool,
     /// Displays and the largest backing scale, read on the main thread.
-    pub displays: (u32, f32),
+    /// `None` until a window is there ([`screens`]).
+    pub displays: Option<(u32, f32)>,
+    /// The graphics card and its driver by name (Linux; a Mac's chip says it).
+    pub graphics: Option<(String, String)>,
     /// Bytes the Metal device holds, read on the telemetry thread.
     pub metal_bytes: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
@@ -68,7 +73,7 @@ pub struct Config {
 pub enum Mode {
     /// Nothing is sent this session, for this reason.
     Off(&'static str),
-    /// A shipping build on a person's Mac.
+    /// A shipping build on a person's computer.
     Production { channel: &'static str },
     /// `PM_TELEMETRY_DEV=1`: sent, every event marked `is_internal`.
     Internal,
@@ -123,7 +128,7 @@ pub fn init(config: Config) -> Mode {
         live::start(config, mode);
     }
     #[cfg(not(feature = "telemetry"))]
-    let _ = (config.metal_bytes, config.displays);
+    let _ = (config.metal_bytes, config.displays, config.graphics);
     mode
 }
 
@@ -204,6 +209,16 @@ pub fn store_removed(id: &str) {
     live::store_removed(id);
     #[cfg(not(feature = "telemetry"))]
     let _ = id;
+}
+
+/// The screens as the first window finds them, the largest scale, and what
+/// draws them ("Wayland" or "X11"): Linux knows them only then.
+#[cfg(target_os = "linux")]
+pub fn screens(count: u32, scale: f32, server: &'static str) {
+    #[cfg(feature = "telemetry")]
+    live::screens(count, scale, server);
+    #[cfg(not(feature = "telemetry"))]
+    let _ = (count, scale, server);
 }
 
 /// Queues one event (never blocks; dropped and counted when the queue is
@@ -380,7 +395,8 @@ mod tests {
             headless: false,
             development: false,
             debug_build: false,
-            displays: (1, 2.),
+            displays: Some((1, 2.)),
+            graphics: None,
             metal_bytes: None,
         }
     }

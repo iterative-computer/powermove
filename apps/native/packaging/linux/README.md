@@ -63,10 +63,30 @@ compiler with `--release`:
 PM_BUILD_COMMIT=<commit> CARGO_PROFILE_DIST_STRIP=none CARGO_PROFILE_DIST_SPLIT_DEBUGINFO=off
 ```
 
-The packager takes function names and line numbers out of every program and
-library it ships, and keeps those of the app and the compiler in
+The package that is given out also needs `--features telemetry` in the app's
+build and `--release` for the packager, which then writes
+`share/powermove/id`. Only an app that has both sends usage and crash reports,
+and only while the person shares them
+([docs/telemetry.md](../../../../docs/telemetry.md)). A package for a test is
+made without `--release` and sends nothing, whatever its app was built with.
+
+The packager takes line numbers out of every program and library it ships, and
+function names out of all but the app, whose hangs and panics name their calls
+as they happen. It keeps those of the app, the compiler and the Store helper in
 `out/Powermove-debug`. Keep that folder with the build: it isn't shipped, and
-without it a crash log can't be read. A panic's log is
+without it a crash can't be read.
+
+Crash reports name their calls once PostHog has the release's symbols. It finds
+them by the program's build id, which the linker writes and both halves keep.
+With the release's key in `POSTHOG_CLI_API_KEY`:
+
+```sh
+POSTHOG_CLI_HOST=https://us.posthog.com POSTHOG_CLI_PROJECT_ID=766251 \
+  posthog-cli symbol-sets upload --directory out/Powermove-debug
+```
+
+`tools/linux/trace.py Powermove-debug <event.json>` reads an event copied from
+PostHog without that, a hang too. A panic's log is
 `diagnostics/last-panic.log` in the profile. A crash in machine code, ours or a
 library's, leaves `crashes/crash-<time>-<pid>.log` there, and the last five
 stay. The `build=` in both is the commit:
