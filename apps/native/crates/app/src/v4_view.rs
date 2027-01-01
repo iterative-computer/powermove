@@ -266,6 +266,43 @@ impl Outline {
         }
         false
     }
+    /// A row inside a layer clicked by its name: it is selected, and a double
+    /// click also opens or closes it. True when nothing is left to do.
+    fn select_row(&self, id: &str, detail: &EventDetail, cx: &mut App) -> bool {
+        use pm_panel_timeline::{RowId, v4::parse_row};
+
+        let Some(key) = id.strip_prefix("timeline:heading:").or_else(|| id.strip_prefix("timeline:row:")) else {
+            return false;
+        };
+        let Ok(row) = parse_row(key) else { return false };
+        if matches!(row, RowId::Layer(_)) {
+            return false;
+        }
+        let Some(surface) = self.surface.borrow().as_ref().and_then(WeakEntity::upgrade) else {
+            return false;
+        };
+        let modifiers = Modifiers {
+            shift: detail.shift_key == Some(true),
+            alt: detail.alt_key == Some(true),
+            platform: detail.meta_key == Some(true),
+            control: detail.ctrl_key == Some(true),
+            ..Default::default()
+        };
+        // The panel's own model also follows a plain click on a property.
+        let property = matches!(row, RowId::Property { .. }) && id.starts_with("timeline:row:");
+        let folds = matches!(
+            row,
+            RowId::Text(_) | RowId::Transform(_) | RowId::Animator { .. } | RowId::Section { .. }
+        );
+        surface.update(cx, |s, cx| {
+            if folds && detail.click_count == Some(2) {
+                s.toggle_disclosure(row, cx);
+            } else {
+                s.select_row(row, modifiers, cx);
+            }
+        });
+        !property || modifiers.shift || modifiers.platform || modifiers.control
+    }
     /// A layer name pressed: the surface may lift it into a reorder (the
     /// row still takes the click).
     fn press_layer(&self, layer: &str, at: Point<Pixels>, cx: &mut App) {
@@ -4082,7 +4119,8 @@ impl SurfaceView {
         }
         if self.prepared.panel.timeline_outline
             && let Some(semantic) = self.prepared.node(id).and_then(|node| node.semantic.as_deref())
-            && self.natives.outline.toggle_disclosure(semantic, cx)
+            && (self.natives.outline.toggle_disclosure(semantic, cx)
+                || self.natives.outline.select_row(semantic, &detail, cx))
         {
             return;
         }

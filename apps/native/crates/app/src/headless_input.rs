@@ -8,7 +8,7 @@
 //! recovery. Here a signal closes the input, and the host takes the path it
 //! takes at end-of-file: clients rolled back, exports drained, projects closed.
 use std::io::Read;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -19,8 +19,8 @@ static STOP: std::sync::OnceLock<mpsc::SyncSender<Option<Vec<u8>>>> = std::sync:
 const CLOSE_LIMIT: Duration = Duration::from_secs(15);
 
 /// Call first in `main`: TERM, INT and HUP go to one thread, which logs who
-/// sent them and closes the input. A process that never takes
-/// [`stdin`] (a client proxy) still ends at once, as before.
+/// sent them and closes the input. A client proxy (a process that never takes
+/// [`stdin`], or one inside a [`proxied_call`]) ends at once.
 pub fn route_signals() {
     crate::platform::ignore_user_signals();
     // A handler that notes the signal and who sent it (`si_pid`, w227: an
@@ -46,7 +46,6 @@ pub fn route_signals() {
     let _ = std::thread::Builder::new()
         .name("pm-host-signals".into())
         .spawn(move || {
-            let mut heard = false;
             loop {
                 let mut byte = 0u8;
                 // SAFETY: reads one byte from the pipe made above.
@@ -56,15 +55,20 @@ pub fn route_signals() {
                 }
                 let signal = SIGNAL.load(Ordering::SeqCst);
                 let sender = SENDER.load(Ordering::SeqCst);
-                // A second signal, or nothing to close: end now.
-                let Some(stop) = STOP.get().filter(|_| !heard) else {
+                // A second signal, or nothing to close: end now. So does a
+                // call the app is running: it halts and rolls back a script
+                // whose client is gone, and closing the input would wait.
+                // Set before looking for a call, which looks for it in turn.
+                let heard = HEARD.swap(true, Ordering::SeqCst);
+                stop_others();
+                let proxying = PROXIED.load(Ordering::SeqCst);
+                let Some(stop) = STOP.get().filter(|_| !heard && !proxying) else {
                     eprintln!(
                         "Powermove host: signal {signal} from {}; ending now",
                         who(sender)
                     );
                     crate::quit_limit::stop_jobs_and_exit(0);
                 };
-                heard = true;
                 eprintln!(
                     "Powermove host: signal {signal} from {}, closing its projects",
                     who(sender)
@@ -78,7 +82,126 @@ pub fn route_signals() {
             }
         });
 }
+static OTHERS: std::sync::Mutex<Option<std::sync::Arc<pm_mcp::transport::Clients>>> =
+    std::sync::Mutex::new(None);
+/// The other clients of this host. A signal's sender doesn't wait for their
+/// calls, which then halt and roll back rather than end with the process.
+pub fn serves(others: std::sync::Arc<pm_mcp::transport::Clients>) {
+    *OTHERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(others);
+    if HEARD.load(Ordering::SeqCst) {
+        stop_others();
+    }
+}
+fn stop_others() {
+    if let Some(others) = &*OTHERS.lock().unwrap_or_else(|e| e.into_inner()) {
+        others.leave();
+    }
+}
+/// The client is gone: it closed this process's input and no longer reads its
+/// output. Input that merely ended may be a batch whose answers are awaited.
+struct Client {
+    gone: bool,
+    /// Set for the call that is running, which halts and rolls back.
+    running: Option<std::sync::Arc<AtomicBool>>,
+    /// When the person had this process's work stopped. What the client had
+    /// already sent behind it doesn't run either, for as long as the app waits.
+    stopped: Option<std::time::Instant>,
+}
+static CLIENT: std::sync::Mutex<Client> = std::sync::Mutex::new(Client {
+    gone: false,
+    running: None,
+    stopped: None,
+});
+impl Client {
+    fn stopping(&self) -> bool {
+        self.stopped
+            .is_some_and(|at| at.elapsed() < pm_mcp::transport::STOP_WAIT)
+    }
+}
+/// Held while this process works on a call itself.
+pub struct HostedCall(());
+/// Refused shortly after a stop.
+pub fn hosted_call(lost: Option<std::sync::Arc<AtomicBool>>) -> pm_mcp::Result<HostedCall> {
+    let mut client = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if client.stopping() {
+        return Err(pm_mcp::Error::invalid(
+            "The person stopped this agent's task in Powermove, so this call did not run.",
+        ));
+    }
+    if let Some(lost) = &lost {
+        // Set or cleared: the flag outlives the call that was stopped.
+        lost.store(client.gone, Ordering::Release);
+    }
+    client.running = lost;
+    Ok(HostedCall(()))
+}
+impl Drop for HostedCall {
+    fn drop(&mut self) {
+        CLIENT.lock().unwrap_or_else(|e| e.into_inner()).running = None;
+    }
+}
+/// The person has the app stop what this process works on for its client,
+/// which stays: a script halts and rolls back.
+pub fn stop_hosted_call() {
+    let mut client = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    client.stopped = Some(std::time::Instant::now());
+    if let Some(lost) = &client.running {
+        eprintln!("Powermove host: the app was told not to wait; stopping the call");
+        lost.store(true, Ordering::Release);
+    }
+}
+/// Whether the person just had this process's work stopped.
+pub fn stopping() -> bool {
+    CLIENT.lock().unwrap_or_else(|e| e.into_inner()).stopping()
+}
+/// The library was let go of: a stop says nothing about work after that.
+pub fn stop_is_over() {
+    CLIENT.lock().unwrap_or_else(|e| e.into_inner()).stopped = None;
+}
+/// Whether nobody reads what is written to `fd`, a pipe or a socket.
+fn unread(fd: libc::c_int) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        // macOS reports no closed reader when asked for nothing, and takes a
+        // half-closed socket for a closed one when asked for POLLHUP.
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, and no wait.
+    unsafe { libc::poll(&raw mut poll, 1, 0) == 1 && poll.revents & (libc::POLLHUP | libc::POLLERR) != 0 }
+}
+/// After the input ended, until this process does.
+fn watch_client() {
+    while !unread(libc::STDOUT_FILENO) {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let mut client = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    client.gone = true;
+    if let Some(lost) = &client.running {
+        eprintln!("Powermove host: the client is gone; stopping its call");
+        lost.store(true, Ordering::Release);
+    }
+}
 static WAKE: AtomicI32 = AtomicI32::new(-1);
+static PROXIED: AtomicBool = AtomicBool::new(false);
+static HEARD: AtomicBool = AtomicBool::new(false);
+
+/// Held while this process waits for the running app: to work on a call, or
+/// only to answer. Not nested.
+pub struct ProxiedCall(());
+pub fn proxied_call() -> ProxiedCall {
+    PROXIED.store(true, Ordering::SeqCst);
+    // Told to end already: the app never gets this call.
+    if HEARD.load(Ordering::SeqCst) {
+        crate::quit_limit::stop_jobs_and_exit(0);
+    }
+    ProxiedCall(())
+}
+impl Drop for ProxiedCall {
+    fn drop(&mut self) {
+        PROXIED.store(false, Ordering::SeqCst);
+    }
+}
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 static SENDER: AtomicI32 = AtomicI32::new(0);
 extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
@@ -136,6 +259,10 @@ pub fn stdin() -> std::io::BufReader<Input> {
                 let mut chunk = vec![0; 64 * 1024];
                 match stdin.read(&mut chunk) {
                     Ok(0) | Err(_) => {
+                        // Calls sent before may fill the queue for long.
+                        let _ = std::thread::Builder::new()
+                            .name("pm-host-client".into())
+                            .spawn(watch_client);
                         let _ = forward.send(None);
                         return;
                     }
@@ -184,10 +311,77 @@ impl Read for Input {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::BufRead;
 
+    /// Runs `test` (its full name) again in a process of its own, for what a
+    /// process has once: true in that one. Here, how it ended.
+    pub(crate) fn alone(test: &str) -> Result<(), std::process::ExitStatus> {
+        const ALONE: &str = "PM_TEST_ALONE";
+        if std::env::var(ALONE).is_ok_and(|name| name == test) {
+            return Ok(());
+        }
+        Err(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(ALONE, test)
+            .status()
+            .unwrap())
+    }
+    /// A signal heard just before a call: the app never gets that call, and
+    /// this process doesn't wait for its answer.
+    #[test]
+    fn a_signal_heard_before_a_proxied_call_ends_the_process_first() {
+        const SENT: i32 = 101;
+        match alone("headless_input::tests::a_signal_heard_before_a_proxied_call_ends_the_process_first") {
+            Ok(()) => {
+                HEARD.store(true, Ordering::SeqCst);
+                let _call = proxied_call();
+                std::process::exit(SENT);
+            }
+            Err(ended) => assert_eq!(ended.code(), Some(0), "the call was sent"),
+        }
+    }
+    /// The person stops an agent's task and quits the app before it had the
+    /// library: the agent's connection stays, and works again.
+    #[test]
+    fn a_stop_ends_what_was_sent_and_no_later_call() {
+        const NAME: &str = "headless_input::tests::a_stop_ends_what_was_sent_and_no_later_call";
+        if let Err(ended) = alone(NAME) {
+            return assert!(ended.success());
+        }
+        let lost = std::sync::Arc::new(AtomicBool::new(false));
+        let runs = || hosted_call(Some(lost.clone())).is_ok_and(|_call| !lost.load(Ordering::Acquire));
+        assert!(runs());
+        let running = hosted_call(Some(lost.clone())).unwrap();
+        stop_hosted_call();
+        assert!(lost.load(Ordering::Acquire), "the running call");
+        drop(running);
+        assert!(hosted_call(None).is_err(), "one sent behind it, of any kind");
+        // The app gave up, or quit.
+        let before = std::time::Instant::now().checked_sub(pm_mcp::transport::STOP_WAIT);
+        CLIENT.lock().unwrap().stopped = Some(before.unwrap());
+        assert!(runs(), "a later one");
+        // The app has the library.
+        stop_hosted_call();
+        stop_is_over();
+        assert!(runs(), "one after the library was let go of");
+        CLIENT.lock().unwrap().gone = true;
+        assert!(!runs(), "nobody reads its answer");
+    }
+    #[test]
+    fn output_is_unread_only_once_its_reader_closed() {
+        use std::os::fd::AsRawFd as _;
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert!(!unread(writer.as_raw_fd()));
+        drop(reader);
+        assert!(unread(writer.as_raw_fd()));
+        let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!unread(ours.as_raw_fd()), "it still reads the answers");
+        drop(theirs);
+        assert!(unread(ours.as_raw_fd()));
+    }
     #[test]
     fn a_stop_reads_as_end_of_file_after_what_came_before() {
         let (tx, rx) = mpsc::sync_channel(4);

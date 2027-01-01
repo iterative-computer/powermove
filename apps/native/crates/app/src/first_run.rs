@@ -231,6 +231,13 @@ enum Entry {
     Waiting,
     Entering,
     Failed { details: String },
+    /// An agent's call outlasted the wait for it.
+    AgentWorking,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopAgent {
+    Asked,
+    Chosen,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
@@ -244,6 +251,8 @@ pub enum Effect {
     SkipFolder,
     /// Open the library and the editor, applying the choices if there are any.
     Enter(Option<serde_json::Value>),
+    /// Stop what an agent's helper works on, which keeps the library.
+    StopAgent,
     /// Look for original-app extensions the library doesn't have (read-only).
     ScanExtensions,
     /// Bring In Extensions: copy and check them on a worker.
@@ -427,6 +436,12 @@ pub struct Flow {
     /// window of the first run ever shows again (a later sign-in or billing
     /// change still reaches the flow).
     entered: bool,
+    /// An agent's helper still holds the library: the one wait that shows.
+    agent_busy: bool,
+    /// Whether to stop the agent's task is being asked, or was chosen.
+    stop: Option<StopAgent>,
+    /// Another wait began after the stop was chosen: there is no third.
+    stop_waited: bool,
     /// The onboarding step on screen and since when (telemetry's time on it).
     step_since: Option<(Onboard, std::time::Instant)>,
 }
@@ -477,6 +492,9 @@ impl Flow {
             extensions: None,
             recent: None,
             entered: false,
+            agent_busy: false,
+            stop: None,
+            stop_waited: false,
             step_since: None,
             plan,
         }
@@ -485,7 +503,8 @@ impl Flow {
     pub fn start(&mut self) -> Vec<Effect> {
         // Development builds: one first-launch frame on its own, for review
         // (`PM_NATIVE_REVIEW_FRAME=consent|ready|low-disk|original-running|
-        // original-elsewhere|denied|library-failed`); nothing runs.
+        // original-elsewhere|denied|library-failed|agent-waiting|
+        // agent-working|agent-stop|agent-stopping`); nothing runs.
         #[cfg(debug_assertions)]
         if let Ok(name) = std::env::var("PM_NATIVE_REVIEW_FRAME")
             && self.show_for_review(&name)
@@ -537,7 +556,8 @@ impl Flow {
             || self.onboarding.is_some()
             || self.extensions.is_some()
             || self.recent.is_some()
-            || matches!(self.entry, Entry::Failed { .. })
+            || self.agent_busy
+            || matches!(self.entry, Entry::Failed { .. } | Entry::AgentWorking)
     }
     /// Puts the flow on the named frame for review, with plausible synthetic
     /// numbers. False for a name it doesn't know.
@@ -571,6 +591,20 @@ impl Flow {
                     details: "The library is in use by another copy of Powermove.".into(),
                 }
             }
+            "agent-waiting" => {
+                self.entry = Entry::Entering;
+                self.agent_busy = true;
+            }
+            "agent-working" => self.entry = Entry::AgentWorking,
+            "agent-stop" => {
+                self.entry = Entry::AgentWorking;
+                self.stop = Some(StopAgent::Asked);
+            }
+            "agent-stopping" => {
+                self.entry = Entry::Entering;
+                self.agent_busy = true;
+                self.stop = Some(StopAgent::Chosen);
+            }
             _ => return false,
         }
         self.review = true;
@@ -591,6 +625,9 @@ impl Flow {
     }
     fn enter(&mut self) -> Vec<Effect> {
         self.entry = Entry::Entering;
+        self.agent_busy = false;
+        self.stop = None;
+        self.stop_waited = false;
         vec![Effect::Enter(self.chosen.clone())]
     }
     /// The library opened and the app's first window is up: the first run is
@@ -598,10 +635,45 @@ impl Flow {
     pub fn entered(&mut self) {
         self.entered = true;
     }
+    /// An agent's helper is finishing a call before it lets go of the library.
+    pub fn waiting_for_agent(&mut self) -> Vec<Effect> {
+        self.agent_busy = matches!(self.entry, Entry::Entering) && !self.entered;
+        vec![]
+    }
     /// The library didn't open. The editor stays closed and the person can retry.
     pub fn enter_failed(&mut self, details: String) -> Vec<Effect> {
         self.entry = Entry::Failed { details };
+        self.agent_busy = false;
+        self.stop = None;
         vec![]
+    }
+    /// The agent let go of the library, which opens now.
+    pub fn agent_let_go(&mut self) -> Vec<Effect> {
+        self.agent_busy = false;
+        self.stop = None;
+        vec![]
+    }
+    /// The wait ended before the agent's call did. The agent goes on, and the
+    /// person can try again. A question on screen stays there. A stop chosen
+    /// late in the wait takes longer than what was left of it: one more follows.
+    pub fn agent_still_working(&mut self) -> Vec<Effect> {
+        if self.stop == Some(StopAgent::Chosen) {
+            if !self.stop_waited {
+                return self.wait_for_stop();
+            }
+            self.stop = None;
+        }
+        self.entry = Entry::AgentWorking;
+        self.agent_busy = false;
+        vec![]
+    }
+    /// Asks for the library again while the agent's task is being stopped.
+    fn wait_for_stop(&mut self) -> Vec<Effect> {
+        let effects = self.enter();
+        self.agent_busy = true;
+        self.stop = Some(StopAgent::Chosen);
+        self.stop_waited = true;
+        effects
     }
     /// The worker's live bytes and any unanswered folder prompt, polled. True if
     /// the frame changed.
@@ -1255,8 +1327,33 @@ impl Flow {
         self.error = None;
         match (&self.entry, id) {
             (Entry::Waiting, _) => {}
-            (Entry::Entering | Entry::Failed { .. }, "quit") => return vec![Effect::Quit],
-            (Entry::Failed { .. }, "try_again") => return self.enter(),
+            (Entry::Entering | Entry::Failed { .. } | Entry::AgentWorking, "quit") => {
+                return vec![Effect::Quit];
+            }
+            (Entry::Failed { .. } | Entry::AgentWorking, "try_again") => return self.enter(),
+            (Entry::Entering, "stop_agent") if self.agent_busy && self.stop.is_none() => {
+                self.stop = Some(StopAgent::Asked);
+                return vec![];
+            }
+            (Entry::AgentWorking, "stop_agent") => {
+                self.stop = Some(StopAgent::Asked);
+                return vec![];
+            }
+            (Entry::Entering, "keep_waiting") if self.stop == Some(StopAgent::Asked) => {
+                self.stop = None;
+                return vec![];
+            }
+            // That wait is over: this starts another.
+            (Entry::AgentWorking, "keep_waiting") => return self.enter(),
+            (Entry::Entering, "stop_and_open") if self.stop == Some(StopAgent::Asked) => {
+                self.stop = Some(StopAgent::Chosen);
+                return vec![Effect::StopAgent];
+            }
+            (Entry::AgentWorking, "stop_and_open") if self.stop == Some(StopAgent::Asked) => {
+                let mut effects = self.wait_for_stop();
+                effects.push(Effect::StopAgent);
+                return effects;
+            }
             // Already on its way: a second click or a held Return does nothing.
             _ => return vec![],
         }
@@ -1397,6 +1494,7 @@ impl Flow {
                     label: b.label.into(),
                     enabled: b.enabled,
                     leading: b.id == "quit",
+                    wide: false,
                 })
                 .collect(),
             default: view.default.map(str::to_owned),
@@ -1484,9 +1582,57 @@ impl Flow {
     pub fn frame(&self) -> Frame {
         match (&self.entry, &self.onboarding) {
             (Entry::Failed { details }, _) => library_failed_frame(details),
+            (Entry::Entering | Entry::AgentWorking, _) if self.stop == Some(StopAgent::Asked) => Frame {
+                surface: "N001".into(),
+                title: "Stop the agent’s task?".into(),
+                line: "Changes from its unfinished task are undone, and an unfinished export is discarded.".into(),
+                preview: Some("home".into()),
+                buttons: vec![
+                    Button::new("stop_and_open", "Stop and Open").leading(),
+                    Button::new("keep_waiting", "Keep Waiting"),
+                ],
+                default: Some("keep_waiting".into()),
+                ..Frame::default()
+            },
+            (Entry::Entering, _) if self.stop == Some(StopAgent::Chosen) => Frame {
+                surface: "N003".into(),
+                title: "Opening Powermove".into(),
+                line: "Powermove opens when the agent’s task has stopped.".into(),
+                status: Some("Stopping the agent’s task…".into()),
+                spinner: true,
+                preview: Some("home".into()),
+                buttons: vec![Button::new("quit", "Quit Powermove").leading()],
+                ..Frame::default()
+            },
+            (Entry::AgentWorking, _) => Frame {
+                surface: "N001".into(),
+                title: "An agent is still working".into(),
+                line: "Powermove can’t open your library until the agent’s task finishes. Try again when it’s done.".into(),
+                preview: Some("home".into()),
+                buttons: vec![
+                    Button::new("quit", "Quit Powermove").leading(),
+                    Button::new("stop_agent", "Stop Agent and Open…").wide(),
+                    Button::new("try_again", "Try Again"),
+                ],
+                default: Some("try_again".into()),
+                ..Frame::default()
+            },
             (Entry::Waiting, None) if self.recent.is_some() => {
                 recent_frame(self.recent.as_ref().unwrap())
             }
+            (Entry::Entering, _) if self.agent_busy => Frame {
+                surface: "N003".into(),
+                title: "Opening Powermove".into(),
+                line: "An agent is still working in your library. Powermove opens when its current task finishes.".into(),
+                status: Some("Waiting for the agent…".into()),
+                spinner: true,
+                preview: Some("home".into()),
+                buttons: vec![
+                    Button::new("quit", "Quit Powermove").leading(),
+                    Button::new("stop_agent", "Stop Agent and Open…").wide(),
+                ],
+                ..Frame::default()
+            },
             (Entry::Entering, None) => Frame {
                 surface: "N003".into(),
                 title: pm_first_launch::surfaces::migration::LIBRARY_READY.into(),
@@ -2058,6 +2204,8 @@ pub fn gate(
                 tools,
                 server,
                 attached: Default::default(),
+                handing_over: Default::default(),
+                agent_wait: pm_mcp::transport::HANDOFF_WAIT,
                 opening: Default::default(),
             },
             finish,
@@ -2074,6 +2222,8 @@ pub fn gate(
     })
 }
 pub type Server = Arc<std::sync::Mutex<Option<pm_mcp::transport::LoopbackServer>>>;
+/// How long an interface asked for during setup waits for an agent's call.
+const SETUP_AGENT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Clone)]
 struct Library {
     plan: Plan,
@@ -2082,6 +2232,10 @@ struct Library {
     server: Server,
     /// A retry after a later step failed must not attach a second time.
     attached: Arc<AtomicBool>,
+    /// An agent's helper agreed to let go of the library, after its call.
+    handing_over: Arc<AtomicBool>,
+    /// How long such a call is waited for.
+    agent_wait: std::time::Duration,
     /// One opening at a time: setup may end while the interface asked for is
     /// still opening the library.
     opening: Arc<std::sync::Mutex<()>>,
@@ -2271,7 +2425,10 @@ impl Driver {
                 })
                 .unwrap_or(false),
             None if visible => {
-                crate::telemetry::welcome_shown();
+                // Waiting for an agent is no part of a first run.
+                if !self.flow.borrow().agent_busy {
+                    crate::telemetry::welcome_shown();
+                }
                 let on_action: pm_shell::welcome_view::OnAction = Rc::new({
                     let driver = self.clone();
                     move |id, cx| driver.step(|flow| flow.action(id), cx)
@@ -2302,12 +2459,15 @@ impl Driver {
                 let opened = if staged {
                     Err(anyhow::anyhow!("staged"))
                 } else {
-                    pm_shell::welcome_view::open_welcome(
-                        pm_shell::tokens(),
-                        frame,
-                        on_action.clone(),
-                        cx,
-                    )
+                    let busy = self.flow.borrow().agent_busy;
+                    let (tokens, action) = (pm_shell::tokens(), on_action.clone());
+                    if busy {
+                        pm_shell::welcome_view::open_welcome_window(
+                            tokens, frame, action, "Opening Powermove", true, cx,
+                        )
+                    } else {
+                        pm_shell::welcome_view::open_welcome(tokens, frame, action, cx)
+                    }
                 };
                 match opened {
                     Err(_) if staged => false,
@@ -2360,6 +2520,15 @@ impl Driver {
     fn apply(&self, effects: Vec<Effect>, cx: &mut gpui::App) {
         for effect in effects {
             match effect {
+                Effect::StopAgent => {
+                    let profile = self.library.plan.profile.clone();
+                    std::thread::spawn(move || {
+                        pm_mcp::transport::stop_headless_host(
+                            &profile,
+                            pm_mcp::transport::STOP_WAIT,
+                        );
+                    });
+                }
                 Effect::Connect(provider) => self.connect(provider),
                 Effect::EnterCode => self.enter_code(cx),
                 Effect::SignInPage(provider) => self.open_sign_in(provider),
@@ -2548,7 +2717,7 @@ impl Driver {
         if opening {
             return;
         }
-        let library = self.library.clone();
+        let library = self.library.during_setup();
         let work = cx
             .background_executor()
             .spawn(async move { library.open(None) });
@@ -2572,9 +2741,12 @@ impl Driver {
                     driver.watch_interface(cx);
                 }
                 Err(error) => {
-                    crate::error_log::shared(cx)
-                        .borrow_mut()
-                        .push("Library", &format!("{error:#}"));
+                    // An agent at work is no failure of the library.
+                    if !error.is::<AgentWorking>() {
+                        crate::error_log::shared(cx)
+                            .borrow_mut()
+                            .push("Library", &format!("{error:#}"));
+                    }
                     // Setup goes on; its end tries the library again.
                     if let Some(asked) = request::take_request() {
                         driver.failed_interface(asked.number, cx);
@@ -2645,12 +2817,47 @@ impl Driver {
         let work = cx
             .background_executor()
             .spawn(async move { library.open(choices) });
+        // Most launches never wait, and show nothing before the editor. The
+        // wait can also begin later, for a helper that starts meanwhile.
+        let done = Rc::new(std::cell::Cell::new(false));
+        cx.spawn({
+            let (driver, done) = (self.clone(), done.clone());
+            async move |cx| {
+                let mut said = false;
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    if done.get() {
+                        return;
+                    }
+                    let waiting = driver.library.handing_over.load(Ordering::Acquire);
+                    if waiting != said {
+                        said = waiting;
+                        let change = if waiting {
+                            Flow::waiting_for_agent
+                        } else {
+                            Flow::agent_let_go
+                        };
+                        cx.update(|cx| driver.step(change, cx));
+                    }
+                }
+            }
+        })
+        .detach();
         let driver = self.clone();
         cx.spawn(async move |cx| {
             let result = work.await;
+            done.set(true);
             cx.update(|cx| match result {
                 Ok(opened) => driver.opened(opened, cx),
                 Err(error) => {
+                    // From here on the person decides how long it takes.
+                    crate::telemetry::welcome_shown();
+                    if error.is::<AgentWorking>() {
+                        driver.step(Flow::agent_still_working, cx);
+                        return;
+                    }
                     let details = format!("{error:#}");
                     crate::error_log::shared(cx)
                         .borrow_mut()
@@ -2700,14 +2907,26 @@ impl Driver {
     }
 }
 impl Library {
+    /// Nothing on the steps of setup says that an agent is waited for, or can
+    /// stop it: the end of setup does both, and asks again.
+    fn during_setup(&self) -> Self {
+        Self {
+            agent_wait: SETUP_AGENT_WAIT,
+            ..self.clone()
+        }
+    }
     fn open(&self, choices: Option<serde_json::Value>) -> Result<Opened> {
         let _one = self.opening.lock().unwrap_or_else(|p| p.into_inner());
         if !self.attached.load(Ordering::Acquire) {
-            if let Err(error) = pm_mcp::transport::request_headless_handoff(
-                &self.plan.profile,
-                std::time::Duration::from_secs(5),
-            ) {
-                eprintln!("Headless MCP library handoff did not complete: {error}");
+            match request_handoff(&self.plan.profile, &self.handing_over, self.agent_wait) {
+                // Nothing here may touch a library an agent is working in.
+                Ok(pm_mcp::transport::HandoffOutcome::StillWorking) => {
+                    return Err(AgentWorking.into());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("Headless MCP library handoff did not complete: {error}")
+                }
             }
         }
         let later = later_store(&self.plan, |_| Ok(()));
@@ -2715,7 +2934,12 @@ impl Library {
             eprintln!("Bringing in later changes stopped: {error:#}");
         }
         if !self.attached.load(Ordering::Acquire) {
-            attach_with_handoff(&self.kernel, &self.plan.profile)?;
+            attach_with_handoff(
+                &self.kernel,
+                &self.plan.profile,
+                &self.handing_over,
+                self.agent_wait,
+            )?;
             if let Err(error) =
                 gpui_macos::clear_incoming_drops(&self.plan.profile.join("media/received"))
             {
@@ -2805,6 +3029,31 @@ impl Library {
         .detach();
     }
 }
+/// An agent's helper keeps the library until its call ends.
+#[derive(Debug)]
+struct AgentWorking;
+impl std::fmt::Display for AgentWorking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("An agent is still working in your library.")
+    }
+}
+impl std::error::Error for AgentWorking {}
+/// Asks a headless helper for the library. `waiting` is set while only the
+/// call it is working on is in the way.
+fn request_handoff(
+    profile: &Path,
+    waiting: &AtomicBool,
+    busy: std::time::Duration,
+) -> pm_mcp::Result<pm_mcp::transport::HandoffOutcome> {
+    let outcome = pm_mcp::transport::request_headless_handoff(
+        profile,
+        std::time::Duration::from_secs(5),
+        busy,
+        || waiting.store(true, Ordering::Release),
+    );
+    waiting.store(false, Ordering::Release);
+    outcome
+}
 /// The window `number` as it shows, for the steps (BGRA, as GPUI's sprites
 /// are). Off the main thread.
 fn live_picture(number: u32) -> Option<Arc<gpui::RenderImage>> {
@@ -2818,7 +3067,12 @@ fn live_picture(number: u32) -> Option<Arc<gpui::RenderImage>> {
 /// `--powermove-mcp` host currently holds `library.lock` (including a startup
 /// race where a headless MCP host acquires the lock right before attach, or a
 /// legacy pre-handoff `--powermove-mcp` process left over from an older build).
-fn attach_with_handoff(kernel: &pm_kernel::KernelHandle, profile: &Path) -> Result<()> {
+fn attach_with_handoff(
+    kernel: &pm_kernel::KernelHandle,
+    profile: &Path,
+    waiting: &AtomicBool,
+    busy: std::time::Duration,
+) -> Result<()> {
     let retry_attach = |timeout: std::time::Duration| -> Result<()> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -2836,10 +3090,10 @@ fn attach_with_handoff(kernel: &pm_kernel::KernelHandle, profile: &Path) -> Resu
         Err(first) => {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
             loop {
-                match pm_mcp::transport::request_headless_handoff(
-                    profile,
-                    std::time::Duration::from_secs(5),
-                ) {
+                match request_handoff(profile, waiting, busy) {
+                    Ok(pm_mcp::transport::HandoffOutcome::StillWorking) => {
+                        return Err(AgentWorking.into());
+                    }
                     Ok(pm_mcp::transport::HandoffOutcome::HandedOff) => {
                         return retry_attach(std::time::Duration::from_secs(1));
                     }

@@ -612,6 +612,8 @@ impl TimelineModel {
                     ..Plan::default()
                 }
             }
+            // Selected masks, effects and properties go, not their layer.
+            "delete" if self.has_row_selection() => self.delete_rows(time).unwrap_or_default(),
             "delete" if self.key_selection_active || !keys.is_empty() => {
                 self.key_selection_active = true;
                 if keys.is_empty() {
@@ -695,6 +697,7 @@ impl TimelineModel {
             "deselect" => {
                 self.edit_tool = crate::EditTool::Selection;
                 self.key_selection_active = false;
+                self.clear_row_selection();
                 Plan {
                     calls: vec![SelectionCall::Clear.user().into()],
                     ..Plan::default()

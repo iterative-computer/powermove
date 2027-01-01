@@ -311,6 +311,10 @@ enum Job {
     Disclosure(RowId),
     SelectLayer(String, Mods),
     SelectAnimator(String, String, Mods),
+    /// A mask, effect, animator, group or property row, by its name.
+    SelectRow(RowId, Mods),
+    /// The rows selected inside layers are no longer.
+    ClearRows,
     /// A layer picked in the viewer comes into view.
     ScrollToLayer(String),
     PaletteSelectLayer {
@@ -1294,6 +1298,24 @@ impl TimelineSurface {
     pub(crate) fn toggle_disclosure(&mut self, row: RowId, cx: &mut Context<Self>) {
         self.queue.push_back(Job::Disclosure(row));
         self.pump(cx);
+    }
+    /// A row inside a layer (its mask, effect, animator or property) clicked.
+    pub(crate) fn select_row(&mut self, row: RowId, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
+        self.select_gap(None, cx);
+        // Delete takes a selected transition before anything else.
+        if self.transition_selected.is_some() {
+            self.set_transition_selection(None, cx);
+        }
+        self.queue.push_back(Job::SelectRow(row, Self::mods(modifiers)));
+        self.pump(cx);
+    }
+    fn clear_rows(&mut self, cx: &mut Context<Self>) {
+        if self.model.has_row_selection()
+            || self.queue.iter().any(|job| matches!(job, Job::SelectRow(..)))
+        {
+            self.queue.push_back(Job::ClearRows);
+            self.pump(cx);
+        }
     }
     pub fn set_offline_media(&mut self, offline: BTreeSet<String>, cx: &mut Context<Self>) {
         if *self.offline != offline {
@@ -4328,6 +4350,7 @@ impl TimelineSurface {
         cx: &mut Context<Self>,
     ) {
         self.start_pointer_gesture(cx);
+        self.clear_rows(cx);
         self.focused_layer = Some((
             self.model.index.doc_id,
             self.model.index.comp_id.clone(),
@@ -6440,6 +6463,8 @@ impl TimelineSurface {
         );
     }
     fn layer_menu(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // The menu's Delete is the layer's.
+        self.clear_rows(cx);
         if !self.model.selection.contains(&id) {
             self.queue
                 .push_back(Job::SelectLayer(id.clone(), Mods::default()));
@@ -6991,6 +7016,7 @@ impl TimelineSurface {
         self.focused = focused;
         if !focused {
             self.select_gap(None, cx);
+            self.clear_rows(cx);
         }
         if let Some(scene) = self.scene.take() {
             let scene = self.with_focus(scene);
@@ -7251,6 +7277,23 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 .await
                 .map_err(text)
         }
+        Job::SelectRow(row, mods) => {
+            client.sync().map_err(text)?;
+            // A selected transition is Delete's before any row.
+            client.model.transition = None;
+            let calls = client.model.select_row(&row, mods).map_err(|e| e.to_string())?;
+            client
+                .dispatch(Plan {
+                    calls,
+                    ..Default::default()
+                })
+                .await
+                .map_err(text)
+        }
+        Job::ClearRows => {
+            client.model.clear_row_selection();
+            Ok(vec![])
+        }
         Job::ScrollToLayer(layer) => {
             client.sync().map_err(text)?;
             client.model.scroll_to_layer(layer);
@@ -7399,6 +7442,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
         }
         Job::FinishMarquee { plan, composition, .. } => {
             client.sync().map_err(text)?;
+            client.model.clear_row_selection();
             if client.model.index.comp_id != composition {
                 return Ok(vec![]);
             }
@@ -8050,7 +8094,9 @@ fn build_with(
     // property via keyProperty:s) change the row window. Start fetching its
     // outline while the scene is built, then swap after checking row IDs.
     let outline_requested = outline.is_some_and(|(runtime, previous_mode, disclosure, previous_model)| {
-        let rows_changed = previous_model.is_some_and(|old| old.rows() != model.rows());
+        let rows_changed = previous_model.is_some_and(|old| {
+            old.rows() != model.rows() || old.selected_rows() != model.selected_rows()
+        });
         (disclosure || model.mode != previous_mode || rows_changed)
             && runtime.update_timeline_outline(model.clone(), true)
     });
@@ -8096,6 +8142,7 @@ fn build_with(
 fn same_timeline_layout(old: &TimelineModel, next: &TimelineModel) -> bool {
     Arc::ptr_eq(&old.index, &next.index)
         && std::ptr::eq(old.rows(), next.rows())
+        && old.selected_rows() == next.selected_rows()
         && old.mode == next.mode
         && old.chrome == next.chrome
         && old.visible_columns == next.visible_columns
