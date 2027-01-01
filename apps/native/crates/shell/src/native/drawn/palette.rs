@@ -168,26 +168,7 @@ fn choices(state: &MenuState, contributed: &[Choice]) -> Vec<Choice> {
         }
     }
     choices.extend(contributed.iter().cloned());
-    for (id, name) in state.palette_effects.iter() {
-        choices.push(
-            Choice::new(
-                format!("Effect · {name}"),
-                menu::palette_command("palette.addEffect", &[id.clone().into()]),
-            )
-            .within("Effect")
-            .on_search(),
-        );
-    }
-    for (id, name) in state.palette_layers.iter() {
-        choices.push(
-            Choice::new(
-                name,
-                menu::palette_command("palette.selectLayer", &[id.clone().into()]),
-            )
-            .within("Layer")
-            .on_search(),
-        );
-    }
+    super::super::add_palette_content(&mut choices, state);
     let mut seen = HashSet::new();
     choices.retain(|c| seen.insert(c.command.clone()));
     choices

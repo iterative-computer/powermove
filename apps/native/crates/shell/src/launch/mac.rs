@@ -59,12 +59,7 @@ fn launch(
     } else {
         app
     };
-    // A cold start delivers its documents before `run`'s callback: listen
-    // first, hand them over once the app exists.
-    let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<String>>();
-    app.on_open_urls(move |urls| {
-        let _ = urls_tx.try_send(urls);
-    });
+    let urls_rx = super::listen_for_urls(&app);
     let ready = Rc::new(std::cell::Cell::new(false));
     if !smoke {
         let ready = ready.clone();
@@ -76,14 +71,7 @@ fn launch(
     }
     app.with_accessibility_forced().run(move |cx| {
         cx.set_global(SharedMetalDevice(device));
-        if let Some(open_urls) = open_urls {
-            cx.spawn(async move |cx| {
-                while let Ok(urls) = urls_rx.recv().await {
-                    cx.update(|cx| open_urls(urls, cx));
-                }
-            })
-            .detach();
-        }
+        super::open_pending_urls(urls_rx, open_urls, cx);
         if let Some(factory) = factory {
             cx.set_global(integration::AppIntegration(factory));
         }

@@ -1,14 +1,12 @@
 //! The engine's picture on a Core Animation layer: Metal's own present pass,
 //! timed by the layer's drawables.
-use super::Drawn;
+use super::{Drawn, Submission};
 use crate::policy::Output;
 use crate::render::Readback;
 use crate::trace::{Trace, now};
 use anyhow::{Result, anyhow, bail};
 use foreign_types::ForeignTypeRef;
 use pm_gpu::Gpu;
-use pm_protocol::snapshot::CompatNeed;
-use pm_render::LayerFailure;
 use std::sync::Arc;
 
 pub use metal::MetalLayer as Layer;
@@ -18,8 +16,6 @@ pub use pm_gpu::bridge_out::surface::ExportedSurface as Surface;
 pub(crate) type Ended = metal::MTLCommandBufferStatus;
 #[cfg(test)]
 pub(crate) const FAILED: Ended = metal::MTLCommandBufferStatus::Error;
-#[cfg(test)]
-pub(crate) type CompletionHook = Arc<dyn Fn(Ended) + Send + Sync>;
 
 /// What tells one layer from another.
 pub(crate) fn id(layer: &Layer) -> usize {
@@ -226,13 +222,7 @@ impl Display {
         let marker = self.queue.new_command_buffer();
         marker.encode_signal_event(&self.drawn, self.draws);
         let trace = trace.cloned();
-        on_gpu_done(marker, self.gpu_free.clone(), move |free, done| {
-            if let Some(trace) = &trace {
-                let mut t = trace.lock().unwrap();
-                let ms = ((done - t.render_submitted.max(free)) * 1e3).max(0.);
-                t.render_gpu_ms = Some(t.render_gpu_pieces_ms + ms);
-            }
-        });
+        on_gpu_done(marker, self.gpu_free.clone(), super::frame_time(trace));
         marker.commit();
         self.draws
     }
@@ -245,10 +235,7 @@ impl Display {
             let submitted = now() - took.as_secs_f64();
             let marker = queue.new_command_buffer();
             let trace = trace.clone();
-            on_gpu_done(marker, gpu_free.clone(), move |free, done| {
-                trace.lock().unwrap().render_gpu_pieces_ms +=
-                    ((done - submitted.max(free)) * 1e3).max(0.);
-            });
+            on_gpu_done(marker, gpu_free.clone(), super::piece_time(trace, submitted));
             marker.commit();
         })
     }
@@ -435,28 +422,6 @@ impl Present {
         })
     }
 }
-pub struct Submission {
-    pub drawable: Option<metal::MetalDrawable>,
-    pub trace: Arc<std::sync::Mutex<Trace>>,
-    pub command: metal::CommandBuffer,
-    pub surface: Arc<Surface>,
-    pub readback: Option<metal::Buffer>,
-    /// Tests: the presented picture of a capture whose readback skipped the
-    /// presentation's SDR clip.
-    #[cfg(test)]
-    pub presented: Option<metal::Buffer>,
-    #[cfg(test)]
-    pub before_completed: Option<CompletionHook>,
-    pub width: u32,
-    pub height: u32,
-    /// Layers left out of this frame, with why.
-    pub failures: Arc<[LayerFailure]>,
-    /// Video drew a nearest decoded frame, or a raster override layer its
-    /// nearest answer; the exact one is on its way.
-    pub stand_ins: bool,
-    /// The override layers drawn from a nearest answer (or not at all).
-    pub compat_late: Vec<CompatNeed>,
-}
 impl Submission {
     /// Whether a layer takes it at the display's own pace.
     pub(crate) fn on_layer(&self) -> bool {
@@ -477,14 +442,6 @@ impl Submission {
                 self.width as usize * self.height as usize * 8,
             )
         }
-    }
-    pub fn commit(&self) {
-        self.submit(None);
-    }
-    pub fn submit(&self, due: Option<f64>) {
-        // Metal's present convenience methods may create autoreleased helpers.
-        // Drain these every frame as well as the encoding pool above.
-        self.submit_notifying(due, None);
     }
     pub fn submit_notifying(&self, due: Option<f64>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.submit_synced(due, wake, false);

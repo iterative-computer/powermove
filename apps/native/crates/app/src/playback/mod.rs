@@ -38,6 +38,207 @@ impl Controller {
     }
 }
 
+#[derive(Default)]
+struct ViewerUpdates {
+    /// The viewer's last status line shown (an error, or what a frame leaves
+    /// out): set when it changes, cleared only while no other message
+    /// replaced it.
+    line: Option<String>,
+    notice: ExtensionNotice,
+    studio: Option<(
+        Option<pm_engine_service::StudioRender>,
+        Option<pm_engine_service::studio::RefineProgress>,
+        pm_engine_service::ExportEstimateState,
+        u64,
+    )>,
+}
+
+impl ViewerUpdates {
+    fn frame(
+        &mut self,
+        status: &pm_engine_service::ViewerStatus,
+        v: &mut Controller,
+        cx: &mut gpui::Context<Controller>,
+    ) {
+        let next_studio_status = (
+            status.studio_render,
+            status.refine_progress,
+            status.export_estimate.clone(),
+            status.effective_quality.to_bits(),
+        );
+        if self.studio.as_ref() != Some(&next_studio_status) {
+            self.studio = Some(next_studio_status);
+            v.update_builtins(cx);
+        }
+        v.tell_presented(status.frame.as_ref());
+        #[cfg(target_os = "macos")]
+        v.settle_gizmos(status.frame.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        v.settle_gizmos(None);
+        v.watch_still(status.frame.as_ref(), cx);
+    }
+
+    fn say(
+        &mut self,
+        sample: &pm_engine_service::PlaybackTick,
+        v: &mut Controller,
+        cx: &mut gpui::Context<Controller>,
+    ) {
+        let status = &sample.status;
+        // One readable line; a longer report goes to Window ▸ Error Log.
+        let line = status.error.as_ref().map(|e| {
+            let (first, rest) = e.split_once('\n').unwrap_or((e, ""));
+            if rest.trim().is_empty() {
+                format!("Viewer: {first}")
+            } else {
+                crate::error_log::shared(cx).borrow_mut().push("Viewer", e);
+                format!("Viewer: {first} Details are in Window ▸ Error Log.")
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
+        let line = {
+            let prepares = pm_engine_service::preparing::is_long();
+            line.or_else(|| prepares.then(|| "Preparing 3D…".into()))
+        };
+        let line = line.or_else(|| self.notice.line(status));
+        #[cfg(not(target_os = "macos"))]
+        let line = line.or_else(|| status.refused_3d().map(|why| format!("{why}.")));
+        let line = line
+            .or_else(|| failures_line(status, v.published.as_deref()))
+            .or_else(|| status.notice());
+        if line != self.line {
+            // Layers newly left out (or back): Properties marks them.
+            v.update_builtins(cx);
+            match &line {
+                Some(text) => {
+                    v.message = text.clone();
+                    cx.notify();
+                }
+                None if self.line.as_ref() == Some(&v.message) => {
+                    v.message.clear();
+                    cx.notify();
+                }
+                None => {}
+            }
+            self.line = line;
+        }
+        let time = status.clock.map_or(0., |clock| {
+            clock.media_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
+        });
+        v.tick_builtins_at(sample.playing, time, cx);
+    }
+}
+
+fn report_layer_failures(status: &pm_engine_service::ViewerStatus, v: &Controller) {
+    if !status.layer_failures.is_empty() {
+        let contributions = v
+            .extensions
+            .host
+            .as_ref()
+            .and_then(|host| host.contributions());
+        record_layer_failures(
+            &mut v.errors.borrow_mut(),
+            &status.layer_failures,
+            |failure| {
+                layer_failure_source(failure, v.published.as_deref(), contributions.as_deref())
+            },
+        );
+    }
+}
+
+/// Whether one of the timeline head's controls is where the meter goes.
+fn meter_covered(
+    v: &Controller,
+    t: &gpui::Entity<crate::timeline_surface::TimelineSurface>,
+    geometry: Option<(pm_shell::layout::Rect, f32)>,
+    cx: &App,
+) -> bool {
+    geometry.zip(t.read(cx).audio_meter_place()).is_some_and(|((r, y), place)| {
+        let area = gpui::Bounds::new(
+            gpui::point(gpui::px(r.x + place.x as f32), gpui::px(r.y + y + place.y as f32)),
+            gpui::size(gpui::px(place.width as f32), gpui::px(place.height as f32)),
+        );
+        v.builtins.views.get("timeline").is_some_and(|view| view.read(cx).head_control_over(area))
+    })
+}
+
+fn meter_peaks(status: &pm_engine_service::ViewerStatus) -> Option<[f64; 2]> {
+    status.levels.as_ref().map(|l| {
+        std::array::from_fn(|i| {
+            l.master.peak.get(i).or(l.master.peak.first()).copied().unwrap_or(0.) as f64
+        })
+    })
+}
+
+/// Gives memory back once nothing has moved for three seconds.
+fn rest_when_idle(
+    gen_ref: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    expected: u64,
+    cx: &mut gpui::Context<Controller>,
+) {
+    cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+        if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
+            return;
+        }
+        let _ = this.update(cx, |v, _| {
+            if v.playing() {
+                return;
+            }
+            if let Some(runtime) = &v.builtins.runtime {
+                runtime.memory_pressure();
+            }
+            if let Some(host) = &v.extensions.host {
+                host.memory_pressure();
+            }
+            pm_engine_service::memory::pressure_relief();
+        });
+    })
+    .detach();
+}
+
+fn playback_event(v: &Controller, clock: &pm_protocol::clock::ClockSample, playing_now: bool) {
+    if let Some(runtime) = &v.builtins.runtime {
+        let seconds = clock.media_time.get() as f64
+            / pm_protocol::common::TICKS_PER_SECOND as f64;
+        runtime.emit_event(
+            "playback",
+            &serde_json::json!({
+                "playing": playing_now,
+                "time": seconds,
+                "rate": clock.rate.num as f64 / clock.rate.den.max(1) as f64,
+            }),
+        );
+    }
+}
+
+fn time_event(
+    v: &Controller,
+    clock: &pm_protocol::clock::ClockSample,
+    playing_now: bool,
+    film: bool,
+    last_time_event: &mut Option<(f64, std::time::Instant)>,
+) {
+    // The playhead for extensions (`events.on("time")`): about
+    // thirty times a second while it moves, and wherever it
+    // lands when stopped, so a panel never polls for it.
+    let seconds = clock.media_time.get() as f64
+        / pm_protocol::common::TICKS_PER_SECOND as f64;
+    let due = match *last_time_event {
+        None => true,
+        Some((at, when)) => {
+            (seconds - at).abs() > 1e-6
+                && (!playing_now || when.elapsed() >= std::time::Duration::from_millis(33))
+        }
+    };
+    if due && !film && let Some(runtime) = &v.builtins.runtime {
+        *last_time_event = Some((seconds, std::time::Instant::now()));
+        runtime.emit_event("time", &serde_json::json!({ "time": seconds, "playing": playing_now }));
+    }
+}
+
 /// When panels hear about the transport: every paused time change, and only
 /// the start and end of playback (S3: no GPUI repaint while playing).
 #[derive(Default)]

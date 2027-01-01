@@ -104,19 +104,9 @@ struct Stage {
 #[derive(Default)]
 struct Told {
     easing_skim: Option<Ticks>,
-    /// The viewer's last status line shown (an error, or what a frame leaves
-    /// out): set when it changes, cleared only while no other message
-    /// replaced it.
-    line: Option<String>,
+    updates: ViewerUpdates,
     /// Since when sound plays that no device takes, and whether it was said.
     unheard: Option<(Instant, bool)>,
-    notice: ExtensionNotice,
-    studio: Option<(
-        Option<pm_engine_service::StudioRender>,
-        Option<pm_engine_service::studio::RefineProgress>,
-        pm_engine_service::ExportEstimateState,
-        u64,
-    )>,
     playing: Option<bool>,
     /// The playhead as extensions last heard it (`time`), and when.
     time: Option<(f64, Instant)>,
@@ -246,45 +236,14 @@ impl Stage {
         if ours.is_some_and(|f| f.gpu_ok && f.completion_host_seconds.is_some()) {
             v.pro_media.first_frame_ready();
         }
-        let studio = (
-            status.studio_render,
-            status.refine_progress,
-            status.export_estimate.clone(),
-            status.effective_quality.to_bits(),
-        );
-        if self.told.studio.as_ref() != Some(&studio) {
-            self.told.studio = Some(studio);
-            v.update_builtins(cx);
-        }
-        v.tell_presented(frame);
-        v.settle_gizmos();
-        v.watch_still(frame, cx);
+        self.told.updates.frame(status, v, cx);
         // The front window's restored project is on screen: the other
         // restored windows open theirs now.
         if ours.is_some() {
             v.release_front();
         }
-        if !status.layer_failures.is_empty() {
-            let contributions = v
-                .extensions
-                .host
-                .as_ref()
-                .and_then(|host| host.contributions());
-            record_layer_failures(
-                &mut v.errors.borrow_mut(),
-                &status.layer_failures,
-                |failure| {
-                    layer_failure_source(failure, v.published.as_deref(), contributions.as_deref())
-                },
-            );
-        }
-        self.say(status, v, cx);
-        let seconds = |ticks: Ticks| ticks.get() as f64 / TICKS_PER_SECOND as f64;
-        v.tick_builtins_at(
-            sample.playing,
-            status.clock.map_or(0., |clock| seconds(clock.media_time)),
-            cx,
-        );
+        report_layer_failures(status, v);
+        self.told.updates.say(sample, v, cx);
         self.clock = status.clock;
         self.wants_display = status.wants_display;
         self.playing = false;
@@ -296,10 +255,7 @@ impl Stage {
             v.sync_easing_skim(&mut self.told.easing_skim, self.playing || playing, cx);
             self.tell_time(&clock, playing, v, cx);
         }
-        let peaks = status.levels.as_ref().map(|l| {
-            let peak = &l.master.peak;
-            std::array::from_fn(|i| f64::from(peak.get(i).or(peak.first()).copied().unwrap_or(0.)))
-        });
+        let peaks = meter_peaks(status);
         self.say_unheard(status.audio_without_device, peaks, v, cx);
         let Some(timeline) = v.builtins.timeline.clone() else {
             return false;
@@ -335,49 +291,6 @@ impl Stage {
         }
     }
 
-    /// One readable line of what is wrong; a longer report goes to the error
-    /// log.
-    fn say(
-        &mut self,
-        status: &pm_engine_service::ViewerStatus,
-        v: &mut Controller,
-        cx: &mut Context<Controller>,
-    ) {
-        let error = status.error.as_ref().map(|e| {
-            let (first, rest) = e.split_once('\n').unwrap_or((e, ""));
-            if rest.trim().is_empty() {
-                return format!("Viewer: {first}");
-            }
-            crate::error_log::shared(cx).borrow_mut().push("Viewer", e);
-            format!("Viewer: {first} Details are in Window ▸ Error Log.")
-        });
-        let prepares = pm_engine_service::preparing::is_long();
-        let line = error
-            .or_else(|| prepares.then(|| "Preparing 3D…".into()))
-            .or_else(|| self.told.notice.line(status))
-            // The same for each 3D layer: said at once, not layer by layer.
-            .or_else(|| status.refused_3d().map(|why| format!("{why}.")))
-            .or_else(|| failures_line(status, v.published.as_deref()))
-            .or_else(|| status.notice());
-        if line == self.told.line {
-            return;
-        }
-        // Layers newly left out (or back): Properties marks them.
-        v.update_builtins(cx);
-        match &line {
-            Some(text) => {
-                v.message = text.clone();
-                cx.notify();
-            }
-            None if self.told.line.as_ref() == Some(&v.message) => {
-                v.message.clear();
-                cx.notify();
-            }
-            None => {}
-        }
-        self.told.line = line;
-    }
-
     /// Extensions hear of the transport, and caches go once it rests.
     fn tell_time(
         &mut self,
@@ -387,7 +300,6 @@ impl Stage {
         cx: &mut Context<Controller>,
     ) {
         let ticks = clock.media_time.get();
-        let seconds = ticks as f64 / TICKS_PER_SECOND as f64;
         let told = &mut self.told;
         let turned = told.playing.replace(playing) != Some(playing);
         if told.activity.replace(ticks) != Some(ticks) || playing || turned {
@@ -396,32 +308,10 @@ impl Stage {
                 rest_when_idle(told.activity_gen.clone(), now, cx);
             }
         }
-        let Some(runtime) = &v.builtins.runtime else {
-            return;
-        };
         if turned {
-            runtime.emit_event(
-                "playback",
-                &serde_json::json!({
-                    "playing": playing,
-                    "time": seconds,
-                    "rate": clock.rate.num as f64 / clock.rate.den.max(1) as f64,
-                }),
-            );
+            playback_event(v, clock, playing);
         }
-        // The playhead (`events.on("time")`): about thirty times a second
-        // while it moves, and wherever it lands when stopped, so a panel never
-        // polls for it.
-        let due = told.time.is_none_or(|(at, when)| {
-            (seconds - at).abs() > 1e-6 && (!playing || when.elapsed() >= Duration::from_millis(33))
-        });
-        if due {
-            told.time = Some((seconds, Instant::now()));
-            runtime.emit_event(
-                "time",
-                &serde_json::json!({ "time": seconds, "playing": playing }),
-            );
-        }
+        time_event(v, clock, playing, false, &mut told.time);
     }
 
     /// Takes the engine's newest picture, with the outline that belongs to
@@ -484,7 +374,7 @@ impl Stage {
         let seconds = ticks as f64 / TICKS_PER_SECOND as f64;
         let format = pm_time::timecode::TimecodeFormat::for_rate(v.rate);
         let easing = v.builtins.timeline.clone().and_then(|t| {
-            let covered = meter_covered(v, &t, cx);
+            let covered = meter_covered(v, &t, v.builtins.timeline_place, cx);
             t.update(cx, |t, cx| {
                 t.set_native_audio_meter(true);
                 t.set_audio_meter_covered(covered, cx);
@@ -721,48 +611,6 @@ impl Stage {
             });
         }
     }
-}
-
-/// Whether one of the timeline head's controls is where the meter goes.
-fn meter_covered(
-    v: &Controller,
-    timeline: &Entity<crate::timeline_surface::TimelineSurface>,
-    cx: &gpui::App,
-) -> bool {
-    let place = v
-        .builtins
-        .timeline_place
-        .zip(timeline.read(cx).audio_meter_place());
-    place.is_some_and(|((r, y), place)| {
-        let area = Bounds::new(
-            point(px(r.x + place.x as f32), px(r.y + y + place.y as f32)),
-            size(px(place.width as f32), px(place.height as f32)),
-        );
-        let head = v.builtins.views.get("timeline");
-        head.is_some_and(|view| view.read(cx).head_control_over(area))
-    })
-}
-/// Gives memory back once nothing has moved for three seconds.
-fn rest_when_idle(generation: Arc<AtomicU64>, expected: u64, cx: &mut Context<Controller>) {
-    cx.spawn(async move |this, cx| {
-        cx.background_executor().timer(Duration::from_secs(3)).await;
-        if generation.load(Ordering::Acquire) != expected {
-            return;
-        }
-        let _ = this.update(cx, |v, _| {
-            if v.playing() {
-                return;
-            }
-            if let Some(runtime) = &v.builtins.runtime {
-                runtime.memory_pressure();
-            }
-            if let Some(host) = &v.extensions.host {
-                host.memory_pressure();
-            }
-            pm_engine_service::memory::pressure_relief();
-        });
-    })
-    .detach();
 }
 
 fn bounds(r: layout::Rect) -> Bounds<Pixels> {

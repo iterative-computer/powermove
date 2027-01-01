@@ -771,17 +771,10 @@ fn media_type(kind: &objc2::runtime::AnyObject) -> bool {
 /// Disk and Launch Services work: never on the main thread.
 pub fn media_document(path: &std::path::Path) -> Result<PathBuf, &'static str> {
     objc2::rc::autoreleasepool(|_| {
-        use std::os::unix::fs::PermissionsExt;
-        const MOVED: &str = "That file couldn’t be found. It may have moved.";
-        const REFUSED: &str = "That file isn’t an image, video or sound, so it wasn’t opened.";
-        let resolved = std::fs::canonicalize(path).map_err(|_| MOVED)?;
-        let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
-            return Err(REFUSED);
-        }
+        let resolved = media_file(path)?;
         match content_type(&resolved) {
             Some(kind) if media_type(&kind) => Ok(resolved),
-            _ => Err(REFUSED),
+            _ => Err(MEDIA_REFUSED),
         }
     })
 }
@@ -882,44 +875,17 @@ pub fn reveal(path: &std::path::Path) {
     })
 }
 
-pub(crate) fn local_link(resolved: &std::path::Path) -> LocalLink {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(metadata) = std::fs::symlink_metadata(resolved) else {
-        return LocalLink::Reveal;
-    };
-    if metadata.is_dir() {
-        // A package is a folder Finder opens as a file, in its own app.
-        let package = objc2::rc::autoreleasepool(|_| {
-            NSWorkspace::sharedWorkspace()
-                .isFilePackageAtPath(&NSString::from_str(&resolved.to_string_lossy()))
-        });
-        return if package {
-            LocalLink::Reveal
-        } else {
-            LocalLink::Folder
-        };
-    }
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
-        return LocalLink::Reveal;
-    }
-    let end = resolved
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let listed = LINKS
-        .iter()
-        .find(|(_, ends)| ends.split_whitespace().any(|e| e == end))
-        .map(|(link, _)| *link);
-    match listed {
-        Some(LocalLink::Text) if !is_text(resolved) => {}
-        Some(link) => return link,
-        None => {}
-    }
-    if media_document(resolved).is_ok() {
-        LocalLink::Document
-    } else {
+pub(super) fn directory_link(resolved: &std::path::Path) -> LocalLink {
+    // A package is a folder Finder opens as a file, in its own app.
+    let package = objc2::rc::autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .isFilePackageAtPath(&NSString::from_str(&resolved.to_string_lossy()))
+    });
+    return if package {
         LocalLink::Reveal
-    }
+    } else {
+        LocalLink::Folder
+    };
 }
 /// Opens a local file or folder linked from agent prose as [`local_link`]
 /// decides. A project is returned instead, for the app to open as it opens
