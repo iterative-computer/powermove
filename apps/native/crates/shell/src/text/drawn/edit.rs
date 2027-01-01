@@ -303,8 +303,8 @@ mod tests {
     #[test]
     fn utf16_ranges_clamp_to_scalar_and_document_boundaries() {
         let text = "ab🌊한";
-        assert_eq!(bytes(text, 3..usize::MAX), 6..7);
-        assert_eq!(bytes(text, 5..usize::MAX), 7..7);
+        assert_eq!(&text[bytes(text, 3..usize::MAX)], "한");
+        assert_eq!(bytes(text, 5..usize::MAX), text.len()..text.len());
         assert_eq!(utf16(text, 2..6), 2..4);
     }
 
