@@ -462,10 +462,22 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        let extension = suggested_name
+            .and_then(|name| Path::new(name).extension())
+            .and_then(|ext| ext.to_str());
+        self.prompt_for_new_path_with_extension(directory, suggested_name, extension)
+    }
+
+    fn prompt_for_new_path_with_extension(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        extension: Option<&str>,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
-        let _ = (done_tx.send(Ok(None)), directory, suggested_name);
+        let _ = (done_tx.send(Ok(None)), directory, suggested_name, extension);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
         let identifier = self.inner.window_identifier();
@@ -475,6 +487,7 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
             .spawn({
                 let directory = directory.to_owned();
                 let suggested_name = suggested_name.map(|s| s.to_owned());
+                let extension = extension.map(|s| SharedString::from(s.to_owned()));
 
                 async move {
                     let mut request_builder =
@@ -486,9 +499,6 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                             .expect("pathbuf should not be nul terminated");
 
                     if let Some(suggested_name) = suggested_name {
-                        let extension = Path::new(&suggested_name)
-                            .extension()
-                            .map(|extension| extension.to_string_lossy().into_owned().into());
                         request_builder = request_builder
                             .filters(file_filter(extension.as_slice()))
                             .current_name(suggested_name.as_str());
