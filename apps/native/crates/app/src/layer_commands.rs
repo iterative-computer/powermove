@@ -214,6 +214,10 @@ pub enum Clipboard {
 static CLIPBOARD: Mutex<Clipboard> = Mutex::new(Clipboard::Empty);
 
 pub fn shared_clipboard() -> Clipboard {
+    #[cfg(target_os = "linux")]
+    if !crate::platform::has_layer_copy() {
+        return Clipboard::Empty;
+    }
     CLIPBOARD.lock().unwrap().clone()
 }
 
@@ -231,7 +235,8 @@ pub fn can_paste_per_frame() -> bool {
 }
 
 fn has_copy() -> bool {
-    !matches!(*CLIPBOARD.lock().unwrap(), Clipboard::Empty)
+    // On Linux the platform checks the desktop marker with the other types.
+    cfg!(not(target_os = "linux")) && !matches!(*CLIPBOARD.lock().unwrap(), Clipboard::Empty)
 }
 
 #[derive(Debug)]
