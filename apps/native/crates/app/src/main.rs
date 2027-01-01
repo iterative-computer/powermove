@@ -554,6 +554,13 @@ fn main() -> Result<()> {
         headless_input::route_signals();
     }
     if args.first().is_some_and(|a| a == "--engine-job") {
+        // The ledger lies in the profile.
+        #[cfg(target_os = "linux")]
+        if let Some(ledger) = std::env::var_os(pm_engine_service::jobs::EXPORT_LEDGER_ENV)
+            && let Some(profile) = std::path::Path::new(&ledger).parent()
+        {
+            telemetry::install_crash_log(profile);
+        }
         return pm_engine_service::jobs::run_child();
     }
     if args.first().is_some_and(|a| a == "--smoke") {
@@ -693,9 +700,13 @@ fn main() -> Result<()> {
             !migrating,
             "Open Powermove once to finish copying your library"
         );
+        #[cfg(target_os = "linux")]
+        telemetry::install_crash_log(&profile);
         return mcp_services::headless(profile, exports, launch, false);
     }
     std::fs::create_dir_all(&profile)?;
+    #[cfg(target_os = "linux")]
+    telemetry::install_crash_log(&profile);
     // A second start on this profile hands what it was given to the first.
     #[cfg(target_os = "linux")]
     if platform::forward_launch(&profile, launch.take()) {

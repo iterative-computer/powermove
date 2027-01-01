@@ -1270,7 +1270,7 @@ pub fn keep_ready(executable: &Path) {
     });
 }
 /// The variable an export job reads its ledger folder from.
-const EXPORT_LEDGER_ENV: &str = "PM_EXPORT_LEDGER";
+pub const EXPORT_LEDGER_ENV: &str = "PM_EXPORT_LEDGER";
 static EXPORT_LEDGER: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 fn export_ledger() -> Option<std::path::PathBuf> {
     EXPORT_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).clone()
