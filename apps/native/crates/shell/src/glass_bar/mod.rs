@@ -21,6 +21,31 @@ pub use drawn::*;
 /// Room round the capsule inside the slot, so the system's glass edge and
 /// shadow are never clipped by the slot's wrapper.
 pub const MARGIN: f64 = 10.;
+/// The toolbar's glass pill (the tools group, the + pill), measured on
+/// macOS 26: the capsule's height.
+const PILL: f64 = 36.;
+/// The buttons' inset from the capsule's trailing end, and the label's lead.
+const INSET: f64 = 4.;
+const LEAD: f64 = 14.;
+/// A symbol button's width: the toolbar's tool segment.
+const SYMBOL_SEGMENT: f64 = 34.;
+/// How far a line's end fades when it is longer than its room (the
+/// timeline's text fade).
+const FADE: f64 = 20.;
+/// A two-line card's text block inset, top and bottom.
+const BLOCK_INSET: f64 = 7.;
+/// The room between a lead (spinner or symbol) and the label.
+const LEAD_GAP: f64 = 8.;
+/// The room between the label and what is said quietly after it.
+const TAIL_GAP: f64 = 12.;
+/// The side of a person's picture before the label.
+const FACE: f64 = 20.;
+/// A stacked card's text inset, and its buttons' inset from its edge (the
+/// card's radius is theirs plus this: concentric).
+const CARD_PAD: f64 = 14.;
+const CARD_INSET: f64 = 8.;
+/// The room between a stacked card's lines and its buttons.
+const CARD_GAP: f64 = 8.;
 
 /// One button: an SF Symbol (or vendored glyph) with its name, or a title.
 pub enum Item<'a> {
