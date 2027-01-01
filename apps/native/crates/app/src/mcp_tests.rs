@@ -1258,12 +1258,17 @@ fn unwindowed_jobs_pin_enabled_local_and_store_effects() {
     let ids: std::collections::BTreeSet<_> =
         first.definitions.iter().map(|d| d.id.as_str()).collect();
     assert!(ids.contains("synthetic-local.tint"), "{ids:?}");
-    // A Store extension loads only behind walls: none here yet but the Mac's.
-    assert_eq!(ids.contains("synthetic-store.tint"), cfg!(target_os = "macos"), "{ids:?}");
+    assert!(ids.contains("synthetic-store.tint"), "{ids:?}");
     assert!(!ids.contains("synthetic-disabled.tint"));
-    if let Some(tint) = first.definitions.iter().find(|d| d.id.as_str() == "synthetic-store.tint") {
-        assert_eq!(tint.origin, pm_protocol::definitions::DefinitionOrigin::Store);
-    }
+    assert_eq!(
+        first
+            .definitions
+            .iter()
+            .find(|d| d.id.as_str() == "synthetic-store.tint")
+            .unwrap()
+            .origin,
+        pm_protocol::definitions::DefinitionOrigin::Store
+    );
     first.validate().unwrap();
     let entry = f.host.kernel.state().extensions["synthetic-local"].clone();
     f.host
