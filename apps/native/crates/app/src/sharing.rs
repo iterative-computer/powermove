@@ -413,7 +413,12 @@ pub(crate) fn keys(profile: &Path, account: &str, cx: &App) -> Keys {
     let mut keys = cx.global::<Sharing>().keys.borrow_mut();
     keys.entry(account.to_owned()).or_insert_with(|| new_keys(profile, account)).clone()
 }
-#[cfg(not(debug_assertions))]
+#[cfg(all(not(debug_assertions), not(target_os = "macos")))]
+fn new_keys(_: &Path, _: &str) -> Keys {
+    use pm_cloud_client::person::Absent;
+    Keys { person: Arc::new(Absent), sync: Arc::new(Absent) }
+}
+#[cfg(all(not(debug_assertions), target_os = "macos"))]
 fn new_keys(profile: &Path, account: &str) -> Keys {
     use pm_cloud_client::person::Enclave;
     Keys { person: Arc::new(Enclave::new(profile, account)), sync: Arc::new(Enclave::quiet(profile, account)) }

@@ -2,7 +2,7 @@
 //! codec or filesystem work belongs on the UI thread.
 use crate::LockShared;
 use pm_kernel::Snapshot;
-use pm_promedia::export_panel::{Format, Options};
+use pm_promedia::export_panel::{Codec, Format, Options};
 use pm_protocol::{
     color::{OutputColor, Precision},
     common::{FrameRate, Size, TickRange, Ticks},
@@ -578,9 +578,9 @@ pub fn capabilities(
             result[name] = unchecked(name);
             continue;
         }
-        let check = (|| -> Result<(), String> {
+        let check = |codec: Codec| -> Result<(), String> {
             let mut options = options.clone();
-            options.format = format;
+            (options.format, options.codec) = (format, codec);
             let planned = plan(snapshot, &options, time)?;
             if format == Format::Json {
                 let root = snapshot.root().ok_or("Project closed")?;
@@ -622,11 +622,23 @@ pub fn capabilities(
                 .map_err(|e| e.to_string())?;
             let _encoder = pm_export::OutputSink::new(&plan.spec).map_err(|e| e.to_string())?;
             Ok(())
-        })();
-        result[name] = match check {
+        };
+        result[name] = match check(options.codec) {
             Ok(()) => json!({"available":true}),
             Err(reason) => unavailable(&reason),
         };
+        // A card that doesn't encode a picture this large in H.264 may in HEVC.
+        let other = match options.codec {
+            Codec::H264 => Codec::Hevc,
+            Codec::Hevc => Codec::H264,
+        };
+        if cfg!(not(target_os = "macos"))
+            && format == Format::Mp4
+            && result[name]["available"] == false
+            && check(other).is_ok()
+        {
+            result[name]["codec"] = json!(other);
+        }
     }
     result
 }
@@ -812,6 +824,19 @@ mod tests {
         for format in FORMATS {
             assert_eq!(found[format]["available"], made_here(format), "{format}: {found}");
         }
+    }
+    /// NVENC's H.264 ends at 4096: the sheet says so and still offers HEVC.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_picture_too_wide_for_h264_is_offered_in_hevc() {
+        let mut o = options();
+        (o.scale, o.width, o.height) = (pm_promedia::export_panel::Scale::Custom("custom".into()), 5000, 256);
+        let found = capabilities(&fixture(""), &o, 0., &BTreeMap::new());
+        assert_eq!(found["mp4"]["available"], false, "{found}");
+        assert_eq!(found["mp4"]["codec"], "hevc", "{found}");
+        o.codec = Codec::Hevc;
+        let found = capabilities(&fixture(""), &o, 0., &BTreeMap::new());
+        assert_eq!(found["mp4"], json!({"available":true}));
     }
     #[test]
     fn rational_work_range_and_frame_count_match_engine_half_up_rule() {

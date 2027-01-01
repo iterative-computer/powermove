@@ -238,8 +238,12 @@ pub fn room(spec: &ExportSpec, available: Option<u64>) -> Result<(), Error> {
     }
 }
 
-/// The memory a program can still take without anything being swapped out.
+/// The memory a program can still take without anything being swapped out. A
+/// box of the cloud's can't see it, and is told (`pm-machine`).
 fn available() -> Option<u64> {
+    if let Ok(told) = std::env::var("PM_MEMORY_FREE") {
+        return told.parse().ok();
+    }
     let all = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = all.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
     Some(line.trim().strip_suffix(" kB")?.parse::<u64>().ok()? * 1024)

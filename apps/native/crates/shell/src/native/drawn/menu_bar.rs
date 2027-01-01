@@ -226,10 +226,6 @@ pub(super) fn send(sender: &async_channel::Sender<Command>, key: &str, window: &
     }
 }
 
-pub(super) fn open(host: &Rc<RefCell<Host>>, window: &mut Window, cx: &mut App) {
-    open_at(host, None, window, cx)
-}
-
 pub(super) fn open_at(
     host: &Rc<RefCell<Host>>,
     anchor: Option<Bounds<Pixels>>,
@@ -423,7 +419,12 @@ pub(super) fn key_down(
     let chord = chord(event);
     match chord.as_str() {
         "f10" => {
-            open(host, window, cx);
+            let anchor = host
+                .borrow()
+                .chrome
+                .as_ref()
+                .and_then(|bar| bar.read(cx).place("shell.toolbar.menu"));
+            open_at(host, anchor, window, cx);
             return true;
         }
         "f11" => {

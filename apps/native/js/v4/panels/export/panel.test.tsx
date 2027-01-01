@@ -115,6 +115,24 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
     ],
   ],
   [
+    "a size H.264 ends below and HEVC doesn't",
+    (s) => {
+      s.capabilities.mp4 = {
+        available: false,
+        codec: "hevc",
+        reason: "Too large for H.264",
+      };
+    },
+    [
+      '~ ComboBox "Preset" = "Share (H.264)" (Settings to start from.): Share (H.264) (disabled) | Small File (HEVC) | Edit and Grade (ProRes 422 HQ) | Transparent (ProRes 4444) | — | Save as Preset…',
+      '~ ComboBox "Format" = "MP4 · H.264" (HEVC is 10-bit and smaller than H.264 at the same quality.): MP4 · H.264 (disabled) | MP4 · HEVC | QuickTime · ProRes | WebM · VP9',
+      '- Status "300 frames · 10 s · 1920×1080"',
+      '+ Status "Too large for H.264"',
+      '~ Button "Add to Queue" disabled',
+      '~ Button "Export" disabled',
+    ],
+  ],
+  [
     "a format no computer of this kind writes",
     (s) => {
       s.capabilities.prores = {
