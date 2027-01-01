@@ -928,8 +928,9 @@ impl Chrome {
                 // As wide as it can come to stand, its capsule and gap with it.
                 match item {
                     Item::Group { id, buttons } => {
-                        let seat = if buttons.len() > 1 { Seat::Set } else { Seat::Alone };
-                        (id.as_str(), self.width(item, seat, t, window) + 2. * INSET + SPACE_GAP)
+                        // One button is its own capsule.
+                        let (seat, around) = if buttons.len() > 1 { (Seat::Set, 2. * INSET) } else { (Seat::Alone, 0.) };
+                        (id.as_str(), self.width(item, seat, t, window) + around + SPACE_GAP)
                     }
                     Item::Words(_) => ("title", self.width(item, Seat::Alone, t, window) + SPACE_GAP),
                     _ => ("title", 0.),
