@@ -13,11 +13,9 @@ pub struct Fonts {
     make: Arc<dyn Fn() -> Box<dyn TextFonts> + Send + Sync>,
     tape: Option<Tape>,
     /// The font service these ask, and its generation when they were made.
-    #[cfg(target_os = "macos")]
     service: Option<(pm_render::text::host::RenderFonts, u64)>,
 }
 
-#[cfg(target_os = "macos")]
 impl From<&pm_render::text::host::RenderFonts> for Fonts {
     fn from(fonts: &pm_render::text::host::RenderFonts) -> Self {
         let service = Some((fonts.clone(), fonts.generation()));
@@ -32,14 +30,12 @@ impl Fonts {
         Self {
             make: Arc::new(make),
             tape: None,
-            #[cfg(target_os = "macos")]
             service: None,
         }
     }
 
     /// Whether text laid out with either is the same.
     pub(crate) fn same(&self, other: &Self) -> bool {
-        #[cfg(target_os = "macos")]
         if let (Some((own, at)), Some((others, then))) = (&self.service, &other.service) {
             return own.broker.is(&others.broker) && at == then;
         }
