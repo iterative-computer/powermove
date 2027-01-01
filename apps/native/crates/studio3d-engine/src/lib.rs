@@ -8,6 +8,7 @@ pub const OIDN: bool = cfg!(feature = "oidn");
 pub use pm_studio::{NVIDIA, bvh, environment, gpu, memory, sampling, math, mesh, nature, scatter, scene, terrain};
 pub mod allowed;
 pub mod compositor;
+pub mod drawing;
 pub mod extract;
 pub mod service;
 pub mod fast;
