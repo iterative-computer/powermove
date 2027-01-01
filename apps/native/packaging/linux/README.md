@@ -49,7 +49,7 @@ library it ships, and keeps those of the app and the compiler in
 `out/Powermove-debug`. Keep that folder with the build: it isn't shipped, and
 without it a crash log can't be read. A panic's log is
 `diagnostics/last-panic.log` in the profile. A crash in machine code, ours or a
-library's, leaves `diagnostics/crash-<time>-<pid>.log` there, and the last five
+library's, leaves `crashes/crash-<time>-<pid>.log` there, and the last five
 stay. The `build=` in both is the commit:
 
 ```sh
@@ -73,6 +73,11 @@ location, and again after moving the folder. It installs the desktop entry,
 icon and project type under the user's XDG data directory and leaves
 existing default applications alone. It is a plain `sh` script; the desktop's
 own `update-mime-database` and `update-desktop-database` read the new files.
+
+`Powermove/control` names what the app calls or reads outside its folder, in
+the form of a Debian package's control file: curl, the system's certificates,
+`file` and the desktop portal. `install-desktop` says which of the first three
+are missing. Keep it true when the app starts to use another program.
 
 `Powermove/install-desktop --remove` takes all of that out again, and
 Powermove out of the agent apps it was added to. It deletes what Powermove
