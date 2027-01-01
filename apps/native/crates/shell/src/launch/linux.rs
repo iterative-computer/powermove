@@ -82,6 +82,8 @@ pub(super) fn window_options() -> WindowOptions {
         .linux_window_background(LinuxWindowBackground::Transparent)
         .window_decorations(Some(WindowDecorations::Client))
         .app_id(APP_ID.to_owned())
+        // It plays as well while the popout has the keyboard.
+        .inactive_frame_interval(None)
 }
 pub(super) fn install_host(
     window: &mut Window,

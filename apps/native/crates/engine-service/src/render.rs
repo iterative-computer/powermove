@@ -409,7 +409,10 @@ impl FrameSpec {
 }
 /// The composition's size in whole pixels.
 fn composition_size(scene: &Scene) -> Option<Size> {
-    let comp = pm_eval::Comp::resolve(&scene.doc, &scene.comp).ok()?;
+    comp_size(&scene.doc, &scene.comp)
+}
+pub(crate) fn comp_size(doc: &pm_model::Document, comp: &str) -> Option<Size> {
+    let comp = pm_eval::Comp::resolve(doc, comp).ok()?;
     let side = |key: &str| {
         let v = pm_eval::node::to_number(comp.member(key)).round();
         (v.is_finite() && v >= 1. && v <= f64::from(u32::MAX)).then_some(v as u32)

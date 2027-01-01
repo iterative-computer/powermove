@@ -588,6 +588,618 @@
           "size": 151
         }
       ]
+    },
+    {
+      "package": "@openai/codex@0.179.0-linux-arm64",
+      "integrity": "sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==",
+      "entries": [
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/bwrap",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 529304
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/bin/codex",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 309405088
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/bin/codex-code-mode-host",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 61925720
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 43788448
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-path/rg",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 4371944
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgio-2.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 2673512
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libglib-2.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 1638232
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgmodule-2.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 16656
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgobject-2.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 512144
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstallocators-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 33952
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstapp-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 114744
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstaudio-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 625544
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstbase-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 593264
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstnet-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 78864
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstpbutils-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 358688
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstreamer-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 1764960
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstrtp-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 232400
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgsttag-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 287296
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstvideo-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 1108800
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libopus.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 501592
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libpcre2-8.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 413336
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libz.so.1",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 113168
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libffi.so.8",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 96960
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libintl.so.8",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 6920
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-package.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 206
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/manifest.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 4770
+        },
+        {
+          "name": "package/package.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 515
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/runtime.json",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 14536
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/sources.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 4911
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/NOTICE.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 2403
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/licenses/PCRE2.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 4011
+        },
+        {
+          "name": "package/README.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 3334
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstapp.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 7280
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstaudioconvert.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 43000
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstaudioresample.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 36520
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstcoreelements.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 489544
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstopus.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 73176
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstrtp.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 789912
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstrtpmanager.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 587632
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/licenses/LGPL-2.1.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 26431
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/licenses/libffi.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 1132
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/licenses/Opus.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 1945
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/licenses/proxy-libintl.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 25292
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/licenses/sljit.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 1444
+        },
+        {
+          "name": "package/vendor/aarch64-unknown-linux-musl/codex-resources/voice/licenses/zlib.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 1002
+        }
+      ]
+    },
+    {
+      "package": "@openai/codex@0.179.0-linux-x64",
+      "integrity": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==",
+      "entries": [
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/bwrap",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 492984
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/bin/codex",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 313966136
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/bin/codex-code-mode-host",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 58952216
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 41901992
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-path/rg",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 5220648
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgio-2.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 2336176
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libglib-2.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 1520592
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgmodule-2.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 15736
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgobject-2.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 455408
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstallocators-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 30352
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstapp-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 106128
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstaudio-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 637664
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstbase-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 573472
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstnet-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 74160
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstpbutils-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 323208
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstreamer-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 1582984
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstrtp-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 211696
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgsttag-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 273992
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstvideo-1.0.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 1006016
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libopus.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 563184
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libpcre2-8.so.0",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 441864
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libz.so.1",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 110112
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libffi.so.8",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 63088
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libintl.so.8",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 6304
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-package.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 205
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/manifest.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 4768
+        },
+        {
+          "name": "package/package.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 511
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/runtime.json",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 13941
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/sources.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 4911
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/NOTICE.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 2403
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/licenses/PCRE2.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 4011
+        },
+        {
+          "name": "package/README.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 3334
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstapp.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 6488
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstaudioconvert.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 41040
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstaudioresample.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 35248
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstcoreelements.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 479464
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstopus.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 73496
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstrtp.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 759304
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstrtpmanager.so",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 563976
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/licenses/LGPL-2.1.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 26431
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/licenses/libffi.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 1132
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/licenses/Opus.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 1945
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/licenses/proxy-libintl.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 25292
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/licenses/sljit.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 1444
+        },
+        {
+          "name": "package/vendor/x86_64-unknown-linux-musl/codex-resources/voice/licenses/zlib.txt",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 1002
+        }
+      ]
+    },
+    {
+      "package": "@anthropic-ai/claude-code-linux-arm64@2.1.354",
+      "integrity": "sha512-7NuhmtpsLy/A4SAg7MU1StPMSjnu20Ax1tB3Y22a1rinZR9bh2xl58eqotU8hltbcrQfrhvHkeUa0tfPl0TL4A==",
+      "entries": [
+        {
+          "name": "package/claude",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 350545480
+        },
+        {
+          "name": "package/package.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 295
+        },
+        {
+          "name": "package/LICENSE.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 147
+        },
+        {
+          "name": "package/README.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 152
+        }
+      ]
+    },
+    {
+      "package": "@anthropic-ai/claude-code-linux-x64@2.1.354",
+      "integrity": "sha512-+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ==",
+      "entries": [
+        {
+          "name": "package/claude",
+          "kind": "0",
+          "mode": "0o755",
+          "size": 326361776
+        },
+        {
+          "name": "package/package.json",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 289
+        },
+        {
+          "name": "package/LICENSE.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 147
+        },
+        {
+          "name": "package/README.md",
+          "kind": "0",
+          "mode": "0o644",
+          "size": 150
+        }
+      ]
     }
   ]
 }

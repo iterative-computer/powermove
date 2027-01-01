@@ -67,6 +67,7 @@ fn accounts(environment: Environment) -> (Arc<Accounts>, Arc<Mutex<Vec<String>>>
 }
 
 /// The app runs an approved Codex only when OpenAI signed all of it.
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs PM_CODEX_CANDIDATE"]
 fn it_and_its_helpers_are_signed_by_openai() {

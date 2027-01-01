@@ -48,7 +48,8 @@ impl Net for SystemNet {
                 method: request.method.into(),
                 headers: request.headers.to_vec(),
                 body: request.body.to_vec(),
-                max_response_bytes: 64 << 20,
+                // An agent's program (`runtime::install_with`) is the largest.
+                max_response_bytes: 512 << 20,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(3600),
             },
             Reach::Origin(crate::providers::origin_static(origin)),
@@ -105,7 +106,10 @@ pub fn attach_network(environment: &mut pm_agents::launch::Environment) {
 pub fn attach(environment: &mut pm_agents::launch::Environment) -> Arc<pm_agents::account::Opener> {
     // The app's one Keychain door: a development build named to the local
     // fakes answers from their fake store instead (`cloud::keychain`).
-    environment.secrets = Some(Arc::new(Keychain));
+    // Off the Mac there is nowhere to keep a secret yet.
+    if cfg!(target_os = "macos") {
+        environment.secrets = Some(Arc::new(Keychain));
+    }
     attach_network(environment);
     environment.keychain_prefix =
         crate::platform::bundle_id().unwrap_or_else(|| "com.powermove.native.dev".into());
@@ -124,7 +128,7 @@ pub fn attach(environment: &mut pm_agents::launch::Environment) -> Arc<pm_agents
             Ok(())
         })
     } else {
-        Arc::new(pm_agents::account::open_in_browser)
+        Arc::new(crate::platform::open_sign_in)
     }
 }
 fn follow_loopback(url: &str) {

@@ -8,8 +8,7 @@
 # What the footage reader opens comes from strangers, so FFmpeg is built with
 # the containers and decoders Powermove supports (required-components.tsv) and
 # the `file` protocol, and nothing else: of the parsers those that go with them.
-# H.264 and HEVC are encoded by an NVIDIA card (NVENC), whose driver is opened
-# when a movie is made.
+# H.264 and HEVC use NVENC or Vulkan Video. OpenH264 also runs on the CPU.
 #
 #   libs.sh <out> <work>     out/ffmpeg, out/media and out/oidn, for
 #                            PM_FFMPEG_DIR, PM_MEDIA_NATIVE_DIR and OIDN_DIR;
@@ -107,7 +106,12 @@ build_jpeg() {
     -DWITH_TURBOJPEG=ON -DWITH_JAVA=OFF -DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DWITH_SIMD=ON
   cmake --build "$WORK/build/jpeg" --target turbojpeg-static -j "$JOBS"
 }
+build_openh264() {
+  cd "$WORK/src/openh264"
+  CFLAGS="$FLAGS" make -j"$JOBS" PREFIX="$P" install-static
+}
 build_ffmpeg() {
+  export CPATH="$WORK/src/vulkan-headers/include"
   make -C "$WORK/src/nv-codec-headers" PREFIX="$P" install
   cd "$WORK/src/ffmpeg"
   local kinds=()
@@ -143,6 +147,7 @@ build_ffmpeg() {
     --enable-protocol=file --enable-parser="$parsers" --enable-bsfs --enable-decoder='pcm_*,hap' "${kinds[@]}" \
     --enable-muxer=webm,mov,mp4 --enable-encoder=libvpx_vp8,libvpx_vp9,libopus,aac \
     --enable-ffnvcodec --enable-nvenc --enable-encoder=h264_nvenc,hevc_nvenc \
+    --enable-vulkan --enable-encoder=h264_vulkan,hevc_vulkan --enable-libopenh264 --enable-encoder=libopenh264 \
     --enable-zlib --enable-libvpx --enable-libopus --enable-libdav1d \
     --pkg-config-flags=--static --extra-ldsoflags='-Wl,-rpath,\\\$\$\$\$ORIGIN' \
     --extra-ldexeflags='-Wl,--disable-new-dtags,-rpath,\\\$\$ORIGIN/../lib'
@@ -150,8 +155,8 @@ build_ffmpeg() {
   for forbidden in CONFIG_GPL CONFIG_NONFREE CONFIG_LIBX264 CONFIG_LIBX265 CONFIG_PRORES_KS_ENCODER CONFIG_PRORES_RAW_DECODER; do
     grep -qE "^#define $forbidden 0$" config.h config_components.h || { echo "$forbidden is not 0" >&2; exit 1; }
   done
-  grep -qE '^#define CONFIG_HEVC_NVENC_ENCODER 1$' config_components.h || { echo "no NVENC" >&2; exit 1; }
-  for component in DPX_DECODER PSD_DECODER TARGA_DECODER IMAGE_DPX_PIPE_DEMUXER IMAGE_PSD_PIPE_DEMUXER CAF_DEMUXER; do
+  for component in H264_NVENC_ENCODER HEVC_NVENC_ENCODER H264_VULKAN_ENCODER HEVC_VULKAN_ENCODER \
+    LIBOPENH264_ENCODER PRORES_DECODER DPX_DECODER PSD_DECODER TARGA_DECODER IMAGE_DPX_PIPE_DEMUXER IMAGE_PSD_PIPE_DEMUXER CAF_DEMUXER; do
     grep -qE "^#define CONFIG_${component} 1$" config_components.h || { echo "missing $component" >&2; exit 1; }
   done
   make -j"$JOBS"
@@ -179,7 +184,7 @@ build_oidn() {
   cp -R "$from/include" "$OUT/oidn/"
 }
 
-for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo nv-codec-headers ffmpeg "${OIDN[@]}"; do source_of "$name" & pids+=($!); done
+for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo nv-codec-headers vulkan-headers openh264 ffmpeg "${OIDN[@]}"; do source_of "$name" & pids+=($!); done
 for pid in "${pids[@]}"; do wait "$pid"; done
 
 # Ends at the first command that fails, which `build_x || …` would not.
@@ -189,7 +194,7 @@ build() {
 }
 # The small ones beside each other, then FFmpeg over them.
 pids=()
-for name in zlib libvpx opus dav1d openexr jpeg oidn; do
+for name in zlib libvpx opus dav1d openexr jpeg oidn openh264; do
   build "$name" &
   pids+=($!)
 done

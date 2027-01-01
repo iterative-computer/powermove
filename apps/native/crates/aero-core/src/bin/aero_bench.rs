@@ -65,8 +65,28 @@ fn allocations() -> u64 {
     COUNTED.with(Cell::get)
 }
 
+/// What the process uses on Linux, which counts no retired instructions for
+/// a process that asks about itself: those rows are 0 there.
+#[cfg(target_os = "linux")]
+mod used {
+    pub fn instructions() -> u64 {
+        0
+    }
+    pub fn resident() -> u64 {
+        let pages = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+        let pages: u64 = pages.split(' ').nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+        // SAFETY: sysconf has no preconditions.
+        pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64
+    }
+    pub fn threads() -> i32 {
+        std::fs::read_dir("/proc/self/task").map_or(0, |threads| threads.count() as i32)
+    }
+}
+#[cfg(target_os = "linux")]
+use used::{instructions, resident, threads};
 
 /// Instructions the process has retired.
+#[cfg(target_os = "macos")]
 fn instructions() -> u64 {
     // SAFETY: an all-zero rusage_info_v4 is valid; the call fills it.
     unsafe {
@@ -80,6 +100,7 @@ fn instructions() -> u64 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn resident() -> u64 {
     // SAFETY: as instructions(); PROC_PIDTASKINFO writes a proc_taskinfo.
     unsafe {
@@ -96,6 +117,7 @@ fn resident() -> u64 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn threads() -> i32 {
     // SAFETY: as resident().
     unsafe {

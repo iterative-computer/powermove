@@ -43,12 +43,7 @@ impl ProcessSpec {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            c.process_group(0);
-        }
-        crate::child::own_signals(&mut c).spawn()
+        crate::child::own_group(&mut c).spawn()
     }
 }
 pub enum Machine {
@@ -771,22 +766,7 @@ impl Outbox {
 }
 
 fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGTERM);
-    }
-    for _ in 0..20 {
-        if child.try_wait().ok().flatten().is_some() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    crate::child::end(child, Duration::from_millis(200));
 }
 
 #[cfg(test)]

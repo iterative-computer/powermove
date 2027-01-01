@@ -102,8 +102,8 @@ pub use native::{
 pub use native::chooser_rows::Spec as ChooserSpec;
 #[cfg(not(target_os = "macos"))]
 pub use native::{
-    PopupAt, ViewerPlace, menu_open, menu_overlay, over_window, popup, show_popup, show_popup_with_icons,
-    window_tabs,
+    PopupAt, ViewerPlace, menu_open, menu_overlay, over_window, popout_key_down, popout_key_up, popup,
+    show_popup, show_popup_with_icons, window_tabs,
 };
 #[cfg(target_os = "macos")]
 pub use native::{

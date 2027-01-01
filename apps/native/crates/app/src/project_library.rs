@@ -2538,15 +2538,18 @@ impl Render for ProjectLibrary {
                 || kit.search(None, Some("⌘F")),
                 |field| {
                     div()
-                        .flex_none()
                         .flex()
                         .items_center()
                         .h(px(m.control))
                         .child(field)
                 },
             )
-            .w(px(search_width));
-        let side = || div().flex().flex_1().min_w(px(0.)).items_center();
+            .w(px(search_width))
+            .flex_shrink_1()
+            .min_w(px(0.));
+        // In the middle while both sides leave it that: none gets narrower than
+        // what it holds, the search does.
+        let side = || div().flex().flex_1().items_center();
         let title_row =
             div()
                 .flex()

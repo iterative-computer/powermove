@@ -554,7 +554,7 @@ pub enum Failure {
 /// decoded and fits the joined words at the end ([`crate::align::Aligner`]
 /// in the app, a stand-in in tests).
 pub trait Refine: Sync {
-    fn begin(&self) -> Box<dyn Refining + Send + '_>;
+    fn begin<'a>(&'a self, cancel: &'a AtomicBool) -> Box<dyn Refining + Send + 'a>;
 }
 pub trait Refining {
     /// The next decoded samples, in order from the decoded start.
@@ -579,7 +579,7 @@ impl<'s> Refiner<'s> {
         let here = crate::priority::here();
         let thread = threads.spawn(move || {
             let _in = here.enter();
-            let mut refining = refine.begin();
+            let mut refining = refine.begin(cancel);
             while let Ok(samples) = reads.recv() {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
@@ -599,8 +599,8 @@ impl<'s> Refiner<'s> {
     }
 }
 impl Refine for crate::align::Aligner {
-    fn begin(&self) -> Box<dyn Refining + Send + '_> {
-        Box::new(self.stream())
+    fn begin<'a>(&'a self, cancel: &'a AtomicBool) -> Box<dyn Refining + Send + 'a> {
+        Box::new(self.stream_until(cancel))
     }
 }
 impl Refining for crate::align::Stream<'_> {
@@ -740,7 +740,13 @@ fn transcribe_beside(
         return Err(Failure::Cancelled);
     }
     let mut ear = None;
-    if let Some(retime) = refiner.and_then(Refiner::finish) {
+    let retime = refiner.and_then(Refiner::finish);
+    // A cancellation while the aligner finished used to publish and cache a
+    // transcript even though no caption layer was added.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Failure::Cancelled);
+    }
+    if let Some(retime) = retime {
         for w in words.iter_mut() {
             (w.start, w.end) = (w.start - offset, w.end - offset);
         }
@@ -1035,7 +1041,7 @@ mod tests {
     struct Loudest;
     struct Listened(Vec<f32>);
     impl Refine for Loudest {
-        fn begin(&self) -> Box<dyn Refining + Send + '_> {
+        fn begin<'a>(&'a self, _: &'a AtomicBool) -> Box<dyn Refining + Send + 'a> {
             Box::new(Listened(vec![]))
         }
     }
@@ -1056,6 +1062,35 @@ mod tests {
                 Some(vec![])
             })
         }
+    }
+    #[test]
+    fn cancelling_while_the_aligner_finishes_discards_the_result() {
+        struct LastWindow;
+        struct Stop<'a>(&'a AtomicBool);
+        impl Refine for LastWindow {
+            fn begin<'a>(&'a self, cancel: &'a AtomicBool) -> Box<dyn Refining + Send + 'a> {
+                Box::new(Stop(cancel))
+            }
+        }
+        impl Refining for Stop<'_> {
+            fn push(&mut self, _: &[f32]) {}
+            fn finish(self: Box<Self>) -> Retime {
+                self.0.store(true, Ordering::Relaxed);
+                Box::new(|_| panic!("a cancelled result must not be retimed"))
+            }
+        }
+        let result = transcribe_aligned(
+            &mut Echo(0),
+            &mut Blocks(vec![vec![0.; 16_000]]),
+            padded_span(None, None),
+            Some(1.),
+            Timing::Word,
+            None,
+            Some(&LastWindow),
+            &AtomicBool::new(false),
+            &mut |p| assert!(p < 1.),
+        );
+        assert!(matches!(result, Err(Failure::Cancelled)));
     }
     #[test]
     fn refined_words_keep_window_and_span_offsets() {

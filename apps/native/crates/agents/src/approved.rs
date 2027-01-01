@@ -44,9 +44,12 @@ fn domain(runtime: Runtime) -> &'static [u8] {
         Runtime::Codex => b"powermove-codex-runtime-v1\n",
     }
 }
-/// The public key approvals are signed for (base64, 32 bytes).
+/// The public key approvals are signed for (base64, 32 bytes). An approval
+/// names the Mac's packages and Apple's signatures only, so elsewhere a
+/// build's own pins are what runs.
 fn key(runtime: Runtime) -> &'static str {
     match runtime {
+        _ if !cfg!(target_os = "macos") => "",
         Runtime::Claude => include_str!("../fixtures/claude-approval-key.txt"),
         Runtime::Codex => include_str!("../fixtures/codex-approval-key.txt"),
     }
@@ -514,6 +517,9 @@ pub(crate) mod tests {
     /// is shared: one runtime's approval is never the other's.
     #[test]
     fn the_shipped_keys_are_empty_or_valid_and_apart() {
+        if !cfg!(target_os = "macos") {
+            return assert!(BOTH.iter().all(|runtime| key(*runtime).is_empty()), "approvals are the Mac's");
+        }
         for runtime in BOTH {
             let shipped = Approvals::new(runtime, Path::new("/"), &BTreeMap::new());
             assert!(key(runtime).trim().is_empty() || shipped.key.is_some());

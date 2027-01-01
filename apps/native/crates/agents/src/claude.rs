@@ -337,14 +337,7 @@ impl Client {
                     }
                 }
                 let result = if failed {
-                    RunResult::failure(
-                        if text(&v, "result").is_empty() {
-                            "Claude generation failed.".into()
-                        } else {
-                            text(&v, "result")
-                        },
-                        false,
-                    )
+                    RunResult::failure(why_failed(&v), false)
                 } else {
                     let output = v
                         .get("structured_output")
@@ -763,6 +756,24 @@ fn respond(id: &str, response: Value, e: &mut Effects) {
     e.outgoing.push(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}));
 }
 
+/// What a failed result says went wrong: its text, or its list of errors
+/// (a run that never started).
+fn why_failed(result: &Value) -> String {
+    let said = text(result, "result");
+    let why = if said.is_empty() { result["errors"][0].as_str().unwrap_or_default().to_owned() } else { said };
+    if why.is_empty() {
+        return "Claude generation failed.".into();
+    }
+    if !why.contains("Sandbox required but unavailable") {
+        return why;
+    }
+    if why.contains("AppArmor") {
+        "This system doesn’t let Claude Code keep its commands to your project. Add bubblewrap’s AppArmor profile, then send your request again."
+    } else {
+        "Claude Code needs bubblewrap and socat to keep its commands to your project. Install both with your system’s package manager, then send your request again."
+    }
+    .into()
+}
 #[cfg(test)]
 mod steering_tests {
     use super::*;
@@ -932,5 +943,20 @@ mod steering_tests {
         let r3 = c.receive(json!({"type":"result","result":"Verified."}));
         assert!(r3.close_stdin);
         assert!(r3.events.iter().any(|e| matches!(e, Event::Completed { .. })));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_run_that_never_started_says_why() {
+        let why = |v| super::why_failed(&v);
+        assert_eq!(why(serde_json::json!({"result": "Overloaded", "errors": ["no"]})), "Overloaded");
+        assert_eq!(why(serde_json::json!({"errors": ["No conversation found"]})), "No conversation found");
+        assert_eq!(why(serde_json::json!({})), "Claude generation failed.");
+        let missing = "Sandbox required but unavailable: socat not installed";
+        assert!(why(serde_json::json!({"errors": [missing]})).contains("Install both"));
+        let refused = "Sandbox required but unavailable: Ubuntu's AppArmor restriction stops bubblewrap";
+        assert!(why(serde_json::json!({"errors": [refused]})).contains("AppArmor profile"));
     }
 }

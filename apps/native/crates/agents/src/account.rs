@@ -210,6 +210,8 @@ pub fn allow_browser_from_env() -> bool {
     std::env::var_os("PM_NATIVE_ALLOW_BROWSER").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 /// The browser hop, a parameter because it is the one step a test must not take.
+/// (Linux has the desktop's own way, which the app gives.)
+#[cfg(target_os = "macos")]
 pub fn open_in_browser(url: &str) -> Result<(), String> {
     // A development or lane build never opens the person's browser unless
     // explicitly opted in for interactive local testing (`PM_NATIVE_ALLOW_BROWSER=1`).
@@ -427,6 +429,10 @@ impl Accounts {
     pub fn connect_openai_key(self: &Arc<Self>, key: String) {
         self.keys.lock().unwrap().pending_openai = Some(key);
         self.start(Provider::Chatgpt, Job::ConnectKey);
+    }
+    /// Whether a key of the person's own can be kept here.
+    pub fn keeps_keys(&self) -> bool {
+        self.environment.provider_keys()
     }
     pub fn anthropic(&self) -> KeyState {
         self.keys.lock().unwrap().anthropic.clone()
@@ -902,7 +908,7 @@ impl Accounts {
         let root = self.environment.runtimes_root();
         let stop = Arc::new(AtomicBool::new(false));
         let mut registry =
-            crate::runtime::NpmRegistry::for_vars(&self.environment.vars).stopped_by(stop.clone());
+            crate::runtime::NpmRegistry::of(&self.environment).stopped_by(stop.clone());
         /// Ends the Cancel watcher however the install ends (a panic too).
         struct Done<'a>(&'a AtomicBool);
         impl Drop for Done<'_> {
@@ -995,7 +1001,7 @@ impl Accounts {
         if !cancel.load(Ordering::Acquire) && self.environment.approvals(runtime).asks(updates) {
             // What the person asks for next ends this request too.
             let stop = self.slots.lock().unwrap().get(provider.name()).map(|s| s.cancel.clone());
-            let registry = crate::runtime::NpmRegistry::for_vars(&self.environment.vars);
+            let registry = crate::runtime::NpmRegistry::of(&self.environment);
             self.publish(provider, status.clone());
             upgrading(true);
             self.check_approval(runtime, updates, &registry.stopped_by(stop.unwrap_or_default()));
@@ -1335,7 +1341,7 @@ impl Accounts {
         vars.insert("BROWSER".into(), handoff.script.display().to_string());
         vars.insert("PM_SIGN_IN_PAGE".into(), handoff.page.display().to_string());
         let mut child = SignIn::start(
-            crate::child::own_signals(
+            crate::child::own_group(
                 Command::new(binary)
                     .args(["auth", "login", "--claudeai"])
                     .env_clear()
@@ -1560,8 +1566,7 @@ impl SignIn {
     }
     fn stop(&mut self) {
         let mut running = Self::running();
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        crate::child::end(&mut self.0, Duration::ZERO);
         running.remove(&self.0.id());
     }
 }
@@ -1578,8 +1583,8 @@ pub fn end_sign_ins() {
             }
         };
         for (process, handoff) in std::mem::take(&mut *running) {
-            // SAFETY: our own child, not yet reaped.
-            unsafe { libc::kill(process as libc::pid_t, libc::SIGKILL) };
+            // SAFETY: the group of our own child, not yet reaped.
+            unsafe { libc::kill(-(process as libc::pid_t), libc::SIGKILL) };
             let _ = std::fs::remove_dir_all(handoff);
         }
         return;
@@ -2122,7 +2127,7 @@ impl Peer {
         args: &[&str],
         vars: BTreeMap<String, String>,
     ) -> Result<Self, String> {
-        let mut child = crate::child::own_signals(
+        let mut child = crate::child::own_group(
             Command::new(binary)
                 .args(args)
                 .env_clear()
@@ -2187,8 +2192,7 @@ impl Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::child::end(&mut self.child, Duration::ZERO);
     }
 }
 /// Runs one CLI step, bounded and cancellable. Returns its code and combined output.
@@ -2199,7 +2203,7 @@ fn run(
     wait: Duration,
     cancel: &AtomicBool,
 ) -> Result<(Option<i32>, String), String> {
-    let mut child = crate::child::own_signals(
+    let mut child = crate::child::own_group(
         Command::new(binary)
             .args(args)
             .env_clear()
@@ -2225,8 +2229,7 @@ fn run(
             break status.code();
         }
         if cancel.load(Ordering::Acquire) || Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::child::end(&mut child, Duration::ZERO);
             return Err("Sign-in was cancelled or timed out. Try again.".into());
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -2826,6 +2829,8 @@ for line in sys.stdin:
         fn environment(&self, npm: &Npm, vars: &[(&str, String)]) -> Environment {
             let mut all = BTreeMap::from([
                 ("HOME".to_owned(), self.0.display().to_string()),
+                // Off the Mac nobody's own login is looked for without it.
+                ("PM_AGENT_IMPORT_HOME".to_owned(), self.0.display().to_string()),
                 ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
                 ("PM_AGENT_FAKE_REGISTRY".to_owned(), npm.url().to_owned()),
             ]);
@@ -2949,14 +2954,13 @@ for line in sys.stdin:
         let arch = if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" };
         let (name, entry, version) = match runtime {
             Runtime::Claude => (
-                format!("@anthropic-ai%2Fclaude-code-darwin-{arch}"),
+                format!("@anthropic-ai%2Fclaude-code-{}-{arch}", crate::runtime::SYSTEM),
                 "package/claude".to_owned(),
                 version.to_owned(),
             ),
             Runtime::Codex => {
-                let triple = if arch == "x64" { "x86_64" } else { "aarch64" };
-                let entry = format!("package/vendor/{triple}-apple-darwin/bin/codex");
-                ("@openai%2Fcodex".to_owned(), entry, format!("{version}-darwin-{arch}"))
+                let entry = format!("package/vendor/{}/bin/codex", crate::runtime::current_arch().triple());
+                ("@openai%2Fcodex".to_owned(), entry, format!("{version}-{}-{arch}", crate::runtime::SYSTEM))
             }
         };
         let mut head = [0u8; 512];

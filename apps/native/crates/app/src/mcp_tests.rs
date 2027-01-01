@@ -1906,7 +1906,6 @@ fn agent_native_plan_preserves_a_concurrent_editors_history_group() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "Aero has no core here yet")]
 fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
     use pm_agents::{
         Access, Event, Provider, RunResult,
@@ -2125,7 +2124,6 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
 /// pass the app binary as PM_TIMELINE_ENGINE_WORKER for project frames, and
 /// PM_COLOUR_GRADE_STILLS for a folder to keep before/after stills in.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "Aero has no core here yet")]
 fn aero_colour_grades_footage_with_no_failed_call() {
     use base64::Engine as _;
     use pm_agents::{
@@ -3226,7 +3224,6 @@ fn opening_an_existing_project_makes_no_load_time_rewrite() {
 /// edits the Powermove project with `script`, streaming shell output into the
 /// Agent panel trace.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "Aero has no core here yet")]
 fn aero_full_coding_agent_runs_ffprobe_edits_external_file_and_edits_project_with_script() {
     use pm_agents::aero::{self, Model, Options, Reply};
     use std::sync::atomic::{AtomicUsize, Ordering};

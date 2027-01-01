@@ -26,6 +26,8 @@
 //! Until the person asks, no credential is read: only whether a login exists
 //! (a file's metadata, a Keychain item's attributes). Stopping only unlinks:
 //! signing out would revoke the shared tokens and sign the CLI out too.
+//!
+//! The Mac only: elsewhere no login but Powermove's own is looked for.
 use crate::{Provider, launch::Environment};
 use std::{
     fs,
@@ -57,6 +59,9 @@ fn person_home(env: &Environment) -> Option<(PathBuf, bool)> {
         && let Some(home) = env.vars.get("PM_AGENT_IMPORT_HOME").filter(|h| h.starts_with('/'))
     {
         return Some((PathBuf::from(home), false));
+    }
+    if !cfg!(target_os = "macos") {
+        return None;
     }
     let home = env.vars.get("HOME").filter(|h| h.starts_with('/')).map(PathBuf::from)?;
     // Claude Code's default store (the unsuffixed Keychain item) is the
@@ -308,7 +313,7 @@ mod tests {
             Environment {
                 profile: self.0.join("profile"),
                 vars: BTreeMap::from([
-                    ("HOME".into(), self.0.join("person").display().to_string()),
+                    ("PM_AGENT_IMPORT_HOME".into(), self.0.join("person").display().to_string()),
                     ("USER".into(), "import-test".into()),
                 ]),
                 ..Default::default()

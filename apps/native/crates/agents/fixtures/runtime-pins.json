@@ -18,6 +18,26 @@
     {
       "package": "@openai/codex-darwin-x64",
       "integrity": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ=="
+    },
+    {
+      "package": "@anthropic-ai/claude-code-linux-arm64",
+      "integrity": "sha512-7NuhmtpsLy/A4SAg7MU1StPMSjnu20Ax1tB3Y22a1rinZR9bh2xl58eqotU8hltbcrQfrhvHkeUa0tfPl0TL4A==",
+      "size": 170237569
+    },
+    {
+      "package": "@anthropic-ai/claude-code-linux-x64",
+      "integrity": "sha512-+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ==",
+      "size": 165696364
+    },
+    {
+      "package": "@openai/codex-linux-arm64",
+      "integrity": "sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==",
+      "size": 164365594
+    },
+    {
+      "package": "@openai/codex-linux-x64",
+      "integrity": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==",
+      "size": 161972582
     }
   ]
 }

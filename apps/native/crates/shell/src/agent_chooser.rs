@@ -245,7 +245,7 @@ impl ChooserView {
             s.frames
                 .iter()
                 .find(|(i, f)| {
-                    choosable(&s.spec.rows[*i])
+                    s.spec.rows[*i].choosable()
                         && at.y >= f.origin.y
                         && at.y < f.origin.y + f.size.height
                 })
@@ -254,10 +254,6 @@ impl ChooserView {
         state.borrow_mut().lit = row;
         light(&state);
     }
-}
-
-fn choosable(row: &Row) -> bool {
-    matches!(row.part, Some(Part::Model | Part::Effort)) && !row.disabled
 }
 
 /// Sends the chosen row; a row that does not stay closes the chooser.
@@ -403,31 +399,10 @@ fn key(state: &Rc<RefCell<State>>, key: &str) -> bool {
         "up" | "down" => {
             {
                 let mut s = state.borrow_mut();
-                let rows: Vec<usize> = s
-                    .spec
-                    .listed(&s.query)
-                    .into_iter()
-                    .filter(|&i| choosable(&s.spec.rows[i]))
-                    .collect();
-                if rows.is_empty() {
+                let Some(next) = s.spec.step(&s.query, s.lit, key == "up") else {
                     return true;
-                }
-                // The reasoning menu's walk starts from the current level.
-                let at = s
-                    .lit
-                    .or_else(|| {
-                        (s.spec.menu == Menu::Effort)
-                            .then(|| rows.iter().copied().find(|&i| s.spec.rows[i].checked))
-                            .flatten()
-                    })
-                    .and_then(|l| rows.iter().position(|&i| i == l));
-                let next = match (at, key) {
-                    (None, "up") => rows.len() - 1,
-                    (None, _) => 0,
-                    (Some(p), "up") => (p + rows.len() - 1) % rows.len(),
-                    (Some(p), _) => (p + 1) % rows.len(),
                 };
-                s.lit = Some(rows[next]);
+                s.lit = Some(next);
             }
             light(state);
             true
@@ -435,14 +410,7 @@ fn key(state: &Rc<RefCell<State>>, key: &str) -> bool {
         "enter" => {
             let lit = {
                 let s = state.borrow();
-                let listed = s.spec.listed(&s.query);
-                s.lit
-                    .or_else(|| {
-                        (s.spec.menu == Menu::Effort)
-                            .then(|| listed.iter().copied().find(|&i| s.spec.rows[i].checked))
-                            .flatten()
-                    })
-                    .or_else(|| listed.into_iter().find(|&i| choosable(&s.spec.rows[i])))
+                s.spec.chosen(&s.query, s.lit)
             };
             if let Some(index) = lit {
                 choose(state, index);
@@ -1689,7 +1657,7 @@ mod tests {
         // A query never hides a level (the menu has no search).
         assert_eq!(spec.listed("max"), vec![0, 1, 2, 3, 4]);
         assert!(spec.numbered("").is_empty());
-        assert!(spec.listed("").iter().all(|&i| choosable(&spec.rows[i])));
+        assert!(spec.listed("").iter().all(|&i| spec.rows[i].choosable()));
         assert!(spec.rows[2].checked);
     }
 }

@@ -59,6 +59,7 @@ import {
   type ToolDetail,
   type ToolsRow,
   modelDisplayName,
+  localWords,
 } from "./present";
 import { SHOW_AFTER_MS, StatusPill, quietProvider, turnPhase, useTurnClock } from "./pill";
 
@@ -405,6 +406,8 @@ const CitationContext = createContext<{
 const ProseSendContext = createContext<Send | null>(null);
 /** The colour the conversation stands on: a wide table fades into it. */
 const GroundContext = createContext("colors.panel");
+/** The system, where it isn't a Mac. */
+const SystemContext = createContext<string | undefined>(undefined);
 function QuoteSource({
   id,
   text,
@@ -1628,7 +1631,7 @@ function Gate({
     : (!n.signedOut && n.reason) ||
       n.signInFailure ||
       (local
-        ? "Run a model on this Mac with Ollama or LM Studio, or use an API key from OpenRouter, OpenAI, Anthropic, Google and others."
+        ? localWords("Run a model on this Mac with Ollama or LM Studio, or use an API key from OpenRouter, OpenAI, Anthropic, Google and others.", n.system)
         : `Use your ${name} subscription to power the Powermove agent.`);
   return (
     <div
@@ -1844,7 +1847,8 @@ function ErrorNotice({
   id: string;
 }) {
   const [open, setOpen] = useState(false);
-  const p = presentError(raw, who);
+  const shown = presentError(raw, who);
+  const p = { ...shown, message: localWords(shown.message, useContext(SystemContext)) };
   const reconnect = p.title === SIGN_IN_TITLE ? signIn : undefined;
   const title =
     fallbackTitle && p.title === "Something needs attention"
@@ -2296,12 +2300,13 @@ function Finder({
   name: string;
   send: Send;
 }) {
+  const show = localWords("Show in Finder", useContext(SystemContext));
   return (
     <button
       id={id}
       role="button"
-      title="Show in Finder"
-      label={`Show ${name} in Finder`}
+      title={show}
+      label={show.replace(" ", () => ` ${name} `)}
       tabIndex={0}
       metadata={{ ...hoverFile, symbol: "finder" }}
       style={{
@@ -2471,6 +2476,7 @@ function FolderRow({
   send: Send;
 }) {
   const files = Array.isArray(item.children) ? item.children.map(obj) : [];
+  const show = localWords("Show in Finder", useContext(SystemContext));
   const [open, setOpen] = useState(false);
   // Keep the rows for the exit animation, then remove their focus targets.
   const [closing, setClosing] = useState(false);
@@ -2485,7 +2491,7 @@ function FolderRow({
     count && files.every((f) => f.kind === "video") ? "video" : "media file";
   const summary = count
     ? `${count}${item.more ? "+" : ""} ${noun}${count === 1 ? "" : "s"}`
-    : "Show in Finder";
+    : show;
   return (
     <div style={fileGroup}>
       <div style={{ ...fileRow, paddingRight: t("metrics.gap") }}>
@@ -4604,14 +4610,14 @@ function Composer({
             ? `Checking your ${providerName(harness)} sign-in…`
             : n.findingModels && !harnessSignedOut(s, n)
               ? "Finding models…"
-              : signInCopy(harness);
+              : (harness === "aero" && n.aeroAway) || signInCopy(harness);
       options.push({ kind: "status", label: status, value: "" });
       options.push(
         fault
           ? { kind: "action", label: "Try Again", value: "retry:" }
           : waiting && n.signInPage
             ? { kind: "action", label: "Open Sign-In Page", value: "signInPage:" }
-          : harness === "aero"
+          : harness === "aero" && !n.aeroAway
             ? { kind: "action", label: "Sign In to Powermove…", value: "providers:" }
             : { kind: "action", label: "Connect a provider…", value: "providers:" },
       );
@@ -5160,7 +5166,7 @@ function Composer({
           docked={n.presentation === "docked"}
           mark={
             signedOut
-              ? s.settings.provider === "aero"
+              ? s.settings.provider === "aero" && !n.aeroAway
                 ? "powermove"
                 : null
               : harness
@@ -5169,7 +5175,7 @@ function Composer({
           }
           model={
             signedOut
-              ? s.settings.provider === "aero"
+              ? s.settings.provider === "aero" && !n.aeroAway
                 ? "Sign in to Powermove"
                 : "Connect a provider"
               : harness
@@ -5923,13 +5929,15 @@ export function AgentView({
     </div>
   );
   return (
-    <GroundContext.Provider value={popover ? "colors.floating" : "colors.panel"}>
-      <ProseSendContext.Provider value={send}>
-        <CitationContext.Provider value={citationContext}>
-          {content}
-        </CitationContext.Provider>
-      </ProseSendContext.Provider>
-    </GroundContext.Provider>
+    <SystemContext.Provider value={n.system}>
+      <GroundContext.Provider value={popover ? "colors.floating" : "colors.panel"}>
+        <ProseSendContext.Provider value={send}>
+          <CitationContext.Provider value={citationContext}>
+            {content}
+          </CitationContext.Provider>
+        </ProseSendContext.Provider>
+      </GroundContext.Provider>
+    </SystemContext.Provider>
   );
 }
 /** Mounted extension; onError is required so rejected work is never silently lost. */
