@@ -1588,10 +1588,10 @@ impl SurfaceView {
                 v.compile_out = false;
                 if ticket != v.latest {
                     v.start_compile(cx);
-                    return None;
+                } else {
+                    v.compile_wanted = None;
                 }
-                v.compile_wanted = None;
-                Some(v.window)
+                (!v.overtaken(compiled.as_ref()?)).then_some(v.window)
             }) else {
                 return;
             };
@@ -1612,8 +1612,20 @@ impl SurfaceView {
         })
         .detach();
     }
+    /// A newer tree is on its way and this one isn't worth showing first. It
+    /// is where it only says something newer than what is shown: an export's
+    /// progress comes faster than a busy computer compiles it, and its sheet
+    /// stood still when each tree waited for the last. Not in another theme,
+    /// nor where a panel keeps step with others (the timeline, a selection).
+    fn overtaken(&self, compiled: &Compiled) -> bool {
+        compiled.ticket != self.latest
+            && (compiled.ticket <= self.shown
+                || compiled.outline.is_some()
+                || follows_selection(&compiled.publication.panel)
+                || !Arc::ptr_eq(&compiled.table, self.desired_table()))
+    }
     fn install(&mut self, compiled: Compiled, window: &mut Window, cx: &mut Context<Self>) {
-        if compiled.ticket != self.latest {
+        if self.overtaken(&compiled) {
             return;
         }
         let timeline = self

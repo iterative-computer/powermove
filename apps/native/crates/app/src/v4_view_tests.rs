@@ -354,6 +354,35 @@ fn a_click_survives_a_burst_of_panel_publications(cx: &mut TestAppContext) {
     assert_eq!(events(&view, &mut vcx), vec![(1, "click".to_owned())]);
 }
 
+/// An export's progress came faster than a busy computer compiled it, and the
+/// sheet stood still till the updates stopped.
+#[gpui::test]
+fn a_panel_shows_what_it_compiled_while_newer_trees_keep_coming(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let tree = |label: &str| {
+        let mut ops = node_ops(1, 0, "div", json!({"id":"progress"}), &[]);
+        ops.push(Op::SetText { id: 1, text: label.into() });
+        synthetic(&rig, ops)
+    };
+    let (view, mut vcx) = window(cx, &rig, tree("Frame 0"), Default::default());
+    vcx.run_until_parked();
+    let first = view.read_with(&vcx, |v, _| v.shown());
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    vcx.update(|_, cx| cx.observe(&view, move |v, cx| sink.borrow_mut().push(v.read(cx).shown())).detach());
+    view.update(&mut vcx, |v, cx| {
+        v.publish(tree("Frame 1"), cx);
+        v.publish(tree("Frame 2"), cx);
+        v.publish(tree("Frame 3"), cx);
+    });
+    settle(cx, |cx| !view.read_with(cx, |v, _| v.compiling()));
+    let mut seen = seen.take();
+    seen.dedup();
+    assert!(seen.len() >= 2 && seen.iter().all(|shown| *shown > first), "only the last was shown: {seen:?}");
+    assert_eq!(seen.last(), Some(&(first + 3)), "and the newest in the end");
+}
+
 /// A drawn canvas that skims (Final Cut's timeline): entering it and moving
 /// over it with no button down say where in it the pointer is, in its own
 /// points, beside `{ u, v }`. Without them every skim read its start.
