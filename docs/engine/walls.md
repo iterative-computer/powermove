@@ -141,7 +141,7 @@ is never opened as a video there.
 | a layer's file isn't there (21) | `missing` |
 | no room (51, or before it began) | `disk` |
 | the video failed its check (60) | `broken` |
-| a box used up its memory, or the card has too little for the 3D (45) | `memory` |
+| a box used up its memory, the card has too little for the 3D (45), or the machine for its encoder (46) | `memory` |
 | too much time, a signal, or anything else | `crashed` |
 | a file isn't what the list says, or the server's name leads nowhere | `lost` |
 | a wall isn't there, or doesn't hold | `walls` |
