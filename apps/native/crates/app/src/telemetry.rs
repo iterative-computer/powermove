@@ -344,7 +344,7 @@ pub fn note_source(slot: &mut Option<Opening>, source: &pm_kernel::session::Sess
     use pm_kernel::session::SessionSource;
     let source = match source {
         SessionSource::File(_) => pm_telemetry::OpenSource::File,
-        SessionSource::New(_) => pm_telemetry::OpenSource::New,
+        SessionSource::New(_) | SessionSource::Created(_) => pm_telemetry::OpenSource::New,
         SessionSource::Library { .. } => home_source(),
     };
     match slot {

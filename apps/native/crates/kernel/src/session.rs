@@ -20,7 +20,11 @@ pub struct SessionHandle {
 pub enum SessionSource {
     Library { profile: PathBuf, project: String },
     File(PathBuf),
+    /// A blank project Home leaves out until it is saved or edited.
     New(Value),
+    /// A new project an agent asked for: kept from the start, blank or not,
+    /// so the open's own save is the only one it needs.
+    Created(Value),
 }
 #[derive(Debug)]
 pub enum ShellCall {
@@ -1927,6 +1931,7 @@ impl Kernel {
             source => source,
         };
         let original_source = source.clone();
+        let created = matches!(source, SessionSource::Created(_));
         let mut decision = OpenDecision::Writable;
         let mut lock = None;
         let mut meta = Value::Object(Map::new());
@@ -1935,13 +1940,16 @@ impl Kernel {
         let mut maybe_left: Option<(String, String)> = None;
         let mut pre_recovered = None;
         let (mut source, destination, base) = match source {
-            SessionSource::New(value) => {
+            SessionSource::New(value) | SessionSource::Created(value) => {
                 let w = self
                     .library
                     .as_ref()
                     .ok_or_else(|| failure("Attach a native library first"))?;
                 if w.store().load(&id).map_err(failure)?.is_some() {
                     return Err(failure("Project id already exists"));
+                }
+                if created && let Value::Object(m) = &mut meta {
+                    m.insert("unsavedNew", Value::Bool(false));
                 }
                 let value = with_identity(value, &id, None);
                 let hash = crate::kernel::base_hash_of(&value);
@@ -2734,11 +2742,10 @@ impl Kernel {
             (Destination::Library(slot), _) => slot.clone(),
             _ => id.clone(),
         };
-        let unsaved_new = matches!(source, OpenSource::Untitled(_))
-            || meta
-                .get("unsavedNew")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        let unsaved_new = meta
+            .get("unsavedNew")
+            .and_then(Value::as_bool)
+            .unwrap_or(matches!(source, OpenSource::Untitled(_)));
         let durable_id = (journal_id != id).then(|| journal_id.clone());
         let mut info = self.open_known(&id, source, known, durable_id.as_deref())?;
         // Save warmup runs on demand during save rather than eagerly inflating

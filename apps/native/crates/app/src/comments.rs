@@ -38,7 +38,9 @@ pub(crate) fn shown() -> bool {
 /// With the Comment tool every open thread shows.
 const NEAR: f64 = 0.5;
 const PIN: f32 = 24.;
-const CARD: f32 = 280.;
+const CARD: f32 = 292.;
+const CARD_PADDING: f32 = 10.;
+const CARD_RADIUS: f32 = 24.;
 /// A composer grows to this many lines before it scrolls.
 const LINES: f32 = 8.;
 /// Reserve a file slot for the annotated frame.
@@ -86,6 +88,10 @@ pub(crate) struct Thread {
     pub place: Option<CommentPlace>,
 }
 impl Thread {
+    fn pin_rect(&self) -> pm_shell::layout::Rect {
+        let [x, y, ..] = self.area;
+        pm_shell::layout::Rect { x: x as f32, y: pin_top(y) as f32, w: PIN, h: PIN }
+    }
     /// Moved to where its place is now.
     fn at(mut self, area: [f64; 4]) -> Self {
         let (dx, dy) = (area[0] - self.area[0], area[1] - self.area[1]);
@@ -301,11 +307,11 @@ pub(crate) fn pinned_to(p: &Published, area: [f64; 4], time: f64) -> (Option<Str
     (Some(layer), anchor)
 }
 
-/// `now`, `5m`, `3h`, `2d`: how long ago a message was written.
+/// `Just now`, `5m`, `3h`, `2d`: how long ago a message was written.
 pub(crate) fn ago(at: f64, now: f64) -> String {
     let minutes = ((now - at) / 60_000.).max(0.) as u64;
     match minutes {
-        0 => "now".into(),
+        0 => "Just now".into(),
         1..60 => format!("{minutes}m"),
         60..1440 => format!("{}h", minutes / 60),
         _ => format!("{}d", minutes / 1440),
@@ -317,24 +323,32 @@ fn moment(time: f64) -> String {
     format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
-/// Where a card `CARD` wide goes beside `area` (surface points): right of
+fn card_width(view: [f32; 2], gap: f32) -> f32 {
+    (view[0] - 2. * gap).clamp(0., CARD)
+}
+
+/// Where a card goes beside `area` (surface points): right of
 /// it, else left of it, else over its right end; from its top edge down, or
 /// from its bottom edge up in the lower half. `(left, top, bottom)`.
 pub(crate) fn beside(area: [f32; 4], view: [f32; 2], gap: f32) -> (f32, Option<f32>, Option<f32>) {
     let [x, y, w, h] = area;
-    let most = (view[0] - CARD - gap).max(gap);
+    let width = card_width(view, gap);
+    let most = (view[0] - width - gap).max(gap);
     let left = if x + w + gap <= most {
         x + w + gap
-    } else if x - gap - CARD >= gap {
-        x - gap - CARD
+    } else if x - gap - width >= gap {
+        x - gap - width
     } else {
         most
     };
+    // In a short viewer, slide the card along the pin to leave room for a
+    // message and the composer on the same side of the frame.
+    let limit = (view[1] / 2.).min(view[1] - 200. - gap).max(gap);
     if y + h / 2. <= view[1] / 2. {
-        (left.max(gap), Some(y.clamp(gap, (view[1] / 2.).max(gap))), None)
+        (left.max(gap), Some(y.clamp(gap, limit)), None)
     } else {
         let up = view[1] - (y + h);
-        (left.max(gap), None, Some(up.clamp(gap, (view[1] / 2.).max(gap))))
+        (left.max(gap), None, Some(up.clamp(gap, limit)))
     }
 }
 
@@ -623,14 +637,10 @@ impl CommentsSurface {
     }
     /// The interface's thread pinned at `at` (window points).
     pub(crate) fn pin_at(&self, at: [f64; 2], cx: &App) -> Option<String> {
-        let size = f64::from(PIN);
         self.visible(cx)
             .into_iter()
             .rev()
-            .find(|t| {
-                let [x, y, ..] = t.area;
-                (x..x + size).contains(&at[0]) && (pin_top(y)..pin_top(y) + size).contains(&at[1])
-            })
+            .find(|t| t.pin_rect().contains(at[0] as f32, at[1] as f32))
             .map(|t| t.id)
     }
     /// The composition's pixels in window points: for the interface they are
@@ -1435,6 +1445,25 @@ impl CommentsSurface {
         }
         cx.notify();
     }
+    fn ask_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads.iter().find(|t| self.open.as_ref() == Some(&t.id) && !t.resolved) else {
+            return;
+        };
+        if self.writing(cx) {
+            self.host.report("Send or clear your reply before asking the Agent.".into(), cx);
+            return;
+        }
+        // Pin numbers can change. The id keeps the request tied to this thread
+        // even when the Agent has to leave it in the composer until sign-in.
+        let prompt = format!(
+            "Work on comment #{} only. Read pm.comments.get({}) and its attachments. \
+             If it is still open, address the request, check the result and reply in that thread. \
+             Resolve it only if complete. Otherwise leave it open and ask what you need.",
+            thread.number, serde_json::json!(thread.id),
+        );
+        self.close(cx);
+        self.host.ask_agent(prompt, cx);
+    }
     pub fn resolve(&mut self, id: String, resolved: bool, cx: &mut Context<Self>) {
         if resolved && self.open.as_ref() == Some(&id) {
             if self.writing(cx) {
@@ -1703,7 +1732,14 @@ impl CommentsSurface {
         let height = field.as_ref().map_or(t.metrics.hit, |f| {
             f.read(cx).composer_height_capped(window, LINES)
         });
-        // The Agent's own Send, round beside Record.
+        let button = if new { t.metrics.control } else { t.metrics.hit };
+        let reply_radius = t.radius.nested(CARD_RADIUS, CARD_PADDING);
+        let send_radius = if new { button / 2. } else { t.radius.nested(reply_radius, t.space.xs) };
+        let (fill, glyph) = match (ready, new) {
+            (false, _) => (t.colors.composer_send_idle, t.colors.muted),
+            (true, true) => (t.colors.text, t.colors.floating),
+            (true, false) => (t.colors.accent, t.colors.selected_text),
+        };
         let send = kit.wash(
             div()
                 .id("comment-send")
@@ -1712,9 +1748,9 @@ impl CommentsSurface {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(t.metrics.control))
-                .rounded_full()
-                .bg(rgb(if ready { t.colors.text } else { t.colors.composer_send_idle }))
+                .size(px(button))
+                .rounded(px(send_radius))
+                .bg(rgb(fill))
                 .role(Role::Button)
                 .aria_label(send)
                 .tooltip(kit.tooltip(send))
@@ -1722,7 +1758,7 @@ impl CommentsSurface {
                     "composer.send",
                     t.metrics.symbol_panel,
                     Weight::Medium,
-                    if ready { t.colors.floating } else { t.colors.muted },
+                    glyph,
                 ))
                 .on_click(cx.listener(|s, _, _, cx| {
                     let text = s.field.as_ref().and_then(|(_, field, _)| {
@@ -1733,24 +1769,24 @@ impl CommentsSurface {
                     }
                 })),
             pm_shell::kit::key("comment-send"),
-            t.metrics.control / 2.,
+            send_radius,
         );
-        let words = div().h(px(height)).children(field.clone());
+        let words = div().h(px(height)).children(field);
         let chips = self.draft_chips(kit, cx);
         let [attach, clear, record] = self.draft_tools(kit, cx);
         if !new {
+            // The native composer pads its own text. Inset just the buttons
+            // so they stay centered on the last line as the reply grows.
             let row = div()
+                .debug_selector(|| "comment.reply".into())
                 .flex()
                 .items_end()
-                .gap(px(t.space.sm))
-                .children(attach)
-                .child(
-                    words
-                        .flex_1()
-                        .min_w_0()
-                        .well(&t, t.radius.nested(t.metrics.popover_radius, t.space.sm)),
-                )
-                .child(send);
+                .px(px(t.space.xs))
+                .rounded(px(reply_radius))
+                .bg(ink(t.colors.text, 0.065))
+                .child(div().py(px(t.space.xs)).children(attach))
+                .child(words.flex_1().min_w_0())
+                .child(div().py(px(t.space.xs)).child(send));
             return div()
                 .flex()
                 .flex_col()
@@ -1806,6 +1842,7 @@ impl CommentsSurface {
         let clip = kit
             .icon_button("comment-attach", "paperclip", "Attach Files", false)
             .debug_selector(|| "comment.attach".into())
+            .when(self.draft.is_none(), |d| d.size(px(t.metrics.hit)))
             .when(full || !idle, |d| d.opacity(0.4))
             .when(!full && idle, |d| d.on_click(cx.listener(|s, _, _, cx| s.choose(cx))))
             .into_any_element();
@@ -1903,7 +1940,7 @@ impl CommentsSurface {
             .flex()
             .items_center()
             .h(px(t.metrics.control))
-            .well(t, t.radius.nested(t.metrics.popover_radius, t.space.sm))
+            .well(t, t.radius.nested(t.metrics.popover_radius, CARD_PADDING))
             .child(
                 div()
                     .id(SharedString::from(id))
@@ -1930,7 +1967,7 @@ impl CommentsSurface {
             .children(remove)
             .into_any_element()
     }
-    fn message(&self, m: &Message, me: Option<&str>, now: f64) -> Div {
+    fn author(&self, m: &Message, me: Option<&str>, now: f64) -> Div {
         let t = &self.tokens;
         let who = match (m.agent, m.name.as_str()) {
             (true, "") => "Agent",
@@ -1940,23 +1977,76 @@ impl CommentsSurface {
         };
         div()
             .flex()
-            .flex_col()
-            .gap(px(t.space.hair))
+            .min_w_0()
+            .items_baseline()
+            .gap(px(t.space.sm))
             .child(
                 div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(t.space.xs))
-                    .child(div().text_role(t, Text::Label).child(who.to_owned()))
-                    .child(
-                        div()
-                            .text_role(t, Text::Caption)
-                            .text_color(rgb(t.colors.muted))
-                            .child(ago(m.at, now)),
-                    ),
+                    .min_w_0()
+                    .truncate()
+                    .text_role(t, Text::Title)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(who.to_owned()),
             )
-            .child(div().text_role(t, Text::Body).child(m.text.clone()))
+            .child(
+                div()
+                    .flex_none()
+                    .text_role(t, Text::Body)
+                    .text_color(rgb(t.colors.muted))
+                    .child(ago(m.at, now)),
+            )
     }
+
+    fn more(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.open.clone() else { return };
+        let this = cx.entity().downgrade();
+        let options = [serde_json::json!({"label": "Delete Comment"})];
+        crate::v4_native::menu(window, &options, cx, move |choice, cx| {
+            if choice == Some(0) {
+                let _ = this.update(cx, |s, cx| s.delete(id, cx));
+            }
+        });
+    }
+
+    fn thread_action(&self, thread: &Thread, kit: &Kit, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = &self.tokens;
+        let (id, label, symbol, color) = if thread.resolved {
+            ("comment-reopen", "Resolved", "checkmark.circle", t.colors.success)
+        } else {
+            ("comment-agent", "Ask Agent", "sparkles", t.colors.accent_text)
+        };
+        let action = div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.xs))
+            .px(px(t.space.md))
+            .h(px(t.metrics.control))
+            .rounded(px(t.radius.md))
+            .text_role(t, Text::Label)
+            .text_color(rgb(color))
+            .role(Role::Button)
+            .child(kit.symbol(symbol, t.metrics.symbol_panel, Weight::Medium, color))
+            .child(label);
+        let action = if thread.resolved {
+            let reopen = thread.id.clone();
+            action
+                .debug_selector(|| "comment.reopen".into())
+                .aria_label("Reopen comment")
+                .tooltip(kit.tooltip("Reopen"))
+                .on_click(cx.listener(move |s, _, _, cx| s.resolve(reopen.clone(), false, cx)))
+        } else {
+            action
+                .debug_selector(|| "comment.agent".into())
+                .aria_label(label)
+                .bg(ink(t.colors.accent, 0.12))
+                .tooltip(kit.tooltip("Ask the Agent to work on this comment"))
+                .on_click(cx.listener(|s, _, _, cx| s.ask_agent(cx)))
+        };
+        kit.wash(action, pm_shell::kit::key(id), t.radius.md)
+    }
+
     fn card(
         &mut self,
         view: [f32; 2],
@@ -1977,9 +2067,20 @@ impl CommentsSurface {
             None => thread,
         });
         let area = self.draft.as_ref().map(|d| d.area).or(thread.as_ref().map(|t| t.area))?;
-        let (left, top, bottom) = beside(frame(area), view, t.space.sm);
+        let gap = t.space.md;
+        let mut anchor = frame(area);
+        if thread.is_some() {
+            // The pin extends right of the marked point and usually above it.
+            // Clear it horizontally and line a point pin up with the header.
+            anchor[2] = anchor[2].max(PIN);
+            if anchor[3] == 0. {
+                anchor[1] = pin_top(f64::from(anchor[1])) as f32 - CARD_PADDING;
+                anchor[3] = PIN + 2. * CARD_PADDING;
+            }
+        }
+        let (left, top, bottom) = beside(anchor, view, gap);
         // From its edge to the far side of the viewer, less the gap.
-        let room = view[1] - top.or(bottom).unwrap_or(0.) - t.space.sm;
+        let room = view[1] - top.or(bottom).unwrap_or(0.) - gap;
         let body = match (&self.draft, thread) {
             (Some(_), _) => self.composer(Target::New, &kit, window, cx).into_any_element(),
             (None, Some(thread)) => {
@@ -1988,7 +2089,9 @@ impl CommentsSurface {
                     (None, Some(name)) => format!("{} · {name}", moment(thread.time)),
                     (None, None) => moment(thread.time),
                 };
-                let (mark, unmark, delete) = (thread.id.clone(), thread.id.clone(), thread.id.clone());
+                let now = millis();
+                let me = crate::cloud::shared_account(cx).map(|me| me.name);
+                let mark = thread.id.clone();
                 let head = div()
                     .flex()
                     .items_center()
@@ -1997,21 +2100,19 @@ impl CommentsSurface {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_role(&t, Text::Caption)
-                            .text_color(rgb(t.colors.muted))
-                            .child(format!("#{} · {place}", thread.number)),
+                            .children(thread.messages.first().map(|m| self.author(m, me.as_deref(), now))),
                     )
-                    .child(if thread.resolved {
-                        kit.icon_button("comment-reopen", "arrow.uturn.backward", "Reopen", false)
-                            .on_click(cx.listener(move |s, _, _, cx| s.resolve(unmark.clone(), false, cx)))
-                    } else {
-                        kit.icon_button("comment-resolve", "checkmark.circle", "Resolve", false)
-                            .on_click(cx.listener(move |s, _, _, cx| s.resolve(mark.clone(), true, cx)))
+                    .when(!thread.resolved, |head| {
+                        head.child(
+                            kit.icon_button("comment-resolve", "checkmark.circle", "Resolve", false)
+                                .debug_selector(|| "comment.resolve".into())
+                                .on_click(cx.listener(move |s, _, _, cx| s.resolve(mark.clone(), true, cx))),
+                        )
                     })
                     .child(
-                        kit.destructive_icon_button("comment-delete", "trash", "Delete Comment")
-                            .on_click(cx.listener(move |s, _, _, cx| s.delete(delete.clone(), cx))),
+                        kit.icon_button("comment-more", "ellipsis", "More options", false)
+                            .debug_selector(|| "comment.more".into())
+                            .on_click(cx.listener(|s, _, window, cx| s.more(window, cx))),
                     )
                     .child(
                         kit.icon_button("comment-close", "xmark", "Close", false)
@@ -2019,31 +2120,78 @@ impl CommentsSurface {
                                 s.close(cx);
                             })),
                     );
-                let now = millis();
-                let me = crate::cloud::shared_account(cx).map(|me| me.name);
                 let rows = self.reply.as_ref().map_or(0, |a| a.files.len());
                 let height = rows as f32 * (t.metrics.control + t.space.sm);
+                let reading = t.typography.reading + 1.;
                 let messages = div()
                     .id("comment-messages")
                     .flex()
                     .flex_col()
                     .gap(px(t.space.md))
                     .px(px(t.space.xs))
-                    .max_h(px((room - 140. - height).clamp(80., 280.)))
+                    .max_h(px((room - 140. - height).clamp(48., 280.)))
                     .overflow_y_scroll()
                     .children(thread.messages.iter().enumerate().map(|(i, m)| {
-                        self.message(m, me.as_deref(), now).children(m.files.iter().enumerate().map(|(j, f)| {
-                            let id = format!("comment-kept-{i}-{j}");
-                            self.chip(id, file_symbol(f), f.name.clone(), f, None, &kit)
-                        }))
+                        div()
+                            .flex()
+                            .flex_none()
+                            .flex_col()
+                            .gap(px(t.space.xs))
+                            .when(i > 0, |row| {
+                                row.border_t_1()
+                                    .border_color(ink(t.colors.text, 0.08))
+                                    .pt(px(t.space.md))
+                                    .child(self.author(m, me.as_deref(), now))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(reading))
+                                    .line_height(px((reading * t.typography.reading_leading).round()))
+                                    .child(m.text.clone()),
+                            )
+                            .children(m.files.iter().enumerate().map(|(j, f)| {
+                                let id = format!("comment-kept-{i}-{j}");
+                                self.chip(id, file_symbol(f), f.name.clone(), f, None, &kit)
+                            }))
                     }));
+                let context = div()
+                    .flex()
+                    .items_center()
+                    .pl(px(t.space.xs))
+                    .gap(px(t.space.sm))
+                    .child(kit.symbol(
+                        if thread.place.is_some() { "cursorarrow" } else { "clock.fill" },
+                        t.metrics.symbol_inline,
+                        Weight::Regular,
+                        t.colors.muted,
+                    ))
+                    .child(
+                        div()
+                            .id("comment-place")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_role(&t, Text::Body)
+                            .text_color(rgb(t.colors.muted))
+                            .tooltip(kit.tooltip(format!("#{} · {place}", thread.number)))
+                            .child(place),
+                    )
+                    .child(self.thread_action(&thread, &kit, cx));
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(t.space.sm))
-                    .child(head)
-                    .child(messages)
-                    .child(self.composer(Target::Reply(thread.id), &kit, window, cx))
+                    .gap(px(CARD_PADDING))
+                    .child(div().flex().flex_col().gap(px(t.space.xs)).child(head).child(messages))
+                    .child(context)
+                    // Preserve a reply in progress if someone else resolved the thread.
+                    .map(|body| {
+                        if thread.resolved && !self.writing(cx) {
+                            self.field = None;
+                            body
+                        } else {
+                            body.child(self.composer(Target::Reply(thread.id), &kit, window, cx))
+                        }
+                    })
                     .into_any_element()
             }
             _ => return None,
@@ -2060,13 +2208,15 @@ impl CommentsSurface {
                     (Some(top), _) => d.top(px(top)),
                     (_, bottom) => d.bottom(px(bottom.unwrap_or(0.))),
                 })
-                .w(px(CARD))
-                .p(px(t.space.sm))
+                .w(px(card_width(view, gap)))
+                .max_h(px(room.max(0.)))
+                .overflow_y_scroll()
+                .p(px(CARD_PADDING))
                 .occlude()
                 .cursor(CursorStyle::Arrow)
                 .bg(rgb(t.colors.floating))
                 .text_color(rgb(t.colors.text))
-                .corner(&t, t.metrics.popover_radius)
+                .corner(&t, CARD_RADIUS)
                 .elevated(&t, Elevation::Menu)
                 .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                     cx.stop_propagation();
@@ -2177,6 +2327,9 @@ impl Render for CommentsSurface {
         let filming = self.film.is_some();
         let mut threads: Vec<Thread> =
             if filming { vec![] } else { self.visible(cx) };
+        if interface {
+            self.host.comment_pins(threads.iter().map(Thread::pin_rect).collect(), cx);
+        }
         // The open one over the others.
         threads.sort_by_key(|t| self.open.as_ref() == Some(&t.id));
         let mut layers = vec![];
@@ -2319,15 +2472,16 @@ mod tests {
         let view = [1000., 600.];
         assert_eq!(beside([100., 50., 200., 80.], view, 8.), (308., Some(50.), None));
         // No room on the right: the left. Low in the view: up from its foot.
-        assert_eq!(beside([700., 400., 280., 100.], view, 8.), (412., None, Some(100.)));
+        assert_eq!(beside([700., 400., 280., 100.], view, 8.), (400., None, Some(100.)));
         // The whole frame: over its right end.
-        assert_eq!(beside([0., 0., 1000., 600.], view, 8.), (712., Some(8.), None));
+        assert_eq!(beside([0., 0., 1000., 600.], view, 8.), (700., Some(8.), None));
         // A viewer narrower than the card.
+        assert_eq!(super::card_width([200., 100.], 8.), 184.);
         assert_eq!(beside([50., 0., 0., 0.], [200., 100.], 8.).0, 8.);
     }
     #[test]
     fn times_are_short() {
-        assert_eq!([0., 59., 60., 1441.].map(|m| ago(0., m * 60_000.)), ["now", "59m", "1h", "1d"]);
+        assert_eq!([0., 59., 60., 1441.].map(|m| ago(0., m * 60_000.)), ["Just now", "59m", "1h", "1d"]);
         assert_eq!([0., 2.44, 59.96, 75.].map(moment), ["0:00.0", "0:02.4", "1:00.0", "1:15.0"]);
         assert_eq!([0., 192.45].map(timecode), ["00:00.000", "03:12.450"]);
     }
