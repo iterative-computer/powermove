@@ -23,6 +23,7 @@ fn role(name: &str) -> Option<&'static str> {
         "toggleFullScreen:" => Some("fullscreen"),
         "performMiniaturize:" => Some("minimize"),
         "performZoom:" => Some("zoomWindow"),
+        "toggleTabOverview:" => Some("showAllTabs"),
         _ => None,
     }
 }
@@ -97,6 +98,7 @@ pub(super) fn entries(state: &MenuState) -> Vec<MenuEntry> {
                     "view3d" => rows(menu::view3d(), state, keys),
                     "new3d" => rows(menu::new3d(), state, keys),
                     "newLayers" => rows(menu::new_layers(), state, keys),
+                    "newFile" => rows(menu::new_file(), state, keys),
                     _ => dynamic(command, state),
                 };
                 MenuEntry::submenu(item.label, children)
@@ -244,9 +246,16 @@ pub(super) fn open_at(
         },
         popup::rect,
     );
-    let popup = popup::Popup::new(items, anchor, move |key, window, _| {
-        if let Some(key) = key {
-            send(&sender, &key, window);
+    let chrome = host.chrome.clone();
+    let popup = popup::Popup::new(items, anchor, move |key, window, cx| {
+        match key.as_deref() {
+            Some("showAllTabs") => {
+                if let Some(chrome) = chrome {
+                    chrome.update(cx, |bar, cx| bar.all_tabs(window, cx));
+                }
+            }
+            Some(key) => send(&sender, key, window),
+            None => {}
         }
     });
     popup::show(window, cx, popup);
@@ -635,6 +644,28 @@ mod tests {
     #[test]
     fn the_about_panel_has_a_drawn_action() {
         assert_eq!(role("orderFrontStandardAboutPanel:"), Some("about"));
+    }
+
+    #[test]
+    fn the_editor_menus_offer_local_comments_and_window_tools() {
+        let menus = entries(&MenuState::default());
+        let children = |name: &str| &menus.iter().find(|m| m.label == name).unwrap().children;
+        let file = children("File");
+        assert!(file.iter().any(|i| i.command == "newBranch"));
+        let new = file.iter().find(|m| m.label == "New").unwrap();
+        assert!(new.children.iter().any(|i| i.command == "newExtension"));
+        let window = children("Window");
+        for command in ["showAllTabs", "panelLibrary", "migrationReport"] {
+            assert!(window.iter().any(|i| i.command == command), "{command}");
+        }
+        let view = children("View");
+        assert!(view.iter().any(|i| i.command == "look.reset"));
+        for (name, command) in [("Viewer", "viewer.comments"), ("Tools", "toolComment")] {
+            let child = view.iter().find(|m| m.label == name).unwrap();
+            assert!(child.children.iter().any(|i| i.command == command));
+        }
+        assert!(!view.iter().any(|i| i.command == "agent"));
+        assert!(!window.iter().any(|i| i.command == "store"));
     }
 
     #[test]
