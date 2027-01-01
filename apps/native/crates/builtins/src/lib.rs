@@ -5396,6 +5396,7 @@ pub enum InterfaceState {
     Failed,
 }
 /// The last interface request as it stands, once a window has taken it.
+/// Read off the main thread, as this waits for the panel.
 pub fn interface_feed() -> Option<InterfaceFeed> {
     let (agent, thread, number, sent) = {
         let run = INTERFACE.lock().ok()?;
@@ -5405,7 +5406,9 @@ pub fn interface_feed() -> Option<InterfaceFeed> {
     if !sent {
         return Some(InterfaceFeed { number, state: InterfaceState::Failed });
     }
-    let state = agent.try_shared()?;
+    // The panel often republishes just after Send. Its lock being held
+    // doesn't mean the request is gone.
+    let state = agent.shared();
     let session = state.panel.session(&thread).ok()?;
     let last = session.conversation.values().filter(|m| m["role"] == "assistant").last();
     let state = if session.run.is_some() {
