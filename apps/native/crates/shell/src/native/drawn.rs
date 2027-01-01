@@ -495,6 +495,10 @@ impl Host {
             pages: self.pages.borrow().0.clone(),
         }
     }
+    /// Home, and no project behind it.
+    fn only_home(&self) -> bool {
+        self.document.borrow().0 == "Home"
+    }
     /// The desktop's own name for the window: the project it shows.
     fn say_title(&self) {
         let (title, edited) = (self.document.borrow().0.clone(), self.edited.get());
@@ -1164,7 +1168,15 @@ pub fn show_in_tab_group(window: &OsWindowRef) {
 pub fn request_close(window: &OsWindowRef) {
     in_window(window, |window, cx| window.request_close(cx));
 }
-pub fn apply_tabs_mode(_tabs: bool) {}
+/// Settings › General › Open Projects In: for the next project, and for the
+/// windows already open.
+pub fn apply_tabs_mode(tabs: bool) {
+    crate::set_tabs_mode(tabs);
+    if let Some((window, app)) = open(|one| Some((one.window, one.app.clone()))).first() {
+        let number = tabs::number(*window);
+        later(app, *window, move |_, cx| tabs::follow_setting(number, tabs, cx));
+    }
+}
 pub fn editor_window_tabbing(_window: &OsWindowRef) {}
 /// The session id of the editor window in front, if one is.
 pub fn front_window_id() -> Option<u64> {
