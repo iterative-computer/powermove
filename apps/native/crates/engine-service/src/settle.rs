@@ -400,6 +400,8 @@ fn run(
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
     let mut renderer = pm_render::Renderer::new(device, queue);
+    #[cfg(not(target_os = "macos"))]
+    renderer.set_plain_sources(true);
     // A document's effects (the built-in ones with them) are installed
     // with its first settled picture.
     renderer.swap_effects(&mut effects);

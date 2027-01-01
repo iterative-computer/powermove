@@ -8222,7 +8222,11 @@ mod worker_tests {
         render.send(()).unwrap();
         let job = status.studio_render.expect("submitted 3D frame still on the GPU");
         assert_eq!((job.width, job.height), (160, 90));
-        assert!(status.refine_progress.is_none(), "the production path reports no samples");
+        // Off the Mac a resting picture is refined step by step, and says so.
+        assert!(
+            !cfg!(target_os = "macos") || status.refine_progress.is_none(),
+            "the production path reports no samples"
+        );
         wait_for(&v, "3D preview ready", |s| s.presented > 0 && s.studio_render.is_none());
         v.retire();
     }

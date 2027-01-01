@@ -38,7 +38,18 @@ class Gnome:
         self.session = ask(remote, path, remote + ".Session")
         ident = ask(remote, path, "org.freedesktop.DBus.Properties").Get(remote + ".Session", "SessionId")
         path = ask(cast, "/org/gnome/Mutter/ScreenCast", cast).CreateSession({"remote-desktop-session-id": ident})
-        self.stream = ask(cast, path, cast + ".Session").RecordMonitor("", dbus.Dictionary({}, signature="sv"))
+        cast = ask(cast, path, cast + ".Session")
+        config = ask("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig")
+        # A stream for each screen: the pointer's place is told within one, in
+        # the screen's pixels.
+        self.screens = []
+        _, monitors, logical, _ = config.GetCurrentState()
+        sizes = {m[0][0]: next(mode[1:3] for mode in m[1] if mode[6].get("is-current")) for m in monitors
+                 if any(mode[6].get("is-current") for mode in m[1])}
+        for left, top, scale, _, _, shown, _ in logical:
+            stream = cast.RecordMonitor(shown[0][0], dbus.Dictionary({}, signature="sv"))
+            wide, high = sizes[shown[0][0]]
+            self.screens.append((left, top, left + wide / scale, top + high / scale, float(scale), stream))
         self.session.Start()
         # A seat has a mouse and a keyboard only once they were used: the first
         # press would be lost on a program that is just told of them.
@@ -47,7 +58,10 @@ class Gnome:
             self.key("Shift_L", down)
 
     def move(self, x, y):
-        self.session.NotifyPointerMotionAbsolute(self.stream, float(x), float(y))
+        x, y = float(x), float(y)
+        on = [s for s in self.screens if s[0] <= x < s[2] and s[1] <= y < s[3]] or self.screens
+        left, top, _, _, scale, stream = on[0]
+        self.session.NotifyPointerMotionAbsolute(stream, (x - left) * scale, (y - top) * scale)
 
     def button(self, button, down):
         self.session.NotifyPointerButton(self.dbus.Int32(BUTTONS[button]), down)

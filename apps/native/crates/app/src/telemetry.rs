@@ -81,6 +81,18 @@ fn program_start() -> u64 {
     (unsafe { libc::getauxval(libc::AT_PHDR) }) & !0xfff
 }
 
+/// A crash that is no panic, in our code or a library's, leaves its own file
+/// beside the panic log.
+#[cfg(target_os = "linux")]
+pub fn install_crash_log(profile: &Path) {
+    #[cfg(target_arch = "x86_64")]
+    pm_telemetry::crash_log::install(
+        &profile.join("diagnostics"),
+        env!("CARGO_PKG_VERSION"),
+        env!("PM_BUILD_COMMIT"),
+    );
+}
+
 /// Persists every panic's location, payload message, and backtrace to a
 /// bounded local-only file (`<profile>/diagnostics/last-panic.log`) before
 /// unwinding can hit a non-unwinding FFI boundary (`extern "C" fn step` ->

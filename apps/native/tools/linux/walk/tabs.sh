@@ -1,7 +1,8 @@
 # A window with three projects in tabs, two of them changed, beside a second
 # window: Ctrl+W takes one tab; the close button and the desktop's own close
 # (Alt+F4) take the window with all its tabs, a question for each changed
-# project, and the second window stays. Software drawing can do it.
+# project, and the second window stays. Then new projects nobody used, which a
+# quit throws away: the next start doesn't show them. Software drawing can do it.
 #
 #   run.sh env APP=<folder> desktop.sh walk/tabs.sh      (see walk.sh)
 source "$(dirname "${BASH_SOURCE[0]}")/steps.sh"
@@ -119,6 +120,21 @@ done
 step "the last window's close quits"
 window=$other
 close
+quits
+step "new projects nobody used don't come back"
+start "$(find "$HOME" -name 'desktop*.pmv' | head -1)"
+want 'desktop|Alder|Cedar' "$BAR"
+project Elder
+project Fir
+key -M ctrl q -m ctrl
+quits
+start
+want 'desktop|Alder|Cedar' "$BAR"
+sleep 2
+pic again
+! find_words 'Untitled|Elder|Fir' "$BAR" >/dev/null || broken "one is there again"
+has 1
+key -M ctrl q -m ctrl
 quits
 step ""
 echo WHOLE

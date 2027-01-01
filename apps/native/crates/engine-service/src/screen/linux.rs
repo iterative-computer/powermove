@@ -522,7 +522,8 @@ pub(crate) struct Display {
     draws: u64,
     progress: Arc<Progress>,
     watched: mpsc::Sender<Watched>,
-    shows: mpsc::Sender<Show>,
+    shows: mpsc::Sender<Option<Show>>,
+    expected: bool,
 }
 impl Display {
     pub(crate) fn new(gpu: &Gpu, threads: &crate::threads::Threads) -> Result<Self> {
@@ -547,17 +548,24 @@ impl Display {
                 far.moved.notify_all();
             }
         })?;
-        let (shows, show) = mpsc::channel::<Show>();
+        let (shows, show) = mpsc::channel::<Option<Show>>();
         let far = progress.clone();
         threads.spawn("pm-screen", move || {
             crate::qos::set_interactive_qos();
+            // Held until a picture holds it (`expect_picture`).
+            let mut ready = None;
             for show in show {
+                let Some(show) = show else {
+                    ready = Presenter::get().ok();
+                    continue;
+                };
                 let mut state = far.state.lock().unwrap();
                 while state.drawn < show.at {
                     state = far.moved.wait(state).unwrap();
                 }
                 drop(state);
                 show.run();
+                drop(ready.take());
             }
         })?;
         Ok(Self {
@@ -567,7 +575,15 @@ impl Display {
             progress,
             watched,
             shows,
+            expected: false,
         })
+    }
+    /// A first picture is being drawn: the device that shows it and its
+    /// pipelines are made meanwhile.
+    pub(crate) fn expect_picture(&mut self) {
+        if !std::mem::replace(&mut self.expected, true) {
+            let _ = self.shows.send(None);
+        }
     }
     pub(crate) fn allocated_bytes(&self) -> u64 {
         pm_gpu::device::allocated_bytes(&self.device).unwrap_or(0)
@@ -661,7 +677,7 @@ impl Drop for Display {
 pub(crate) struct Present {
     picture: Drawn,
     at: u64,
-    shows: mpsc::Sender<Show>,
+    shows: mpsc::Sender<Option<Show>>,
     layer: Option<Layer>,
     params: crate::OverlayParams,
     output: Output,
@@ -691,7 +707,7 @@ impl Present {
         let (surface, time) = (picture.surface.clone(), picture.time);
         let work = move |done: Done| {
             shows
-                .send(Show {
+                .send(Some(Show {
                     surface,
                     at,
                     layer,
@@ -700,7 +716,7 @@ impl Present {
                     read,
                     time,
                     done,
-                })
+                }))
                 .ok();
         };
         let reads = read != Readback::None;

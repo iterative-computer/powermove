@@ -506,6 +506,10 @@ fn main() -> Result<()> {
             std::process::exit(64);
         }
     }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == agent_clients::LEAVE) {
+        return agent_clients::leave().map_err(anyhow::Error::msg);
+    }
     #[cfg(all(debug_assertions, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--capture-settings-form") {
         let inputs = args
@@ -550,6 +554,13 @@ fn main() -> Result<()> {
         headless_input::route_signals();
     }
     if args.first().is_some_and(|a| a == "--engine-job") {
+        // The ledger lies in the profile.
+        #[cfg(target_os = "linux")]
+        if let Some(ledger) = std::env::var_os(pm_engine_service::jobs::EXPORT_LEDGER_ENV)
+            && let Some(profile) = std::path::Path::new(&ledger).parent()
+        {
+            telemetry::install_crash_log(profile);
+        }
         return pm_engine_service::jobs::run_child();
     }
     if args.first().is_some_and(|a| a == "--smoke") {
@@ -689,9 +700,13 @@ fn main() -> Result<()> {
             !migrating,
             "Open Powermove once to finish copying your library"
         );
+        #[cfg(target_os = "linux")]
+        telemetry::install_crash_log(&profile);
         return mcp_services::headless(profile, exports, launch, false);
     }
     std::fs::create_dir_all(&profile)?;
+    #[cfg(target_os = "linux")]
+    telemetry::install_crash_log(&profile);
     // A second start on this profile hands what it was given to the first.
     #[cfg(target_os = "linux")]
     if platform::forward_launch(&profile, launch.take()) {
@@ -794,9 +809,7 @@ fn main() -> Result<()> {
     let started = Rc::new(Cell::new(false));
     let electron = plan.electron();
     let gate = first_run::gate(plan, handle.clone(), tools, server.clone());
-    #[cfg(not(target_os = "macos"))]
     let settings = handle.clone();
-    #[cfg(not(target_os = "macos"))]
     let gate: pm_shell::Gate = Box::new(move |finish, cx| {
         // The interface's own faces, before a window draws a word.
         #[cfg(target_os = "linux")]
@@ -807,8 +820,11 @@ fn main() -> Result<()> {
             }
             platform::receive_launches(cx);
         }
+        #[cfg(not(target_os = "macos"))]
         sheets::install(cx);
-        // The settings are there once the library is open.
+        // Projects open as tabs or in windows of their own, by the setting,
+        // before any window is restored. The setting is there only now that
+        // the library is open.
         let settings = settings.clone();
         let finish: pm_shell::Finish = Rc::new(move |cx| {
             pm_shell::set_tabs_mode(tabs::setting(&settings));
@@ -816,9 +832,6 @@ fn main() -> Result<()> {
         });
         gate(finish, cx)
     });
-    // Projects open as tabs or in windows of their own, by the setting,
-    // before any window is restored.
-    pm_shell::set_tabs_mode(tabs::setting(&handle));
     // The command-line project opens in the first window only.
     let launch = Cell::new(launch);
     let drop_directory = profile.join("media/received");

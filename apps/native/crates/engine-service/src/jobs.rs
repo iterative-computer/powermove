@@ -749,7 +749,10 @@ fn job_renderer() -> std::result::Result<pm_render::Renderer, pm_render::RenderE
     let mut renderer = pm_render::Renderer::headless()?;
     // A card that may not draw it says so itself (`pm_studio3d_engine::allowed`).
     #[cfg(not(target_os = "macos"))]
-    renderer.set_draws_3d(true);
+    {
+        renderer.set_draws_3d(true);
+        renderer.set_plain_sources(true);
+    }
     renderer
         .effects_mut()
         .watchdog
@@ -1267,7 +1270,7 @@ pub fn keep_ready(executable: &Path) {
     });
 }
 /// The variable an export job reads its ledger folder from.
-const EXPORT_LEDGER_ENV: &str = "PM_EXPORT_LEDGER";
+pub const EXPORT_LEDGER_ENV: &str = "PM_EXPORT_LEDGER";
 static EXPORT_LEDGER: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 fn export_ledger() -> Option<std::path::PathBuf> {
     EXPORT_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).clone()

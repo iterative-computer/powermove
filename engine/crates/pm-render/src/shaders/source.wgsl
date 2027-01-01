@@ -17,7 +17,8 @@
 // - Alpha by pm_color::alpha's plan.
 //
 // `PM_COLOR` (pm_color::wgsl::COLOR) is prepended; `OUT_FORMAT` is replaced
-// with the working storage format.
+// with the working storage format. The plain pass, for an identity reading, is
+// this text without what stands between `// COLOR` and `// END COLOR`.
 
 struct Params {
     // kind (0 RGB, 1 normalized Y′CbCr, 2 packed RGB, 3 biplanar, 4 planar),
@@ -148,6 +149,7 @@ fn chroma_sample(x: u32, y: u32) -> vec2<f32> {
     return chroma_row(x, j) * (1.0 - t) + chroma_row(x, j + 1) * t;
 }
 
+// COLOR
 fn transfer_to_linear(c: vec3<f32>) -> vec3<f32> {
     switch P.a.y {
         case 0u: {
@@ -184,6 +186,7 @@ fn transfer_to_linear(c: vec3<f32>) -> vec3<f32> {
         }
     }
 }
+// END COLOR
 
 // The input transform: source encoding and primaries to the working encoding.
 // SDR transfers are extended and sign-preserving, so superwhites and
@@ -199,6 +202,7 @@ fn to_working(input: vec3<f32>) -> vec3<f32> {
     if (identity) {
         return c;
     }
+    // COLOR
     if (P.a.y == 5u || P.a.y == 6u) {
         let signal = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
         let method = u32(P.tone.x + 0.5);
@@ -251,6 +255,7 @@ fn to_working(input: vec3<f32>) -> vec3<f32> {
         return pm_e_encode3(l);
     }
     return l;
+    // END COLOR
 }
 
 fn transform_premultiplied(c: vec4<f32>) -> vec4<f32> {

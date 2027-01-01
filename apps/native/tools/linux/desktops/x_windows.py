@@ -19,5 +19,5 @@ for ident in read(root, "_NET_CLIENT_LIST_STACKING") or read(root, "_NET_CLIENT_
     left, right, top, bottom = read(window, "_GTK_FRAME_EXTENTS") or (0, 0, 0, 0)
     print(-place.x + left, -place.y + top, size.width - left - right, size.height - top - bottom,
           (window.get_wm_class() or "-")[-1], bytes(read(window, "_NET_WM_NAME")).decode(),
-          f"max={'MAXIMIZED_VERT' in states and 'MAXIMIZED_HORZ' in states}", f"full={'FULLSCREEN' in states}",
-          f"min={'HIDDEN' in states}", f"focus={ident in active}")
+          f"max={'MAXIMIZED_VERT' in states and 'MAXIMIZED_HORZ' in states}".lower(), f"full={'FULLSCREEN' in states}".lower(),
+          f"min={'HIDDEN' in states}".lower(), f"focus={ident in active}".lower())

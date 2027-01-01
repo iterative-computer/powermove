@@ -2795,8 +2795,10 @@ impl Controller {
             if let Some(view) = self.builtins.views.get(&p.panel) {
                 view.update(cx, |v, cx| v.publish(p, cx));
             } else {
+                // The drawn Settings window consumes its pending page on
+                // open. There is nothing for the editor to draw for it.
+                mounted |= cfg!(target_os = "macos") || p.panel != "settings";
                 self.builtins.pending.insert(p.panel.clone(), p);
-                mounted = true;
             }
         }
         // Effect selection/disclosure is panel UI state, not a document edit.
@@ -4209,7 +4211,9 @@ impl Controller {
             self.look_for_renders(cx);
             self.look_for_links(cx);
         }
-        if id == "settings" {
+        // The drawn Settings window has none of these pages. Measuring
+        // storage also republishes every editor panel when it finishes.
+        if id == "settings" && cfg!(target_os = "macos") {
             // Settings › Media shows the protected folders as they are now,
             // and Settings › Storage what both folders take now.
             self.refresh_waiting_folders(cx);
@@ -4226,6 +4230,8 @@ impl Controller {
                 let place = this.read(cx).place(cx);
                 crate::collab::settings::opened(place, new, cx);
             });
+        }
+        if id == "settings" {
             // Settings is a window of its own, one for the app (PM-375): an
             // open one comes forward on the page asked for; one another
             // editor hosts closes, and this editor's opens in its place.
@@ -4622,6 +4628,11 @@ impl Controller {
                             ));
                         }
                         v.builtins.windows.insert(id, handle.into());
+                        // Drawn Settings has just received its facts and
+                        // mounted its page. Opening it changes no editor panel.
+                        if settings && cfg!(not(target_os = "macos")) {
+                            return;
+                        }
                         // The panel learns where it is shown now (the
                         // popover's header has Pin, the docked one does not).
                         v.update_builtins(cx);

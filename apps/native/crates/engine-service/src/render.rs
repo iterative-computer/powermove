@@ -1490,6 +1490,8 @@ impl Engine {
             frame_cache: 24 << 20,
             decoders: 32 << 20,
         });
+        #[cfg(not(target_os = "macos"))]
+        renderer.set_plain_sources(true);
         renderer.set_draw_reuse(true);
         renderer.set_collect_quads(false);
         // A/B diagnostics: `PM_VECTOR_BATCHING=0` resolves every vector scene
@@ -2530,6 +2532,8 @@ impl Engine {
         self.govern_memory();
         self.last_frame = Instant::now();
         self.idle_released = false;
+        #[cfg(not(target_os = "macos"))]
+        self.display.expect_picture();
         pm_gpu::autoreleasepool(|| self.encode_inner(scene, spec, layer, overlays, read, trace))
     }
     fn encode_inner(

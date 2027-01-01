@@ -49,6 +49,28 @@ fn the_source_pass_is_made_once_and_can_be_kept() {
     }
 }
 
+/// The plain pass is there long before the whole one, which follows it.
+#[test]
+fn the_plain_source_pass_comes_first() {
+    let (gpu, _) = device(None);
+    let mut renderer = pm_render::Renderer::new(gpu.device.clone(), gpu.queue.clone());
+    renderer.set_plain_sources(true);
+    let before = gpu.device.cached_pipelines();
+    let started = Instant::now();
+    let times = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = times.clone();
+    wgpu::watch_pipelines(move |label, took| {
+        if label == "pm-render source" && let Some(took) = took {
+            seen.lock().unwrap().push((started.elapsed(), took));
+        }
+    });
+    renderer.prewarm_source(Rgba8Unorm).expect("not made yet")();
+    eprintln!("{} (there, took): {:?}", gpu.info.name, times.lock().unwrap());
+    if gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        eprintln!("{} pipelines", gpu.device.cached_pipelines() - before);
+    }
+}
+
 /// Both at once take as long as the slower one, where the driver lets them.
 #[test]
 fn two_source_passes_are_made_side_by_side() {

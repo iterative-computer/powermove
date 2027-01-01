@@ -29,7 +29,9 @@ The packager takes function names and line numbers out of every program and
 library it ships, and keeps those of the app and the compiler in
 `out/Powermove-debug`. Keep that folder with the build: it isn't shipped, and
 without it a crash log can't be read. A panic's log is
-`diagnostics/last-panic.log` in the profile, and its `build=` is the commit:
+`diagnostics/last-panic.log` in the profile. A crash in machine code, ours or a
+library's, leaves `diagnostics/crash-<time>-<pid>.log` there, and the last five
+stay. The `build=` in both is the commit:
 
 ```sh
 tools/linux/trace.py Powermove-debug last-panic.log
@@ -48,9 +50,15 @@ XKB data. Explicit `FONTCONFIG_FILE` and `XKB_CONFIG_ROOT` settings take
 precedence.
 
 To register the app, run `Powermove/install-desktop` from the folder's final
-location. It needs Python 3 and shared-mime-info. Run it again after moving
-the folder. It installs the desktop entry, icon and project type under the
-user's XDG data directory. It leaves existing default applications alone.
+location, and again after moving the folder. It installs the desktop entry,
+icon and project type under the user's XDG data directory and leaves
+existing default applications alone. It is a plain `sh` script; the desktop's
+own `update-mime-database` and `update-desktop-database` read the new files.
+
+`Powermove/install-desktop --remove` takes all of that out again, and
+Powermove out of the agent apps it was added to. It deletes what Powermove
+can make again, such as its caches. Projects and settings stay. Then the
+folder itself can be deleted.
 
 For a local test on a newer build system, `--local` produces only a
 `Powermove-local` folder. That folder may require a newer glibc.

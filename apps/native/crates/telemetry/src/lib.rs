@@ -12,6 +12,8 @@
 //! MCP or an engine job), was not started with `--profile` or as a lane or
 //! development bundle, and is the shipping bundle. `PM_TELEMETRY_DEV=1`
 //! turns it on in any feature build, every event marked `is_internal`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod crash_log;
 pub mod events;
 pub mod main_thread;
 #[cfg(feature = "telemetry")]

@@ -1677,6 +1677,9 @@ impl Controller {
             let _ = this.update(cx, |v, cx| match result {
                 Ok(()) => {
                     v.unsaved_new = false;
+                    if trash_unsaved && intent == Intent::Quit {
+                        v.lose_session_project(cx);
+                    }
                     v.linked_sync = Default::default();
                     v.session = None;
                     v.mcp.bind_window(v.window_key, None);
@@ -1702,6 +1705,13 @@ impl Controller {
             });
         })
         .detach();
+    }
+    /// A new project nobody used went to the trash with this quit: the next
+    /// launch has no window for it.
+    fn lose_session_project(&self, cx: &mut Context<Self>) {
+        if let Some(shell) = self.shell.as_ref().and_then(gpui::WeakEntity::upgrade) {
+            shell.update(cx, |s, _| s.lose_session_project());
+        }
     }
     /// The window after its project closed and nothing replaced it: no
     /// project, not closing.
@@ -1879,6 +1889,9 @@ impl Controller {
                         cx.notify();
                     } else if intent == Intent::Quit {
                         crate::diag::line(serde_json::json!({"quit":"window_released"}));
+                        if trash_unsaved {
+                            v.lose_session_project(cx);
+                        }
                         v.closed_for_quit = true;
                         v.closing_note = Some(closing(Intent::Quit, "finishing up"));
                         cx.defer(next_quit);
