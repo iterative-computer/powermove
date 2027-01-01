@@ -35,7 +35,7 @@ library it ships, and keeps those of the app and the compiler in
 `out/Powermove-debug`. Keep that folder with the build: it isn't shipped, and
 without it a crash log can't be read. A panic's log is
 `diagnostics/last-panic.log` in the profile. A crash in machine code, ours or a
-library's, leaves `diagnostics/crash-<time>-<pid>.log` there, and the last five
+library's, leaves `crashes/crash-<time>-<pid>.log` there, and the last five
 stay. The `build=` in both is the commit:
 
 ```sh
