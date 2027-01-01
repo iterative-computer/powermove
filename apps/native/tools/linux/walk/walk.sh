@@ -10,7 +10,8 @@
 #   PROJECT  a project to open in place of the new one, with
 #   LAYER    a layer in it that begins at 0,
 #   GRAB     a point of the viewer where that layer can be pulled, and
-#   SIZE     its width and height, 1280,720
+#   SIZE     its width and height, 1280,720, and
+#   PICTURE  a piece of the viewer where it has a colour, "660,360 160x40"
 #   QUICK=1  without video, sound and export: what software drawing can do
 #
 # PM_SCREEN and PM_SCALE are desktop.sh's: 2400x1500 at 1.5 is the same walk.
@@ -110,6 +111,11 @@ else
     pic thumbnails
   fi
 fi
+
+step "the picture is there"
+# A first start makes the programs that draw it: in software that takes a while.
+WAIT=90 coloured "${PICTURE:-660,360 160x40}"
+pic picture
 
 step "a selected layer fills Properties"
 on "$LAYER" "$ROWS"
