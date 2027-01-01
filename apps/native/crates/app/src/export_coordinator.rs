@@ -1408,7 +1408,7 @@ impl Preview {
             let dir = std::env::temp_dir().join("powermove-export-previews");
             let path = dir.join(format!("{}-{n}.jpg", std::process::id()));
             if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, &p.jpeg.0).is_ok() {
-                let key = format!("export-preview/{n}");
+                let key = format!("{}{n}", crate::media_thumbs::EXPORT_PREVIEW);
                 crate::media_thumbs::register(&key, path.clone());
                 self.clear();
                 self.file = Some((p.frame, key, path));

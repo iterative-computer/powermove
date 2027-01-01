@@ -1,6 +1,7 @@
 # The app as a person has it who installs it: the packed file, unpacked in an
 # empty place, registered with the desktop and started from a project file, with
-# nothing of a build around it. Then the whole walk with that program.
+# nothing of a build around it. Then the whole walk with that program, and its
+# removal.
 #
 #   run.sh env PACKAGE=<the packed file> PROJECT=<.pmv> desktop.sh walk/installed.sh      (see walk.sh)
 unset LD_LIBRARY_PATH PM_FFMPEG_DIR PM_MEDIA_NATIVE_DIR OIDN_DIR POWERMOVE_FFMPEG
@@ -34,3 +35,18 @@ wait "$program" 2>/dev/null
 step ""
 rm -rf "${empty:?}"
 source "$here/walk.sh"
+
+step "removed, it leaves projects and settings"
+mkdir -p "$HOME/.cursor"
+printf '{"mcpServers":{"other":{"command":"x"},"powermove":{"command":"%s","args":["--powermove-mcp"]}}}' \
+  "$APP/bin/powermove-native" >"$HOME/.cursor/mcp.json"
+kept=$HOME/.local/share/com.zellzoi.powermove.native-beta
+"$APP/install-desktop" --remove >>"$LOG" 2>&1 || broken "install-desktop --remove"
+[[ -s $kept/session.json && ! -e $kept/shader-cache ]] || broken "the wrong things stayed in $kept"
+grep -q other "$HOME/.cursor/mcp.json" || broken "an agent app lost its own settings"
+# What the other programs remember of a project is theirs.
+left=$(find "$HOME" -path "$kept" -prune -o -path "$HOME/Videos" -prune -o -iname '*powermove*' ! -name '.powermove-archive-*' -print
+  grep -rIil powermove "$HOME" --exclude-dir="${kept##*/}" --exclude='*.pmv' --exclude=recently-used.xbel --exclude='.powermove-archive-*')
+[[ -z $left ]] || broken "it left $left"
+step ""
+echo REMOVED

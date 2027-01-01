@@ -2133,6 +2133,15 @@ impl Editor {
             crate::session::write(&path, crate::session::Change::Remove(self.window_id));
         }
     }
+    /// At a quit: this window's project is gone for good.
+    pub fn lose_session_project(&mut self) {
+        self.project = crate::session::NO_PROJECT.into();
+        if let Some(path) = &self.session_path
+            && self.window_id != 0
+        {
+            crate::session::write(path, crate::session::Change::LoseProject(self.window_id));
+        }
+    }
     /// Coalesces live-resize/move notifications into one session write.
     pub fn schedule_session(&mut self, cx: &mut Context<Self>) {
         if self.session_pending || self.window_id == 0 {

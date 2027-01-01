@@ -3,8 +3,8 @@
 
 trace.py <Powermove-debug of the same build> <last-panic.log>
 
-Needs addr2line (binutils). The log lies in the profile under diagnostics/;
-its `build=` names the build.
+Needs addr2line (binutils), which takes some minutes over a program this big.
+The log lies in the profile under diagnostics/; its `build=` names the build.
 """
 from pathlib import Path
 import re
