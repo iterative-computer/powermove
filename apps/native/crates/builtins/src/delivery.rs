@@ -177,6 +177,21 @@ pub struct Plan {
     pub captions: usize,
     pub has_audio: bool,
 }
+fn video_size(mbps: f64, seconds: f64, codec: &str) -> String {
+    let mb = (mbps * seconds / 8. * 10.).round() / 10.;
+    format!("≈ {mb} MB · {mbps} Mbps {codec}")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn processor_note(settings: &ExportSettings) -> String {
+    let span = settings.range.end.get() - settings.range.start.get();
+    video_size(
+        pm_export::movie::openh264_mbps(settings.quality).into(),
+        pm_time::seconds_from_ticks(span),
+        "H.264",
+    )
+}
+
 /// v1's line under the summary: a video's rough size at its data rate, how
 /// many PNG files; ProRes says nothing (its profile row does).
 fn note(options: &Options, seconds: f64, frames: u64) -> String {
@@ -187,10 +202,7 @@ fn note(options: &Options, seconds: f64, frames: u64) -> String {
         "max" => 40.,
         _ => 16.,
     };
-    let size = |codec: &str| {
-        let mb = (mbps * seconds / 8. * 10.).round() / 10.;
-        format!("≈ {mb} MB · {mbps} Mbps {codec}")
-    };
+    let size = |codec: &str| video_size(mbps, seconds, codec);
     match options.format {
         Format::Mp4 => size(
             if options.codec == pm_promedia::export_panel::Codec::Hevc
@@ -668,6 +680,14 @@ pub fn capabilities(
             }
             if needs_cpu {
                 result[name]["needsOpenH264"] = json!(true);
+                #[cfg(target_os = "linux")]
+                {
+                    use pm_export::movie::openh264_mbps;
+                    result[name]["processorMbps"] = json!({
+                        "high": openh264_mbps(QualityTier::High),
+                        "max": openh264_mbps(QualityTier::Max),
+                    });
+                }
             }
             if no_hevc {
                 result[name]["noHevc"] = json!(true);
@@ -912,6 +932,8 @@ mod tests {
         // 1.05 s at 16 Mbps.
         let p = plan(&fixture(",\"work\":[2,3.05]"), &o, 0.).unwrap();
         assert_eq!(p.note, "≈ 2.1 MB · 16 Mbps H.264");
+        #[cfg(target_os = "linux")]
+        assert_eq!(processor_note(p.settings.as_ref().unwrap()), "≈ 3.2 MB · 24 Mbps H.264");
         o.format = Format::Png;
         o.alpha = true;
         let p = plan(&fixture(",\"work\":[2,3.05]"), &o, 0.).unwrap();

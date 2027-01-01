@@ -1520,12 +1520,17 @@ test("off the Mac nothing speaks of a Mac", async () => {
 test("the processor codec has its own control and Cisco credit", async () => {
   const s = initial();
   s.openH264 = true;
-  s.capabilities.mp4 = { available: true, noHevc: true, needsOpenH264: true };
+  s.capabilities.mp4 = {
+    available: true, noHevc: true, needsOpenH264: true,
+    processorMbps: { high: 24, max: 60 },
+  };
   const f = await mounted(s);
   const control = named(f.root, "export.openH264");
   expect(control.props.value).toBe(true);
   const copy = JSON.stringify(f.commits);
   expect(copy).toContain("OpenH264 Video Codec provided by Cisco Systems, Inc.");
+  expect(copy).toContain("High · 24 Mbps");
+  expect(copy).toContain("Max · 60 Mbps");
   await event(f.root, control.id, "change", { value: false });
   await Bun.sleep(5);
   expect(f.requests.at(-1)?.operation).toMatchObject({

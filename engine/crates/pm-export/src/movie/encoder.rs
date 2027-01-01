@@ -9,6 +9,7 @@ use std::ffi::c_int;
 use std::ptr;
 
 use pm_media::sys::ffmpeg as ff;
+use pm_protocol::priority::{ExportSettings, QualityTier};
 
 use crate::convert::{EncoderInput, PlaneData};
 use crate::ff::{Dict, EAGAIN, check, cstr, rational};
@@ -16,13 +17,28 @@ use crate::settings::{ChromaLocation, Codec, ExportSpec};
 use crate::{CardLacks, Error};
 
 pub(super) type Prepare = Box<dyn Fn() -> Result<(), Error> + Send + Sync>;
-static PREPARE: std::sync::OnceLock<Prepare> = std::sync::OnceLock::new();
+static PREPARE: std::sync::OnceLock<(Prepare, Option<u32>)> = std::sync::OnceLock::new();
+
+/// OpenH264 needs more bits for fine moving detail at High and Max.
+/// The smaller presets keep their size targets.
+pub fn openh264_mbps(quality: QualityTier) -> u32 {
+    match quality {
+        QualityTier::High => 24,
+        QualityTier::Max => 60,
+        _ => quality.bitrate_mbps(),
+    }
+}
 
 /// An editor export runs in its own process. Only that process may fetch
 /// the codec, only when it reaches the processor, including a retry at frame
 /// zero. Probing in the editor and rendering in the cloud never download.
-pub fn prepare_openh264(prepare: impl Fn() -> Result<(), Error> + Send + Sync + 'static) {
-    let _ = PREPARE.set(Box::new(prepare));
+pub fn prepare_openh264(
+    settings: &ExportSettings,
+    prepare: impl Fn() -> Result<(), Error> + Send + Sync + 'static,
+) {
+    // An explicit bitrate wins, including one set by a delivery destination.
+    let rate = settings.delivery.bitrate_kbps.is_none().then(|| openh264_mbps(settings.quality) * 1_000_000);
+    let _ = PREPARE.set((Box::new(prepare), rate));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,13 +136,18 @@ impl Encoder {
             return Ok(None);
         }
         openh264_size(spec)?;
-        let prepare = prepare.or_else(|| PREPARE.get());
+        let mut software = spec.clone();
         if let Some(prepare) = prepare {
             prepare()?;
+        } else if let Some((prepare, rate)) = PREPARE.get() {
+            prepare()?;
+            if let (Some(rate), Codec::H264 { bitrate_bps, .. }) = (rate, &mut software.codec) {
+                *bitrate_bps = *rate;
+            }
         }
-        match Self::open(spec, Backend::OpenH264) {
+        match Self::open(&software, Backend::OpenH264) {
             Ok(encoder) => Ok(Some(encoder)),
-            Err(_) if prepare.is_none() => Err(Error::NeedsOpenH264),
+            Err(_) if prepare.is_none() && PREPARE.get().is_none() => Err(Error::NeedsOpenH264),
             Err(_) => Err(Error::OpenH264("OpenH264 can’t export this video size or frame rate.".into())),
         }
     }
