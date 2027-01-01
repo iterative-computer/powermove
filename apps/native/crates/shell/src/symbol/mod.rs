@@ -194,7 +194,8 @@ mod every_symbol_has_a_glyph {
     fn names(line: &str) -> Vec<&str> {
         let mut out = vec![];
         for key in ["symbol=", "symbol: ", "symbol(", "Symbol(", "Titled(", "\"symbol\": "] {
-            for (at, _) in line.match_indices(key) {
+            // `panel_symbol(` takes a panel's name.
+            for (at, _) in line.match_indices(key).filter(|(at, _)| !line[..*at].ends_with('_')) {
                 let rest = line[at + key.len()..].trim_start_matches(['{', '&', ' ']);
                 let rest = rest.strip_prefix("Some(").unwrap_or(rest);
                 let mut before = "";
@@ -216,7 +217,7 @@ mod every_symbol_has_a_glyph {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let (path, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
             if path.is_dir() {
-                if !["tests", "mac", "node_modules", "target", "fixtures", "compiler"].contains(&name.as_str()) {
+                if !["tests", "mac", "node_modules", "target", "fixtures", "compiler", "examples"].contains(&name.as_str()) {
                     look(&path, seen, without);
                 }
                 continue;

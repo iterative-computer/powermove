@@ -19,6 +19,8 @@ use std::{
 };
 
 mod colour;
+#[cfg(test)]
+mod tests;
 
 /// What a control is asked by a call that has no context.
 enum Act {
@@ -612,7 +614,11 @@ impl NativeControl {
                 None => self.measure(row_label(o), t.typography.body, t.typography.regular_weight),
             })
             .collect();
-        let room = 2. * if self.well { t.space.md } else { t.space.lg };
+        let room = 2. * match () {
+            _ if self.well => t.space.md,
+            _ if self.glass => t.space.lg + t.space.hair,
+            _ => t.space.lg,
+        };
         self.options
             .iter()
             .zip(titles)
@@ -659,8 +665,8 @@ impl NativeControl {
                         .map(|o| self.measure(row_label(o), size, weight))
                         .fold(self.measure(&self.popup_title(), size, weight), f32::max)
                 };
-                let pads = if self.inline { t.space.xs } else { m.gap + t.space.hair };
-                let fits = words + t.space.xs + CHEVRON + 2. * pads;
+                let pads = if self.inline { t.space.xs + t.space.hair } else { m.gap + t.space.xs };
+                let fits = words + t.space.hair + CHEVRON + pads;
                 if self.inline { fits } else { fits.max(m.value_column) }
             }
         };
@@ -1056,7 +1062,8 @@ impl NativeControl {
 const MARK: f32 = 16.;
 const SMALL: f32 = 22.;
 const LARGE: f32 = 36.;
-const CHEVRON: f32 = 10.;
+/// Its glyph has a little room of its own at each side.
+const CHEVRON: f32 = 12.;
 
 /// Drawing.
 impl NativeControl {
@@ -1131,9 +1138,9 @@ impl NativeControl {
             .h_full()
             .flex()
             .items_center()
-            .gap(px(t.space.xs))
+            .gap(px(t.space.hair))
             .pl(px(if self.inline { t.space.xs } else { t.metrics.gap }))
-            .pr(px(if self.inline { t.space.xs } else { t.metrics.gap }))
+            .pr(px(if self.inline { t.space.hair } else { t.space.xs }))
             .text_size(px(size))
             .font_weight(FontWeight(weight))
             .text_color(rgb(ink));
@@ -1158,9 +1165,9 @@ impl NativeControl {
                 .child(title),
         )
         .child(quiet_symbol(
-            if self.inline || self.pull { "chevron.down" } else { "chevron.up.chevron.down" },
+            if self.pull { "popup.chevron" } else { "chevron.up.chevron.down" },
             CHEVRON,
-            style.quiet_text().unwrap_or(if self.quiet { c.muted } else { c.secondary }),
+            style.quiet_text().unwrap_or(c.secondary),
             window,
         ))
     }
@@ -1256,7 +1263,9 @@ impl NativeControl {
             return d.aria_disabled(true);
         }
         let press = cx.weak_entity();
-        d.track_focus(&self.focus)
+        // A click leaves the keyboard where it is, so Space still plays.
+        d.capture_any_mouse_down(|_, window, _| window.prevent_default())
+            .track_focus(&self.focus)
             .on_key_down(cx.listener(|c, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 if event.keystroke.modifiers.modified() || !c.takes(key) {
@@ -1369,20 +1378,26 @@ impl Render for NativeControl {
             }
             Kind::Segmented => {
                 let height = self.height;
-                let face = kit.choices(self.id.clone(), name, &self.segments(), self.chosen(), height, &style);
-                let corner = if height < t.metrics.control { t.metrics.inner_radius } else { t.metrics.control_radius };
+                let corner = if self.glass {
+                    height / 2.
+                } else if height < t.metrics.control {
+                    t.metrics.inner_radius
+                } else {
+                    t.metrics.control_radius
+                };
+                let face = kit.choices(self.id.clone(), name, &self.segments(), self.chosen(), (height, corner), &style);
                 (face.w_full(), corner)
             }
             Kind::Slider => {
                 let mut style = style.clone();
-                style.accent = style.accent.or(self.track);
+                style.accent = style.accent.or(self.track).or(Some(t.colors.accent));
                 let range = Range::of(&self.options);
                 let value = match &self.pulled {
                     Some(pull) => range.value(pull.at),
                     None => self.number(),
                 };
                 let face = kit
-                    .slider_with_resolved(self.id.clone(), self.fraction(), &style)
+                    .slider_with_resolved(self.id.clone(), self.fraction(), &style, Some(style.text_color.unwrap_or(0xffffff)))
                     .w_full()
                     .h_full()
                     .aria_label(name)
