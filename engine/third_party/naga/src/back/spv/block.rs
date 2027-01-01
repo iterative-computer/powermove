@@ -699,8 +699,8 @@ impl BlockContext<'_> {
         Ok(Some(result_id))
     }
 
-    /// `!(a > b)` of floats as one comparison that holds for a NaN too, the
-    /// same value. Powermove: NVIDIA's compiler (595.112) takes the two-step
+    /// `!(a > b)` of floats as the one comparison that is its opposite, for a
+    /// NaN too. Powermove: NVIDIA's compiler (595.112) takes the two-step
     /// form for true inside a branch on `a > b`, and ours have such tests.
     fn negated_comparison(
         &self,
@@ -719,6 +719,8 @@ impl BlockContext<'_> {
             crate::BinaryOperator::LessEqual => spirv::Op::FUnordGreaterThan,
             crate::BinaryOperator::Greater => spirv::Op::FUnordLessThanEqual,
             crate::BinaryOperator::GreaterEqual => spirv::Op::FUnordLessThan,
+            crate::BinaryOperator::Equal => spirv::Op::FUnordNotEqual,
+            crate::BinaryOperator::NotEqual => spirv::Op::FOrdEqual,
             _ => return None,
         };
         Some((op, left, right))
