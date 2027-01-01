@@ -2459,8 +2459,8 @@ impl Render for ProjectLibrary {
                 )
                 .on_click(cx.listener(|v, _, _, cx| v.set_section(Section::Deleted, cx))),
             )
-            .children(pm_shell::menu::is_here("store").then(|| div().h(px(t.space.lg))))
-            .children(pm_shell::menu::is_here("store").then(|| {
+            .child(div().h(px(t.space.lg)))
+            .child(
                 self.nav_row(
                     &kit,
                     "home-store",
@@ -2468,8 +2468,8 @@ impl Render for ProjectLibrary {
                     None,
                     false,
                 )
-                .on_click(cx.listener(|v, _, _, cx| (v.sink)(Outbound::Command("store"), cx)))
-            }))
+                .on_click(cx.listener(|v, _, _, cx| (v.sink)(Outbound::Command("store"), cx))),
+            )
             .children(crate::collab::lists(cx).filter(|_| identity.is_some()).map(|lists| {
                 let waiting = lists.waiting();
                 self.nav_row(

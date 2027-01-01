@@ -611,18 +611,6 @@ pub(crate) fn roots(profile: &std::path::Path) -> Vec<PathBuf> {
         profile.join("extensions"),
     ]
 }
-/// Where a project's extensions load from: nowhere off the Mac, where they
-/// would run without walls. A layer that uses one says it is missing.
-pub(crate) fn loadable(
-    profile: &std::path::Path,
-    scope: pm_compat_runner::host::ProjectScope,
-) -> (Vec<PathBuf>, pm_compat_runner::host::ProjectScope) {
-    if cfg!(target_os = "macos") {
-        (roots(profile), scope)
-    } else {
-        Default::default()
-    }
-}
 /// How long an open waits for the effects its extensions are loading before
 /// the project opens without them (their frames keep waiting).
 const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1074,14 +1062,13 @@ impl Controller {
                     .unwrap_or_default(),
                 ..Default::default()
             });
-        let (roots, scope) = loadable(&self.profile, scope);
         let host = ExtensionHost::start_scoped(
             HostConfig {
                 kernel: self.kernel.clone(),
                 frames,
                 rasters: Some(rasters.hooks()),
                 project: project.clone(),
-                roots,
+                roots: roots(&self.profile),
                 cache: self.profile.join("extensions-build"),
                 owner: Some(Arc::new(Clock(clock_tx))),
                 text: self

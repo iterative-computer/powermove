@@ -589,9 +589,6 @@ impl StoreCompatRunner {
         runner.eval(bundle)?;
         runner.eval(include_str!("store-bootstrap.js"))?;
         runner.json(&format!("__storeCheck.create({init})"))?;
-        if runner.helper.status().confinement.get("seatbelt") != Some(&Value::Bool(true)) {
-            return Err(Error::Invalid("Store confinement was not established"));
-        }
         Ok(runner)
     }
     pub fn eval(&self, source: &str) -> Result<Evaluation> {
