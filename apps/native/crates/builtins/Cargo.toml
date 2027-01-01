@@ -43,6 +43,9 @@ pm-audio = { path = "../../../../engine/crates/pm-audio" }
 pm-media = { path = "../../../../engine/crates/pm-media" }
 roxmltree = "0.21"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+notify = "8"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 
@@ -50,8 +53,6 @@ pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 # Tests fail when a panel writes a field `pm_model::shared_tree` doesn't know.
 pm-kernel = { path = "../kernel", features = ["field-audit"] }
 pm-store-host = { path = "../store-host" }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
 
 [[test]]
 name = "captions_export"

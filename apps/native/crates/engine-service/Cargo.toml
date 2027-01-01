@@ -20,7 +20,7 @@ async-channel = "2"
 pm-scene3d = { path = "../scene3d", optional = true }
 pm-kernel = { path = "../kernel", optional = true }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
-pm-audio = { path = "../../../../engine/crates/pm-audio" }
+pm-audio = { path = "../../../../engine/crates/pm-audio", features = ["output"] }
 pm-gpu = { path = "../../../../engine/crates/pm-gpu" }
 pm-render = { path = "../../../../engine/crates/pm-render" }
 pm-color = { path = "../../../../engine/crates/pm-color" }

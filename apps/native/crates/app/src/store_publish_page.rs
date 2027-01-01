@@ -811,7 +811,7 @@ impl StoreWindow {
                 t.colors.muted,
             )
         } else {
-            pm_shell::welcome_view::spinner(page.opened_at.elapsed().as_secs_f64(), t)
+            pm_shell::spinner::spinner(page.opened_at.elapsed().as_secs_f64(), t)
                 .into_any_element()
         }
     }

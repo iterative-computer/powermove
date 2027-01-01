@@ -793,13 +793,16 @@ pub struct PlaybackStats {
 }
 
 impl Playback {
-    /// Starts playback on the default output device (CoreAudio through
-    /// `cpal`), mixing at `format`. The transport starts stopped at 0.
+    /// Starts playback on the default output device through `cpal`,
+    /// mixing at `format`. The transport starts stopped at 0.
     pub fn start(
         format: MixFormat,
         cache: Arc<SourceCache>,
         config: PlaybackConfig,
     ) -> Result<Playback> {
+        #[cfg(all(target_os = "linux", feature = "output"))]
+        let info = crate::device::linux::playback_info();
+        #[cfg(not(all(target_os = "linux", feature = "output")))]
         let info = crate::device::default_output_info()?;
         // The real stream gets its actual device schedule after open.
         // Its temporary context is Mach-only, never a headless interval.
@@ -814,6 +817,17 @@ impl Playback {
             info.latency_us(),
             initial_schedule,
         )?;
+        #[cfg(all(target_os = "linux", feature = "output"))]
+        let stream = {
+            side.consumer.transition = Some(crate::device::linux::Transition::new(
+                info.sample_rate,
+                info.channels.min(crate::ring::MAX_CHANNELS),
+            ));
+            OutputStream::with_info(info, move |out, channels, host_us| {
+                side.callback(out, channels, host_us)
+            })?
+        };
+        #[cfg(not(all(target_os = "linux", feature = "output")))]
         let stream = OutputStream::open(move |out, channels, host_us| {
             side.callback(out, channels, host_us)
         })?;
@@ -822,7 +836,11 @@ impl Playback {
             .latency_us
             .store(stream.info.latency_us(), Ordering::Relaxed);
         let rate = stream.info.sample_rate;
-        let device = crate::device::default_output_state(rate).map(|(id, _)| id);
+        #[cfg(all(target_os = "linux", feature = "output"))]
+        let watch = stream.watcher();
+        #[cfg(not(all(target_os = "linux", feature = "output")))]
+        let watch = move || crate::device::default_output_state(rate);
+        let device = watch().map(|(id, _)| id);
         let schedule = crate::realtime::AudioSchedule::new(rate, stream.info.buffer_frames, device);
         // Arm the actual callback period on this constructor thread, before
         // exposing Play. No queued transport control waits for this barrier.
@@ -834,9 +852,7 @@ impl Playback {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = idle_arm;
         let _ = playback.tx.send(Control::Schedule(schedule));
-        let _ = playback.tx.send(Control::Watch(Box::new(move || {
-            crate::device::default_output_state(rate)
-        })));
+        let _ = playback.tx.send(Control::Watch(Box::new(watch)));
         playback.stream = Some(stream);
         Ok(playback)
     }
@@ -1322,7 +1338,12 @@ impl Playback {
     }
 
     pub fn device(&self) -> Option<&crate::device::DeviceInfo> {
-        self.stream.as_ref().map(|s| &s.info)
+        let stream = self.stream.as_ref()?;
+        #[cfg(all(target_os = "linux", feature = "output"))]
+        if !stream.connected() {
+            return None;
+        }
+        Some(&stream.info)
     }
 
     /// Pauses the CoreAudio output stream while playback is idle so the HAL

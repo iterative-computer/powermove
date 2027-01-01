@@ -135,7 +135,7 @@ fn every_keymap_and_menu_command_has_an_owner(_: &mut TestAppContext) {
     // Session and shell arms, by the command names their matches handle.
     let session = include_str!("session.rs");
     let view = include_str!("../../shell/src/view.rs");
-    let native = include_str!("../../shell/src/native.rs");
+    let native = include_str!("../../shell/src/native/mac.rs");
     // `Controller::command` falls through to the surface routes, which hand
     // keyframe dialogs to `keyframe_sheets::Kind::of`.
     let surfaces = include_str!("surface_routes.rs");

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Powermove
+Comment=Edit motion graphics and video
+Exec=powermove-native %u
+Icon=com.zellzoi.powermove
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=application/x-powermove;x-scheme-handler/powermove;
