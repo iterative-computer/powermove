@@ -253,6 +253,34 @@ pub fn paints_sky(code: &str) -> bool {
 pub fn layers(code: &str) -> Vec<String> {
     ast::parse(code).map(|p| ast::layers(&p)).unwrap_or_default()
 }
+/// The fonts named by text calls, without executing a model. A computed
+/// family or options record is known only when the model is built.
+#[cfg(target_os = "linux")]
+pub fn text_fonts(code: &str, mut visit: impl FnMut(Option<&str>, f32, &str)) {
+    use ast::E;
+    let Ok(program) = ast::parse(code) else { return };
+    ast::calls(&program, &mut |name, args| {
+        if name != "text" { return }
+        let words = match args.first().map(|x| &x.e) {
+            Some(E::Str(s)) => s.as_ref(),
+            _ => "",
+        };
+        let mut font = None;
+        let mut weight = 700.;
+        if let Some(options) = args.get(1) {
+            let E::Record(fields) = &options.e else { return };
+            for (key, value) in fields {
+                match (key.as_ref(), &value.e) {
+                    ("font", E::Str(s)) => font = Some(s.as_ref()),
+                    ("font" | "", _) => return,
+                    ("weight", E::Num(n)) => weight = *n as f32,
+                    _ => {}
+                }
+            }
+        }
+        visit(font, weight, words);
+    });
+}
 /// Whether the words read as code; what it draws is not checked.
 pub fn check(code: &str) -> Result<()> {
     ast::parse(code).map(|_| ())

@@ -1,6 +1,14 @@
-//! Solid letters for models written as code: the Mac's own fonts, shaped by
-//! CoreText and given depth by the editor's own extrusion. A machine without
-//! them is given their outlines ([`outlines_from`]).
+//! Solid letters shaped with the local fonts or the outlines the project
+//! sent, given depth by the editor's own extrusion.
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::with_project;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::version;
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn version() -> [u64; 3] { [0; 3] }
+
 use pm_code3d::{Geo, Letters};
 pub use pm_geom3d::extrusion::Outline;
 use std::sync::{Arc, Mutex};
@@ -12,8 +20,9 @@ pub fn install() {
     pm_code3d::letters_with(make);
 }
 fn make(ask: &Letters) -> Made {
-    static KNOWN: Mutex<Vec<(Letters, Arc<Geo>)>> = Mutex::new(Vec::new());
-    if let Some((_, g)) = KNOWN.lock().ok().and_then(|k| k.iter().find(|(a, _)| a == ask).cloned()) {
+    let key = version();
+    static KNOWN: Mutex<Vec<(Letters, [u64; 3], Arc<Geo>)>> = Mutex::new(Vec::new());
+    if let Some((_, _, g)) = KNOWN.lock().ok().and_then(|k| k.iter().find(|(a, v, _)| a == ask && *v == key).cloned()) {
         return Ok(g);
     }
     let made = Arc::new(solid(ask)?);
@@ -21,7 +30,7 @@ fn make(ask: &Letters) -> Made {
         if known.len() >= 24 {
             known.remove(0);
         }
-        known.push((ask.clone(), made.clone()));
+        known.push((ask.clone(), key, made.clone()));
     }
     Ok(made)
 }
@@ -35,6 +44,8 @@ static GIVEN: Mutex<Option<Source>> = Mutex::new(None);
 /// here.
 pub fn outlines_from(source: Source) {
     *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(source);
+    #[cfg(target_os = "linux")]
+    linux::SENT.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Outlines are drawn large, so curves split finely and the builder's
@@ -49,8 +60,10 @@ pub fn outlines(ask: &Letters) -> std::result::Result<Outlines, String> {
         Some(source) => source(ask),
         #[cfg(target_vendor = "apple")]
         None => fonts::of(ask, HIGH),
-        #[cfg(not(target_vendor = "apple"))]
-        None => Err("Text needs a Mac".into()),
+        #[cfg(target_os = "linux")]
+        None => linux::of(ask),
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        None => Err("Text needs the outlines of its letters".into()),
     }
 }
 /// Capitals are `size` high, the last line stands on y 0, and the middle of
@@ -259,7 +272,7 @@ mod fonts {
     }
 }
 
-#[cfg(all(test, target_vendor = "apple"))]
+#[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
 mod tests {
     fn made(code: &str) -> pm_code3d::Scene {
         super::install();
@@ -280,6 +293,21 @@ mod tests {
             assert!((lo[0] + hi[0]).abs() < 0.3 && hi[0] > 0.5, "{code}: {lo:?} {hi:?}");
             assert_eq!(scene.parts[0].geo.item.iter().fold(0f32, |a, b| a.max(*b)), 3., "{code}");
         }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spacing_adds_one_em_fraction_per_gap() {
+        let width = |code| {
+            let (lo, hi) = made(code).bounds().unwrap();
+            hi[0] - lo[0]
+        };
+        let plain = width("text('HHH', {bevel: 0})");
+        let spaced = width("text('HHH', {bevel: 0, spacing: .2})");
+        let pair = width("text('HH', {bevel: 0, spacing: .2})") - width("text('HH', {bevel: 0})");
+        assert!(pair > 0.2 && pair < 0.4 && (spaced - plain - 2. * pair).abs() < 0.001);
+        assert_eq!(plain, width("text('HHH', {bevel: 0, font: 'Inter'})"));
+        assert_eq!(plain, width("text('HHH', {bevel: 0, font: 'Missing Face 54'})"));
+        assert_ne!(plain, width("text('HHH', {bevel: 0, font: 'JetBrains Mono'})"));
     }
     #[test]
     fn a_letter_keeps_its_hole_and_its_weight() {
