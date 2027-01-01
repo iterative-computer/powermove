@@ -150,11 +150,11 @@ pub fn form_background(group: bool) -> Retained<NSColor> {
 
 /// The page's ground as a colour: what a window GPUI draws has behind a form.
 pub fn page_colour(scheme: pm_design::Scheme) -> u32 {
-    let dark = scheme == pm_design::Scheme::Dark;
-    if dark {
-        return dark_colors().panel;
+    let own = pm_design::Tokens::new(scheme, crate::tokens().accessibility).colors.panel;
+    if scheme == pm_design::Scheme::Dark {
+        return own;
     }
-    let out = std::cell::Cell::new(0xffffff);
+    let out = std::cell::Cell::new(own);
     let read = block2::StackBlock::new(|| {
         if let Some(c) = form_background(false).colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) {
             let part = |v: f64| (v.clamp(0., 1.) * 255.).round() as u32;

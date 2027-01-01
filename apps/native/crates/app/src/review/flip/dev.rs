@@ -56,7 +56,7 @@ fn tell(v: &mut Controller, word: &str, cx: &App) {
 /// From the file, or from the cloud where none was read.
 fn video(v: &Controller, number: &str, cx: &App) -> Option<(Review, usize)> {
     let number: u32 = number.parse().ok()?;
-    let clouds = || links::of(&crate::takes_panel::document_id(v.published.as_deref()?)?, cx).into();
+    let clouds = || links::of(crate::review::sending::own_id(v.published.as_deref()?), cx).into();
     let links = LINKS.with_borrow(|links| (!links.is_empty()).then(|| links.clone())).or_else(clouds)?;
     links.iter().find_map(|link| Some((link.clone(), link.videos.iter().position(|video| video.number == number)?)))
 }

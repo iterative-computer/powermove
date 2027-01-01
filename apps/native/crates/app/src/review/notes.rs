@@ -4,8 +4,8 @@
 //! timeline ([`super::pins`]). The one that is open is a sheet of glass over
 //! the picture ([`NoteCard`]), which comes along to the editor's own edit and
 //! says nothing there about where in it the comment would be.
-use super::{fix::{self, Agent, Fix}, flip::{self, Flip, Picture}, links, sending::{self, Sending, Stage}, stand_in, veil::veil};
-use crate::{collab, comments::CommentsSurface, session::Controller, takes_panel::document_id};
+use super::{fix::{self, Agent, Fix}, flip::{self, Flip, Picture}, links, sending::{self, Sending, Stage, own_id}, stand_in, veil::veil};
+use crate::{collab, comments::CommentsSurface, session::Controller};
 use gpui::{prelude::*, *};
 use pm_cloud_client::wire::{Uuid, reviews::{May, NoteState, Review, ReviewNote, ReviewVideo, Visitor}};
 use pm_protocol::clock::TransportCommand;
@@ -138,7 +138,7 @@ fn sent(editor: &Controller, flip: Option<&Flip>, cx: &App) -> Vec<Review> {
     let Some(published) = editor.published.as_deref() else { return vec![] };
     let looked_at = flip.and_then(|flip| links::review(&flip.review, cx)).map(|review| review.comp);
     let Some(comp) = looked_at.or_else(|| published.snapshot.open_comp().map(|comp| comp.to_string())) else { return vec![] };
-    let mut links = document_id(published).map(|document| links::of(&document, cx)).unwrap_or_default();
+    let mut links = links::of(own_id(published), cx);
     links.retain(|review| review.comp == comp && !links::seen(review).is_empty());
     links
 }
@@ -211,7 +211,7 @@ impl LinkNotes {
     }
     /// Says once that a watcher wrote, and has stopped for now.
     fn hear(&mut self, cx: &mut Context<Self>) {
-        let Some(document) = self.editor.upgrade().and_then(|editor| document_id(editor.read(cx).published.as_deref()?)) else { return };
+        let Some(document) = self.editor.upgrade().and_then(|editor| Some(own_id(editor.read(cx).published.as_deref()?).to_owned())) else { return };
         let Some(lists) = collab::lists(cx) else { return };
         let of = |notice: &&pm_cloud_client::wire::people::Notice| {
             notice.kind == "review_round" && notice.read_at.is_none() && notice.detail.review.as_ref().is_some_and(|round| round.document_id == document)
@@ -408,7 +408,7 @@ impl LinkNotes {
     }
     /// The next video for this client, on its way from this Mac.
     fn new_one(&self, now: &Now, cx: &App) -> Option<Sending> {
-        let document = document_id(self.editor.upgrade()?.read(cx).published.as_deref()?)?;
+        let document = own_id(self.editor.upgrade()?.read(cx).published.as_deref()?).to_owned();
         sending::under_way(&document, cx).into_iter().rfind(|sending| sending.review == now.review.id)
     }
     /// What stands on the card, and what its buttons do.

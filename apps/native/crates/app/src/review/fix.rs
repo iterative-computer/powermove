@@ -12,8 +12,8 @@ pub mod made_up;
 mod run;
 mod words;
 
-use super::links;
-use crate::{agent_changes::{Held, hold, release_before}, collab, session::Controller, takes_panel::document_id, versions::Versions};
+use super::{links, sending::own_id};
+use crate::{agent_changes::{Held, hold, release_before}, collab, session::Controller, versions::Versions};
 use apart::{CLOSED, Made, OVERTAKEN};
 use gpui::{App, AppContext as _, Context, Global};
 use kept::Mark;
@@ -211,7 +211,7 @@ impl Fixes {
     /// The project whose own id is `document`, if it is open.
     fn published(&self, document: &str) -> Option<Arc<Published>> {
         let published = self.kernel.as_ref()?.published(self.open.get(document)?)?;
-        (document_id(&published).as_deref() == Some(document)).then_some(published)
+        (own_id(&published) == document).then_some(published)
     }
     fn file(&self, note: &Uuid) -> PathBuf {
         self.profile.join(FOLDER).join(format!("{note}.json"))
@@ -449,7 +449,7 @@ fn look(at: Place, note: &Uuid, made: Arc<Made>, cx: &mut App) {
 }
 /// One undo step. The note is done.
 pub fn keep(controller: &mut Controller, note: &Uuid, cx: &mut Context<Controller>) {
-    let Some(document) = controller.published.as_deref().and_then(document_id) else { return };
+    let Some(document) = controller.published.as_deref().map(|open| own_id(open).to_owned()) else { return };
     let (Some(made), Some(at)) = (made(note, cx), Place::of(controller)) else { return };
     // The project takes nothing while what the watcher saw is looked at.
     super::flip::leave(controller, cx);
@@ -535,7 +535,7 @@ pub fn saved(controller: &mut Controller, cx: &mut Context<Controller>) {
 /// The notes that are done by a fix `published` has, and nobody knows yet in
 /// which version, each with its link.
 fn untold(published: &Published, cx: &App) -> Vec<(Uuid, Uuid)> {
-    let (Some(document), Some(fixes), Some(root)) = (document_id(published), cx.try_global::<Fixes>(), published.snapshot.root()) else { return vec![] };
+    let (document, Some(fixes), Some(root)) = (own_id(published).to_owned(), cx.try_global::<Fixes>(), published.snapshot.root()) else { return vec![] };
     let of = |review: Uuid| {
         let done = links::notes(&review, cx).into_iter().filter(|note| note.state == NoteState::Done);
         let untold = done.filter(|note| fixes.kept(&note.id).is_some_and(|kept| kept.version.is_none() && kept::stands(&kept.marks, root)));

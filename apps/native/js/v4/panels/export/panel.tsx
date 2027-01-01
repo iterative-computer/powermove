@@ -514,7 +514,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
             {model.linking ? (
               <Action
                 id="export.send"
-                label={s.send!.waits ? "Sending…" : model.link.to ? `Send V${model.link.to.next}` : "Create Link"}
+                label={s.send!.waits ? "Sending…" : model.link.to ? `Send V${model.link.to.next}` : model.link.makes ? "Create Link" : "Send"}
                 primary
                 disabled={!model.canSend}
                 onClick={() => watch(model.send())}
