@@ -125,6 +125,8 @@ pub struct WaylandWindowState {
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
     fullscreen: bool,
+    /// What `toggle_fullscreen` asked for, until the next configure.
+    asked_fullscreen: Option<bool>,
     maximized: bool,
     tiling: Tiling,
     window_bounds: Bounds<Pixels>,
@@ -679,6 +681,7 @@ impl WaylandWindowState {
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
+            asked_fullscreen: None,
             maximized: false,
             tiling: Tiling::default(),
             window_bounds: options.bounds,
@@ -1239,6 +1242,7 @@ impl WaylandWindowStatePtr {
                 if let Some(mut configure) = state.in_progress_configure.take() {
                     let got_unmaximized = state.maximized && !configure.maximized;
                     state.fullscreen = configure.fullscreen;
+                    state.asked_fullscreen = None;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
                     // Limit interactive resizes to once per vblank
@@ -2184,13 +2188,16 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn toggle_fullscreen(&self) {
-        let state = self.borrow();
+        let mut state = self.borrow_mut();
+        // A second time before the first was answered takes it back.
+        let full = !state.asked_fullscreen.unwrap_or(state.fullscreen);
         if let Some(toplevel) = state.surface_state.toplevel() {
-            if !state.fullscreen {
+            if full {
                 toplevel.set_fullscreen(None);
             } else {
                 toplevel.unset_fullscreen();
             }
+            state.asked_fullscreen = Some(full);
         }
     }
 
