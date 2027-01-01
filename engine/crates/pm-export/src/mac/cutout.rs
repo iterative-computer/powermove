@@ -700,7 +700,7 @@ fn write(
     let reader = Reader::new(&asset, &track, read_as, if played.rate.is_some() { all } else { span(from, to) })?;
 
     let mut target: Option<(Pool, Writer)> = None;
-    let (mut read, mut frames, mut found, mut covered) = (0u64, 0u64, 0u64, 0.0);
+    let (mut read, mut frames, mut found, mut covered, mut most) = (0u64, 0u64, 0u64, 0.0, 0.0f64);
     let mut origin = played.origin;
     // When the last picture stops, by how far apart the last two are: decoded
     // samples don't say how long they last.
@@ -769,7 +769,9 @@ fn write(
                     writer.append(&masked(&frame, Some(&mask), pool)?, at, stop)?;
                 }
                 writer.append(&masked(&frame, Some(&mask), pool)?, at, stop)?;
-                covered += mask.coverage();
+                let coverage = mask.coverage();
+                covered += coverage;
+                most = most.max(coverage);
                 found += 1;
                 frames += 1;
                 seen = Some(mask);
@@ -793,7 +795,8 @@ fn write(
         return Err(Error::InvalidSpec("the video has no pictures in that range".into()));
     };
     let coverage = covered / found.max(1) as f64;
-    if coverage < NOTHING {
+    // One that is only there for a moment is a subject too.
+    if most < NOTHING {
         return Err(nothing_found("shot"));
     }
     // The clip holds its last picture for as long as it lasts, and so does
