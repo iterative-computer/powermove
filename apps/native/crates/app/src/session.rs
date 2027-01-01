@@ -6468,6 +6468,15 @@ impl Controller {
                     self.request_close(crate::lifecycle::Intent::Window, cx)
                 }
             },
+            #[cfg(target_os = "linux")]
+            "closeWindow" => {
+                let this = cx.entity().downgrade();
+                cx.defer(move |cx| crate::lifecycle::close_window(&this, cx));
+            }
+            // This tab, whatever it shows, and not the others of its window.
+            #[cfg(target_os = "linux")]
+            "closeOnlyTab" => self.request_close(crate::lifecycle::Intent::Window, cx),
+            #[cfg(target_os = "macos")]
             "closeWindow" => {
                 crate::gpui_system::feel::note_now("tab.close");
                 self.request_close(crate::lifecycle::Intent::Window, cx)

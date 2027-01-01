@@ -690,7 +690,7 @@ impl Chrome {
             return;
         };
         let own = host.borrow().number();
-        cx.defer(move |_| tabs::close_all(own));
+        cx.defer(move |_| tabs::route(own, "closeWindow"));
     }
 }
 

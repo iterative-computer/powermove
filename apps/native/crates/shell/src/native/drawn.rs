@@ -1162,7 +1162,11 @@ pub fn show_in_tab_group(window: &OsWindowRef) {
 }
 /// Asks `window` to close, a tab without the others of its window.
 pub fn request_close(window: &OsWindowRef) {
-    in_window(window, |window, cx| window.request_close(cx));
+    tabs::route(tabs::number(window.handle()), "closeOnlyTab");
+}
+/// The windows that take turns as `window`'s tabs, itself among them.
+pub fn window_tabs(window: &OsWindowRef) -> Vec<AnyWindowHandle> {
+    tabs::group_of(tabs::number(window.handle())).tabs.into_iter().filter_map(tabs::window_of).collect()
 }
 pub fn apply_tabs_mode(_tabs: bool) {}
 pub fn editor_window_tabbing(_window: &OsWindowRef) {}
