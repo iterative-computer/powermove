@@ -23,7 +23,7 @@ use naga::back::msl;
 /// Revision of the translation this module and `crate::glsl` produce. Disk
 /// caches of translated programs include it in their keys; bump it whenever
 /// a rewrite, option, or naga upgrade changes the MSL.
-pub const TRANSLATION_REVISION: u32 = 1;
+pub const TRANSLATION_REVISION: u32 = 2;
 
 /// Metal's floating-point math mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
