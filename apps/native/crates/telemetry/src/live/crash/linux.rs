@@ -1,7 +1,7 @@
 //! What our own handler wrote as the program crashed
 //! (`<profile>/crashes/crash-<time>-<pid>.log`, `crash_log`).
 use super::{MAX_FRAMES, Report, plain_version};
-use crate::live::exception::{Frame, Image, Kind, crash_type, debug_id, properties};
+use crate::live::exception::{Frame, Image, Kind, crash_type, debug_id, main_image, properties, resolve};
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION: &str = "log";
@@ -43,12 +43,14 @@ pub fn parse(text: &str, _: &str) -> Option<Report> {
         size: end.checked_sub(base)?,
         uuid: debug_id(&bytes),
     };
-    let frames: Vec<Frame> = stack
-        .lines()
-        .filter_map(|l| hex(l.trim_start().split_once(": ")?.1))
-        .take(MAX_FRAMES)
-        .map(|addr| Frame { addr, function: None })
-        .collect();
+    let addresses = stack.lines().filter_map(|l| hex(l.trim_start().split_once(": ")?.1));
+    let mut frames: Vec<Frame> = addresses.take(MAX_FRAMES).map(|addr| Frame { addr, function: None }).collect();
+    // The same build runs again now: it names the calls.
+    if let Some(now) = main_image().filter(|now| now.uuid == main.uuid) {
+        for frame in frames.iter_mut().filter(|f| main.contains(f.addr)) {
+            frame.function = resolve(&[frame.addr - main.base + now.base], Some(&now)).remove(0).function;
+        }
+    }
     let signal = line("signal: ").and_then(|l| l.split(' ').next());
     let mut properties = properties(
         Kind {
@@ -112,6 +114,22 @@ crashed at 0x7f0000000010
         for leak in ["Jane", "jane", "libc", "0x7f", "powermove-native"] {
             assert!(!text.contains(leak), "{leak} in {text}");
         }
+    }
+
+    #[test]
+    fn a_crash_of_the_same_build_names_its_calls() {
+        let program = crate::process::program().unwrap();
+        let id: String = program.build_id.iter().map(|b| format!("{b:02x}")).collect();
+        let here = a_crash_of_the_same_build_names_its_calls as *const () as u64 - program.start;
+        // It lay elsewhere in memory then.
+        let log = LOG
+            .replace("bf739f75084ed12f8d46ba353bd1ee73e9ff4b6b", &id)
+            .replace("-0x5000100000", &format!("-{:#x}", 0x5000000000u64 + program.size))
+            .replace("0x5000001000", &format!("{:#x}", 0x5000000000u64 + here + 4));
+        let report = super::parse(&log, "").unwrap();
+        let frame = &report.properties["$exception_list"][0]["stacktrace"]["frames"][1];
+        assert!(frame["function"].as_str().unwrap().ends_with("a_crash_of_the_same_build_names_its_calls"));
+        assert_eq!(frame["instruction_addr"], format!("{:#x}", 0x5000000000u64 + here + 4));
     }
 
     #[test]

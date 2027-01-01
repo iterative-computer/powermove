@@ -617,43 +617,29 @@ impl Worker {
     }
 
     fn panic(&mut self, addrs: Vec<u64>, location: Option<(String, u32)>, at: i64) {
-        let mut frames = exception::resolve(&addrs, self.main.as_ref());
-        // The hook's own frames sit inside the panic dispatcher.
-        let name = |f: &exception::Frame| f.function.clone().unwrap_or_default();
-        if let Some(dispatcher) = frames
-            .iter()
-            .take(64)
-            .position(|f| name(f).contains("panic_with_hook"))
-        {
-            frames.drain(..dispatcher);
+        let mut record = self.record("$exception", Map::new(), at);
+        if let Some((file, line)) = &location {
+            record.properties.insert("$exception_panic_file".into(), file.as_str().into());
+            record.properties.insert("$exception_panic_line".into(), (*line).into());
         }
-        let value = match &location {
+        let value = match location {
             Some((file, line)) => format!("panic at {file}:{line}"),
             None => "panic".into(),
         };
-        let mut props = exception::properties(
-            exception::Kind {
-                exception_type: "Panic",
-                value,
-                mechanism: "panic",
-            },
-            &frames,
-            self.main.as_ref(),
-        );
-        if let Some((file, line)) = location {
-            props.insert("$exception_panic_file".into(), file.into());
-            props.insert("$exception_panic_line".into(), line.into());
-        }
-        let record = self.record("$exception", props, at);
+        let bare = addrs.iter().map(|&addr| exception::Frame { addr, function: None }).collect();
+        record.properties.extend(panic_properties(&value, bare, self.main.as_ref()));
         // On disk at once: a panic that aborts the app (any on the main
         // thread, under AppKit) ends the process before a send, and the next
         // launch sends what the outbox holds (2.0.9's crash left nothing).
-        if !self.may_write()
-            || self
-                .outbox
-                .write(&Outbox::batch_name("panic"), std::slice::from_ref(&record))
-                .is_err()
-        {
+        // First as addresses alone: looking up their names reads the whole
+        // program, longer than the app may live.
+        let batch = Outbox::batch_name("panic");
+        if self.may_write() {
+            let _ = self.outbox.write(&batch, std::slice::from_ref(&record));
+        }
+        let named = exception::resolve(&addrs, self.main.as_ref());
+        record.properties.extend(panic_properties(&value, named, self.main.as_ref()));
+        if !self.may_write() || self.outbox.write(&batch, std::slice::from_ref(&record)).is_err() {
             self.keep(record);
         }
         self.next_send = Instant::now();
@@ -875,6 +861,21 @@ fn sending_session(sessions: &[prefs::Session], pid: u64, launched: f64) -> Opti
         .find(|s| s.pid == pid && (s.started - launched).abs() < 2.)
         .filter(|s| s.consented && !s.revoked)
         .cloned()
+}
+
+/// A panic's exception, without the hook's own frames where their names are
+/// known: those sit inside the panic dispatcher.
+fn panic_properties(value: &str, mut frames: Vec<exception::Frame>, main: Option<&exception::Image>) -> Map<String, Value> {
+    let dispatcher = |f: &exception::Frame| f.function.as_ref().is_some_and(|name| name.contains("panic_with_hook"));
+    if let Some(dispatcher) = frames.iter().take(64).position(dispatcher) {
+        frames.drain(..dispatcher);
+    }
+    let kind = exception::Kind {
+        exception_type: "Panic",
+        value: value.to_owned(),
+        mechanism: "panic",
+    };
+    exception::properties(kind, &frames, main)
 }
 
 /// PostHog's own, always. Only a development check (`PM_TELEMETRY_DEV`) may
