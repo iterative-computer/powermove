@@ -28,6 +28,7 @@ mod settle;
 pub use scopes::ScopeResult;
 #[cfg(not(target_os = "macos"))]
 mod pipelines;
+pub mod preparing;
 pub mod studio;
 pub mod surface;
 mod threads;
@@ -2134,6 +2135,7 @@ impl EngineService {
         fonts: pm_render::text::host::RenderFonts,
         shader_cache: Option<std::path::PathBuf>,
     ) -> Result<Self> {
+        pm_studio3d_engine::allowed::ask_first();
         let layer_rasters = compat::LayerRasters::start(Some(fonts.clone()))?;
         // The first scene installs the pinned definitions it uses. Keep the
         // same shader cache for the viewer and its jobs (exports, cache fills).
@@ -2329,6 +2331,7 @@ impl EngineService {
     pub fn notifications(&self) -> async_channel::Receiver<()> {
         let (tx, rx) = async_channel::bounded(1);
         let _ = tx.try_send(());
+        preparing::watch(Some(tx.clone()));
         self.shared.state.lock().unwrap().subscribers.push(tx);
         rx
     }

@@ -505,6 +505,9 @@ enum ChildMessage {
     },
     /// A render cache fill's frame, before the progress that counts it.
     Frame(crate::render_cache::FrameReport),
+    /// Whether 3D waits for its programs, for long enough to say so
+    /// ([`crate::preparing`]).
+    Preparing { now: bool },
     /// What the job's font registry answered since the last such message
     /// (every face it handed out with them), to be compared with the app's
     /// answers to the same questions; the job waits for
@@ -744,6 +747,9 @@ fn status(
 /// compiler dies stops the job by name and is never left out of a frame.
 fn job_renderer() -> std::result::Result<pm_render::Renderer, pm_render::RenderError> {
     let mut renderer = pm_render::Renderer::headless()?;
+    // A card that may not draw it says so itself (`pm_studio3d_engine::allowed`).
+    #[cfg(not(target_os = "macos"))]
+    renderer.set_draws_3d(true);
     renderer
         .effects_mut()
         .watchdog
@@ -752,9 +758,14 @@ fn job_renderer() -> std::result::Result<pm_render::Renderer, pm_render::RenderE
 }
 /// A file missing from an image sequence read in place stops the export
 /// in the person's words, naming the file: it is the media's state, not
-/// something the engine cannot draw.
+/// something the engine cannot draw. So does a card that may not draw 3D.
 fn missing_frame(error: pm_export::render::JobError) -> anyhow::Error {
     const MISSING: &str = " of the image sequence is missing: ";
+    if let pm_export::render::JobError::Unsupported(items) = &error
+        && let Some(why) = items.iter().find_map(|i| pm_studio3d_engine::allowed::refusal(&i.text))
+    {
+        return anyhow::anyhow!("{why}.");
+    }
     if let pm_export::render::JobError::Unsupported(items) = &error
         && let Some(item) = items.iter().map(|i| &i.text).find(|t| t.contains(MISSING))
         && let Some(at) = item.rfind(": frame ")
@@ -871,6 +882,7 @@ pub struct ExportHandle {
     asks: Arc<std::sync::atomic::AtomicU64>,
     /// A render cache fill's frame reports not taken yet.
     frames: Arc<Mutex<Vec<crate::render_cache::FrameReport>>>,
+    preparing: Arc<AtomicBool>,
 }
 impl ExportHandle {
     /// Only queue callers opt into live app foreground QoS; ordinary exports
@@ -942,6 +954,8 @@ impl ExportHandle {
         let asked = asks.clone();
         let frames: Arc<Mutex<Vec<crate::render_cache::FrameReport>>> = Arc::default();
         let reports = frames.clone();
+        let preparing = Arc::new(AtomicBool::new(false));
+        let prepares = preparing.clone();
         let reader = std::thread::spawn(move || {
             // Dropped with the reader: the job is over, and what its
             // overrides pinned goes.
@@ -975,6 +989,7 @@ impl ExportHandle {
                     }
                     Ok(ChildMessage::Status(s)) => events.set(*s),
                     Ok(ChildMessage::Frame(report)) => reports.lock().unwrap().push(report),
+                    Ok(ChildMessage::Preparing { now }) => prepares.store(now, Ordering::Release),
                     Ok(ChildMessage::Faces { id: ask, answers }) => {
                         let agree = faces_agree(&answers, app_fonts.as_ref(), faces_of);
                         if let Err(why) = &agree {
@@ -1063,6 +1078,7 @@ impl ExportHandle {
             submissions,
             asks,
             frames,
+            preparing,
         })
     }
     /// A render cache fill's frame reports since the last call, in order.
@@ -1071,6 +1087,10 @@ impl ExportHandle {
     }
     pub fn status(&self) -> JobStatus {
         self.status.now.lock().unwrap().clone()
+    }
+    /// Whether its 3D waits for the card's driver ([`crate::preparing`]).
+    pub fn preparing(&self) -> bool {
+        self.preparing.load(Ordering::Acquire)
     }
     /// The first status that differs from `seen`, waited for.
     pub fn next_status(&self, seen: &JobStatus) -> JobStatus {
@@ -1327,6 +1347,8 @@ pub fn run_child() -> Result<()> {
 }
 fn child() -> Result<()> {
     end_with_parent();
+    crate::preparing::watch(None);
+    pm_studio3d_engine::allowed::ask_first();
     if let Some(ledger) = std::env::var_os(EXPORT_LEDGER_ENV) {
         pm_export::atomic::set_ledger(Some(ledger.into()));
     }
@@ -1627,6 +1649,11 @@ fn child() -> Result<()> {
             .clone()
             .filter(|_| std::env::var("PM_JOB_SHADER_CACHE").as_deref() != Ok("0"));
         renderer.set_program_cache_dir(shaders.clone());
+        // What the driver compiles for it, for the next one.
+        #[cfg(not(target_os = "macos"))]
+        let _kept = shaders
+            .as_deref()
+            .and_then(|dir| crate::pipelines::Kept::open_for_job(renderer.device(), dir));
         // Previews isolate failing layers, as the viewer: the card draws.
         renderer.set_isolate_layers(request.preview);
         if overriding {
@@ -1912,6 +1939,7 @@ fn child() -> Result<()> {
     });
     // A drawing thread that is gone drops the work, which ends the wait.
     let _ = draw.send(work);
+    let mut preparing = false;
     while !finished.load(Ordering::Acquire) {
         // A turn at least every 50 ms: CoreText posts its font change
         // notification on this thread's run loop, which nothing else runs.
@@ -1919,6 +1947,11 @@ fn child() -> Result<()> {
             == Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         {
             break;
+        }
+        if preparing != crate::preparing::is_long() {
+            preparing = !preparing;
+            let told = ChildMessage::Preparing { now: preparing };
+            let _ = send(&mut std::io::stdout().lock(), &told);
         }
         pm_text::system_fonts::pump();
         if let Some(turns) = &turns {
