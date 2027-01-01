@@ -100,17 +100,22 @@ fn configure_native(r: &mut Renderer, q: &crate::extract::FinalQuality, caustics
     r.set_time_seed(salt);
 }
 
-/// How often a still is taken. Nine times, as for a video's frames, come hardly
-/// closer to the truth: 4% on a phone, 2% on a chrome ball.
+/// How often a still is taken in High. Nine times, as for a video's frames, come
+/// hardly closer to the truth: 4% on a phone, 2% on a chrome ball. Once is half
+/// as close.
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 const TAKES: usize = 3;
+/// And in Fast, where three take three times as long and come 2 to 30% closer.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+const FAST_TAKES: usize = 1;
 
-/// Take the same instant [`TAKES`] times, each with other rays, and average them
+/// Take the same instant `takes` times, each with other rays, and average them
 /// as [`Renderer::lay_over`] does a video's frames. `budget_ms` ends it early
 /// where it is not 0.
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 fn take_film(
     r: &mut Renderer,
+    takes: usize,
     budget_ms: u64,
     salt: u32,
     mut take: impl FnMut(&mut Renderer) -> Result<Vec<LayerTexture>, String>,
@@ -119,10 +124,10 @@ fn take_film(
     let mut start = std::time::Instant::now();
     r.export_temporal = true;
     r.centred = true;
-    r.takes = TAKES as u32;
-    let mut film = Vec::with_capacity(TAKES);
+    r.takes = takes as u32;
+    let mut film = Vec::with_capacity(takes);
     let mut failed = None;
-    while film.len() < TAKES {
+    while film.len() < takes {
         // As far apart as the frames of a 30 fps video are.
         r.set_time_seed(salt.wrapping_add(8 * film.len() as u32));
         match take(r) {
@@ -2008,7 +2013,7 @@ impl StudioService {
                 None => vec![LayerTexture { layer: layer_name.clone(), texture: own_copy(r, texture) }],
             };
             let ic_result = if film {
-                take_film(r, adaptive_cfg.budget_ms, salt, |r| {
+                take_film(r, if q.high { TAKES } else { FAST_TAKES }, adaptive_cfg.budget_ms, salt, |r| {
                     if q.high {
                         let (texture, _) = r.render_instant_cycles_adaptive_texture_interruptible(
                             1, bounces, pm_studio::oidn::Quality::Balanced, flip_y, high_sampling(&q), cancel_opt,

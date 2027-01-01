@@ -127,6 +127,7 @@ fn side_light(m: Material, side: vec3f, ng: vec3f, v: vec3f, p: vec3f, turn: u32
   let nv = max(dot(n, v), 1e-4);
   let lobes = lobe_probs(m, nv, nv);
   shading.coat_normal = n;
+  shading.level = packed_level(side);
   receiver_normal = n;
   let mirrors = lobes.spec > .2 && m.spec.x < .35;
   let guess = glow_receiver(p, n, v, m);
@@ -246,6 +247,7 @@ fn light_relief(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invoca
       material = mi;
       if (cap_on(2048u) || cap_on(64u)) { shading.sheen = shading.sampled_sheen; }
       shading.light_group = shading.sampled_light_group;
+      shading.level = shading.sampled_level;
       if (spec_on(262144u) || spec2_on(1u)) { shading.tangent = shading.sampled_tangent; }
       if (spec_on(134217728u)) { shading.coat_normal = shading.sampled_coat_normal; }
     }
