@@ -1155,14 +1155,15 @@ impl Controller {
     ) {
         let download = cx.background_executor().spawn(async move {
             let response = pm_compat_runner::net::download(&url, 512 << 20, 600)
-                .map_err(|e| format!("The download failed: {e}"))?;
+                .map_err(|e| format!("The download failed: {}", pm_runtime_v8::plain_error(&e.to_string())))?;
             if !(200..300).contains(&response.status) {
                 return Err(format!("The download returned {}", response.status));
             }
             let extension = pm_compat_runner::files::media_extension(&response.body)
                 .ok_or("The download isn't an image, video, audio or 3D file")?;
             let name = pm_compat_runner::files::download_name(&url, extension);
-            pm_compat_runner::files::stage(&response.body, &name).map_err(|e| e.to_string())
+            pm_compat_runner::files::stage(&response.body, &name)
+                .map_err(|e| pm_runtime_v8::plain_error(&e.to_string()))
         });
         cx.spawn(async move |this, cx| {
             let staged = download.await;

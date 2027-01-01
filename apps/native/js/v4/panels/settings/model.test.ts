@@ -673,6 +673,22 @@ test("an extension's page opens from elsewhere whatever the list's filter hides,
   model.dispose();
 });
 
+test("drawn Settings searches local speech models and leaves out cloud services", async () => {
+  const { model } = fixture({
+    drawn: true,
+    rows: [
+      { id: "speech.cloud", section: "transcription", group: "Advanced", label: "Cloud", control: "switch", value: false },
+      { id: "speech.onImport", section: "transcription", group: "Import", label: "On Import", control: "switch", value: false },
+    ],
+    speech: [{ id: "nano", name: "Cohere Transcribe 2 Nano", size: "335 MB", state: "available" }],
+  });
+  expect(model.availableSections).toContain("transcription");
+  expect(model.rows.filter(r => r.section === "transcription").map(r => r.id)).toEqual(["speech.onImport"]);
+  await model.search("cohere");
+  expect(model.visibleSections).toEqual(["transcription"]);
+  expect([...model.matches.rows]).toEqual(["speech.nano"]);
+});
+
 test("drawn Settings reuses Playback rows, bindings and profile values across mounts", async () => {
   const patch = {
     drawn: true,

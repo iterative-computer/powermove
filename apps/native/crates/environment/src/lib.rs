@@ -6,6 +6,9 @@
 //! comes from this file, and a build holds one environment's and not the
 //! other's (`packaging/package.py environment` reads the finished bundle).
 
+mod curl;
+pub use curl::{MissingCurl, curl};
+
 mod folders;
 pub use folders::{Folders, folders, folders_in};
 

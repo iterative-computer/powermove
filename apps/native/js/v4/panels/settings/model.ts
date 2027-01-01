@@ -399,7 +399,9 @@ export class SettingsModel {
       )
       .filter((row) =>
         available
-          ? available.includes(row.section) && row.id !== "modelPartOrganizer"
+          ? available.includes(row.section) && row.id !== "modelPartOrganizer" &&
+            (row.section !== "transcription" ||
+              ["speech.onImport", "speech.language", "speech.storage"].includes(row.id))
           : row.section !== "project" || !!this.publication.project,
       )
       .map((r) => ({
@@ -423,7 +425,8 @@ export class SettingsModel {
     if (this.publication.drawn)
       return sections.filter((s) =>
         s === "general" || s === "playback" ||
-        (s === "shortcuts" && !!this.publication.shortcuts),
+        (s === "shortcuts" && !!this.publication.shortcuts) ||
+        (s === "transcription" && this.publication.speech.length > 0),
       );
     return sections.filter(
       (s) =>
@@ -766,6 +769,15 @@ export class SettingsModel {
         matches.sections.add(row.section);
         matches.count++;
       }
+    for (const model of this.publication.speech)
+      if (
+        !query ||
+        `${model.name} ${model.size}`.toLocaleLowerCase().includes(query)
+      ) {
+        matches.rows.add(`speech.${model.id}`);
+        matches.sections.add("transcription");
+        matches.count++;
+      }
     if (this.publication.drawn) {
       // Only index pages the window can show. A hidden result would
       // otherwise suppress the empty state.
@@ -843,15 +855,6 @@ export class SettingsModel {
     this.indexEffects();
     this.extensionCounts = counts;
     this.indexShortcuts(query, matches);
-    for (const model of this.publication.speech)
-      if (
-        !query ||
-        `${model.name} ${model.size}`.toLocaleLowerCase().includes(query)
-      ) {
-        matches.rows.add(`speech.${model.id}`);
-        matches.sections.add("transcription");
-        matches.count++;
-      }
     if (!query)
       for (const section of this.availableSections)
         matches.sections.add(section);

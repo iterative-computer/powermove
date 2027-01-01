@@ -673,7 +673,7 @@ impl NpmRegistry {
             Some(base) => (format!("{base}/{path}"), "=http"),
             None => (url.to_owned(), "=https"),
         };
-        let mut child = std::process::Command::new("/usr/bin/curl")
+        let mut child = pm_environment::curl()?
             .arg("--disable")
             .args(extra)
             .args([

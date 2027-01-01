@@ -889,6 +889,28 @@ test("the Models group carries its quiet line only when published", async () => 
     f.model.dispose();
   }
 });
+test("drawn model download errors follow Retry on their own line", async () => {
+  const f = fixture({
+    drawn: true,
+    speech: [{
+      id: "m", name: "Speech", size: "1 GB", state: "error",
+      error: "Install the missing program and try again.",
+    }],
+  });
+  f.model.show();
+  f.model.select("transcription");
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  const row = find(root, "Speech");
+  const retry = find(root, "Retry", "push-button");
+  const error = find(root, "Install the missing program and try again.");
+  expect(row.children[2]).toBe(error.id);
+  await event(root, retry.id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([{ type: "speech", id: "m", action: "retry" }]);
+  root.dispose();
+  f.model.dispose();
+});
 const SIZE = '"Fixture size"';
 test.each<[SpeechModel["state"], Partial<SpeechModel>, string[]]>([
   ["available", {}, ['Group "Fixture speech"', SIZE, 'Button "Download"']],
