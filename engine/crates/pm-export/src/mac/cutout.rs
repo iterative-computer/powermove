@@ -608,6 +608,15 @@ fn empties<T>(tail: [(T, f64); 2], drawn: f64, length: f64) -> impl Iterator<Ite
     })
 }
 
+/// The seconds of `range` to cut out of a video of `length`. Its last picture,
+/// one of `every` seconds that stops at `pictures`, shows from then on, so a
+/// clip of what comes after is a clip of that one. None when nothing shows.
+fn within(range: (f64, f64), pictures: f64, length: f64, every: f64) -> Option<(f64, f64)> {
+    let last = (pictures - every / 2.0).max(0.0);
+    let (from, to) = (range.0.clamp(0.0, last), range.1.min(length));
+    (range.0 < range.1 && from < to).then_some((from, to))
+}
+
 /// Where a cutout up to `to` goes empty: when its last picture stops (`end`),
 /// or at `to` when that one is held longer. Another at the video's end, as a
 /// movie ends a frame (`gap`) after its last sample.
@@ -641,10 +650,12 @@ fn write(
         .unwrap_or(first);
     let whole = played.end;
     let length = played.rate.map_or(unsafe { whole.seconds() }, |rate| played.frames as f64 / rate);
-    let (from, to) = (range.0.max(0.0), range.1.min(length));
-    if from >= to {
-        return Err(Error::InvalidSpec("nothing of the video is in that range".into()));
-    }
+    let (pictures, every) = match played.rate {
+        Some(rate) => (length, 1.0 / rate),
+        None => (played.pictures, 1.0 / f64::from(unsafe { track.nominalFrameRate() }).max(1.0)),
+    };
+    let (from, to) = within(range, pictures, length, every)
+        .ok_or_else(|| Error::InvalidSpec("nothing of the video is in that range".into()))?;
     let time = |s: f64| unsafe { CMTime::with_seconds(s, 90_000) };
     // The file's times from a clip's, to its end when the last picture is in.
     let span = |from: f64, to: f64| unsafe {
@@ -818,6 +829,17 @@ mod tests {
         assert_eq!(times([5.0, 9.9], 4.9, 10.0), [5.0, 9.9]);
         // Almost up to its last frame: nothing fits after.
         assert!(times([10.0, 9.9], 9.9, 10.0).is_empty());
+    }
+
+    #[test]
+    fn a_clip_of_what_comes_after_the_last_picture_is_a_clip_of_that_picture() {
+        // Two seconds of picture at 10 fps, and five of sound.
+        let within = |from, to| within((from, to), 2.0, 5.0, 0.1);
+        assert_eq!(within(0.5, 1.5), Some((0.5, 1.5)));
+        assert_eq!(within(-0.1, 9.0), Some((0.0, 5.0)));
+        assert_eq!(within(3.0, 4.0), Some((1.95, 4.0)));
+        assert_eq!(within(7.0, 8.0), Some((1.95, 5.0)));
+        assert!(within(1.0, 1.0).is_none() && within(-2.0, -1.0).is_none());
     }
 
     #[test]
