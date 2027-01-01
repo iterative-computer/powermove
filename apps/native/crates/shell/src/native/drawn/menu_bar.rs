@@ -214,7 +214,8 @@ pub(super) fn entries(state: &MenuState) -> Vec<MenuEntry> {
         .collect()
 }
 
-/// Sends what a person chose, and where (`via`; `None`: nobody chose it).
+/// Sends what a person chose, and where, which is counted (`via`; `None`: not
+/// a command of theirs).
 pub(super) fn send(
     sender: &async_channel::Sender<Command>,
     key: &str,
