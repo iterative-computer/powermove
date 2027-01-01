@@ -341,6 +341,7 @@ fn show_notice(cx: &mut gpui::App) -> bool {
     let settings = |cx: &mut gpui::App| cx.defer(|cx| crate::settings_window::show_page("privacy", cx));
     window
         .update(cx, |_, window, cx| {
+            let front = window.window_handle();
             let toast = cx.new(|cx| {
                 crate::action_toast::ToastView::closable(
                     pm_telemetry::NOTICE.into(),
@@ -348,6 +349,7 @@ fn show_notice(cx: &mut gpui::App) -> bool {
                     |_| {},
                     cx,
                 )
+                .lapsing(Duration::from_secs(20), front)
             });
             editor.update(cx, |v, cx| {
                 v.action_toast = Some(toast);

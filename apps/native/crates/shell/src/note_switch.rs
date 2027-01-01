@@ -3,6 +3,7 @@
 //! switch stays where it is; the video's name comes out beside it, and is as
 //! wide as its words while they roll over into another's.
 use super::{super::morph::{becomes, between, ease}, *};
+pub use crate::note_says::{Row, Turned};
 use crate::{appkit::gpui_view, rolling::{Lead as Before, Rolling}};
 use gpui::{Context, EventEmitter, IntoElement, ParentElement as _, Render, Styled as _, Window, canvas, div, px};
 use gpui_macos::native_control::NativeControlSlot;
@@ -14,20 +15,6 @@ const GAP: f64 = 4.;
 /// Before the name's words, and from them to its arrow.
 const EDGE: f64 = 9.;
 const ARROW: f64 = 10.;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Turned {
-    /// To the link (true), or back.
-    Theirs(bool),
-    /// To another video, by its place in the rows.
-    To(usize),
-}
-/// One line of the menu: a link's name over its videos, or a video.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Row {
-    Link(String),
-    Video { title: String, open: u32, looked_at: bool },
-}
 
 struct State {
     sender: async_channel::Sender<Turned>,

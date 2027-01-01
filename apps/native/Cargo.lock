@@ -7747,6 +7747,7 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-bidi",
  "vello_cpu",
+ "yeslogic-fontconfig-sys",
 ]
 
 [[package]]

@@ -239,7 +239,7 @@ const BLACK: u32 = 0x000000;
 /// A rim of light inside `area`'s edge (the timeline strip's): a ring in
 /// `side`, the band over the top edge and its corners again in `top`, so the
 /// light is brightest there.
-fn rim(
+pub(crate) fn rim(
     area: Bounds<Pixels>,
     radius: Pixels,
     width: Pixels,

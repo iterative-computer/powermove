@@ -19,6 +19,8 @@ pub(crate) struct ToastView {
     decline: Option<Answer>,
     /// The decline is a close ✕, and the toast stays until it is answered.
     close: bool,
+    /// It lapses after all, by the time this window is in front.
+    front: Option<AnyWindowHandle>,
     hovered: bool,
     motion: pm_shell::motion::Motion<u64>,
 }
@@ -93,6 +95,14 @@ impl ToastView {
         toast
     }
 
+    /// A closable notice that also goes by itself, after `life` in front.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn lapsing(mut self, life: Duration, window: AnyWindowHandle) -> Self {
+        self.toast = self.toast.map(|t| t.lasting(life));
+        self.front = Some(window);
+        self
+    }
+
     /// Still on screen: not answered, not lapsed.
     pub(crate) fn live(&self) -> bool {
         self.toast.is_some()
@@ -111,12 +121,13 @@ impl ToastView {
                     .await;
                 let alive = this.update(cx, |v, cx| {
                     // A closable toast never lapses: nothing to count down.
-                    if v.close {
+                    if v.close && v.front.is_none() {
                         return false;
                     }
+                    let held = v.hovered || v.front.is_some_and(|w| cx.active_window() != Some(w));
                     if v.toast
                         .as_mut()
-                        .is_some_and(|t| t.update(Instant::now(), v.hovered))
+                        .is_some_and(|t| t.update(Instant::now(), held))
                     {
                         v.toast = None;
                         cx.notify();
@@ -140,6 +151,7 @@ impl ToastView {
             action_label,
             decline: None,
             close: false,
+            front: None,
             hovered: false,
             motion: Default::default(),
         }

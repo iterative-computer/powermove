@@ -63,6 +63,13 @@ impl FrameFacts {
         *kept = Some((state.registries.clone(), names.clone()));
         names
     }
+    /// The window has drawn the viewer's picture of `time`.
+    #[cfg(not(target_os = "macos"))]
+    pub fn drew(&self, time: pm_protocol::common::Ticks) {
+        let mut drawn = self.drawn.get();
+        drawn.show(time);
+        self.drawn.set(drawn);
+    }
     /// How many pictures of a new moment the viewer has shown.
     pub fn shown(&self, status: &pm_engine_service::ViewerStatus) -> u64 {
         if cfg!(target_os = "macos") { status.moments.count } else { self.drawn.get().count }

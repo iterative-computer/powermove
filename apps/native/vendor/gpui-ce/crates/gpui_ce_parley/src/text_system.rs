@@ -2303,7 +2303,8 @@ impl PlatformTextSystem for ParleyTextSystem {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let blobs = fonts
             .into_iter()
-            .map(|bytes| fontique::Blob::from(bytes.into_owned()))
+            // Borrowed fonts stay where they are.
+            .map(|bytes| fontique::Blob::new(Arc::new(bytes)))
             .collect::<Vec<_>>();
 
         {
