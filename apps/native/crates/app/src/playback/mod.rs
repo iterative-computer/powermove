@@ -176,7 +176,6 @@ fn rest_when_idle(
     expected: u64,
     cx: &mut gpui::Context<Controller>,
 ) {
-    use gpui::AppContext as _;
     cx.spawn(async move |this, cx| {
         cx.background_executor()
             .timer(std::time::Duration::from_secs(3))
