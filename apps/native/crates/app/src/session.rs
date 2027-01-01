@@ -3169,6 +3169,8 @@ impl Controller {
             (Clipboard::Keys(keys), "Powermove keyframes".to_owned(), None)
         };
         layer_commands::set_clipboard(clipboard);
+        #[cfg(target_os = "linux")]
+        let text = crate::platform::layer_text(text);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         if cut {
             if let Some(layer_ids) = cut_layers {
