@@ -4,12 +4,16 @@ use super::{
     form::Form,
     person::At,
     settings::{For, bytes, button, confirm, doing, row, said},
-    share_sheet::small,
 };
+#[cfg(target_os = "macos")]
+use super::share_sheet::small;
 use crate::{dialogs::sheet_layout::native::Sheet, review::links};
 use gpui::{App, ClipboardItem};
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, MainThreadOnly};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSPopUpButton;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSRect, NSString};
 use pm_cloud_client::{
     Cloud, Error,
@@ -149,6 +153,7 @@ impl Set {
         }
     }
 }
+#[cfg(target_os = "macos")]
 fn sheet(link: &Review, ends: &[End], tokens: &Tokens) -> Sheet {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (set, muted) = (Set::of(link), tokens.colors.muted);
@@ -186,6 +191,7 @@ pub(super) fn manage(who: For, link: ReviewRow, at: At, cx: &mut App) {
         cx.defer(move |cx| show(who, link, at, cx));
     });
 }
+#[cfg(target_os = "macos")]
 fn show(who: For, link: Review, at: At, cx: &mut App) {
     let ends = ends(link.ends_at, Time(pm_kernel::locks::now_ms() as i64), &super::day);
     let parts = (sheet(&link, &ends, &at.tokens), Default::default());
@@ -235,6 +241,8 @@ fn show(who: For, link: Review, at: At, cx: &mut App) {
         _ => {}
     });
 }
+#[cfg(not(target_os = "macos"))]
+fn show(_: For, _: Review, _: At, _: &mut App) {}
 /// End Link…, which there is no way back from.
 pub(super) fn end(who: For, link: Uuid, client: &str, window: &pm_shell::OsWindowRef, cx: &mut App) {
     confirm(

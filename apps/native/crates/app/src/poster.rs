@@ -170,6 +170,9 @@ pub(crate) const STALE: i64 = -1;
 /// build may not be what this one's renderer draws (an effect fixed, a
 /// colour pipeline changed), so it is not fresh whatever its date.
 pub(crate) fn identity() -> String {
+    #[cfg(not(target_os = "macos"))]
+    let build = env!("PM_BUILD_COMMIT");
+    #[cfg(target_os = "macos")]
     let build = objc2_foundation::NSBundle::mainBundle()
         .objectForInfoDictionaryKey(&objc2_foundation::NSString::from_str("CFBundleVersion"))
         .and_then(|v| v.downcast::<objc2_foundation::NSString>().ok())

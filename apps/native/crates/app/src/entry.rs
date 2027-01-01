@@ -210,6 +210,7 @@ fn home_library(cx: &App) -> Option<Entity<crate::project_library::ProjectLibrar
 }
 
 #[cfg(debug_assertions)]
+#[cfg(target_os = "macos")]
 fn review_hit(at: &str) -> String {
     use objc2_app_kit::NSApplication;
     let Some((x, y)) = at
@@ -245,8 +246,13 @@ fn review_hit(at: &str) -> String {
     }
     out
 }
+#[cfg(not(target_os = "macos"))]
+fn review_hit(_: &str) -> String {
+    String::new()
+}
 
 #[cfg(debug_assertions)]
+#[cfg(target_os = "macos")]
 fn review_drag_types() -> String {
     use objc2_app_kit::{NSApplication, NSView};
     fn walk(view: &NSView, depth: usize, out: &mut String) {
@@ -283,6 +289,10 @@ fn review_drag_types() -> String {
         }
     }
     out
+}
+#[cfg(not(target_os = "macos"))]
+fn review_drag_types() -> String {
+    String::new()
 }
 
 /// `<project name>/<context-menu label>`, percent-encoded, on Home.

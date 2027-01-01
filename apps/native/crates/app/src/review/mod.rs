@@ -10,7 +10,9 @@ pub mod files;
 pub mod fix;
 pub mod flip;
 pub mod links;
+#[cfg_attr(not(target_os = "macos"), path = "notes_absent.rs")]
 pub mod notes;
+#[cfg(target_os = "macos")]
 pub mod pins;
 pub mod sending;
 mod stand_in;

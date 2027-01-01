@@ -1988,14 +1988,10 @@ fn open_library(editor: Entity<Controller>, cx: &mut App) {
     let t = pm_shell::tokens();
     let (m, tokens) = (t.metrics, t.clone());
     let st = t.settings;
-    let background = if t.translucent() {
-        gpui::MacosWindowBackground::Transparent
-    } else {
-        gpui::MacosWindowBackground::Opaque
-    };
+    let options = WindowOptions::new();
+    let options = if t.translucent() { crate::gpui_system::see_through(options) } else { options };
     let _ = cx.open_window(
-        WindowOptions::new()
-            .macos_window_background(background)
+        options
             .titlebar(Some(TitlebarOptions {
                 title: Some(TITLE.into()),
                 appears_transparent: true,

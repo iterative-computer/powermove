@@ -128,6 +128,30 @@ fn same_origin(a: &str, b: &str) -> bool {
 
 type Slot = Arc<Mutex<Option<Result<FetchResponse>>>>;
 
+/// No HTTP off the Mac yet: what asks (the Store, an extension, media by its
+/// address) isn't there either, and a request is refused in words.
+#[cfg(not(target_os = "macos"))]
+mod system {
+    use super::*;
+
+    pub enum Task {}
+    impl Task {
+        pub fn cancel(&self) {
+            match *self {}
+        }
+        pub fn moved(&self) -> (u64, u64) {
+            match *self {}
+        }
+    }
+    pub fn start(
+        _: &FetchRequest,
+        _: Reach,
+        _: Slot,
+        _: Option<std::sync::mpsc::Sender<Streamed>>,
+    ) -> Result<Task> {
+        Err(Error::Host("Powermove can’t load from the network on this system yet".into()))
+    }
+}
 #[cfg(target_os = "macos")]
 mod system {
     use super::*;

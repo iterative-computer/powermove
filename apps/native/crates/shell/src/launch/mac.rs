@@ -1,7 +1,7 @@
 //! The Mac's application host: AppKit's application and the Metal device.
-use super::{Finish, Gate, OpenUrls, open_editor, open_editor_window, restore_session, tokens};
+use super::{Gate, OpenUrls, open_editor, open_editor_window, restore_session, tokens};
 use crate::{integration, native, view};
-use gpui::{prelude::*, *};
+use gpui::*;
 use pm_design::{Scheme, Tokens};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 struct SharedMetalDevice(metal::Device);
