@@ -355,7 +355,7 @@ impl Sheet {
     }
     /// A radio whose title is its own: one row of a card.
     pub fn option(&mut self, id: &str, title: &str, on: bool, enabled: bool) {
-        self.part(id, title, Control::Radio { title: title.into(), on }, enabled);
+        self.part(id, title, Control::Radio { title: local(title).into(), on }, enabled);
         self.row(Row { controls: vec![id.into()], ..Row::default() });
     }
     /// A radio whose title is its own.

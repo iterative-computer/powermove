@@ -377,6 +377,34 @@ impl SheetView {
             }));
         }
         let own = row.title.is_empty();
+        // A radio's title stands beside its mark, and a click on it is one on
+        // the mark. What is said about it starts where the title does.
+        let mut under = 0.;
+        if let [id] = &row.controls[..]
+            && let (Some(part), Some(Shows::Control(mark))) = (m.parts.get(id), self.held.get(id).map(|held| &held.view))
+            && let Control::Radio { title, .. } = &part.control
+        {
+            let (wide, over) = (mark.read(cx).width(), mark.read(cx).overhang());
+            under = wide - 2. * over + t.space.sm;
+            let (name, colour) = (id.clone(), if part.enabled { t.colors.text } else { t.colors.muted });
+            controls = div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.sm))
+                .child(div().flex_none().mx(px(-over)).child(mark.clone()))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("title:{id}")))
+                        .flex_1()
+                        .min_w_0()
+                        .text_role(t, Text::Body)
+                        .text_color(rgb(colour))
+                        .child(title.clone())
+                        .when(part.enabled, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| this.chosen(&name, &json!(true), cx)))
+                        }),
+                );
+        }
         let words = div()
             .flex_1()
             .min_w_0()
@@ -395,7 +423,7 @@ impl SheetView {
                 )
             })
             .when(own, |d| d.child(std::mem::replace(&mut controls, div())))
-            .children(row.notes.iter().map(|&at| self.wrapped(&m.words[at])));
+            .children(row.notes.iter().map(|&at| div().pl(px(under)).child(self.wrapped(&m.words[at]))));
         div()
             .flex_none()
             .relative()

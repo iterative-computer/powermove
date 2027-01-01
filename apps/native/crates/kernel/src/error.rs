@@ -220,7 +220,7 @@ pub const HERE: &str = if cfg!(target_os = "macos") {
 
 /// A sentence or a title written for the Mac, as another system has it.
 pub fn local(words: &str) -> std::borrow::Cow<'_, str> {
-    const WORDS: [(&str, &str); 10] = [
+    const WORDS: [(&str, &str); 18] = [
         ("Touch ID or this Mac’s password", "your password"),
         ("this Mac", "this computer"),
         ("This Mac", "This Computer"),
@@ -231,6 +231,15 @@ pub fn local(words: &str) -> std::borrow::Cow<'_, str> {
         ("all the Macs", "all the computers"),
         // Never "a Mac" alone: that may be what another computer is.
         ("a Mac you already use", "a computer you already use"),
+        ("Another Mac", "Another Computer"),
+        ("Your Mac", "Your Computer"),
+        ("your Mac", "your computer"),
+        // What somebody else has may be either.
+        ("their Mac", "their computer"),
+        ("Their Mac", "Their computer"),
+        ("people’s Macs", "people’s computers"),
+        ("Every Mac", "Every computer"),
+        ("whose Mac", "whose computer"),
         ("Keychain", "keyring"),
     ];
     if cfg!(target_os = "macos") || !(words.contains("Mac") || words.contains("Keychain")) {
@@ -357,6 +366,11 @@ mod local_tests {
             ("Undo on This Mac", "Undo on This Computer"),
             ("Kept on this Mac", "Kept on this computer"),
             ("Saved in your Keychain.", "Saved in your keyring."),
+            ("Share Files from Your Mac?", "Share Files from Your Computer?"),
+            ("Another of your Macs", "Another of your computers"),
+            ("Sync Extensions on Your Macs", "Sync Extensions on Your Computers"),
+            ("Changes from Another Mac", "Changes from Another Computer"),
+            ("Copies on people’s Macs stay.", "Copies on people’s computers stay."),
             ("Safari on a Mac", "Safari on a Mac"),
             ("Ana’s MacBook", "Ana’s MacBook"),
         ] {

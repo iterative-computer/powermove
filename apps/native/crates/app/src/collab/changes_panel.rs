@@ -871,6 +871,10 @@ impl Controller {
     /// where no picture would show any of it.
     pub(super) fn ask_in_panel(&mut self, ask: &Ask, asked: &Asked, told: Told, cx: &mut Context<Self>) -> Result<(), Told> {
         let Question::Conflicts(conflicts) = &asked.question else { return Err(told) };
+        // The panel isn't drawn off the Mac yet: nobody would see the question.
+        if cfg!(not(target_os = "macos")) {
+            return Err(told);
+        }
         #[cfg(debug_assertions)]
         let made_up = super::fake_project::project().is_some();
         #[cfg(not(debug_assertions))]
