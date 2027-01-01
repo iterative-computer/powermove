@@ -16,30 +16,6 @@ use std::{
     rc::Rc,
 };
 
-pub(super) fn available(command: &str) -> bool {
-    !command.starts_with("review.")
-        && !matches!(
-            command,
-            "viewer.popout"
-                | "viewer.comments"
-                | "checkForUpdates"
-                | "whatsNew"
-                | "newFile"
-                | "newExtension"
-                | "share"
-                | "reviewLink"
-                | "sync"
-                | "newBranch"
-                | "generateCaptions"
-                | "agent"
-                | "toolComment"
-                | "store"
-                | "welcomeIntro"
-                | "panelLibrary"
-                | "look.reset"
-        )
-}
-
 fn role(name: &str) -> Option<&'static str> {
     match name {
         menu::QUIT_ACTION => Some("quit"),
@@ -104,9 +80,6 @@ pub(super) fn entries(state: &MenuState) -> Vec<MenuEntry> {
         for item in items {
             if item.label.is_empty() {
                 separator = !out.is_empty();
-                continue;
-            }
-            if !available(&item.command) {
                 continue;
             }
             let mut command = item.command.as_str();
@@ -349,13 +322,12 @@ impl Default for Keys {
 }
 
 fn bindings(mut table: Vec<Binding>) -> Vec<Binding> {
-    table.retain(|b| available(&b.command));
+    table.retain(|b| menu::is_here(&b.command));
     // The menu bar answers these after the editor declines them.
     for (_, items) in menu::menus() {
         for item in items {
             if item.role.is_some()
                 || item.chord.is_empty()
-                || !available(&item.command)
                 || table
                     .iter()
                     .any(|b| b.command == item.command && b.args == item.args)

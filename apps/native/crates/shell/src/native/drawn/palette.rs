@@ -159,7 +159,7 @@ fn choices(state: &MenuState, contributed: &[Choice]) -> Vec<Choice> {
     let mut choices = vec![];
     add(menu_bar::entries(state), "", &mut choices);
     for (category, item) in menu::extras() {
-        if menu_bar::available(&item.command) && !state.disabled.contains(&item.command) {
+        if !state.disabled.contains(&item.command) {
             choices.push(
                 Choice::new(item.label, menu::palette_command(&item.command, &item.args))
                     .within(category)

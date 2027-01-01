@@ -976,9 +976,7 @@ mod tests {
         for item in items {
             let command = item.command.as_str();
             match command {
-                "" | "newFile" | "checkForUpdates" | "whatsNew" | "share" | "reviewLink"
-                | "sync" | "newBranch" | "generateCaptions" | "agent" | "toolComment" | "store"
-                | "welcomeIntro" | "panelLibrary" | "look.reset" => {}
+                "" => {}
                 "openRecent" => commands.push("openRecentProject:one".into()),
                 "panels" => commands.push("panel:toggle:timeline".into()),
                 "workspaces" => commands.extend(
