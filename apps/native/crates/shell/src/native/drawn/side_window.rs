@@ -92,7 +92,7 @@ impl Render for Frame {
         let inks = Inks::of(&t, window.is_window_active());
         let kit = Kit::new(&t, &self.motion, |frame: &mut Self| &mut frame.motion, window, cx);
         let tiling = window_tiling(window);
-        let corners = window_corners(&t, tiling);
+        let corners = window_corners(&t, tiling, window);
         let rounded = |mut d: Div| {
             d.style().corner_radii = CornersRefinement {
                 top_left: Some(corners.top_left.into()),

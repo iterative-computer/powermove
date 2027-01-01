@@ -1032,6 +1032,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
+    /// Powermove: whether the desktop knows of a shadow around the window, so
+    /// that [`Window::set_outer_margin`] may leave room for one.
+    fn has_shadow_room(&self) -> bool {
+        true
+    }
     fn set_app_id(&mut self, _app_id: &str) {}
     fn map_window(&mut self) -> anyhow::Result<()> {
         Ok(())
