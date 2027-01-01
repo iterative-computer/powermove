@@ -130,7 +130,11 @@ function presetRows(model: ExportModel, busy: boolean, watch: Watch) {
     options: p.options as Partial<Options>,
   }));
   const own = builtIns
-    .filter((p) => kindOf(p.set.format) === model.kind)
+    .filter(
+      (p) =>
+        kindOf(p.set.format) === model.kind &&
+        !s.capabilities[p.set.format].never,
+    )
     .map((p) => ({
       v: p.id as string,
       label: p.name as string,
@@ -290,7 +294,11 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
   const forPage = <T extends UI.Option>(option: T, plays: boolean, why = NOT_IN_A_PAGE) =>
     linking && !plays ? { ...option, disabled: true, detail: why } : option;
   const formatRows = formats
-    .filter((f) => kindOf(f.v) === kind)
+    .filter(
+      (f) =>
+        kindOf(f.v) === kind &&
+        (f.v === o.format || !s.capabilities[f.v].never),
+    )
     .flatMap((f) => {
       const { available, reason } = s.capabilities[f.v];
       const row = (option: UI.Option) =>

@@ -115,6 +115,20 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
     ],
   ],
   [
+    "a format no computer of this kind writes",
+    (s) => {
+      s.capabilities.prores = {
+        available: false,
+        never: true,
+        reason: "ProRes is made on a Mac only",
+      };
+    },
+    [
+      '~ ComboBox "Preset" = "Share (H.264)" (Settings to start from.): Share (H.264) | Small File (HEVC) | — | Save as Preset…',
+      '~ ComboBox "Format" = "MP4 · H.264" (HEVC is 10-bit and smaller than H.264 at the same quality.): MP4 · H.264 | MP4 · HEVC | WebM · VP9',
+    ],
+  ],
+  [
     "no audio and no work area",
     (s) => {
       s.project!.hasAudio = false;
