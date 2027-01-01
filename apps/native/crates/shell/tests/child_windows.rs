@@ -348,7 +348,7 @@ fn main() {
         ),
         (
             "app viewer popout",
-            include_str!("../../app/src/viewer2.rs"),
+            include_str!("../../app/src/viewer2/mac.rs"),
         ),
         (
             "app colour panel",
