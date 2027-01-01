@@ -1202,6 +1202,43 @@ fn a_connection_acts_as_the_run_that_launched_it() {
     assert_eq!(recorder.0.lock().unwrap().len(), 1);
 }
 
+/// A project given at launch starts its extensions beside the first job's own
+/// call: each extension is mounted once, and both draw with it.
+#[test]
+fn jobs_at_once_share_one_mount_of_a_v4_extension() {
+    let f = Fixture::new();
+    for id in ["first-probe", "second-probe"] {
+        let folder = f.host.profile.join("extensions").join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        let manifest = json!({"id":id,"name":id,"version":"1.0.0","apiVersion":4,"entry":"index.ts"});
+        std::fs::write(folder.join("manifest.json"), manifest.to_string()).unwrap();
+        std::fs::write(folder.join("index.ts"), format!(
+            "export function activate(api){{api.effects.register({{id:'{id}.fx',label:'Probe',group:'Test',params:[],frag:'o=src(v_uv);'}});}}"
+        )).unwrap();
+    }
+    let jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let published = f.host.kernel.published("test").unwrap();
+    let together = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    together.wait();
+                    jobs.resources(&published, true, &|| false)
+                })
+            })
+            .collect();
+        for call in calls {
+            let resources = call.join().unwrap().unwrap();
+            for id in ["first-probe.fx", "second-probe.fx"] {
+                assert!(resources.definitions.iter().any(|d| d.id.as_str() == id), "{id}");
+            }
+        }
+    });
+}
+
 /// No page, viewer or window realm: jobs still use the production extension
 /// discovery, saved enable state and isolated Store registration path.
 #[test]
