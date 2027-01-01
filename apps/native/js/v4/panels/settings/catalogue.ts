@@ -98,7 +98,6 @@ export type Control =
   | "choice"
   | "switch"
   | "secure"
-  | "colour"
   | "action"
   | "status";
 export interface Row {
@@ -327,13 +326,6 @@ export function projectRows(): Row[] {
       unit: "s",
       precision: 2,
     },
-    row(
-      "background",
-      "Composition",
-      "Background",
-      "colour",
-      "Colour shown behind every layer of the composition.",
-    ),
     {
       ...row(
         "colorDepth",

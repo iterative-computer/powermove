@@ -96,13 +96,6 @@ function Button({
     </UI.PushButton>
   );
 }
-/** A colour as a row says it: Black and White by name, else its hex. */
-function colourName(hex: string) {
-  const v = hex.replace("#", "").slice(0, 6).toLowerCase();
-  if (v === "000000") return "Black";
-  if (v === "ffffff") return "White";
-  return `#${v.toUpperCase()}`;
-}
 /** The row Settings › Project's header card holds. */
 const HEADER_ROW = "project.name";
 /** Short exclusive choices the design shows as a segmented control. */
@@ -203,19 +196,6 @@ function RowControl({
         disabled={disabled}
       />
     ) : null;
-  // AppKit's minimal colour well, its colour named beside it.
-  if (row.control === "colour" && typeof row.value === "string")
-    return (
-      <div metadata={{ settingsLayout: "line" }}>
-        <Copy secondary>{colourName(row.value)}</Copy>
-        <UI.ColorWell
-          {...common}
-          minimal
-          value={row.value}
-          metadata={{ native: true }}
-        />
-      </div>
-    );
   if (row.control === "action") {
     const button = (
       <Button
