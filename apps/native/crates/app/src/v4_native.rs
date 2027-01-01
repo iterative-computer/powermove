@@ -177,8 +177,12 @@ pub fn menu_at(
 ) {
     #[cfg(test)]
     SHOWN.with(|shown| *shown.borrow_mut() = options.to_vec());
-    let _ = (window, options, place);
-    cx.defer(move |cx| choose(None, cx));
+    let place = match place {
+        Place::Pointer => pm_shell::PopupAt::Pointer,
+        Place::Below(bounds) => pm_shell::PopupAt::Below(bounds),
+        Place::Above(bounds) => pm_shell::PopupAt::Above(bounds),
+    };
+    pm_shell::popup(window, options, place, cx, choose);
 }
 
 /// A pull-down's left edge: under its control's left edge, or, when that
