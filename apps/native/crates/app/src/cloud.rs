@@ -352,6 +352,21 @@ pub(crate) mod keychain {
         }
     }
 }
+/// No store for secrets off the Mac yet: nothing is found, and nothing is
+/// written in the open instead.
+#[cfg(not(target_os = "macos"))]
+pub(crate) mod keychain {
+    const NONE: &str = "Powermove can’t keep secrets on this system yet";
+    pub fn read(_: &str, _: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    pub fn write(_: &str, _: &str, _: &[u8]) -> Result<(), String> {
+        Err(NONE.into())
+    }
+    pub fn delete(_: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
 /// `{origin, token, expiresAt}`, as the shipped app sealed it.
 fn stored_token(vault: &dyn Vault, origin: &str) -> Option<Secret> {
     let bytes = vault.read().ok()??;
@@ -968,14 +983,21 @@ pub fn init(profile: PathBuf, cx: &mut App) {
                     worker_profile,
                 );
             }
-            Http::new(
-                origin,
-                Box::new(Keychain::for_app(&worker_profile)),
-                worker_profile,
-            )
+            Http::new(origin, session_vault(&worker_profile), worker_profile)
         },
         cx,
     );
+}
+/// Where the account's session is kept: nowhere but in memory off the Mac,
+/// which has no store for it yet, so nobody is signed in there.
+fn session_vault(profile: &Path) -> Box<dyn Vault> {
+    #[cfg(target_os = "macos")]
+    return Box::new(Keychain::for_app(profile));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = profile;
+        Box::new(Memory(None))
+    }
 }
 /// The account's client for publishing to the Store: a local development
 /// stack's session (`PM_CLOUD_SESSION`) in memory, as the account service
@@ -986,7 +1008,7 @@ pub(crate) fn account_http(profile: &Path) -> Http {
         Some(vault) => Box::new(vault),
         // A test never reads the login Keychain: signed out.
         None if cfg!(test) => Box::new(Memory(None)),
-        None => Box::new(Keychain::for_app(profile)),
+        None => session_vault(profile),
     };
     Http::new(origin, vault, profile.to_owned())
 }
@@ -2169,6 +2191,7 @@ pub fn billing_returned(status: &str, cx: &mut App) {
 }
 /// The app became active: while Checkout is open, or when
 /// the plan was read a while ago, it is read again.
+#[cfg(target_os = "macos")]
 fn follow_activation(cx: &mut App) {
     use objc2_app_kit::NSApplicationDidBecomeActiveNotification;
     let (tx, rx) = async_channel::unbounded::<()>();
@@ -2211,6 +2234,8 @@ fn follow_activation(cx: &mut App) {
     })
     .detach();
 }
+#[cfg(not(target_os = "macos"))]
+fn follow_activation(_: &mut App) {}
 
 /// Settings › Account › Sign Out, and Home's account menu. Signing out is
 /// this Mac forgetting the session: it never depends on the registry's

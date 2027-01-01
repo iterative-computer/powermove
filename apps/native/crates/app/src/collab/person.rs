@@ -151,7 +151,10 @@ fn said(why: &NoYes) -> String {
 /// What another Mac's list shows this one as.
 #[allow(deprecated)] // Nothing else gives the name System Settings shows.
 pub fn mac_name() -> String {
+    #[cfg(target_os = "macos")]
     let name = objc2_foundation::NSHost::currentHost().localizedName();
+    #[cfg(not(target_os = "macos"))]
+    let name = std::fs::read_to_string("/etc/hostname").ok();
     let name = name.map(|n| n.to_string()).unwrap_or_default();
     let name: String = name.trim().chars().take(80).collect();
     if name.is_empty() { "Mac".into() } else { name }

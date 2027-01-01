@@ -109,7 +109,7 @@ impl Controller {
     pub(crate) fn open_listing(&mut self, coordinate: String, cx: &mut Context<Self>) {
         self.pages.listing = Some(coordinate);
         self.open_tab_page("store", cx);
-        self.host.borrow().window.makeKeyAndOrderFront(None);
+        crate::gpui_system::bring_front(&self.host.borrow().window, cx);
     }
     /// Closes page `id`: what it showed over comes back.
     pub(crate) fn close_tab_page(&mut self, id: &str, cx: &mut Context<Self>) {

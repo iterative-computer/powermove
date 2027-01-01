@@ -4,7 +4,9 @@
 //! project. It is drawn as the timeline draws, under a shade, and only its
 //! time is anybody's to move.
 use super::{Controller, Frames, On, commands::told, film::seconds, go, is_on, play, wake};
-use crate::{review::pins::Pins, timeline_surface::{Choose, Delegate, TimelineSurface}, v4_view::Outline, versions::{State, Versions}};
+#[cfg(target_os = "macos")]
+use crate::review::pins::Pins;
+use crate::{timeline_surface::{Choose, Delegate, TimelineSurface}, v4_view::Outline, versions::{State, Versions}};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _, Pixels, Point, Role, StatefulInteractiveElement as _,
     Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px, rgb,
@@ -32,6 +34,7 @@ pub(super) struct Edit {
     pub length: f64,
     kernel: KernelActor,
     /// What the client wrote, over it.
+    #[cfg(target_os = "macos")]
     pins: Option<Entity<Pins>>,
 }
 impl Edit {
@@ -151,7 +154,15 @@ fn put(v: &mut Controller, video: Uuid, read: Read, cx: &mut Context<Controller>
         timeline.set_audio_sources(read.sources, cx);
         timeline
     });
-    Edit { timeline, video, whole: read.whole, length: read.length, kernel: read.kernel, pins: None }
+    Edit {
+        timeline,
+        video,
+        whole: read.whole,
+        length: read.length,
+        kernel: read.kernel,
+        #[cfg(target_os = "macos")]
+        pins: None,
+    }
 }
 
 /// The glyph of a kind of layer, as the outline has it (`kindSymbol` in the
@@ -183,15 +194,20 @@ pub(crate) fn panel(v: &mut Controller, bounds: pm_shell::layout::Rect, window: 
     let tokens = v.timeline_panel_tokens();
     let body = (bounds.h - tokens.metrics.header).max(0.);
     let own = v.own_builtin_panel("timeline", bounds, window, cx);
+    #[cfg(target_os = "macos")]
     let notes = v.builtins.client_notes.clone();
     let Some(edit) = &mut v.flip.edit else {
         return Some(div().relative().w_full().h(px(body)).children(own).child(shade(&tokens, cx).inset_0().occlude()).into_any_element());
     };
     let timeline = edit.timeline.clone();
+    #[cfg(target_os = "macos")]
     if edit.pins.as_ref().map(|pins| pins.read(cx).notes.entity_id()) != notes.as_ref().map(Entity::entity_id) {
         edit.pins = notes.map(|notes| cx.new(|cx| Pins::new(notes, timeline.clone(), cx)));
     }
+    #[cfg(target_os = "macos")]
     let pins = edit.pins.clone();
+    #[cfg(not(target_os = "macos"))]
+    let pins = None::<AnyElement>;
     let controls = v.builtins.controls.clone();
     let foot = timeline.update(cx, |timeline, cx| {
         timeline.set_tokens(tokens.clone(), cx);

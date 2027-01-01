@@ -513,6 +513,7 @@ pub(super) fn clean_with_manual(
     pinned: &BTreeSet<PathBuf>,
     idle: &impl Fn() -> bool,
 ) -> anyhow::Result<BTreeMap<Bucket, u64>> {
+    #[cfg(target_os = "macos")]
     anyhow::ensure!(
         objc2::MainThreadMarker::new().is_none(),
         "Storage cleanup needs a worker"

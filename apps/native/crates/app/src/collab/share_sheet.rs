@@ -15,8 +15,11 @@ use crate::{
     dialogs::sheet_layout::native::Sheet,
 };
 use gpui::App;
+#[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSButton, NSPopUpButton};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSRect, NSString};
 use pm_cloud_client::{
     Cloud, Error,
@@ -110,10 +113,12 @@ fn went(sent: &Sent) -> String {
         false => format!("Invited {}. The email didn’t go out, so tell them to look in Powermove.", sent.invite.to),
     }
 }
+#[cfg(target_os = "macos")]
 pub(super) fn small(title: &str, mtm: MainThreadMarker) -> Retained<NSButton> {
     let title = NSString::from_str(title);
     unsafe { NSButton::buttonWithTitle_target_action(&title, None, None, mtm) }
 }
+#[cfg(target_os = "macos")]
 fn to_field(sheet: &mut Sheet, label: &str, to: &str) {
     sheet.text(TO, label, to, false, true);
     if let Some(field) = sheet.fields.get(TO) {
@@ -142,6 +147,7 @@ pub fn invite_to_workspace(workspace: Workspace, fill: Fill, at: At, cx: &mut Ap
         }
     });
 }
+#[cfg(target_os = "macos")]
 fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
     let WorkspaceDetail { workspace, extensions, .. } = detail;
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
@@ -181,7 +187,7 @@ fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
         match (action, to) {
             ("changed:to", to) => form.open.enable("apply", to.is_some()),
             ("extensions", _) => {
-                let on = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
+                let on = At { window: form.window(), tokens: form.tokens.clone() };
                 ask_sheet::open(listing(&workspace.name, &extensions), &on, cx, |_: Said<()>, _| {});
             }
             ("apply", Some(to)) => {
@@ -210,6 +216,8 @@ fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
         }
     });
 }
+#[cfg(not(target_os = "macos"))]
+fn show_invite(_: WorkspaceDetail, _: Fill, _: At, _: &mut App) {}
 /// The yes was to a list that is another by now.
 const ANOTHER: &str = "Its extensions changed since you looked. Press Done, then Invite… again to see them.";
 /// The extensions of a workspace, to read before inviting someone.
@@ -233,7 +241,7 @@ fn invite(
 ) {
     form.wait("apply");
     let (form, told) = (form.clone(), told.clone());
-    let at = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
+    let at = At { window: form.window(), tokens: form.tokens.clone() };
     agreed(at, action, reason, cx, call, move |answer, cx| match answer {
         Ok(it) => {
             crate::notifications::others_wait(cx);
@@ -275,6 +283,7 @@ pub fn open(project: &Uuid, fill: Fill, at: At, cx: &mut App) {
         }
     });
 }
+#[cfg(target_os = "macos")]
 fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fill: Fill, at: At, cx: &mut App) -> Rc<Form> {
     let sheet = sheet(&project, &people, exposure.as_ref(), &fill.to, &at.tokens);
     let first = exposure.is_some().then_some(TO);
@@ -331,7 +340,7 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fil
                     let Some(guest) = people.people.iter().find(|p| p.person.id == user) else {
                         return;
                     };
-                    let (id, window) = (project.id.clone(), form.open.sheet.window.clone());
+                    let (id, window) = (project.id.clone(), form.window());
                     let form = form.clone();
                     remove_guest(&guest.person.name, &project.name, &window, cx, move |cx| {
                         let call = move |cloud: &Cloud| cloud.remove_guest(&id, &user);
@@ -344,6 +353,8 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fil
         }
     })
 }
+#[cfg(not(target_os = "macos"))]
+fn show(_: Project, _: ProjectPeople, _: Option<Exposure>, _: Fill, _: At, _: &mut App) {}
 /// Lets guests read the extensions none of them could yet, then does `then`:
 /// without them the project has nothing for whoever joins.
 fn open_to_guests(
@@ -369,7 +380,7 @@ fn open_to_guests(
     let reason = format!("let guests of “{}” read {}", shown.name, listed(&names.iter().collect::<Vec<_>>()));
     form.wait("apply");
     let (form, exposure, told) = (form.clone(), exposure.clone(), told.clone());
-    let at = At { window: form.open.sheet.window.clone(), tokens: form.tokens.clone() };
+    let at = At { window: form.window(), tokens: form.tokens.clone() };
     let call = move |cloud: &Cloud, yes| cloud.expose(&project, &guests, &extensions, yes);
     agreed(at, yes, &reason, cx, call, move |answer, cx| match answer {
         Ok(_) => {
@@ -404,6 +415,7 @@ fn change(
         Err(error) => form.failed("", &super::why(&error)),
     });
 }
+#[cfg(target_os = "macos")]
 fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>, to: &str, tokens: &Tokens) -> Sheet {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (body, c) = (tokens.typography.body.into(), &tokens.colors);

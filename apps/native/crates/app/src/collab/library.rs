@@ -996,7 +996,7 @@ fn ask_to_approve(cx: &mut App) {
     cx.spawn(async move |cx| {
         let at = |cx: &mut gpui::AsyncApp| editor.read_with(cx, |v, _| v.at()).ok();
         // What they signed in or paid with closes first.
-        while at(cx).is_some_and(|at| at.window.attachedSheet().is_some()) {
+        while at(cx).is_some_and(|at| crate::alert::sheet_shown(&at.window)) {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
         }
         if let Some(at) = at(cx) {
@@ -1150,11 +1150,16 @@ pub fn synced(asked: bool, cx: &mut App) {
     });
 }
 /// Whether a sheet of any window waits for the person.
+#[cfg(target_os = "macos")]
 fn sheet_up() -> bool {
     objc2::MainThreadMarker::new().is_some_and(|main| {
         let windows = objc2_app_kit::NSApplication::sharedApplication(main).windows();
         windows.iter().any(|window| window.attachedSheet().is_some())
     })
+}
+#[cfg(not(target_os = "macos"))]
+fn sheet_up() -> bool {
+    false
 }
 /// What to say, the button and what it does, and what it is told by.
 fn news(cx: &App) -> Option<(String, &'static str, Value, String)> {
