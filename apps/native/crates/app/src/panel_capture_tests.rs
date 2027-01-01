@@ -101,7 +101,14 @@ fn capture_builtin_panels() {
         ("viewer", 800., 480.),
         ("agent", 360., 620.),
         ("settings", 760., 520.),
-        ("export", 600., 520.),
+        ("export", match export_view.as_deref() {
+            Some("rendering" | "queue") => 496.,
+            _ => 808.,
+        }, match export_view.as_deref() {
+            Some("rendering") => 520.,
+            Some("queue") => 748.,
+            _ => 536.,
+        }),
         ("color", 360., 760.),
     ] {
         if only
@@ -114,7 +121,9 @@ fn capture_builtin_panels() {
             objc2::rc::autoreleasepool(|_| {
                 // As the app dresses them: Settings and Export in their own
                 // windows, the rest in the editor.
-                let mut tokens = if matches!(panel, "settings" | "export") {
+                let mut tokens = if panel == "export" {
+                    crate::builtins::export_tokens(Accessibility::default())
+                } else if panel == "settings" {
                     Tokens::new(scheme, Accessibility::default())
                 } else {
                     Tokens::editor(scheme, Accessibility::default())
@@ -267,6 +276,8 @@ fn capture_builtin_panels() {
                         wait_export_publication(r.runtime.observe_export(serde_json::json!({
                             "phase":"rendering","frame":126,"total":300,
                             "elapsed":12.,"eta":17.,"preview":preview_key,
+                            "path":"/Exports/Opening.mp4","format":"mp4",
+                            "output":{"width":1920,"height":1080,"fps":30},
                         })).unwrap());
                     }
                     if std::env::var_os("PM_PANEL_CAPTURE_QUEUE").is_some()
