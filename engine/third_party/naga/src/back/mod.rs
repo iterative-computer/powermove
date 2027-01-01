@@ -26,6 +26,9 @@ pub mod wgsl;
 
 #[cfg(any(hlsl_out, msl_out, spv_out, glsl_out))]
 pub mod pipeline_constants;
+// Powermove
+#[cfg(all(any(hlsl_out, msl_out, spv_out, glsl_out), not(target_vendor = "apple")))]
+mod switched_off;
 
 #[cfg(any(hlsl_out, glsl_out))]
 mod continue_forward;
