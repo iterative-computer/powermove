@@ -142,6 +142,8 @@ export interface ExportSnapshot {
   /** Where a review link could go; absent with nothing to send. */
   send?: Sending;
   destination?: { path: string; format: Format };
+  /** The system it runs on, where that isn't macOS: its own order and words. */
+  system?: "linux";
   destinationChoosing?: boolean;
   version: 1;
   /** Monotonic export-observation sequence, independent of document revision. */
@@ -180,7 +182,7 @@ export interface ExportSnapshot {
   presets: { id: string; name: string; options: Options }[];
   capabilities: Record<
     Format,
-    { available: boolean; reason?: string; detail?: string }
+    { available: boolean; reason?: string; detail?: string; never?: boolean }
   >;
   run: Run;
 }

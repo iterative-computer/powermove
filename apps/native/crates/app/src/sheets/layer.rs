@@ -1,0 +1,259 @@
+//! What stands over a window: questions and sheets, the newest on top. GPUI
+//! draws a window's prompt over everything of its own and gives it the
+//! keyboard, so one prompt per window holds them all, whatever its root is.
+use gpui::{prelude::*, *};
+use pm_design::Tokens;
+use pm_shell::OsWindowRef;
+use std::{cell::RefCell, rc::Rc};
+
+/// A question or a sheet.
+pub trait Card: Render + Focusable {
+    fn tokens(&self) -> &Tokens;
+    /// Its own answer to a key pressed while it is on top: Return, Escape and
+    /// Tab before the control in use hears them. Whether it was one of its own.
+    fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool;
+}
+/// One of a window's cards, from the moment it is asked for.
+struct Standing {
+    id: u64,
+    window: AnyWindowHandle,
+    /// Asks nothing (`Alert::notice`).
+    notice: bool,
+    /// Answers whoever waits on it that nothing was chosen.
+    end: Rc<dyn Fn()>,
+}
+thread_local! {
+    static APP: RefCell<Option<AsyncApp>> = const { RefCell::new(None) };
+    static STANDING: RefCell<Vec<Standing>> = const { RefCell::new(Vec::new()) };
+    static LAYERS: RefCell<Vec<(WindowId, WeakEntity<Layer>)>> = const { RefCell::new(Vec::new()) };
+    /// The layer GPUI's next prompt shows.
+    static NEXT: RefCell<Option<Entity<Layer>>> = const { RefCell::new(None) };
+}
+/// Lets sheets and questions be shown. Once, as the app starts.
+pub fn install(cx: &mut App) {
+    APP.set(Some(cx.to_async()));
+    cx.set_prompt_builder(|level, message, detail, actions, handle, window, cx| match NEXT.take() {
+        Some(layer) => handle.with_view(layer, window, cx),
+        None => fallback_prompt_renderer(level, message, detail, actions, handle, window, cx),
+    });
+    cx.intercept_keystrokes(|event, window, cx| {
+        let id = window.window_handle().window_id();
+        if let Some(layer) = layer(id)
+            && layer.update(cx, |layer, cx| layer.key(&event.keystroke, window, cx))
+        {
+            cx.stop_propagation();
+        }
+    })
+    .detach();
+}
+/// Runs `work` on the app's own thread in a turn of its own: sheets are asked
+/// for where only their window is at hand. Without an app, never.
+pub fn spawn(work: impl Future<Output = ()> + 'static) {
+    APP.with_borrow(|app| {
+        if let Some(app) = app {
+            app.spawn(async move |_| work.await).detach();
+        }
+    });
+}
+/// As `spawn`, with the app.
+pub fn later(work: impl FnOnce(&mut App) + 'static) {
+    let Some(app) = APP.with_borrow(Clone::clone) else { return };
+    app.spawn(async move |cx| cx.update(work)).detach();
+}
+fn layer(window: WindowId) -> Option<Entity<Layer>> {
+    LAYERS.with_borrow(|all| all.iter().find(|l| l.0 == window).and_then(|l| l.1.upgrade()))
+}
+/// Whether something stands over `window`.
+pub fn shown(window: &OsWindowRef) -> bool {
+    STANDING.with_borrow(|all| all.iter().any(|card| card.window == window.handle()))
+}
+/// Stands the card `build` makes over `window`. `end` is called at most once,
+/// if the card goes without an answer.
+pub fn stand<C: Card>(
+    window: &OsWindowRef,
+    notice: bool,
+    end: impl Fn() + 'static,
+    build: impl FnOnce(&mut Window, &mut Context<C>) -> C + 'static,
+) -> u64 {
+    thread_local!(static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    let id = LAST.get() + 1;
+    LAST.set(id);
+    let handle = window.handle();
+    let end = Rc::new(end);
+    if APP.with_borrow(Option::is_none) {
+        end();
+        return id;
+    }
+    STANDING.with_borrow_mut(|all| all.push(Standing { id, window: handle, notice, end }));
+    later(move |cx| {
+        let stood = handle.update(cx, |_, window, cx| {
+            // Taken away before it was seen.
+            if !STANDING.with_borrow(|all| all.iter().any(|card| card.id == id)) {
+                return;
+            }
+            let card = cx.new(|cx| build(window, cx));
+            let layer = layer(handle.window_id()).unwrap_or_else(|| {
+                let layer = cx.new(|cx| Layer::new(handle, cx));
+                NEXT.set(Some(layer.clone()));
+                let _ = window.prompt::<&str>(PromptLevel::Info, "", None, &[], cx);
+                layer
+            });
+            layer.update(cx, |layer, cx| layer.push(id, card, window, cx));
+        });
+        if stood.is_err() {
+            dismissed(id);
+        }
+    });
+    id
+}
+/// Takes the card away; whoever waits on it has their answer.
+pub fn leave(id: u64) {
+    let Some(card) = STANDING.with_borrow_mut(|all| {
+        all.iter().position(|card| card.id == id).map(|at| all.remove(at))
+    }) else {
+        return;
+    };
+    later(move |cx| {
+        let _ = card.window.update(cx, |_, window, cx| {
+            if let Some(layer) = layer(card.window.window_id()) {
+                layer.update(cx, |layer, cx| layer.drop_card(id, window, cx));
+            }
+        });
+    });
+}
+/// Takes the card away, as if dismissed.
+pub fn dismissed(id: u64) {
+    let end = STANDING.with_borrow(|all| all.iter().find(|card| card.id == id).map(|c| c.end.clone()));
+    leave(id);
+    if let Some(end) = end {
+        end();
+    }
+}
+/// Takes away the topmost card of `window`, as if dismissed; with `notices`
+/// only one that asks nothing. Whether the window is now free.
+pub fn dismiss(window: &OsWindowRef, notices: bool) -> bool {
+    let top = STANDING.with_borrow(|all| {
+        all.iter().rfind(|card| card.window == window.handle()).map(|card| (card.id, card.notice))
+    });
+    if let Some((id, notice)) = top
+        && (notice || !notices)
+    {
+        dismissed(id);
+    }
+    !shown(window)
+}
+
+type Key = Box<dyn Fn(&Keystroke, &mut Window, &mut App) -> bool>;
+struct Shown {
+    id: u64,
+    view: AnyView,
+    focus: FocusHandle,
+    tokens: Tokens,
+    key: Key,
+    /// What had the keyboard on the card below, for when this one goes.
+    before: Option<FocusHandle>,
+}
+struct Layer {
+    cards: Vec<Shown>,
+    focus: FocusHandle,
+}
+impl EventEmitter<PromptResponse> for Layer {}
+impl Focusable for Layer {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+impl Layer {
+    fn new(window: AnyWindowHandle, cx: &mut Context<Self>) -> Self {
+        let id = window.window_id();
+        LAYERS.with_borrow_mut(|all| {
+            all.retain(|layer| layer.1.upgrade().is_some());
+            all.push((id, cx.weak_entity()));
+        });
+        // The window closed with cards on it: none of them will be answered.
+        cx.on_release(move |_, _| {
+            let (gone, kept): (Vec<_>, Vec<_>) =
+                STANDING.take().into_iter().partition(|card| card.window == window);
+            STANDING.set(kept);
+            gone.iter().for_each(|card| (card.end)());
+        })
+        .detach();
+        Self { cards: Vec::new(), focus: cx.focus_handle() }
+    }
+    fn push<C: Card>(&mut self, id: u64, card: Entity<C>, window: &mut Window, cx: &mut Context<Self>) {
+        let (focus, tokens) = (card.focus_handle(cx), card.read(cx).tokens().clone());
+        let before = window.focused(cx).filter(|_| !self.cards.is_empty());
+        focus.focus(window, cx);
+        // Neither a prompt nor the focus asks for a frame.
+        window.refresh();
+        let keys = card.clone();
+        self.cards.push(Shown {
+            id,
+            view: card.into(),
+            focus,
+            tokens,
+            before,
+            key: Box::new(move |key, window, cx| keys.update(cx, |card, cx| card.key(key, window, cx))),
+        });
+        cx.notify();
+    }
+    fn drop_card(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.cards.iter().position(|card| card.id == id) else { return };
+        let top = at + 1 == self.cards.len();
+        let gone = self.cards.remove(at);
+        if self.cards.is_empty() {
+            LAYERS.with_borrow_mut(|all| all.retain(|layer| layer.1 != cx.weak_entity()));
+            // GPUI drops the prompt and hands the keyboard back.
+            cx.emit(PromptResponse(0));
+        } else if top {
+            gone.before.as_ref().unwrap_or(&self.focus).focus(window, cx);
+        }
+        window.refresh();
+    }
+    fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(card) = self.cards.last() else { return false };
+        // An open menu has the keyboard to itself.
+        let own = window.focused(cx).is_none_or(|f| f == self.focus) || card.focus.contains_focused(window, cx);
+        if !own {
+            return false;
+        }
+        // The window below keeps its shortcuts to itself: only those that
+        // edit a field are let through.
+        (card.key)(key, window, cx)
+            || (key.modifiers.secondary() || key.modifiers.alt)
+                && key.key_char.is_none()
+                && !matches!(
+                    key.key.as_str(),
+                    "a" | "c" | "v" | "x" | "y" | "z" | "left" | "right" | "up" | "down" | "home" | "end" | "backspace" | "delete"
+                )
+    }
+}
+impl Render for Layer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let overlay = pm_shell::menu_overlay(window, cx);
+        div()
+            .size_full()
+            .occlude()
+            .track_focus(&self.focus)
+            .font_family(pm_design::TEXT_FONT)
+            .children(self.cards.iter().map(|card| {
+                let t = &card.tokens;
+                let veil = pm_shell::kit::ink(t.colors.black, t.translucency.faint / 2.);
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(veil)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(card.view.clone())
+                    .with_animation(
+                        ("card", card.id),
+                        Animation::new(std::time::Duration::from_secs_f64(t.motion.exit)),
+                        |d, shown| d.opacity(shown),
+                    )
+            }))
+            .child(overlay)
+    }
+}
