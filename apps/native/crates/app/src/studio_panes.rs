@@ -4,13 +4,17 @@
 //! Fast or Quality, chosen from a pull-down in its corner; they follow the
 //! document and transport but never edit the shot or Undo.
 use crate::session::Controller;
+#[cfg(target_os = "macos")]
 use crate::viewer2::Popout;
 use gpui::Context;
+#[cfg(target_os = "macos")]
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     sel,
 };
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSAccessibility, NSFont, NSMenuItem, NSPopUpButton};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRect, NSString};
 use pm_engine_service::studio::{Axis, Pane as EnginePane, Preview, ViewCamera};
 use pm_scene3d::navigation::Vec3;
@@ -68,6 +72,7 @@ fn default_look(index: usize, count: usize) -> Look {
 }
 
 pub struct Pane {
+    #[cfg(target_os = "macos")]
     popout: Popout,
     look: Look,
     tier: Preview,
@@ -83,10 +88,12 @@ pub struct Pane {
     menu_label: Option<(Look, Preview)>,
 }
 
+#[cfg(target_os = "macos")]
 struct TargetIvars {
     pane: usize,
     sender: async_channel::Sender<(usize, isize)>,
 }
+#[cfg(target_os = "macos")]
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -103,6 +110,7 @@ define_class!(
     }
 );
 
+#[cfg(target_os = "macos")]
 /// The pull-down: a title row naming the look, the looks, then the previews.
 fn menu(pane: usize, sender: async_channel::Sender<(usize, isize)>) -> (Retained<NSPopUpButton>, Retained<PaneTarget>) {
     let mtm = MainThreadMarker::new().unwrap();
@@ -129,6 +137,7 @@ fn menu(pane: usize, sender: async_channel::Sender<(usize, isize)>) -> (Retained
     button.setAccessibilityLabel(Some(&NSString::from_str("View")));
     (button, target)
 }
+#[cfg(target_os = "macos")]
 fn title(button: &NSPopUpButton, look: Look, tier: Preview) {
     let name = LOOKS.iter().find(|(l, _)| *l == look).map_or("", |(_, n)| n);
     let speed = if tier == Preview::Live { "Fast" } else { "Quality" };
@@ -188,11 +197,20 @@ fn ortho(axis: Axis, [lo, hi]: [Vec3; 2]) -> ViewCamera {
 }
 
 
+/// One view for now: the others are windows of the engine's on the Mac.
+#[cfg(not(target_os = "macos"))]
+impl Controller {
+    pub(crate) fn sync_studio_panes(&mut self, _: &mut Context<Self>) {}
+    pub(crate) fn publish_studio_panes(&self, _: &pm_kernel::Published) {}
+    pub(crate) fn sync_studio_pane_clock(&mut self, _: &pm_protocol::clock::ClockSample) {}
+    pub(crate) fn close_studio_panes(&mut self) {}
+}
+#[cfg(target_os = "macos")]
 impl Controller {
     /// Per display tick: panes follow `studioViews`, the shell's tiles, the
     /// document and their own choices.
     pub(crate) fn sync_studio_panes(&mut self, cx: &mut Context<Self>) {
-        // A client's video has one view.
+        // A watcher's video has one view.
         let Some(p) = self.published.clone().filter(|_| !crate::review::flip::is_on(self)) else {
             self.close_studio_panes();
             return;

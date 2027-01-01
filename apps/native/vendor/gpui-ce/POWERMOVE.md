@@ -5,9 +5,9 @@ Pinned commit: `bc577476a0eb55173ef985585cfb487f75ab1cab`.
 License: Apache-2.0, retained in LICENSE.md and crate license/notice files.
 Shallow-cloned with `git clone --depth 1`, then removed the nested .git.
 Omitted root assets, examples, benches, tooling, CI and upstream lockfile.
-Only the macOS Metal dependency closure is retained (14 crates). WGPU, other
-platforms, fonts/example packages, tests and their dev-dependency edges are omitted.
-Linux feature names remain inert for the core test-support manifest; this fork is macOS-only.
+The macOS Metal dependency closure is retained (14 crates), and for Linux
+gpui_linux and gpui_wgpu from the same commit (see "Linux" below). Other
+platforms, fonts/example packages, benches and their dev-dependency edges are omitted.
 The upstream Rust-authored shaders are retained, rather than replacing their pipeline.
 
 Powermove modifications are described below as they are introduced. Upstream source
@@ -18,7 +18,7 @@ References inspected: Frame's excluded vendor workspace/path overrides
 https://github.com/luciascarlet/gpui-glass-demo. The latter uses custom WGPU glass;
 we use AppKit materials per the native composition contract, with no shader code copied.
 
-Pruned unused crates: gpui_ce_fonts, gpui_elements, gpui_linux, gpui_path, gpui_platform, gpui_tokio, gpui_web, gpui_wgpu, gpui_windows, gpui_zed_util.
+Pruned unused crates: gpui_ce_fonts, gpui_elements, gpui_path, gpui_platform, gpui_tokio, gpui_web, gpui_windows, gpui_zed_util.
 
 ## Powermove patches (S2)
 
@@ -35,6 +35,7 @@ not WGPU emulation. All upstream intent below is proposed, not submitted.
 | P-LAYER | Main-thread RAII registration invokes a host immediately before GPUI draw/present. Explicit CATransaction and transactional drawable present enclose slot frame changes. Spike hosts a below CAMetalLayer, masked WKWebView, above native field and native glass transport. | Prototype; actual resize/display behavior unverified. Propose frame-scoped composition publication hook, replacing a process-global native overlay. |
 | P-HIT | GPUIView hitTest converts AppKit coordinates into top-left points and declines transparent regions. Above siblings and child windows win through AppKit. Host's native SlotView applies matching shape mask/hit clip. | Prototype; deterministic ordering/capture/clip tests pass, AppKit drag tests unverified. Propose host-provided frame hit/occlusion data with ordinary GPUI behavior when unregistered. |
 | P-TEXT-SCROLL | Embedded multiline fields pass wheel events to the enclosing panel when their text fits or reaches an edge. | Local AppKit integration. |
+| P-TEXT-ENTRY | `gpui::text_entry` holds what a host and its text fields share (`TextKind`, `TextEvent`, `NumberReader`), so that Linux's drawn fields and AppKit's answer alike; `gpui_macos::native_text` re-exports them. | Implemented. |
 | P-TEXT | Actual NSTextField native slot and a menu search field; AppKit owns responder and composition. | Partial; no full text slot API, multiline field, inFields key resolver, IME/Services test. Upstream intent: native-input ownership integrated with composition slots. |
 | P-A11Y | `composition::publish_accessibility` supplies the committed reading order. Ivar-free wrappers on AccessKit's content view and root merge its GPUI nodes with unignored native slot elements, preserving both parent chains. GPUIView forwards AX hit testing; window/panel focus forwards to the content adapter; GPUI focus reclaims the native first responder. | Implemented in S2b. External AX order, parents, frames, WebKit inner field, focus transitions, hit tests and native actions pass with the session locked. Windowless NSTextField/NSTextView/NSButton reorder, removal and teardown probes pass. Spoken VoiceOver traversal remains unverified. Upstream intent: an adapter-supported foreign-child/graft API; this pin has no such API, so the documented AppKit fallback is isolated in the macOS backend. Not submitted upstream. |
 | P-A11Y-PRESS | `Div`: a node with click handlers answers an assistive Press (AccessKit `Click`) by calling those handlers with a keyboard `ClickEvent`, as Return does. Upstream's fallback clicked the pointer at the node's centre, which a child with its own handler took (a timeline row's name label swallowed the row's selection). | Implemented; on-screen proof with cua-driver on a timeline row. Upstream intent: the documented on_click → AX Click handler. |
@@ -77,6 +78,28 @@ not WGPU emulation. All upstream intent below is proposed, not submitted.
 | P-EMBED | GPUI's view may sit inside another view rather than fill the window (Settings' `NSSplitViewController` detail item, PM-375): `content_size` is the view's own frame, pointer and drag positions are offset by the view's origin in the window (zero when it fills the window), native control slots are placed in the view's parent from the view's frame, the drag image is anchored in the view's coordinates, and the accessibility adapter is found on the view's parent. | Powermove-specific; upstream assumes the view is the content view's only child at its origin. |
 | P-COMPOSER-UNDO | A composer text view (`TextKind::Composer`) keeps its own `NSUndoManager` (its `undoManager` override), and a text the host sets (`set_value`, `replace_value`, a cancel) clears it: AppKit's typing undo names ranges of the text typed, so after a send emptied the field ⌘Z ran `-[NSUndoTyping undoRedo:]` on the old ranges and aborted the app with an `NSRangeException` (PM-749). Other kinds keep the window's manager. | Implemented; `crates/app/tests/composer_undo.rs` (the real composer view: type, send, ⌘Z; fails without the patch with the same exception). Upstream intent: none (Powermove slot API). |
 | P-DROP-SOURCES | Incoming macOS drops accept Finder lists, local file URLs, AppKit file promises and PNG/TIFF up to 512 MiB, in that order. A usable file URL wins over a promise and a bare web link is refused. Workers stage transfers under `media/received/.incoming`, and launch clears abandoned staging. Promise completion counts AppKit callbacks with a deadline. Completed files reach the release position without interrupting a newer gesture. Import leases delete archived or refused copies and preserve registered in-place sources. | Adapted from NativeGPUI’s `0001-accept-browser-promise-and-image-drags.patch` (Apache-2.0). |
+
+### Linux
+
+`gpui_linux` (Wayland and X11) and `gpui_wgpu` came back unchanged from the pinned
+commit, in a commit of their own; the patches follow it. The Mac's build has neither.
+`gpui_wgpu` lost the manifest edges of the browser and Windows, its benches and examples.
+What the Metal renderer draws for a `gpui` primitive, the wgpu renderer has to draw too.
+
+| Patch | What and why | Status / upstream intent |
+|---|---|---|
+| P-WGPU-30 | `gpui_wgpu` moves from upstream's wgpu to the engine's (version 30, `engine/third_party/wgpu`, with its naga), so that a picture of the engine is a `wgpu::Texture` the window can paint. The workspace's `[patch.crates-io]` names the app's copies. | Implemented. Upstream will move on its own. |
+| P-WGPU-SHARED | GPUI's device opens memory of another device on the same card (`VULKAN_EXTERNAL_MEMORY_FD` where the adapter has it), because the engine keeps a device of its own: a long frame of the engine then doesn't hold up the window's. The window prefers the fastest card to the compositor's, as the engine does, or the two could sit on different ones; the surface test still falls back to the next. | Implemented. Propose the feature upstream, not the order. |
+| P-WGPU-TEXTURE | `Window::paint_texture` on Linux takes an `Arc<wgpu::Texture>` of the window's device (display-encoded sRGB, premultiplied, top-down) and its size, and paints it through upstream's surface pipeline: P-TEXTURE without fences, so what another device drew has to be finished. The texture is let go of when a frame that doesn't paint it is drawn. | Implemented; unit test `a_texture_is_painted_over_what_is_there`. |
+| P-WGPU-ERASE | P-ERASE-QUAD for wgpu: the quad pipelines have a second pair that blends destination-out, and the scene's erasing batches use it. | Implemented; test `an_erasing_quad_clears_only_what_is_under_it`. |
+| P-WGPU-DOTS | The dot-matrix filter's uniforms and shader entry for wgpu, as the Metal renderer has them. | Implemented; test `a_dot_matrix_draws_its_group_as_dots`. |
+| P-LINUX-EVENTS | Kinetic wheel steps say `is_momentum`; a keyboard without a keymap is passed over instead of ending the program; the cursors the fork added have their Linux shapes (a cursor the app draws falls back to the arrow); the interface font is Inter, which the text system asks for before the desktop's own. | Implemented. |
+| P-LINUX-CAPTURE | `render_to_image` of Wayland and X11 windows with the feature `frame-capture`. | Implemented. |
+| P-LINUX-FILES | `PathPromptOptions` has a folder to start in and the extensions to offer (the Mac ignores both; the app has its own panels there), and a save dialog filters by its name's extension. Files and images go to and come from other programs' clipboards as themselves; upstream only had text out, text and images in. | Implemented; the list format has a unit test. Propose upstream. |
+
+Not carried over from Metal, because they only save memory or time: P-PACKED-PATHS and
+the release of idle targets. The example `gpui_linux/examples/window.rs` shows a window
+with all of this; `tools/linux/desktop.sh` runs it without a screen.
 
 ### Ownership and colour
 

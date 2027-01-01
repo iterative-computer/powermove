@@ -14,7 +14,9 @@ use pm_cloud_client::{
 use pm_compat_runner::store_install;
 use pm_engine_service::jobs::Activity;
 use pm_eval::node;
-use pm_kernel::{Published, project_fonts::Problem};
+use pm_kernel::Published;
+#[cfg(not(target_os = "linux"))]
+use pm_kernel::project_fonts::Problem;
 use pm_model::{Node, NodeKind};
 use pm_protocol::priority::{Container, ExportFormat, ExportSettings, JobState};
 use serde::{Deserialize, Serialize};
@@ -317,6 +319,10 @@ fn order(
     };
     if let Some(font) = look.fonts.first() {
         let (family, style) = (&font.family, &font.style);
+        #[cfg(target_os = "linux")]
+        let why = crate::text_host::missing_fonts_line(&look.fonts)
+            .unwrap_or_else(|| format!("The font {family} {style} is unavailable."));
+        #[cfg(not(target_os = "linux"))]
         let why = match font.problem {
             Problem::Different => {
                 format!("This Mac has another version of the font {family} {style}.")

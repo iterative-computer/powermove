@@ -4655,11 +4655,13 @@ fn a_contributed_layer_types_parameters_are_properties_rows() {
 fn type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font() {
     let actor = KernelActor::spawn(KernelConfig::default());
     let kernel = actor.handle();
-    let project = pm_model::json::parse(r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[
+    // A variable and a plain font every system of ours has.
+    let (variable, plain) = if cfg!(target_os = "macos") { ("Skia", "Helvetica") } else { ("Inter", "Noto Sans Symbols 2") };
+    let project = pm_model::json::parse(&r##"{"id":"synthetic","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[
       {"id":"skia","type":"text","name":"Variable","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]}},"d":{"text":"A","font":"Skia","color":"#112233"},"fx":[]},
       {"id":"plain","type":"text","name":"Static","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]}},"d":{"text":"B","font":"Helvetica","color":"#112233"},"fx":[]},
       {"id":"gone","type":"text","name":"Missing","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]}},"d":{"text":"C","font":"No Such Family 7f3a","color":"#112233","fontAxis.wdth":{"v":88.62,"kf":[],"expr":null}},"fx":[]},
-      {"id":"system","type":"text","name":"Default","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]}},"d":{"text":"D","font":"SF Pro Display","color":"#112233"},"fx":[]}]}"##).unwrap();
+      {"id":"system","type":"text","name":"Default","from":0,"dur":10,"on":true,"lock":false,"p":{"opacity":{"v":100,"kf":[]}},"d":{"text":"D","font":"SF Pro Display","color":"#112233"},"fx":[]}]}"##.replace("Skia", variable).replace("Helvetica", plain)).unwrap();
     kernel
         .open("synthetic", OpenSource::Untitled(project))
         .wait()
@@ -4699,7 +4701,7 @@ fn type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font() {
     };
     // A variable font: one row per axis, Weight among them.
     let (variable, mut model) = section("skia", &mut presenter);
-    let variable = variable.expect("Skia has variation axes");
+    let variable = variable.expect("the font has variation axes");
     let weight = variable["rows"]
         .as_array()
         .unwrap()
@@ -4738,7 +4740,11 @@ fn type_settings_list_a_variable_fonts_axes_and_saved_axes_of_a_missing_font() {
     assert_eq!(gone["action"], "refresh-fonts");
     // New text's font, SF Pro Display, is one of the Mac's own fonts, as in
     // v1, also where Apple's download is not installed: not "missing".
+    #[cfg(target_os = "macos")]
     assert!(section("system", &mut presenter).0.is_none());
+    // Elsewhere it is no one's, and the section says so.
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(section("system", &mut presenter).0.expect("it is missing")["action"], "refresh-fonts");
 }
 
 #[test]

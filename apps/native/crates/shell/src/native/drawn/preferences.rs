@@ -1,4 +1,4 @@
-//! The app's small switches, in a file beside the shell's layouts.
+//! The app's preferences, in a file beside the shell's layouts.
 use serde_json::{Map, Value};
 use std::{cell::RefCell, path::PathBuf};
 
@@ -22,8 +22,14 @@ pub fn viewer_preference(key: &str, default: bool) -> bool {
     kept(|kept| kept.get(key).and_then(Value::as_bool)).unwrap_or(default)
 }
 pub fn set_viewer_preference(key: &str, value: bool) {
+    set(key, value.into());
+}
+pub(crate) fn text(key: &str) -> Option<String> {
+    kept(|kept| kept.get(key)?.as_str().map(str::to_owned))
+}
+pub(crate) fn set(key: &str, value: Value) {
     let bytes = kept(|kept| {
-        kept.insert(key.into(), value.into());
+        kept.insert(key.into(), value);
         serde_json::to_vec_pretty(kept)
     });
     let (Some(path), Ok(bytes)) = (path(), bytes) else { return };

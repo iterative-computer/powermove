@@ -11,7 +11,7 @@ import { at, FILM, jpeg, mp4 } from './reviews-fixture';
 
 test('a link works at once, counts its videos up, and shows each when it is there', at(async (r) => {
   const link = await r.link(), nova = await r.visitor(link, 'Nova');
-  expect(link).toMatchObject({ state: 'on', may: 'send', password: false, projectId: null, client: 'Nova', videos: [], notes: { open: 0, all: 0 } });
+  expect(link).toMatchObject({ state: 'on', may: 'send', password: false, projectId: null, videos: [], notes: { open: 0, all: 0 } });
   expect(link.url).toMatch(/^https:\/\/review\.trypowermove\.com\/[A-Za-z0-9_-]{22}$/);
   expect(await nova.page()).toMatchObject({ title: 'Spring', by: 'Jude', videos: [], coming: false, me: { name: 'Nova' } });
   // Who it is for is the sender's to know.
@@ -40,7 +40,7 @@ test('a link works at once, counts its videos up, and shows each when it is ther
 test('asking again after a lost answer makes nothing twice', at(async (r) => {
   const id = crypto.randomUUID(), link = await r.link(r.member, { id }), again = await r.link(r.member, { id });
   expect(again.url).toBe(link.url);
-  expect((await r.owner.ask('POST', `/v2/workspaces/${r.workspace}/reviews`, { id, documentId: 'x', comp: 'main', client: 'A', title: 'B' })).body.error.code).toBe('review_exists');
+  expect((await r.owner.ask('POST', `/v2/workspaces/${r.workspace}/reviews`, { id, documentId: 'x', comp: 'main', title: 'B' })).body.error.code).toBe('review_exists');
   const video = await r.send(link), sha = await r.upload(link, mp4());
   await r.announce(link, r.member, { id: video });
   expect((await r.ready(link, video, sha)).body.videos).toHaveLength(1);
@@ -209,7 +209,7 @@ test('removing a video frees its bytes; its notes keep their pictures', at(async
   expect((await nova.play(page.notes[0]!.still!, null)).status).toBe(200);
 }));
 
-test('done is said to the client with the next video, and a changed note is open again', at(async (r) => {
+test('done is said on the page with the next video, and a changed note is open again', at(async (r) => {
   const link = await r.link(), v1 = await r.send(link, mp4('one')), nova = await r.visitor(link, 'Nova'), first = await nova.write(v1, 'One'), second = await nova.write(v1, 'Two'), line = await nova.watch();
   const see = (id: string, state: string) => r.member.ask('POST', `/v2/reviews/${link.id}/notes/${id}/state`, { state, commit: 'a'.repeat(40) });
   expect((await see(first.id, 'done')).body).toMatchObject({ state: 'done', seenTo: { by: { name: 'Jude' }, commit: 'a'.repeat(40) } });
@@ -313,10 +313,10 @@ test('who reads a link, and who sends to it: its maker, or everyone in a shared 
     if (method === 'DELETE' && path === '') Object.assign(own, await r.link(r.member));
   }
   expect((await r.notes(shared, r.guest))).toHaveLength(1);
-  expect((await r.guest.ask('POST', `/v2/workspaces/${r.workspace}/reviews`, { id: crypto.randomUUID(), documentId: 'film', projectId: r.film, comp: 'main', client: 'x', title: 'y' })).status).toBe(403);
+  expect((await r.guest.ask('POST', `/v2/workspaces/${r.workspace}/reviews`, { id: crypto.randomUUID(), documentId: 'film', projectId: r.film, comp: 'main', title: 'y' })).status).toBe(403);
   // An owner sees that the others' are there and what they weigh, and nothing that opens one.
   const { body: rows } = await r.owner.ask('GET', `/v2/workspaces/${r.workspace}/reviews`), row = rows.items.find(({ id }: { id: string }) => id === own.id);
-  expect(row).toMatchObject({ mine: false, videos: 0, bytes: 0, client: 'Nova' }); expect(row).not.toHaveProperty('url');
+  expect(row).toMatchObject({ mine: false, videos: 0, bytes: 0 }); expect(row).not.toHaveProperty('url');
   expect(rows.items.find(({ id }: { id: string }) => id === shared.id)).toMatchObject({ projectName: 'film', videos: 1, bytes: mp4().length + jpeg().length });
   expect((await r.guest.ask('GET', `/v2/workspaces/${r.workspace}/reviews`)).status).toBe(404);
   // Out of the project, out of its links.

@@ -450,10 +450,20 @@ fn active_live_target(windows: &Shared, cx: &mut AsyncApp) -> Option<Target> {
     let list = windows.borrow().list.clone();
     cx.update(|cx| {
         let live: Vec<_> = list.iter().filter_map(|(c,w)|Some(Target {controller:c.upgrade()?,window:*w})).collect();
-        live.iter().find(|target|target.controller.read(cx).host.borrow().window.isKeyWindow()).cloned()
-            .or_else(||live.iter().find(|target|target.controller.read(cx).host.borrow().window.isMainWindow()).cloned())
+        live.iter().find(|target|crate::gpui_system::is_key(&target.controller.read(cx).host.borrow().window, cx)).cloned()
+            .or_else(||live.iter().find(|target|is_main(&target.controller.read(cx).host.borrow().window)).cloned())
             .or_else(||live.into_iter().next())
     })
+}
+
+fn is_main(window: &pm_shell::OsWindowRef) -> bool {
+    #[cfg(target_os = "macos")]
+    return window.isMainWindow();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        false
+    }
 }
 
 fn target(windows: &Shared, project: Option<&str>, cx: &mut AsyncApp) -> Result<Target> {
@@ -704,7 +714,7 @@ async fn handle(
                     c.update(cx, |ctrl, cx| begin_agent_interface(ctrl, cx));
                 }
                 let revision = c.read(cx).published.as_ref().map(|p| p.revision());
-                // While the person looks at what the client saw, it is still
+                // While the person looks at what the watcher saw, it is still
                 // for their own edit, which takes it until this has settled.
                 let agent = c.update(cx, |v, _| {
                     v.flip.commanded = flip::is_on(v);
@@ -1028,6 +1038,7 @@ async fn handle(
             menus.report(&mut out);
             Ok(out)
         }
+        #[cfg(target_os = "macos")]
         "capture_panel" if matches!(panel.as_str(), "window" | "toolbar") => {
             settle(call, &target, cx).await?;
             let _drawing = drawn(call, &target, cx).await?;
@@ -1245,6 +1256,13 @@ async fn handle(
                 .and_then(|p| p.first())
                 .and_then(|p| Some((p["x"].as_f64()?, p["y"].as_f64()?)))
                 .ok_or_else(|| Error::invalid("Give one point: points: [{ x, y }]."))?;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = point;
+                Err(Error::unavailable("The toolbar takes no clicks here yet. Use its commands."))
+            }
+            #[cfg(target_os = "macos")]
+            {
             let (ns_window, _) = target.with(cx, |c, _, _, cx| {
                 uncovered(c, cx)?;
                 Ok(c.read(cx).host.borrow().synthetic_key_target())
@@ -1273,6 +1291,7 @@ async fn handle(
                 }
             };
             Ok(json!([{ "type": "text", "text": facts.to_string() }]))
+            }
         }
         "computer_use_panel" if panel == AGENT => Err(Error::invalid(
             "The Agent popover takes interact_panel actions by control ref; pointer input reaches docked panels only.",
@@ -1322,6 +1341,7 @@ async fn handle(
             let mut outcome = Ok(());
             // A press goes to this window as AppKit delivers a key, outside
             // any GPUI update (its handler runs one of its own).
+            #[cfg(target_os = "macos")]
             let (ns_window, key_monitor) =
                 target.with(cx, |c, _, _, cx| Ok(c.read(cx).host.borrow().synthetic_key_target()))?;
             for step in steps {
@@ -1331,7 +1351,15 @@ async fn handle(
                 }
                 if let Step::Type(text) = &step {
                     crate::gpui_system::feel::note_now("key");
+                    #[cfg(target_os = "macos")]
                     pm_shell::synthetic_key::type_text(&ns_window, key_monitor.as_ref(), text);
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = target.with(cx, |_, _, window, cx| {
+                        for c in text.chars() {
+                            window.dispatch_keystroke(typed(c), cx);
+                        }
+                        Ok(())
+                    });
                     cx.background_executor().timer(EVENT_PACING).await;
                     continue;
                 }
@@ -1348,7 +1376,13 @@ async fn handle(
                     // don't take is the menu bar's key equivalent, which a key
                     // sent to the window never reaches: run what the keymap
                     // gives it, as the menu does.
-                    let Some(taken) = pm_shell::synthetic_key::send(&ns_window, key_monitor.as_ref(), chord) else {
+                    #[cfg(target_os = "macos")]
+                    let taken = pm_shell::synthetic_key::send(&ns_window, key_monitor.as_ref(), chord);
+                    #[cfg(not(target_os = "macos"))]
+                    let taken = keystroke(chord).and_then(|key| {
+                        target.with(cx, |_, _, window, cx| Ok(window.dispatch_keystroke(key, cx))).ok()
+                    });
+                    let Some(taken) = taken else {
                         outcome = Err(Error::invalid("Unsupported key."));
                         break;
                     };
@@ -1482,7 +1516,10 @@ struct MenuWatch {
 }
 impl MenuWatch {
     fn new(c: &Entity<Controller>, want: Option<String>, cx: &App) -> Self {
+        #[cfg(target_os = "macos")]
         let key = &*c.read(cx).host.borrow().window as *const _ as usize;
+        #[cfg(not(target_os = "macos"))]
+        let key = c.read(cx).host.borrow().window.handle().window_id().as_u64() as usize;
         let late = pm_shell::agent_menu::take_late(key);
         let named = want.as_deref().is_some_and(|w| !w.trim().is_empty());
         let wake: Rc<RefCell<Option<async_channel::Sender<()>>>> = Rc::default();
@@ -1544,11 +1581,28 @@ impl MenuWatch {
 
 /// A sheet is the person's to answer, and takes the window with it.
 fn uncovered(c: &Entity<Controller>, cx: &App) -> Result<()> {
-    match c.read(cx).host.borrow().window.attachedSheet() {
-        Some(_) => Err(Error::invalid(
+    match crate::alert::sheet_shown(&c.read(cx).host.borrow().window) {
+        true => Err(Error::invalid(
             "The panel is covered by a sheet or menu. Close it, capture the panel again, then retry.",
         )),
-        None => Ok(()),
+        false => Ok(()),
+    }
+}
+/// `chord` as the keyboard would give it: the agent writes a command key as
+/// `cmd` everywhere.
+#[cfg(not(target_os = "macos"))]
+fn keystroke(chord: &str) -> Option<Keystroke> {
+    let chord = chord.to_ascii_lowercase().replace('+', "-");
+    let chord = chord.replace("cmd-", "ctrl-").replace("option-", "alt-");
+    Keystroke::parse(&chord).ok()
+}
+#[cfg(not(target_os = "macos"))]
+fn typed(c: char) -> Keystroke {
+    Keystroke {
+        modifiers: Modifiers::none(),
+        key: if c == '\n' { "enter".into() } else { c.to_lowercase().to_string() },
+        key_char: Some(c.to_string()),
+        ..Default::default()
     }
 }
 /// Main's `preparePanelInput` checks on what lies under each point: nothing
@@ -2166,10 +2220,6 @@ fn capture_native_window(number: u32) -> Option<::image::RgbaImage> {
     pm_shell::window_capture::capture(number, None, false)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn capture_native_window(_number: u32) -> Option<::image::RgbaImage> {
-    None
-}
 
 fn grab_window(
     c: &Entity<Controller>,
@@ -2182,6 +2232,7 @@ fn grab_window(
     let viewport_w = f32::from(viewport.width);
     let viewport_h = f32::from(viewport.height);
     let scale = window.scale_factor().max(1.0);
+    #[cfg(target_os = "macos")]
     if let Some(number) = pm_shell::os_window(window)
         .and_then(|ns| u32::try_from(ns.windowNumber()).ok())
         .filter(|&n| n > 0)
@@ -2407,7 +2458,7 @@ fn grab(
     let stride = frame.width();
     let mut frame = frame.into_raw();
     if panel != AGENT && crate::review::veil::cover(&mut frame, stride, window, cx) {
-        omitted.push("A client's note is on the screen and covered here.");
+        omitted.push("A review comment is on the screen and covered here.");
     }
     Ok(Grab {
         panel: panel.into(),

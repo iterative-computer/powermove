@@ -136,7 +136,7 @@ pub struct Request {
     pub call: Call,
 }
 
-/// How much a person can do in a project they are only looking at: a client's
+/// How much a person can do in a project they are only looking at: a watcher's
 /// side of it, or their own while that shows. Agents go on in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Looks {

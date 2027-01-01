@@ -1715,6 +1715,7 @@ fn worker(
     config: Config,
     shared_builtin: Option<Arc<crate::vm::SharedBuiltinIsolate>>,
 ) {
+    crate::vm::initialize();
     let receiver = CloseMailbox(&mailbox);
     let notifier = Arc::downgrade(&mailbox);
     let _watchdog = shared_builtin

@@ -107,17 +107,27 @@ fn bundled_mcp_does_not_register_as_the_editor() {
         .replace("powermove-native", "Powermove");
     std::fs::write(contents.join("Info.plist"), plist).unwrap();
 
-    // Exercise the exact command already saved by external clients. AppKit
-    // has finished launching by the time the stdio server responds.
+    // Exercise the exact command already saved by external clients.
     let mut command = Command::new(editor);
     command.args(["--powermove-mcp", "--profile"]).arg(root.path().join("profile"));
     let mut client = Client::spawn(command);
     client.rpc("initialize", json!({}));
-    let info = Command::new("/usr/bin/lsappinfo")
-        .args(["info", &client.child.id().to_string()])
-        .output()
-        .unwrap();
-    let info = String::from_utf8(info.stdout).unwrap();
+    let pid = client.child.id().to_string();
+    let info = || {
+        let info = Command::new("/usr/bin/lsappinfo").args(["info", &pid]).output().unwrap();
+        String::from_utf8(info.stdout).unwrap()
+    };
+    // Nothing has needed AppKit yet, so it isn't an app at all.
+    let idle = info();
+    assert!(!idle.contains("pm-mcp") && !idle.contains(id), "{idle}");
+    // Text does: AppKit has finished launching once its first font is found.
+    client.tool("create_project", json!({"name":"Text"}));
+    client.tool("start_session", json!({"prompt":"Set text"}));
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"t","layerType":"text","name":"t","content":{"text":"Hi"}}]}),
+    );
+    let info = info();
     assert!(info.contains("/Contents/Helpers/pm-mcp"), "{info}");
     assert!(!info.contains(id), "{info}");
     client.finish();
@@ -1269,7 +1279,13 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
 
     // GUI app requests handoff, attaches library.lock cleanly, and binds its app-role bridge.
     let outcome =
-        pm_mcp::transport::request_headless_handoff(&profile, Duration::from_secs(5)).unwrap();
+        pm_mcp::transport::request_headless_handoff(
+            &profile,
+            Duration::from_secs(5),
+            pm_mcp::transport::HANDOFF_WAIT,
+            || {},
+        )
+        .unwrap();
     assert_eq!(outcome, pm_mcp::transport::HandoffOutcome::HandedOff);
     assert!(
         !profile.join("mcp/connection.json").exists(),
@@ -1300,6 +1316,19 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
     })
     .unwrap();
 
+    // The app may show another project: an edit isn't sent there unasked.
+    let edit = json!({"name":"run_script","arguments":{"code":"1"}});
+    let refused = client.rpc("tools/call", edit.clone());
+    assert!(refused["isError"] == true && refused.to_string().contains("was not sent"), "{refused}");
+    // Nor is one sent before that answer was read.
+    let again = client.rpc("tools/call", edit.clone());
+    assert!(again["isError"] == true && again.to_string().contains("was not sent"), "{again}");
+    // Reading what a script can use needs no project.
+    let types = json!({"name":"run_script","arguments":{"types":["overview"]}});
+    assert_eq!(client.rpc("tools/call", types)["isError"], false);
+    // Once a project is open, edits reach it.
+    assert_eq!(client.tool("open_project", json!({"projectId":"p"}))["tool"], "open_project");
+    assert_eq!(client.rpc("tools/call", edit)["isError"], false);
     // The same MCP stdio session continues seamlessly by proxying to the GUI app.
     let reply = client.tool("list_projects", json!({}));
     assert_eq!(reply["source"], "gui-after-handoff");
@@ -1314,4 +1343,513 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
         .shell(pm_kernel::session::ShellCall::ReleaseLibrary)
         .wait();
     probe.shutdown();
+}
+
+/// A client that connects while the app is open keeps working once it quits.
+#[test]
+fn a_client_that_joined_the_app_goes_on_by_itself_after_the_app_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let serve = || {
+        pm_mcp::transport::LoopbackServer::start_with(&profile, || MockGuiTool { tag: "gui-app" })
+            .unwrap()
+    };
+    let mut app = serve();
+    let mut client = Client::new(&profile, None);
+    client.rpc(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+    );
+    let tools = client.rpc("tools/list", json!({}));
+    assert_eq!(client.tool("list_projects", json!({}))["source"], "gui-app");
+
+    app.shutdown();
+    // An edit would reach a host that never had this client's project.
+    let refused = client.rpc(
+        "tools/call",
+        json!({"name":"apply_commands","arguments":{"commands":[]}}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("was not sent"), "{refused}");
+    // The next call is served by this process, with the same tools.
+    let created = client.tool("create_project", json!({"name":"After the app"}));
+    assert!(created["projectId"].is_string(), "{created}");
+    assert_eq!(client.rpc("tools/list", json!({})), tools);
+    client.finish();
+
+    // Reading the library needs no warning, and a closed app no goodbye.
+    let mut app = serve();
+    let mut reader = Client::new(&profile, None);
+    let mut idle = Client::new(&profile, None);
+    for client in [&mut reader, &mut idle] {
+        client.rpc("initialize", json!({}));
+        assert_eq!(client.tool("list_projects", json!({}))["source"], "gui-app");
+    }
+    app.shutdown();
+    assert!(reader.tool("list_projects", json!({}))["projects"].is_array());
+    reader.finish();
+    idle.finish();
+}
+
+/// An agent run belongs to the app that started it: without that app its tool
+/// server ends, and never takes the library for itself.
+#[test]
+fn an_agent_runs_helper_never_becomes_the_host() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let status = Command::new(env!("CARGO_BIN_EXE_powermove-native"))
+        .args(["--powermove-mcp", "--agent-run", "synthetic", "--profile"])
+        .arg(&profile)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert!(!profile.join("store/library.lock").exists());
+}
+
+/// A cancelled agent's helper ends at its first signal even while the app
+/// works on its call, so the app sees its client go and halts the script.
+#[test]
+fn a_signal_ends_a_helper_whose_call_the_app_is_running() {
+    struct Busy(mpsc::Sender<()>);
+    impl pm_mcp::transport::ToolConnection for Busy {
+        fn list(&mut self) -> pm_mcp::Result<Value> {
+            Ok(json!([]))
+        }
+        fn invoke(&mut self, _: &str, _: Value) -> pm_mcp::Result<Value> {
+            let _ = self.0.send(());
+            std::thread::sleep(Duration::from_secs(4));
+            Ok(pm_mcp::success(json!({})))
+        }
+        fn disconnect(&mut self) -> pm_mcp::Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let (tx, started) = mpsc::channel();
+    let _app =
+        pm_mcp::transport::LoopbackServer::start_with(&profile, move || Busy(tx.clone())).unwrap();
+    let mut client = Client::new(&profile, None);
+    client.rpc("initialize", json!({}));
+    writeln!(
+        client.input.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"run_script","arguments":{}}})
+    )
+    .unwrap();
+    started.recv_timeout(Duration::from_secs(20)).unwrap();
+    let signalled = std::time::Instant::now();
+    let pid = client.child.id().to_string();
+    assert!(Command::new("/bin/kill").args(["-TERM", &pid]).status().unwrap().success());
+    client.child.wait().unwrap();
+    assert!(signalled.elapsed() < Duration::from_secs(2), "{:?}", signalled.elapsed());
+}
+
+/// The same for a helper the app hasn't answered yet: nothing of its own needs
+/// closing, so it doesn't wait for the app either.
+#[test]
+fn a_signal_ends_a_helper_waiting_for_an_app_that_stopped_answering() {
+    struct Stuck(mpsc::Sender<()>);
+    impl pm_mcp::transport::ToolConnection for Stuck {
+        fn list(&mut self) -> pm_mcp::Result<Value> {
+            let _ = self.0.send(());
+            std::thread::sleep(Duration::from_secs(4));
+            Ok(json!([]))
+        }
+        fn invoke(&mut self, _: &str, _: Value) -> pm_mcp::Result<Value> {
+            Ok(pm_mcp::success(json!({})))
+        }
+        fn disconnect(&mut self) -> pm_mcp::Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    let (tx, started) = mpsc::channel();
+    let _app =
+        pm_mcp::transport::LoopbackServer::start_with(&profile, move || Stuck(tx.clone())).unwrap();
+    let mut client = Client::new(&profile, None);
+    client.rpc("initialize", json!({}));
+    client.tool("list_projects", json!({}));
+    writeln!(
+        client.input.as_mut().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}})
+    )
+    .unwrap();
+    started.recv_timeout(Duration::from_secs(20)).unwrap();
+    let signalled = std::time::Instant::now();
+    let pid = client.child.id().to_string();
+    assert!(Command::new("/bin/kill").args(["-TERM", &pid]).status().unwrap().success());
+    client.child.wait().unwrap();
+    assert!(signalled.elapsed() < Duration::from_secs(2), "{:?}", signalled.elapsed());
+}
+
+/// A client that died mid-script (its input ended and nobody reads its output)
+/// stops the script, which rolls back, instead of running it to its end.
+#[test]
+fn a_helper_whose_client_is_gone_stops_its_script() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_powermove-native"))
+        .args(["--powermove-mcp", "--profile"])
+        .arg(&profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    // Read here, not on a thread as `Client` does: closing it is the point.
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |id: u64, method: &str, params: Value| {
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).unwrap();
+    };
+    let mut answer = || {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    };
+    send(1, "initialize", json!({}));
+    answer();
+    send(2, "tools/call", json!({"name":"create_project","arguments":{"name":"Left"}}));
+    let created = answer();
+    let created: Value = serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
+    send(3, "tools/call", json!({"name":"start_session","arguments":{"prompt":"Edit"}}));
+    assert_eq!(answer()["isError"], false);
+    let script = |then: &str| {
+        json!({"name":"run_script","arguments":{"timeoutSeconds":120,"script":format!(
+            "await pm.layers.add('solid', {{ name: 'Kept no more' }}); {then} return (await pm.layers.list()).length"
+        )}})
+    };
+    send(4, "tools/call", script("const end = Date.now() + 100000; while (Date.now() < end) await pm.project.state();"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(output.buffer().is_empty());
+    // SAFETY: a poll of one descriptor this test holds open.
+    let answered = unsafe {
+        use std::os::fd::AsRawFd as _;
+        let mut poll = libc::pollfd { fd: output.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        libc::poll(&raw mut poll, 1, 0)
+    };
+    assert_eq!(answered, 0, "the script ended before its client left");
+    drop(input);
+    drop(output);
+    let left = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() && left.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stopped = child.try_wait().unwrap().is_some();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(stopped, "the script ran on without its client");
+
+    let mut client = Client::new(&profile, None);
+    client.rpc("initialize", json!({}));
+    let opened = client.tool("open_project", json!({"projectId":created["projectId"]}));
+    assert_ne!(opened["recoveryRequired"], true, "{opened}");
+    client.tool("start_session", json!({"prompt":"Look"}));
+    // The same script finds only its own layer, so it does edit.
+    let layers = client.tool("run_script", script("")["arguments"].clone());
+    assert_eq!(layers["value"], 1, "{layers}");
+    client.finish();
+}
+
+/// A helper that finishes an export its client left behind keeps the library,
+/// and says so to an app that asks, until the file is done.
+#[test]
+fn a_last_export_keeps_the_library_until_it_is_done() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let compiler = glsl_compiler();
+    let mut client = Client::with_env(&profile, None, &[("POWERMOVE_GLSL_COMPILER", &compiler)]);
+    client.rpc("initialize", json!({}));
+    client.tool(
+        "create_project",
+        json!({"name":"Last export","width":1920,"height":1080,"fps":30,"duration":15}),
+    );
+    client.tool("start_session", json!({"prompt":"Export"}));
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"solid","layerType":"solid","name":"Solid"}]}),
+    );
+    client.tool("export_video", json!({"audio":false,"wait":false}));
+    client.input.take();
+    // Its server ends first; the export goes on.
+    let left = std::time::Instant::now();
+    while profile.join("mcp/connection.json").exists() {
+        assert!(left.elapsed() < Duration::from_secs(20), "the helper still listens");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ask = |busy| request_headless_handoff(&profile, Duration::from_secs(5), busy, || {}).unwrap();
+    let first = ask(Duration::from_millis(100));
+    // Not before its export ended, which it says the reason of if that failed.
+    let working = client.child.try_wait().unwrap().is_none();
+    assert_eq!(
+        first,
+        HandoffOutcome::StillWorking,
+        "after {:?}; the helper still ran: {working}; files: {:?}",
+        left.elapsed(),
+        std::fs::read_dir(profile.join("exports")).map(|files| files.count()),
+    );
+    assert_ne!(ask(Duration::from_secs(120)), HandoffOutcome::StillWorking);
+    assert!(client.child.wait().unwrap().success());
+    let files: Vec<_> = std::fs::read_dir(profile.join("exports"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect();
+    let [file] = &files[..] else { panic!("{files:?}") };
+    assert_eq!(&std::fs::read(file).unwrap()[4..8], b"ftyp", "not an MP4 container");
+}
+
+/// An export that a script starts once the app has asked for the library is
+/// waited for like one that was already running.
+#[test]
+fn an_export_started_during_the_handoff_is_finished_first() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff};
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let compiler = glsl_compiler();
+    let mut client = Client::with_env(&profile, None, &[("POWERMOVE_GLSL_COMPILER", &compiler)]);
+    client.rpc("initialize", json!({}));
+    client.tool(
+        "create_project",
+        json!({"name":"Late export","width":1920,"height":1080,"fps":30,"duration":15}),
+    );
+    client.tool("start_session", json!({"prompt":"Work"}));
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"solid","layerType":"solid","name":"Solid"}]}),
+    );
+    std::thread::scope(|scope| {
+        let ran = scope.spawn(|| {
+            client.tool(
+                "run_script",
+                json!({"timeoutSeconds":60,"script":
+                    "const end = Date.now() + 3000; while (Date.now() < end) await pm.project.state(); return await pm.exports.video({ audio: false, wait: false });"}),
+            )
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        let outcome = request_headless_handoff(
+            &profile,
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            || {},
+        );
+        assert_eq!(outcome.unwrap(), HandoffOutcome::HandedOff);
+        // The library is free: the file is there, whole.
+        let files: Vec<_> = std::fs::read_dir(profile.join("exports"))
+            .map(|files| files.map(|file| file.unwrap().path()).collect())
+            .unwrap_or_default();
+        let [file] = &files[..] else { panic!("{files:?}") };
+        assert_eq!(file.extension().unwrap(), "mp4", "{file:?}");
+        assert_eq!(&std::fs::read(file).unwrap()[4..8], b"ftyp", "not an MP4 container");
+        ran.join().unwrap();
+    });
+    client.finish();
+}
+
+/// The person has the app stop an agent's task: its script rolls back, its
+/// exports leave no file, and the agent goes on with the app.
+#[test]
+fn a_stopped_task_lets_go_of_the_library_and_the_agent_stays() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff, stop_headless_host};
+    let compiler = glsl_compiler();
+    let begin = || {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let mut client =
+            Client::with_env(&profile, None, &[("POWERMOVE_GLSL_COMPILER", &compiler)]);
+        client.rpc("initialize", json!({}));
+        let id = client.tool(
+            "create_project",
+            json!({"name":"Stopped","width":1920,"height":1080,"fps":30,"duration":120}),
+        )["projectId"]
+            .clone();
+        client.tool("start_session", json!({"prompt":"Work"}));
+        (root, profile, client, id)
+    };
+    // As the app does: it waits on one thread, and is told to stop on another.
+    let take = |profile: &std::path::Path| {
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(|| {
+                request_headless_handoff(
+                    profile,
+                    Duration::from_secs(5),
+                    Duration::from_secs(60),
+                    || {},
+                )
+                .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(!asked.is_finished(), "nothing was in the way");
+            let began = std::time::Instant::now();
+            stop_headless_host(profile, Duration::from_secs(30));
+            assert_eq!(asked.join().unwrap(), HandoffOutcome::HandedOff);
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "it wasn't told to stop"
+            );
+        });
+    };
+    let layers = json!({"script":"return (await pm.layers.list()).length"});
+
+    let (_script, profile, mut client, project) = begin();
+    std::thread::scope(|scope| {
+        let client = &mut client;
+        let ran = scope.spawn(move || {
+            client.rpc(
+                "tools/call",
+                json!({"name":"run_script","arguments":{"timeoutSeconds":120,"script":
+                    "await pm.layers.add('solid', { name: 'Undone' }); const end = Date.now() + 100000; while (Date.now() < end) await pm.project.state();"}}),
+            )
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        take(&profile);
+        let ran = ran.join().unwrap();
+        assert!(
+            ran["isError"] == true && ran.to_string().contains("rolled back"),
+            "{ran}"
+        );
+    });
+    // The same helper goes on, here as the host again.
+    client.tool("open_project", json!({"projectId":project}));
+    client.tool("start_session", json!({"prompt":"Look"}));
+    assert_eq!(client.tool("run_script", layers)["value"], 0);
+    client.finish();
+
+    let (_export, profile, mut client, _) = begin();
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"solid","layerType":"solid","name":"Solid"}]}),
+    );
+    client.tool("export_video", json!({"audio":false,"wait":false}));
+    take(&profile);
+    let files = std::fs::read_dir(profile.join("exports")).map_or(0, |files| files.count());
+    assert_eq!(files, 0, "a cancelled export left a file");
+    assert_eq!(
+        client.tool("list_projects", json!({}))["projects"][0]["name"],
+        "Stopped"
+    );
+    client.finish();
+
+    // Two exports sent together: the second doesn't take the first one's place.
+    let (_both, profile, mut client, _) = begin();
+    client.tool(
+        "apply_commands",
+        json!({"commands":[{"type":"add_layer","id":"solid","layerType":"solid","name":"Solid"}]}),
+    );
+    let calls: String = [101, 102]
+        .map(|id| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"export_video","arguments":{"audio":false}}})
+            .to_string()
+                + "\n"
+        })
+        .concat();
+    client.input.as_mut().unwrap().write_all(calls.as_bytes()).unwrap();
+    take(&profile);
+    for id in [101, 102] {
+        let line = client.output.recv_timeout(Duration::from_secs(30)).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["id"], id);
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+    }
+    let files = std::fs::read_dir(profile.join("exports")).map_or(0, |files| files.count());
+    assert_eq!(files, 0, "a cancelled export left a file");
+    client.finish();
+}
+
+/// Two agents share a helper: opening the app, or the first one leaving,
+/// waits for the second one's script. The person's Stop reaches it, and so
+/// does a signal to the helper, whose sender won't wait.
+#[test]
+fn a_second_agents_script_is_finished_or_stopped_like_the_firsts() {
+    use pm_mcp::transport::{HandoffOutcome, request_headless_handoff, stop_headless_host};
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Then {
+        AppOpens,
+        Stopped,
+        FirstLeaves,
+        FirstIsEnded,
+    }
+    let case = |then: Then| {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let mut first = Client::new(&profile, None);
+        first.rpc("initialize", json!({}));
+        let project = first.tool("create_project", json!({"name":"Shared"}))["projectId"].clone();
+        let mut second = Client::new(&profile, None);
+        second.rpc("initialize", json!({}));
+        second.tool("open_project", json!({"projectId":project}));
+        second.tool("start_session", json!({"prompt":"Work"}));
+        let halts = matches!(then, Then::Stopped | Then::FirstIsEnded);
+        let seconds = if halts { 100 } else { 8 };
+        let script = format!(
+            "await pm.layers.add('solid', {{ name: 'Second' }}); const end = Date.now() + {seconds}000; while (Date.now() < end) await pm.project.state(); return 'whole';"
+        );
+        std::thread::scope(|scope| {
+            let second = &mut second;
+            let ran = scope.spawn(move || {
+                second.rpc(
+                    "tools/call",
+                    json!({"name":"run_script","arguments":{"timeoutSeconds":120,"script":script}}),
+                )
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            let ask = || {
+                request_headless_handoff(&profile, Duration::from_secs(5), Duration::from_secs(60), || {})
+                    .unwrap()
+            };
+            match then {
+                Then::AppOpens => {
+                    let asked = scope.spawn(ask);
+                    std::thread::sleep(Duration::from_secs(1));
+                    // The first agent begins nothing that would be waited for.
+                    let refused = first
+                        .rpc("tools/call", json!({"name":"list_projects","arguments":{}}))
+                        .to_string();
+                    assert!(refused.contains("changing hands"), "{refused}");
+                    assert_eq!(asked.join().unwrap(), HandoffOutcome::HandedOff);
+                }
+                Then::Stopped => {
+                    let asked = scope.spawn(ask);
+                    std::thread::sleep(Duration::from_secs(1));
+                    assert!(!asked.is_finished(), "nothing was in the way");
+                    stop_headless_host(&profile, Duration::from_secs(10));
+                    assert_eq!(asked.join().unwrap(), HandoffOutcome::HandedOff);
+                    assert!(first.child.try_wait().unwrap().is_none(), "the helper was ended");
+                }
+                Then::FirstLeaves => {
+                    first.input.take();
+                    assert!(first.child.wait().unwrap().success());
+                }
+                Then::FirstIsEnded => {
+                    let began = std::time::Instant::now();
+                    unsafe { libc::kill(first.child.id() as i32, libc::SIGTERM) };
+                    assert!(first.child.wait().unwrap().success(), "it ended mid-call");
+                    assert!(began.elapsed() < Duration::from_secs(10));
+                }
+            }
+            let ran = ran.join().unwrap().to_string();
+            if halts {
+                assert!(ran.contains("rolled back"), "{ran}");
+            } else {
+                assert!(ran.contains("whole"), "{then:?}: {ran}");
+            }
+        });
+        // It goes on, here as the host itself.
+        second.tool("open_project", json!({"projectId":project}));
+        second.tool("start_session", json!({"prompt":"Go on"}));
+        second.finish();
+    };
+    std::thread::scope(|scope| {
+        for then in [Then::AppOpens, Then::Stopped, Then::FirstLeaves, Then::FirstIsEnded] {
+            scope.spawn(move || case(then));
+        }
+    });
 }

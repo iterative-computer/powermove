@@ -12,6 +12,11 @@ pub fn update_skim_checks(_skimming: bool, _audio: bool) {}
 /// The popout viewer, which nothing opens yet.
 pub struct Popout {
     pub viewer: Rc<RefCell<Option<pm_engine_service::Viewer>>>,
+    pub output: Rc<std::cell::Cell<Option<pm_engine_service::Output>>>,
+}
+/// The screens by their headroom, which only the Mac tells.
+pub fn screens() -> Vec<serde_json::Value> {
+    vec![]
 }
 impl Popout {
     pub fn shutdown(self) {

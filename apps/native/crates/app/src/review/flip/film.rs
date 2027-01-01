@@ -1,10 +1,12 @@
-//! The video the client watched, for our own viewer to play: the file as the
+//! The video the watcher watched, for our own viewer to play: the file as the
 //! one clip of a composition as large and as fast as it is. It stands where it
 //! was in the composition it was made from, so that both have one time and the
 //! timeline's playhead is the film's.
 use crate::{review::files::Held, session::Controller};
 use pm_cloud_client::wire::{Uuid, reviews::{Film, Rate, ReviewVideo}};
-use pm_engine_service::{EngineService, MediaCatalog, Output, Viewer, ViewerConfig, layers::configure_layer};
+use pm_engine_service::{EngineService, MediaCatalog, Output, Viewer, ViewerConfig};
+#[cfg(target_os = "macos")]
+use pm_engine_service::layers::configure_layer;
 use pm_kernel::Snapshot;
 use pm_protocol::{clock::TransportCommand, common::{TICKS_PER_SECOND, Ticks}};
 use serde_json::json;
@@ -55,6 +57,12 @@ pub(super) fn seconds(at: Ticks) -> f64 {
     at.get() as f64 / TICKS_PER_SECOND as f64
 }
 
+/// What a video is drawn in.
+#[cfg(target_os = "macos")]
+pub(super) type Layer = metal::MetalLayer;
+#[cfg(not(target_os = "macos"))]
+pub(super) type Layer = ();
+
 /// What the viewer shows of it.
 struct Reel {
     snapshot: Snapshot,
@@ -84,7 +92,7 @@ fn reel(file: &Path, film: &Film, frames: &Frames) -> Option<Reel> {
     let snapshot = pm_kernel::detached_publication("film", project).snapshot;
     let mut media = MediaCatalog::default();
     media.originals.insert("film".into(), file.to_owned());
-    // It is what the client saw, never a smaller copy of that.
+    // It is what the watcher saw, never a smaller copy of that.
     media.play_original.insert("film".into());
     Some(Reel { snapshot, media })
 }
@@ -95,7 +103,7 @@ pub(super) struct Screen {
     pub viewer: Viewer,
     pub document: u64,
     /// What it was last drawn in, while the window's place is the editor's.
-    pub layer: Option<metal::MetalLayer>,
+    pub layer: Option<Layer>,
     /// Whether it was told that it can be seen.
     pub shown: Option<bool>,
     /// Its file stays as long as it may be played.
@@ -110,21 +118,29 @@ impl Drop for Screen {
 }
 impl Screen {
     /// Has the file be ready to play in `layer`.
-    pub fn open(v: &Controller, video: &ReviewVideo, frames: &Frames, file: Held, layer: &metal::MetalLayer) -> anyhow::Result<Self> {
+    pub fn open(v: &Controller, video: &ReviewVideo, frames: &Frames, file: Held, layer: &Layer) -> anyhow::Result<Self> {
         let reel = reel(file.path(), &video.film, frames).ok_or_else(|| anyhow::anyhow!("its measures make no composition"))?;
         let document = reel.snapshot.doc_id;
         let viewer = v.engine.viewer(ViewerConfig {
             snapshot: reel.snapshot,
             composition: COMPOSITION.into(),
             media: reel.media,
+            #[cfg(target_os = "macos")]
             output: crate::viewer2::output_of(layer, &v.host.borrow().window),
+            #[cfg(target_os = "macos")]
             layer: Some(layer.clone()),
+            #[cfg(not(target_os = "macos"))]
+            output: Output { width: video.film.width, height: video.film.height, display: 0, headroom: 1., crop: None },
             rate: frames.rate,
             end: Some(frames.end().get()),
             audio: true,
         })?;
+        #[cfg(target_os = "macos")]
         let mtm = objc2::MainThreadMarker::new().expect("the main thread");
+        #[cfg(target_os = "macos")]
         let _ = viewer.mastering(mtm, v.output_mode.mastering());
+        #[cfg(not(target_os = "macos"))]
+        let _ = layer;
         let _ = viewer.media_mode(pm_engine_service::MediaMode::Originals);
         let _ = viewer.adapt_drags(false);
         Ok(Self { video: video.id.clone(), viewer, document, layer: None, shown: None, _file: file })
@@ -150,6 +166,7 @@ pub(super) fn unseen(engine: &EngineService, video: &ReviewVideo, frames: &Frame
         composition: COMPOSITION.into(),
         media: reel.media,
         output: Output { width: video.film.width, height: video.film.height, display: 0, headroom: 1., crop: None },
+        #[cfg(target_os = "macos")]
         layer: None,
         rate: frames.rate,
         end: Some(frames.end().get()),
@@ -158,8 +175,18 @@ pub(super) fn unseen(engine: &EngineService, video: &ReviewVideo, frames: &Frame
     let _ = viewer.media_mode(pm_engine_service::MediaMode::Originals);
     Ok(Unseen(viewer))
 }
+/// The layer the window's viewer draws in now.
+pub(super) fn own_layer(v: &Controller) -> Layer {
+    #[cfg(target_os = "macos")]
+    return v.host.borrow().viewer_layer();
+    #[cfg(not(target_os = "macos"))]
+    let _ = v;
+}
+#[cfg(not(target_os = "macos"))]
+pub(super) fn layer(_: &Controller) -> Layer {}
 /// A layer for a video to be drawn in.
-pub(super) fn layer(v: &Controller) -> metal::MetalLayer {
+#[cfg(target_os = "macos")]
+pub(super) fn layer(v: &Controller) -> Layer {
     let layer = metal::MetalLayer::new();
     let mtm = objc2::MainThreadMarker::new().expect("the main thread");
     let _ = configure_layer(mtm, &layer, &v.engine.metal_device());

@@ -25,7 +25,7 @@ xwayland disable
 output HEADLESS-1 resolution ${PM_SCREEN:-1600x1000} scale ${PM_SCALE:-1} bg #c2683a solid_color
 default_border none
 for_window [app_id=".*"] floating enable, move position 40 40
-exec "$0" "$1"; swaymsg exit
+exec "$0" "$1"
 CONF
   export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER="${WLR_RENDERER:-gles2}"
   WLR_RENDER_DRM_DEVICE="$(printf '%s\n' /dev/dri/renderD* | head -1)"
@@ -42,14 +42,7 @@ click() {
   swaymsg -q "seat - cursor press $button"
   swaymsg -q "seat - cursor release $button"
 }
-wheel() {
-  local button=button5 count="$1"
-  ((count > 0)) || { button=button4; count=$((-count)); }
-  while ((count-- > 0)); do
-    swaymsg -q "seat - cursor press $button"
-    swaymsg -q "seat - cursor release $button"
-  done
-}
+wheel() { "$(dirname "$0")/pointer.py" wheel "$1"; }
 type() { wtype -- "$1"; }
 key() { if (($# == 1)); then wtype -k "$1"; else wtype "$@"; fi; }
 resize() { swaymsg -q "resize set width $1 px height $2 px"; }
@@ -60,5 +53,10 @@ wait_window() {
     sleep 0.2
   done
 }
+# Without a device of each kind the desktop has no pointer and no keyboard, and
+# wtype's own is gone before a window has noticed it.
+"$(dirname "$0")/pointer.py" hold &
+wtype -k Shift_L -s 100000000 &
+trap 'swaymsg -q exit' EXIT
 # shellcheck disable=SC1090
 source "$1"

@@ -66,6 +66,7 @@ mod tab_stop;
 mod taffy;
 #[cfg(any(test, feature = "headless-support"))]
 pub mod test;
+pub mod text_entry;
 mod text_system;
 mod transition;
 mod util;

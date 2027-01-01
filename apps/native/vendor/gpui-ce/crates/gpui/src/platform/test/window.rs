@@ -53,6 +53,8 @@ pub(crate) struct TestWindowState {
     appearance: WindowAppearance,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    /// The sides that are tiled, for a window that draws its own frame.
+    pub(crate) client_decorations: Option<crate::Tiling>,
 }
 
 #[derive(Clone)]
@@ -121,6 +123,7 @@ impl TestWindow {
             appearance: WindowAppearance::Light,
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            client_decorations: None,
         })))
     }
     pub fn simulate_scheduled_frame(&self) -> bool {
@@ -259,6 +262,17 @@ impl PlatformWindow for TestWindow {
 
     fn is_maximized(&self) -> bool {
         false
+    }
+
+    fn window_decorations(&self) -> crate::Decorations {
+        match self.0.lock().client_decorations {
+            Some(tiling) => crate::Decorations::Client { tiling },
+            None => crate::Decorations::Server,
+        }
+    }
+
+    fn set_handle(&self, handle: AnyWindowHandle) {
+        self.0.lock().handle = handle;
     }
 
     fn content_size(&self) -> Size<Pixels> {

@@ -43,7 +43,7 @@ if (counts.length) {
   }));
   rmSync(sheet);
 }
-// Something that moves, in every shape. Put films of your own in their place to see the page as a client does.
+// Something that moves, in every shape. Put films of your own in their place to see the page as others do.
 await Promise.all([['garden', '1920x1080', '240:136', 622], ['garden-v1', '1920x1080', '240:136', 622], ['square', '1080x1080', '140:140', 622], ['wide', '1920x804', '240:100', 622], ['tall', '1080x1920', '90:160', 447]].filter(([name]) => missing(name)).map(async ([name, size, cell, frames], i) => {
   await ffmpeg('-f', 'lavfi', '-i', `gradients=s=${size}:r=25:c0=0x3b2a20:c1=0xc98f6b:c2=0x5d6b3a:nb_colors=3:seed=${i + 3}:speed=0.02`, '-f', 'lavfi', '-i', 'sine=f=220:r=48000', '-frames:v', String(frames), ...X264, '-preset', 'veryfast', '-g', '25', join(out, `${name}.mp4`));
   await pictures(name, cell);

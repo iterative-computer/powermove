@@ -108,7 +108,7 @@ pub use native::{
     viewer_slot, viewer_window,
 };
 #[cfg(target_os = "macos")]
-pub use appkit::haptic;
+pub use {appkit::haptic, native::agent_chooser::soft_ends};
 /// The alignment feedback a trackpad gives on the Mac.
 #[cfg(not(target_os = "macos"))]
 pub fn haptic() {}
@@ -159,3 +159,12 @@ mod regression_dock_scroll;
 pub mod stage;
 #[cfg(target_os = "macos")]
 pub mod wave;
+
+/// What the tests' windows without a screen are drawn with.
+#[cfg(test)]
+pub(crate) fn headless_renderer() -> Option<Box<dyn gpui::PlatformHeadlessRenderer>> {
+    #[cfg(target_os = "macos")]
+    return Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new()));
+    #[cfg(not(target_os = "macos"))]
+    Some(Box::new(gpui_wgpu::WgpuHeadlessRenderer::new().expect("a Vulkan device")))
+}

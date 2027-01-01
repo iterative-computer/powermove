@@ -418,6 +418,10 @@ impl Backend {
                     .as_mut()
                     .ok_or("timeline action in flight")?;
                 client.model.sync(&p);
+                // Rows are selected on the canvas's own model.
+                if let Some(canvas) = outline.as_deref().filter(|m| m.index.doc_id == client.model.index.doc_id) {
+                    client.model.adopt_row_selection(canvas);
+                }
                 if client.model.editing_property != editing {
                     client.model.editing_property = editing;
                     client.model.rebuild_rows();
@@ -793,7 +797,7 @@ impl Backend {
         {
             vm.chrome.effective_quality = scale;
         }
-        // A client's video is looked at: its size, time and zoom are none of
+        // A watcher's video is looked at: its size, time and zoom are none of
         // the open composition's.
         let look = self.native.facts["look"].clone();
         let looks = look.is_object();
@@ -1852,6 +1856,11 @@ impl Backend {
         let p = self.published().ok_or("closed")?;
         self.native.ensure_timeline()?;
         let mut client = self.native.timeline.take().ok_or("Timeline closed")?;
+        if let Some(canvas) = self.native.timeline_outline.shared().as_deref()
+            .filter(|m| m.index.doc_id == client.model.index.doc_id)
+        {
+            client.model.adopt_row_selection(canvas);
+        }
         let time = self.time();
         self.native.timeline_job = Some(Box::pin(async move {
             if intent["type"] == "easingLibrary" {
@@ -2390,12 +2399,12 @@ impl Backend {
                 "preset",
                 "presetName",
                 "includeExtensions",
-                "linkClient",
+                "person",
+                "link",
                 "linkTitle",
                 "linkPassword",
                 "linkEnds",
                 "linkDownload",
-                "linkPart",
                 "linkDone"
             ]))?;
             let fresh =
@@ -3807,7 +3816,7 @@ impl Backend {
                 self.native.platform.push((command.into(), args.clone()));
                 self.export_snapshot()?
             }
-            // To a client by a link: the host freezes the edit and sends it.
+            // To a watcher by a link: the host freezes the edit and sends it.
             "export.send" | "export.send.press" => {
                 self.native.platform.push((command.into(), args.clone()));
                 self.export_snapshot()?

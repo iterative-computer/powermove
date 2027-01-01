@@ -45,6 +45,7 @@ for (const options of [
   });
   const f = fixture(seed);
   f.model.open = true;
+  f.model.more = true;
   const root = createRoot(async (commit: Commit) => ({
     accepted: true,
     revision: commit.baseRevision + 1,
@@ -63,6 +64,9 @@ for (const options of [
   await root.dispose();
 }
 for (const key of presets) sheet.delete(key);
+/** The Format row says an MP4's codec too, which is an agent's `codec`. */
+sheet.set("format", [...new Set(sheet.get("format"))].filter((v) => v !== "hevc"));
+sheet.set("codec", ["h264", "hevc"]);
 
 test("every option a person has in the sheet for a video is an export_video field", () => {
   expect(

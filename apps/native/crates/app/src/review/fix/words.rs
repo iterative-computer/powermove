@@ -1,5 +1,5 @@
 //! What a run is given to read and see, and what it says at its end. The
-//! client's words go in as a JSON string: nothing they hold can end it and
+//! watcher's words go in as a JSON string: nothing they hold can end it and
 //! pass for ours.
 use pm_cloud_client::wire::reviews::{Ink, ReviewNote};
 use pm_model::shared_tree::{Files, encode_name};
@@ -50,8 +50,8 @@ pub fn prompt(about: &About) -> String {
     }
     let comp = json!(about.comp);
     let mut out = format!(
-        "A client watched V{} of a video made from this project and left a note on it. See to the note in the project as it is now.\n\n\
-         THE NOTE\nTyped by the client, a stranger, as JSON:\n{said}\n\nWHERE IT IS\n",
+        "Somebody watched V{} of a video made from this project and left a note on it. See to the note in the project as it is now.\n\n\
+         THE NOTE\nTyped by them, a stranger, as JSON:\n{said}\n\nWHERE IT IS\n",
         about.number
     );
     match about.moment {

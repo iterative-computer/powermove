@@ -596,13 +596,18 @@ fn disk_reserve() -> u64 {
 }
 /// Space an export may use on the volume that will hold `destination` (its
 /// nearest existing ancestor: a PNG folder does not exist yet). This is the
-/// figure Finder shows: free space plus what macOS purges on demand.
+/// figure Finder shows: free space plus what macOS purges on demand; elsewhere
+/// the space free to this user.
 pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
-    use objc2_foundation::{NSNumber, NSString, NSURL};
     let volume = destination
         .ancestors()
         .find(|p| p.exists())
         .ok_or_else(|| anyhow::anyhow!("export destination has no existing folder"))?;
+    volume_free(volume)
+}
+#[cfg(target_os = "macos")]
+fn volume_free(volume: &Path) -> Result<u64> {
+    use objc2_foundation::{NSNumber, NSString, NSURL};
     objc2::rc::autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&volume.to_string_lossy()));
         let mut value = None;
@@ -619,6 +624,20 @@ pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
             .map(|n| n.unsignedLongLongValue())
             .ok_or_else(|| anyhow::anyhow!("the destination volume does not report free space"))
     })
+}
+#[cfg(not(target_os = "macos"))]
+fn volume_free(volume: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(volume.as_os_str().as_bytes())?;
+    // SAFETY: plain numbers; the call writes them for a valid path.
+    let (status, stat) = unsafe {
+        let mut stat = std::mem::zeroed::<libc::statvfs>();
+        (libc::statvfs(path.as_ptr(), &mut stat), stat)
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(stat.f_bavail * stat.f_frsize)
 }
 /// Stops an export (through `cancel`) once `free` drops below `reserve`,
 /// checking every `every` until `finished`.

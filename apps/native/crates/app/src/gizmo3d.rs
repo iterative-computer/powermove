@@ -22,6 +22,42 @@ use std::{
 #[path = "gizmo_focus.rs"]
 mod focus;
 
+/// Points of a smoothed mouse wheel that make one notch, as the 2D viewer's.
+const NOTCH_POINTS: f32 = 40.;
+/// The scroll being handled comes from a mouse wheel whose driver smooths it
+/// (Logi Options+, many high-resolution wheels). It reports points, as a
+/// trackpad does, but only fingers on a touch surface give a scroll phases.
+/// AppKit keeps its last event: `delta` tells it from a scripted scroll (MCP),
+/// which has none behind it and counts as a trackpad's. Linux says itself which
+/// of the two scrolls, and its wheel reports lines.
+fn smooth_wheel(#[cfg_attr(not(target_os = "macos"), allow(unused))] delta: Point<Pixels>) -> bool {
+    #[cfg(test)]
+    if let Some(wheel) = SMOOTH_WHEEL.with(Cell::get) {
+        return wheel;
+    }
+    #[cfg(not(target_os = "macos"))]
+    return false;
+    #[cfg(target_os = "macos")]
+    objc2::MainThreadMarker::new()
+        .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent())
+        .is_some_and(|e| from_wheel(&e, delta))
+}
+/// `event` is the scroll of `delta`, and a wheel's rather than a trackpad's.
+#[cfg(target_os = "macos")]
+pub(crate) fn from_wheel(event: &objc2_app_kit::NSEvent, delta: Point<Pixels>) -> bool {
+    use objc2_app_kit::{NSEventPhase, NSEventType};
+    event.r#type() == NSEventType::ScrollWheel
+        && event.phase() == NSEventPhase::None
+        && event.momentumPhase() == NSEventPhase::None
+        && delta.x == px(event.scrollingDeltaX() as f32)
+        && delta.y == px(event.scrollingDeltaY() as f32)
+}
+#[cfg(test)]
+thread_local! {
+    /// Tests stand in for the mouse (`None`: ask AppKit).
+    pub(crate) static SMOOTH_WHEEL: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 /// The viewer's 3D tool (UI state `studioTool`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
@@ -3127,7 +3163,8 @@ impl GizmoSurface {
     }
     /// Scrolling and pinching in the 3D view, as Blender's defaults:
     /// - a mouse wheel zooms toward the view centre, 1.2× a notch; ⌃+wheel
-    ///   pans sideways and ⇧+wheel up and down;
+    ///   pans sideways and ⇧+wheel up and down, also when the mouse's driver
+    ///   smooths the wheel into points;
     /// - a trackpad's two-finger scroll orbits, ⇧ pans, ⌃ zooms (⌘ and ⌥
     ///   zoom too, as before), and a pinch zooms.
     /// In camera view the camera itself moves, stored once the input pauses.
@@ -3163,7 +3200,17 @@ impl GizmoSurface {
         };
         let height = frame.map_or(1., |f| f.size[1] * f.scale);
         let (right, up) = scene.eye(Some(start)).right_up();
-        let pose = match event.delta {
+        // A smoothed wheel is a wheel: parts of a notch. Its thumb wheel, only
+        // ever sideways, keeps turning the view.
+        let delta = match event.delta {
+            ScrollDelta::Pixels(d)
+                if (d.y != px(0.) || m.control || m.shift) && smooth_wheel(d) =>
+            {
+                ScrollDelta::Lines(d.map(|v| f32::from(v) / NOTCH_POINTS))
+            }
+            delta => delta,
+        };
+        let pose = match delta {
             ScrollDelta::Lines(l) => {
                 let (lx, ly) = (l.x as f64, l.y as f64);
                 if m.control {

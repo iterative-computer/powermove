@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Build a relocatable folder from the app and shader compiler built on Ubuntu 22.04."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+APP = "com.zellzoi.powermove"
+# The system supplies glibc, its loader and hardware drivers.
+SYSTEM = re.compile(r"lib(c|m|mvec|dl|pthread|rt|util|resolv|anl)\.so\.|lib(nvidia-|cuda\.)")
+
+
+def command(*args, **kwargs):
+    return subprocess.check_output(args, text=True, **kwargs)
+
+
+def copy(source, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, dest)
+    dest.chmod(0o755 if os.access(source, os.X_OK) else 0o644)
+
+
+def dependencies(binary, env):
+    for line in command("ldd", binary, env=env).splitlines():
+        if "not found" in line:
+            if "libcuda.so.1" in line and binary.name.startswith("libOpenImageDenoise_device_cuda"):
+                continue
+            raise SystemExit(f"{binary.name}: {line.strip()}")
+        match = re.match(r"\s*(\S+) => (/.*) \(0x", line)
+        if match and not SYSTEM.match(match[1]):
+            yield match[1], Path(match[2])
+
+
+def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
+    lib = root / "lib"
+    lib.mkdir(parents=True)
+    binaries = [root / "bin/powermove-native", root / "bin/pm-glsl-compiler"]
+    copy(app, binaries[0])
+    copy(compiler, binaries[1])
+    # OIDN loads the selected device at run time, outside DT_NEEDED.
+    devices = list((oidn / "lib").glob("libOpenImageDenoise_device_*.so.*"))
+    if not devices or not (ffmpeg / "lib/libavcodec.so").exists():
+        raise SystemExit("Missing OIDN devices or FFmpeg shared libraries")
+    for device in devices:
+        copy(device, lib / device.name)
+    # GPUI and wgpu use dlopen. A bare system may have the GPU driver
+    # without the loader, Wayland client or X libraries the driver needs.
+    cache = command("ldconfig", "-p")
+    for name in ("libvulkan.so.1", "libwayland-client.so.0", "libXext.so.6", "libEGL.so.1"):
+        source = re.search(rf"^\s*{re.escape(name)} \([^)]*x86-64[^)]*\) => (/.+)$", cache, re.M)
+        if not source:
+            raise SystemExit(f"Missing runtime library: {name}")
+        copy(Path(source[1]), lib / name)
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(map(str, [lib, ffmpeg / "lib", oidn / "lib"])))
+    for binary in binaries + list(lib.iterdir()):
+        for name, source in dependencies(binary, env):
+            if not (lib / name).exists():
+                copy(source, lib / name)
+
+    for binary in binaries + list(lib.iterdir()):
+        versions = re.findall(r"GLIBC_(\d+)\.(\d+)", command("readelf", "-V", binary))
+        newest = max(((int(a), int(b)) for a, b in versions), default=(0, 0))
+        if newest > (2, 35) and not local:
+            raise SystemExit(f"{binary.name} requires glibc {newest[0]}.{newest[1]}. Rebuild on Ubuntu 22.04.")
+        # RPATH reaches dependencies of the driver loaded by Vulkan too.
+        # RUNPATH alone leaves the driver unable to find libXext on a bare OS.
+        rpath = "$ORIGIN" if binary.parent == lib else "$ORIGIN/../lib"
+        command("patchelf", "--force-rpath", "--set-rpath", rpath, binary)
+
+    for binary in binaries + list(lib.iterdir()):
+        for name, source in dependencies(binary, dict(os.environ, LD_LIBRARY_PATH="")):
+            if source.resolve().parent != lib.resolve():
+                raise SystemExit(f"{binary.name} still loads {name} outside the package")
+    copy(HERE / "install-desktop", root / "install-desktop")
+    copy(HERE / f"{APP}.desktop", root / f"share/applications/{APP}.desktop")
+    copy(HERE / f"{APP}.xml", root / f"share/mime/packages/{APP}.xml")
+    copy(HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg",
+         root / f"share/icons/hicolor/scalable/apps/{APP}.svg")
+    shutil.copytree(oidn / "share/doc/oidn", root / "share/doc/oidn")
+    fonts = HERE.parents[3] / "engine/crates/pm-text/fonts"
+    for license_path in fonts.glob("*/OFL.txt"):
+        copy(license_path, root / "share/doc/powermove/fonts" / license_path.parent.name / "OFL.txt")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--local", action="store_true",
+                        help="Build a test folder for this system only, without a distribution archive")
+    parser.add_argument("app", type=Path)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    dest = args.output / ("Powermove-local" if args.local else "Powermove")
+    archive = args.output / "Powermove.tar.gz"
+    if dest.exists() or (not args.local and archive.exists()):
+        parser.error("Choose an output directory without a previous package")
+    with tempfile.TemporaryDirectory(dir=args.output) as work:
+        root = Path(work) / dest.name
+        bundle(root, args.app, args.compiler, Path(os.environ["PM_FFMPEG_DIR"]), Path(os.environ["OIDN_DIR"]), local=args.local)
+        if args.local:
+            root.rename(dest)
+            return
+        with tarfile.open(Path(work) / archive.name, "w:gz") as tar:
+            tar.add(root, arcname=root.name)
+        root.rename(dest)
+        (Path(work) / archive.name).rename(archive)
+
+
+if __name__ == "__main__":
+    main()

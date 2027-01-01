@@ -6,7 +6,8 @@ import {
   type EventDetail,
 } from "../../src";
 import { fixture, initial } from "./fixtures";
-import { ExportSheet, workAreaLabel } from "./panel";
+import { ExportSheet } from "./panel";
+import { rangeChoices } from "./settings";
 import type { ExportSnapshot } from "./model";
 import { changes, read } from "../../test/reader";
 import { replay } from "./test/wire";
@@ -67,54 +68,29 @@ const ready = await reading();
 test("a video export, ready to start", () => {
   expect(ready.lines).toEqual([
     'Dialog "Export"',
-    'Button "Close export" (Close)',
     'RadioGroup "Export type"',
     'RadioButton "Video" on',
     'RadioButton "Images" off',
     'RadioButton "Project" off',
-    '"MP4, WebM or ProRes for delivery and editing."',
     'Group "Export options"',
-    'Group "Output"',
-    '"Container and codec of the exported file."',
-    'ComboBox "Format" = "MP4 · H.264 or HEVC": QuickTime · ProRes | MP4 · H.264 or HEVC | WebM · VP9',
-    '"Video bitrate used for video exports."',
-    'ComboBox "Quality" = "High · 16 Mbps": Draft · 4 Mbps | Social · 8 Mbps | High · 16 Mbps | Max · 40 Mbps',
-    '"Export the work area or the whole composition."',
-    'ComboBox "Range" = "Work area": Work area | Full composition',
-    '"Rendered size relative to the composition, or any pixel size."',
-    'ComboBox "Resolution" = "Full · 1920×1080": Half · 960×540 | Full · 1920×1080 | 2× · 3840×2160 | Custom size…',
-    '"Frames written per second of exported video."',
-    'ComboBox "Frame Rate" = "30 fps": 23.976 fps | 24 fps | 25 fps | 29.97 fps | 30 fps | 50 fps | 59.94 fps | 60 fps',
-    'Group "Destination"',
+    'Group "Preset and Where To"',
+    'ComboBox "Preset" = "Share (H.264)" (Settings to start from.): Share (H.264) | Small File (HEVC) | Edit and Grade (ProRes 422 HQ) | Transparent (ProRes 4444) | — | Save as Preset…',
+    'Group "Save As"',
     '"Launch Film.mp4"',
     'Button "Choose…"',
-    'Group "Rendering"',
-    '"HEVC is 10-bit and smaller than H.264 at the same quality."',
-    'ComboBox "Codec" = "H.264": H.264 | HEVC · 10-bit',
-    '"How the file labels its color. The picture is the same either way."',
-    'ComboBox "Color Tag" = "Rec.709 (QuickTime and Safari)": Rec.709 (QuickTime and Safari) | Rec.709',
-    '"Render motion blur for moving layers."',
-    'Switch "Motion Blur" on',
-    '"Mix composition audio into the video."',
-    'Switch "Include Audio" on',
-    '"Read proxy media where it exists, for a quick draft. Otherwise exports always read originals."',
-    'Switch "Use Proxies (Draft)" off',
-    'Group "Captions"',
-    '"Draw captions into the picture."',
-    'Switch "Burn In Captions" on',
-    '"Also write a subtitle file beside the video."',
-    'ComboBox "Caption File" = "None": None | SubRip (.srt) | WebVTT (.vtt)',
-    'Group "Presets"',
-    '"Load a set of export settings you saved earlier."',
-    'ComboBox "Saved Preset" = "Choose Preset": Choose Preset',
-    '"Name these settings to reuse them in any project."',
-    'TextInput "Save as Preset" = ""',
-    'Button "Save" disabled',
-    '"Color: sRGB. ProRes uses tagged BT.709 primaries and sRGB transfer. Transparent output uses straight alpha."',
-    'Group "No exports yet"',
+    'Group "Video"',
+    'ComboBox "Format" = "MP4 · H.264" (HEVC is 10-bit and smaller than H.264 at the same quality.): MP4 · H.264 | MP4 · HEVC | QuickTime · ProRes | WebM · VP9',
+    'ComboBox "Quality" = "High · 16 Mbps" (Video bitrate used for video exports.): Draft · 4 Mbps | Social · 8 Mbps | High · 16 Mbps | Max · 40 Mbps',
+    'ComboBox "Resolution" = "Full · 1920×1080" (Rendered size relative to the composition, or any pixel size.): Half · 960×540 | Full · 1920×1080 | 2× · 3840×2160 | Custom Size…',
+    'ComboBox "Frame Rate" = "30 fps" (Frames written per second of exported video.): 23.976 fps | 24 fps | 25 fps | 29.97 fps | 30 fps | 50 fps | 59.94 fps | 60 fps',
+    'ComboBox "Range" = "Work Area" (Export the work area or the whole composition.): Work Area | Whole Composition',
+    'Switch "Include Audio" on (Mix composition audio into the video.)',
+    'Switch "Burn In Captions" on (Draw captions into the picture.)',
+    'Button "More Settings"',
     'Status "300 frames · 10 s · 1920×1080"',
     'Group "Export actions"',
-    'Button "Queue" off (Show queue and history)',
+    'Button "Queue" (Show queue and history)',
+    'Button "Cancel"',
     'Button "Add to Queue"',
     'Button "Export"',
   ]);
@@ -130,7 +106,8 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
       };
     },
     [
-      '~ ComboBox "Format" = "MP4 · H.264 or HEVC": QuickTime · ProRes | MP4 · H.264 or HEVC (disabled) | WebM · VP9',
+      '~ ComboBox "Preset" = "Share (H.264)" (Settings to start from.): Share (H.264) (disabled) | Small File (HEVC) (disabled) | Edit and Grade (ProRes 422 HQ) | Transparent (ProRes 4444) | — | Save as Preset…',
+      '~ ComboBox "Format" = "MP4 · H.264" (HEVC is 10-bit and smaller than H.264 at the same quality.): MP4 · H.264 (disabled) | MP4 · HEVC (disabled) | QuickTime · ProRes | WebM · VP9',
       '- Status "300 frames · 10 s · 1920×1080"',
       '+ Status "H.264 MP4 export is unavailable on this Mac"',
       '~ Button "Add to Queue" disabled',
@@ -146,7 +123,10 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
         reason: "ProRes is made on a Mac only",
       };
     },
-    ['~ ComboBox "Format" = "MP4 · H.264 or HEVC": MP4 · H.264 or HEVC | WebM · VP9'],
+    [
+      '~ ComboBox "Preset" = "Share (H.264)" (Settings to start from.): Share (H.264) | Small File (HEVC) | — | Save as Preset…',
+      '~ ComboBox "Format" = "MP4 · H.264" (HEVC is 10-bit and smaller than H.264 at the same quality.): MP4 · H.264 | MP4 · HEVC | WebM · VP9',
+    ],
   ],
   [
     "no audio and no work area",
@@ -155,10 +135,8 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
       s.project!.hasWorkArea = false;
     },
     [
-      '~ ComboBox "Range" = "Work area · not set": Work area · not set | Full composition',
-      '- "Mix composition audio into the video."',
-      '+ "No audio layers in this project."',
-      '~ Switch "Include Audio" on disabled',
+      '~ ComboBox "Range" = "Whole Composition" (Export the work area or the whole composition.): Whole Composition',
+      '~ Switch "Include Audio" on disabled (No audio layers in this project.)',
     ],
   ],
   [
@@ -168,21 +146,13 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
       s.options.alpha = true;
     },
     [
-      '- "Video bitrate used for video exports."',
-      '- ComboBox "Quality"',
-      '~ ComboBox "Format" = "QuickTime · ProRes"',
-      '+ "422 HQ for editing and delivery, 4444 to keep transparency."',
-      '+ ComboBox "Profile" = "ProRes 4444": ProRes 422 Proxy | ProRes 422 LT | ProRes 422 | ProRes 422 HQ | ProRes 4444 | ProRes 4444 XQ',
+      '~ ComboBox "Preset" = "Transparent (ProRes 4444)" (Settings to start from.)',
       '- "Launch Film.mp4"',
       '+ "Launch Film.mov"',
-      '- "HEVC is 10-bit and smaller than H.264 at the same quality."',
-      '- ComboBox "Codec"',
-      '+ "Timecode of the first frame, as HH:MM:SS:FF, or ;FF for drop-frame. Leave empty to use the composition\'s time."',
-      '+ TextInput "Start Timecode" = ""',
-      '+ "Sample format of the audio track."',
-      '+ ComboBox "Audio Format" = "24-bit PCM": 24-bit PCM | 16-bit PCM | 32-bit float PCM',
-      '+ "Keep the background see-through, with straight alpha."',
-      '+ Switch "Transparent Background" on',
+      '- ComboBox "Quality"',
+      '~ ComboBox "Format" = "QuickTime · ProRes" (HEVC is 10-bit and smaller than H.264 at the same quality.)',
+      '+ ComboBox "Profile" = "ProRes 4444" (422 HQ for editing and delivery, 4444 to keep transparency.): ProRes 422 Proxy | ProRes 422 LT | ProRes 422 | ProRes 422 HQ | ProRes 4444 | ProRes 4444 XQ',
+      '+ Switch "Transparent Background" on (Keep the background see-through, with straight alpha.)',
     ],
   ],
   [
@@ -191,13 +161,10 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
       s.options.format = "webm";
     },
     [
-      '~ ComboBox "Format" = "WebM · VP9"',
+      '~ ComboBox "Preset" = "Custom" (Settings to start from.): Custom | — | Share (H.264) | Small File (HEVC) | Edit and Grade (ProRes 422 HQ) | Transparent (ProRes 4444) | — | Save as Preset…',
       '- "Launch Film.mp4"',
       '+ "Launch Film.webm"',
-      '- "HEVC is 10-bit and smaller than H.264 at the same quality."',
-      '- ComboBox "Codec"',
-      '- "How the file labels its color. The picture is the same either way."',
-      '- ComboBox "Color Tag"',
+      '~ ComboBox "Format" = "WebM · VP9" (HEVC is 10-bit and smaller than H.264 at the same quality.)',
     ],
   ],
   [
@@ -208,25 +175,16 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
     [
       '~ RadioButton "Video" off',
       '~ RadioButton "Images" on',
-      '- "MP4, WebM or ProRes for delivery and editing."',
-      '+ "A single frame, or every frame as a PNG sequence."',
-      '- "Video bitrate used for video exports."',
-      '- ComboBox "Quality"',
-      '~ ComboBox "Format" = "PNG sequence": PNG sequence | Still frame (PNG)',
-      '+ "16-bit keeps smooth gradients for grading and compositing."',
-      '+ ComboBox "Depth" = "8-bit": 8-bit | 16-bit',
+      '~ ComboBox "Preset" = "Custom" (Settings to start from.): Custom | — | Save as Preset…',
       '- "Launch Film.mp4"',
       '+ "Launch Film.png"',
-      '- "HEVC is 10-bit and smaller than H.264 at the same quality."',
-      '- ComboBox "Codec"',
-      '- "How the file labels its color. The picture is the same either way."',
-      '- ComboBox "Color Tag"',
-      '- "Mix composition audio into the video."',
+      '- Group "Video"',
+      '- ComboBox "Quality"',
+      '+ Group "Image"',
+      '~ ComboBox "Format" = "PNG Sequence" (One frame at the playhead, or a file for every frame.): PNG Sequence | Still Frame (PNG)',
+      '+ ComboBox "Depth" = "8-bit" (16-bit keeps smooth gradients for grading and compositing.): 8-bit | 16-bit',
       '- Switch "Include Audio"',
-      '+ "Keep the background see-through, with straight alpha."',
-      '+ Switch "Transparent Background" off',
-      '- "Also write a subtitle file beside the video."',
-      '- ComboBox "Caption File"',
+      '+ Switch "Transparent Background" off (Keep the background see-through, with straight alpha.)',
     ],
   ],
   [
@@ -235,11 +193,7 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
       s.project!.captionLayers = 0;
     },
     [
-      '- Group "Captions"',
-      '- "Draw captions into the picture."',
       '- Switch "Burn In Captions"',
-      '- "Also write a subtitle file beside the video."',
-      '- ComboBox "Caption File"',
     ],
   ],
   [
@@ -248,8 +202,6 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
       s.project!.captionLayers = 2;
     },
     [
-      '- "Also write a subtitle file beside the video."',
-      '+ "Also write one subtitle file per captions layer beside the video."',
     ],
   ],
   [
@@ -258,10 +210,9 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
       s.options.scale = "custom";
     },
     [
-      '~ ComboBox "Resolution" = "Custom size…"',
+      '~ ComboBox "Resolution" = "Custom Size…" (Rendered size relative to the composition, or any pixel size.)',
       '+ Group "Size"',
-      '+ "Exact pixel size to render; keeps the composition aspect."',
-      '+ NumberInput "Width" = "1920 pixels"',
+      '+ NumberInput "Width" = "1920 pixels" (Exact pixel size to render; keeps the composition aspect.)',
       '+ NumberInput "Height" = "1080 pixels" (Exact pixel size to render; keeps the composition aspect.)',
     ],
   ],
@@ -272,12 +223,11 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
       s.options.width = 8193;
     },
     [
-      '~ ComboBox "Resolution" = "Custom size…"',
+      '~ ComboBox "Resolution" = "Custom Size…" (Rendered size relative to the composition, or any pixel size.)',
       '+ Group "Size"',
-      '+ "Exact pixel size to render; keeps the composition aspect."',
-      '+ NumberInput "Width" = "8193 pixels"',
+      '+ Status "Enter a size from 16 to 8192 px."',
+      '+ NumberInput "Width" = "8193 pixels" (Exact pixel size to render; keeps the composition aspect.)',
       '+ NumberInput "Height" = "1080 pixels" (Exact pixel size to render; keeps the composition aspect.)',
-      '+ "Enter a size from 16 to 8192 px."',
       '~ Button "Add to Queue" disabled',
       '~ Button "Export" disabled',
     ],
@@ -304,22 +254,21 @@ test("a still frame asks for nothing that needs time", async () => {
     s.project!.summary = "1920×1080 · frame at 00:00:00:00";
   });
   expect(still.lines).toContain(
-    'ComboBox "Format" = "Still frame (PNG)": PNG sequence | Still frame (PNG)',
+    'ComboBox "Format" = "Still Frame (PNG)" (One frame at the playhead, or a file for every frame.): PNG Sequence | Still Frame (PNG)',
   );
   expect(still.lines).toContain('Status "1920×1080 · frame at 00:00:00:00"');
   expect(still.tabStops).toEqual([
-    "Close export",
     "Images",
+    "Preset",
+    "Choose…",
     "Format",
     "Depth",
     "Resolution",
-    "Choose…",
-    "Motion Blur",
     "Transparent Background",
     "Burn In Captions",
-    "Saved Preset",
-    "Save as Preset",
+    "More Settings",
     "Queue",
+    "Cancel",
     "Add to Queue",
     "Export",
   ]);
@@ -332,25 +281,19 @@ test("a project export offers only where to put the file", async () => {
   });
   expect(project.lines).toEqual([
     'Dialog "Export"',
-    'Button "Close export" (Close)',
     'RadioGroup "Export type"',
     'RadioButton "Video" off',
     'RadioButton "Images" off',
     'RadioButton "Project" on',
-    '"An editable .pmv with every layer and its media."',
     'Group "Export options"',
-    'Group "Output"',
-    '"Container and codec of the exported file."',
-    'ComboBox "Format" = "Project file (.pmv)": Project file (.pmv)',
-    '"Keep every layer editable"',
-    '"Save a portable Powermove project with its media, effects, keyframes and composition settings."',
-    'Group "Destination"',
+    'Group "Where To"',
+    'Group "Save As"',
     '"Launch Film.pmv"',
     'Button "Choose…"',
-    'Group "No exports yet"',
-    'Status "Launch Film.pmv"',
+    'Status "Every layer stays editable. The project goes with its media, effects, keyframes and composition settings."',
     'Group "Export actions"',
-    'Button "Queue" off (Show queue and history)',
+    'Button "Queue" (Show queue and history)',
+    'Button "Cancel"',
     'Button "Add to Queue"',
     'Button "Export"',
   ]);
@@ -362,11 +305,11 @@ test("while the destination is chosen, every field waits", async () => {
   });
   expect(choosing.lines.slice(-4)).toEqual([
     'ProgressIndicator "Export in progress"',
-    '"Queue"',
+    'Button "Cancel" disabled',
     'Button "Add to Queue" disabled',
     'Button "Export" disabled',
   ]);
-  expect(choosing.tabStops).toEqual(["Queue"]);
+  expect(choosing.tabStops).toEqual(["More Settings", "Queue"]);
 });
 
 test("a failed export keeps the settings in view and offers to try again", async () => {
@@ -383,17 +326,17 @@ test("a failed export keeps the settings in view and offers to try again", async
     '+ Button "Try Again"',
   ]);
   expect(failed.tabStops).toEqual([
-    "Close export",
+    "More Settings",
     "Close",
     "Try Again",
     "Queue",
+    "Cancel",
   ]);
 });
 
 const RUNNING = (progress: string[], cancel: string, value = "") => [
   'Dialog "Export"',
   'Heading "Exporting “Launch Film”"',
-  'Button "Close export" (Close)',
   'Group "Current export"',
   'GenericContainer "Frame last exported"',
   `ProgressIndicator "Export progress"${value}`,
@@ -402,9 +345,9 @@ const RUNNING = (progress: string[], cancel: string, value = "") => [
   'GenericContainer "Render queue and history"',
   'Group "No exports yet"',
   'Group "Export actions"',
-  'Button "Queue" off disabled (Show queue and history)',
+  'Button "Queue" disabled (Show queue and history)',
   `ProgressIndicator "Export in progress"${value}`,
-  '"Queue"',
+  'Button "Close"',
 ];
 test.each<[ExportSnapshot["run"], string[]]>([
   [{ phase: "preparing" }, RUNNING(["Preparing…"], '"Cancel"')],
@@ -456,24 +399,25 @@ test("hover and focus are the system's: the sheet itself does not change", async
   expect(
     order.filter((id: string) =>
       [
+        "export.destination.choose",
         "export.format",
         "export.quality",
-        "export.range",
         "export.scale",
         "export.fps",
-        "export.destination.choose",
+        "export.range",
       ].includes(id),
     ),
   ).toEqual([
+    "export.destination.choose",
     "export.format",
     "export.quality",
-    "export.range",
     "export.scale",
     "export.fps",
-    "export.destination.choose",
+    "export.range",
   ]);
-  expect(order.slice(-3)).toEqual([
+  expect(order.slice(-4)).toEqual([
     "export.queue.open",
+    "export.dismiss",
     "export.queue.add",
     "export.start",
   ]);
@@ -544,15 +488,11 @@ test("Project extensions start checked, show sizes, and can be left out", async 
   const f = await mounted(seed);
   const checkbox = named(f.root, "export.includeExtensions");
   expect(checkbox.props["aria-checked"]).toBe(true);
-  const disclosure = [...f.root.host.nodes.values()].find(
-    (n) =>
-      n.props.label === "Includes 1 extension needed to render" &&
-      n.props["aria-expanded"] === false,
-  )!;
-  expect(disclosure.props.metadata).toEqual({ pmKit: { alwaysShowChevron: true } });
+  const disclosure = named(f.root, "export.projectExtensions");
+  expect(disclosure.props.label).toBe("1 Extension, 6 KB");
   await event(f.root, disclosure.id, "click");
   await f.root.flush();
-  expect(f.root.host.nodes.get(disclosure.id)?.props["aria-expanded"]).toBe(true);
+  expect(named(f.root, "export.projectExtensions").props.metadata).toMatchObject({ expanded: true });
   expect(
     f.commits.some((commit) =>
       commit.ops.some((op) => op.op === "setText" && op.text === "6 KB"),
@@ -602,19 +542,20 @@ test("Return in preset field saves without starting export; Save joins focus ord
   if (!listeners || listeners.op !== "setListeners")
     throw new Error("missing sheet listeners");
   expect(listeners.flags.keydown.keys).not.toContain(".");
+  // The Preset row's last choice asks for the name.
+  await event(f.root, named(f.root, "export.preset").id, "change", { value: "save" });
+  await f.root.flush();
   await event(f.root, named(f.root, "export.presetName").id, "input", {
     value: "Delivery",
   });
   await f.root.flush();
   let row = check(replay(f.commits));
   expect(
-    row.focusOrder.map((id: number) => row.nodes[id].props.id).slice(-5),
+    row.focusOrder.map((id: number) => row.nodes[id].props.id).slice(1, 4),
   ).toEqual([
+    "export.preset",
     "export.presetName",
     "export.savePreset",
-    "export.queue.open",
-    "export.queue.add",
-    "export.start",
   ]);
   await event(f.root, named(f.root, "export.presetName").id, "keydown", {
     key: "Enter",
@@ -676,11 +617,12 @@ test("drag/drop, multi-select and 60k rows are N/A; the sheet declares no list o
   const f = await mounted();
   const nodes = [...f.root.host.nodes.values()];
   expect(nodes.some((n) => n.type === "virtual-list")).toBe(false);
-  // Only the option body scrolls (capped at metrics.sheet_body_max) so the
-  // sheet and its footer stay on screen.
-  expect(
-    nodes.filter((n) => n.type === "scroll").map((n) => n.props.id),
-  ).toEqual(["export.options"]);
+  // The settings scroll in AppKit's own form (capped at
+  // metrics.sheet_body_max), so the sheet and its footer stay on screen.
+  expect(nodes.some((n) => n.type === "scroll")).toBe(false);
+  expect(named(f.root, "export.options").props.metadata).toEqual({
+    settingsLayout: "page",
+  });
   expect(JSON.stringify(f.commits)).not.toMatch(
     /dragstart|dragover|drop|multiselect/,
   );
@@ -776,15 +718,11 @@ test("a 3D export states its render time and offers High 3D quality and 75% size
       (n) => n.props.id === "export.studioQuality",
     ),
   ).toBe(false);
-  // The measured time has its own row and closes the footer line, semibold.
+  // The measured time has its own row and closes the footer line.
   expect(named(f.root, "export.studioTime").props.label).toBe(
     "Render time 12–60 min",
   );
   expect(named(f.root, "export.summary").props.label).toBe(project.summary);
-  expect(
-    (named(f.root, "export.studioTime").props.style as { fontWeight: unknown })
-      .fontWeight,
-  ).toEqual({ token: "typography.display_weight" });
   // High and Render at 75% Size are offered, and off unless chosen.
   const quality = named(f.root, "export.studioRender").props;
   expect(quality.label).toBe("3D Quality");
@@ -793,6 +731,8 @@ test("a 3D export states its render time and offers High 3D quality and 75% size
     { v: "fast", label: "Fast" },
     { v: "high", label: "High" },
   ]);
+  f.model.showMore(true);
+  await f.root.flush();
   expect(named(f.root, "export.studioReducedSize").props.value).toBe(false);
   await f.root.dispose();
 });
@@ -802,6 +742,8 @@ test("a QuickTime export offers color tag, start timecode and audio format, each
   seed.options.format = "prores";
   seed.options.profile = "422hq";
   const f = await mounted(seed);
+  f.model.showMore(true);
+  await f.root.flush();
   const has = (id: string) =>
     [...f.root.host.nodes.values()].some((n) => n.props.id === id);
   for (const id of ["export.colorTag", "export.timecode", "export.audioCoding"])
@@ -997,18 +939,15 @@ test("each queue status has exactly its inline actions, revealed on hover and ke
   await f.root.dispose();
 });
 
-test("project export shows an editable-project card just after its format options", async () => {
+test("a project export says that every layer stays editable", async () => {
   const seed = initial();
   seed.options.format = "json";
   const f = await mounted(seed);
-  const format = named(f.root, "export.row.format");
-  const card = named(f.root, "export.project.editable");
-  expect(card.parent).toBe(format.parent);
-  const children = card.parent!.children;
-  expect(children.indexOf(card) - children.indexOf(format)).toBe(2); // one divider
-  const info = [card, ...card.children];
-  expect(info.some((node) => node.textContent === "Keep every layer editable")).toBe(true);
-  expect(info.every((node) => node.props.control === undefined && node.props.role !== "switch")).toBe(true);
+  expect(
+    [...f.root.host.nodes.values()].some((n) =>
+      n.textContent.startsWith("Every layer stays editable."),
+    ),
+  ).toBe(true);
   expect(has(f.root, "export.destination.choose")).toBe(true);
   expect(has(f.root, "export.current")).toBe(false);
   check(replay(f.commits));
@@ -1058,16 +997,17 @@ test("settings open first with grouped output in order and actions outside the s
   const seed = initial();
   seed.queue = queueFixture().map((job) => job.status === "Rendering" ? { ...job, status: "Pending" as const } : job);
   const f = await mounted(seed);
-  expect(inside(f.root, "queue.job.1", "export.options")).toBe(true);
+  // The queue has its own page: it doesn't make the settings longer.
+  expect(has(f.root, "queue.job.1")).toBe(false);
   const ids = [...f.root.host.nodes.values()].map((n) => n.props.id);
   const fields = [
     "export.kind",
+    "export.destination.choose",
     "export.format",
     "export.quality",
-    "export.range",
     "export.scale",
     "export.fps",
-    "export.destination.choose",
+    "export.range",
   ];
   const positions = fields.map((id) => ids.indexOf(id));
   expect(
@@ -1075,9 +1015,7 @@ test("settings open first with grouped output in order and actions outside the s
   ).toBe(true);
   for (const id of fields.slice(1))
     expect(inside(f.root, id, "export.options")).toBe(true);
-  const count = named(f.root, "export.queue.badge").textContent;
-  expect(count).toBe("2");
-  expect(named(f.root, "export.queue.pending-count").textContent).toBe(`Queue · ${count}`);
+  expect(named(f.root, "export.queue.open").props.label).toBe("Queue (2)");
   for (const id of ["export.queue.open", "export.queue.add", "export.start"]) {
     expect(inside(f.root, id, "export.footer")).toBe(true);
     expect(inside(f.root, id, "export.options")).toBe(false);
@@ -1110,7 +1048,7 @@ test("Queue pushes inside the same popover; Back and Escape return to settings",
   await event(f.root, named(f.root, "export.queue.back").id, "click");
   await f.root.flush();
   expect(has(f.root, "export.format")).toBe(true);
-  expect(inside(f.root, "queue.job.1", "export.options")).toBe(true);
+  expect(has(f.root, "queue.job.1")).toBe(false);
   await event(f.root, named(f.root, "export.queue.open").id, "click");
   await f.root.flush();
   expect(await f.model.key("Escape")).toBe(true);
@@ -1176,9 +1114,8 @@ test("the active run shows progress and preview above the queue, then returns to
   expect(has(f.root, "export.queue.indicator")).toBe(true);
   expect(inside(f.root, "queue.job.1", "export.queue.rows")).toBe(true);
   expect(inside(f.root, "queue.job.2", "export.queue.rows")).toBe(true);
-  const count = named(f.root, "export.queue.badge").textContent;
-  expect(count).toBe("3");
-  expect(named(f.root, "export.queue.pending-count").textContent).toBe(`Queue · ${count}`);
+  expect(named(f.root, "export.queue.open").props.label).toBe("Queue (3)");
+  expect(named(f.root, "export.queue.pending-count").textContent).toBe("Queue · 3");
   expect(has(f.root, "export.options")).toBe(false);
   const children = named(f.root, "export.sheet").children;
   expect(children.indexOf(current)).toBeLessThan(children.indexOf(named(f.root, "export.queue.rows")));
@@ -1211,7 +1148,7 @@ test("the active run shows progress and preview above the queue, then returns to
   expect(has(g.root, "export.current")).toBe(false);
   expect(has(g.root, "export.completed")).toBe(true);
   expect(has(g.root, "export.showInFinder")).toBe(true);
-  expect(inside(g.root, "queue.job.1", "export.options")).toBe(true);
+  expect(has(g.root, "queue.job.1")).toBe(false);
   check(replay(g.commits));
   await g.root.dispose();
 });
@@ -1261,6 +1198,7 @@ test.each<[string, ExportSnapshot["run"], string, object]>([
 });
 test("a preset is saved under the typed name, and choosing it brings its options back", async () => {
   const f = await mounted();
+  f.model.name(true);
   f.model.namePreset("Review");
   await f.root.render(<ExportSheet model={f.model} anchor={0} />);
   await event(f.root, named(f.root, "export.savePreset").id, "click");
@@ -1270,7 +1208,7 @@ test("a preset is saved under the typed name, and choosing it brings its options
   const value = f.model.state.presets[0]!.id;
   await event(f.root, named(f.root, "export.preset").id, "change", { value });
   await f.root.flush();
-  expect(f.model.chosenPreset).toBe(value);
+  expect(f.model.preset).toBe(value);
   await f.root.dispose();
 });
 test("Choose shows only the destination filename with the full path as its tooltip", async () => {
@@ -1286,26 +1224,21 @@ test("Choose shows only the destination filename with the full path as its toolt
   await f.root.dispose();
 });
 
-test("Work area says what it exports: the whole composition until it is narrowed, else its span", async () => {
+test("Range names what it exports, and offers the work area only once it is narrowed", async () => {
   const at = (workArea: [number, number] | null, hasWorkArea = true) =>
-    workAreaLabel({ hasWorkArea, workArea, duration: 73.5 });
-  expect(at([0, 73.5])).toBe("Work area · whole composition");
-  expect(at([0, 10])).toBe("Work area · 0–10 s");
-  expect(at([2.5, 12.04])).toBe("Work area · 2.5–12.04 s");
-  expect(at(null, false)).toBe("Work area · not set");
-  expect(workAreaLabel({ hasWorkArea: true })).toBe("Work area");
+    rangeChoices({ hasWorkArea, workArea, duration: 73.5 }, "work").map((o) => ("label" in o ? o.label : ""));
+  expect(at([0, 73.5])).toEqual(["Whole Composition"]);
+  expect(at(null, false)).toEqual(["Whole Composition"]);
+  expect(at([0, 10])).toEqual(["Work Area · 0–10 s", "Whole Composition"]);
+  expect(at([2.5, 12.04])[0]).toBe("Work Area · 2.5–12.04 s");
+  expect(at(null)).toEqual(["Work Area", "Whole Composition"]);
   const seed = initial();
   seed.project!.workArea = [0, 10];
   seed.project!.duration = 10;
   const f = await mounted(seed);
-  const options = named(f.root, "export.range").props.options as {
-    v: string;
-    label: string;
-  }[];
-  expect(options.map((o) => o.label)).toEqual([
-    "Work area · whole composition",
-    "Full composition",
-  ]);
+  const range = named(f.root, "export.range").props;
+  // What was chosen stays: a work area narrowed later is followed.
+  expect(range.options).toEqual([{ v: String(range.value), label: "Whole Composition" }]);
   await f.root.dispose();
 });
 
@@ -1394,19 +1327,17 @@ test("nobody who can: the sheet says why, and the host can turn it to them", asy
   await f.root.dispose();
 });
 
-const alder = (links = 1): NonNullable<ExportSnapshot["send"]> => ({
+const sending = (links = 1): NonNullable<ExportSnapshot["send"]> => ({
   title: "Launch Film",
-  links: ["Alder", "Dana at Meridian", "Test Screening"].slice(0, links).map((client, i) => ({
+  links: ["Launch Film", "Launch Film", "Test Screening"].slice(0, links).map((name, i) => ({
     id: `link-${i + 1}`,
-    client,
+    name,
+    made: `2026-12-${28 - i}T12:00:00.000Z`,
     next: 3 - i,
     done: i ? [] : [{ id: "n1", by: "Dana", text: "Music quieter here" }, { id: "n2", by: "Priya", text: "A drawing" }],
   })),
-  most: "4K",
-  part: null,
-  hdr: false,
+  most: { side: 4096, fps: 60, seconds: 14400, bytes: 20 * 2 ** 30 },
   problem: null,
-  cant: {},
   reads: false,
   refused: null,
   waits: false,
@@ -1415,98 +1346,141 @@ const alder = (links = 1): NonNullable<ExportSnapshot["send"]> => ({
 });
 const sent = (f: { requests: { operation: unknown }[] }, command = "export.send") =>
   f.requests.map((r) => r.operation as any).filter((op) => op.command === command).map((op) => op.args);
-test("a video goes to the only client with one press, told what is done", async () => {
+/** What the sheet is set to, by its controls. */
+const settings = (lines: string[]) =>
+  lines.map((l) => l.match(/^(?:ComboBox|Switch|NumberInput) "([^"]+)"/)?.[1]).filter(Boolean);
+
+test("a review link is only another place to send to: every setting stays", async () => {
   const s = initial();
-  s.send = alder();
+  s.send = sending(0);
   const f = await mounted(s);
-  // Until they turn to it, the sheet is one row longer.
-  expect(read(f.commits).lines.filter((l) => !ready.lines.includes(l))).toEqual([
-    'RadioGroup "Send To"',
-    'RadioButton "File" on',
-    'RadioButton "Review Link" off',
-  ]);
+  const file = read(f.commits).lines;
   f.model.goTo("link");
   await Bun.sleep(5);
-  const { lines } = read(f.commits);
-  expect(lines).toContain('ListItem "Alder" selected');
-  expect(lines).toContain('Button "Send V3"');
-  // What a link already has isn't asked again, nor anything a file needs.
-  for (const gone of ["Options", "Destination", "Add to Queue", "Codec"])
-    expect(lines.some((l) => l.includes(gone))).toBe(false);
-  await event(f.root, named(f.root, "export.done.n2").id, "change", { value: false });
-  await f.root.flush();
+  const link = read(f.commits).lines;
+  expect(settings(link).filter((l) => l !== "Allow Download")).toEqual(settings(file));
+  // Nothing has to be typed: it is called what the composition is.
+  expect(link).toContain('TextInput "Name" = "Launch Film" (What the page calls the video.)');
+  expect(link).toContain('Button "Create Link"');
+  expect(f.model.canSend).toBe(true);
+  // What no page plays is shown, and says why it can't be chosen.
+  expect(link.find((l) => l.startsWith('ComboBox "Format"'))).toBe(
+    'ComboBox "Format" = "MP4 · H.264" (HEVC is 10-bit and smaller than H.264 at the same quality.): MP4 · H.264 | MP4 · HEVC (disabled) | QuickTime · ProRes (disabled) | WebM · VP9 (disabled)',
+  );
   await event(f.root, named(f.root, "export.send").id, "click");
   await Bun.sleep(0);
-  expect(sent(f)).toEqual([{ to: "link-1", size: "hd", all: true, done: ["n1"] }]);
+  const [args] = sent(f);
+  expect(args).toMatchObject({ to: null, done: [], title: "Launch Film", password: "", ends: null, download: true });
+  expect(args.options).toMatchObject({ format: "mp4", codec: "h264", quality: "high", scale: 1, range: "work" });
   check(replay(f.commits));
   await f.root.dispose();
 });
-test("of several clients none is picked for them; a typed name makes a link", async () => {
+test("turning to a link changes only what no page plays, and turning back undoes that", async () => {
   const s = initial();
-  s.send = alder(3);
+  s.send = sending(0);
+  Object.assign(s.project!, { width: 3840, height: 2160 });
+  Object.assign(s.options, { format: "prores", profile: "422hq", fps: 120, mblur: false });
+  const f = fixture(s);
+  f.model.goTo("link");
+  expect(f.model.options).toMatchObject({ format: "mp4", codec: "h264", scale: 0.5, fps: 60, quality: "high", mblur: false });
+  // 4K is there for whoever wants it, and stays theirs.
+  f.model.set("scale", 1);
+  f.model.set("audio", false);
+  f.model.goTo("file");
+  expect(f.model.options).toMatchObject({ format: "prores", profile: "422hq", fps: 120, scale: 1, audio: false, mblur: false });
+  // No half fits a page: the size is said in pixels, with even sides.
+  Object.assign(s.project!, { width: 4096, height: 1716 });
+  const wide = fixture(s);
+  wide.model.goTo("link");
+  expect(wide.model.options).toMatchObject({ scale: "custom", width: 1920, height: 804 });
+});
+test("the next version goes to the only link with one press, and says what is done", async () => {
+  const s = initial();
+  s.send = sending();
+  const f = await mounted(s);
+  f.model.goTo("link");
+  await Bun.sleep(5);
+  const { lines } = read(f.commits);
+  expect(lines).toContain('ComboBox "Link" = "Launch Film · V3": Launch Film · V3 | — | New Link');
+  expect(lines).toContain('Button "Send V3"');
+  // What a link already has isn't asked again.
+  expect(lines.some((l) => l.includes("Link Options") || l.includes('"Name"'))).toBe(false);
+  f.model.draft(() => f.model.link.tell("n2", false));
+  await event(f.root, named(f.root, "export.send").id, "click");
+  await Bun.sleep(0);
+  expect(sent(f)[0]).toMatchObject({ to: "link-1", done: ["n1"] });
+  expect(sent(f)[0]).not.toHaveProperty("title");
+  await f.root.dispose();
+});
+test("of several links none is picked for them, and two of a name say their day", async () => {
+  const s = initial();
+  s.send = sending(3);
   const f = await mounted(s);
   f.model.goTo("link");
   await Bun.sleep(5);
   expect(f.model.canSend).toBe(false);
-  await event(f.root, named(f.root, "export.link.link-2").id, "click");
+  const links = read(f.commits).lines.find((l) => l.startsWith('ComboBox "Link"'))!;
+  expect(links).toContain('= "Choose a Link"');
+  expect(links).toMatch(/Launch Film · \S+ \S+ · V3 \| Launch Film · \S+ \S+ · V2 \| Test Screening · V1 \| — \| New Link/);
+  await event(f.root, named(f.root, "export.link").id, "change", { value: "link-2" });
   await f.root.flush();
   expect(read(f.commits).lines).toContain('Button "Send V2"');
-  await event(f.root, named(f.root, "export.link.client").id, "input", { value: "Harbour Films" });
+  await event(f.root, named(f.root, "export.link").id, "change", { value: "" });
   await f.root.flush();
-  expect(read(f.commits).lines).toContain('ListItem "Dana at Meridian"');
+  await event(f.root, named(f.root, "export.link.title").id, "input", { value: "Teaser" });
   f.model.draft(() => {
     f.model.link.password = "tulip";
     f.model.link.ends = 30;
+    f.model.link.download = false;
   });
   await event(f.root, named(f.root, "export.send").id, "click");
   await Bun.sleep(0);
-  expect(sent(f)).toEqual([
-    { to: null, size: "hd", all: true, done: [], client: "Harbour Films", title: "Launch Film", password: "tulip", ends: 30, download: false },
-  ]);
+  expect(sent(f)[0]).toMatchObject({ to: null, done: [], title: "Teaser", password: "tulip", ends: 30, download: false });
   await f.root.dispose();
 });
 test("what stands in the way is said with the way out, before anything is drawn", async () => {
   const s = initial();
-  const problem = { title: "Review links need Aero.", note: "Your client needs nothing.", actions: [{ id: "workspace", label: "See Plans…" }] };
-  s.send = { ...alder(0), problem };
+  const problem = { title: "Review links need Aero.", note: "Whoever opens the link needs nothing.", actions: [{ id: "workspace", label: "See Plans…" }] };
+  s.send = { ...sending(0), problem };
   const f = await mounted(s);
   f.model.goTo("link");
-  f.model.draft(() => (f.model.link.client = "Alder"));
   await Bun.sleep(5);
   expect(read(f.commits).lines).toContain('"Review links need Aero."');
   expect(f.model.canSend).toBe(false);
   await event(f.root, named(f.root, "export.link.workspace").id, "click");
   expect(sent(f, "export.send.press")).toEqual([{ action: "workspace" }]);
-  // Only 4K is too much here.
-  s.send = { ...alder(0), cant: { "most.all": { title: "Too large in 4K.", note: "Send it in 1080p.", actions: [] } } };
-  await f.model.connect("export.fixture");
-  await f.publish(s);
-  expect(f.model.canSend).toBe(true);
-  f.model.draft(() => (f.model.link.size = "most"));
-  expect(f.model.link.problem?.title).toBe("Too large in 4K.");
-  expect(f.model.canSend).toBe(false);
   await f.root.dispose();
+  const long = initial();
+  long.send = sending(0);
+  Object.assign(long.project!, { duration: 20_000, workArea: [0, 60] });
+  const g = fixture(long);
+  g.model.goTo("link");
+  expect(g.model.linkProblem).toBeUndefined();
+  g.model.set("range", "all");
+  expect(g.model.linkProblem?.title).toBe("It’s longer than 4 hours.");
+  g.model.set("range", "work");
+  g.model.customSize("width", 5000);
+  expect(g.model.linkProblem?.title).toBe("That’s larger than a page plays.");
 });
 test("the host turns the sheet to a link, chosen", async () => {
   const s = initial();
-  s.send = alder(3);
+  s.send = sending(3);
   const f = await mounted(s);
   await f.model.connect("export.fixture");
   s.send = { ...s.send, wanted: 1, to: "link-3" };
   await f.publish(s);
   await Bun.sleep(5);
   expect(f.model.linking).toBe(true);
-  expect(read(f.commits).lines).toContain('ListItem "Test Screening" selected');
   expect(read(f.commits).lines).toContain('Button "Send V1"');
   await f.root.dispose();
 });
 test("a video on its way leaves the sheet free and keeps no place in line", async () => {
   const s = initial();
-  const job = { name: "Launch Film", format: "link", path: "", progress: 0.4, error: "", client: "Alder · V3" };
+  const job = { name: "Launch Film", format: "link", path: "", progress: 0.4, error: "", link: "Launch Film · V3" };
   s.queue = [
     { ...job, id: 1, status: "Sending" },
-    { ...job, id: 2, status: "Pending", client: "Dana · V1" },
-    { ...job, id: 3, status: "Interrupted", client: "Priya · V1", error: "The composition couldn’t be drawn." },
+    { ...job, id: 2, status: "Pending", link: "Teaser · V1" },
+    { ...job, id: 3, status: "Interrupted", link: "Trailer · V1", error: "The composition couldn’t be drawn." },
   ];
   const f = await mounted(s);
   expect(named(f.root, "export.start")).toBeTruthy();

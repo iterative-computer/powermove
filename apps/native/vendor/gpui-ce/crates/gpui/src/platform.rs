@@ -929,6 +929,8 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// The default implementation does nothing for platforms that do not support
     /// changing window visibility at runtime.
     fn set_visible(&self, _visible: bool) {}
+    /// The window this one now shows (`App::exchange_windows`).
+    fn set_handle(&self, _handle: AnyWindowHandle) {}
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);
@@ -2223,7 +2225,10 @@ impl PlatformInputHandler {
 
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                let bounds = self.handler.bounds_for_range(range_utf16, window, cx)?;
+                Some(bounds + window.origin())
+            })
             .ok()
             .flatten()
     }
@@ -3248,7 +3253,7 @@ pub enum TextRenderingMode {
 }
 
 /// The options that can be configured for a file dialog prompt
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PathPromptOptions {
     /// Should the prompt allow files to be selected?
     pub files: bool,
@@ -3258,6 +3263,11 @@ pub struct PathPromptOptions {
     pub multiple: bool,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+    /// Powermove, Linux only: the folder to start in.
+    pub start: Option<PathBuf>,
+    /// Powermove, Linux only: the file extensions to offer, without a dot;
+    /// empty for every file.
+    pub extensions: Vec<SharedString>,
 }
 
 /// What kind of prompt styling to show

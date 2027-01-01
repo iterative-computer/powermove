@@ -110,7 +110,7 @@ pub fn storage_rows(storage: &Storage, at: &Workspace, day: &dyn Fn(Time) -> Str
         let on = day(ending.at);
         let (label, then) = match (ending.at.0 > pm_kernel::locks::now_ms() as i64, only) {
             (true, false) => (format!("Footage Leaves the Cloud on {on}"), "Until then all of it can be downloaded. The edit and its history stay."),
-            (true, true) => (format!("Review Videos Leave the Cloud on {on}"), "Clients can watch them until then. Their comments stay."),
+            (true, true) => (format!("Review Videos Leave the Cloud on {on}"), "They can be watched until then. The comments stay."),
             (false, false) => ("Footage Is Leaving the Cloud".into(), "Paying for it keeps it, and brings back what left in the last two days. The edit and its history stay."),
             (false, true) => ("Review Videos Are Leaving the Cloud".into(), "Aero keeps them, and brings back what left in the last two days. Their comments stay."),
         };
@@ -329,7 +329,7 @@ fn quote_words(quote: &PlanQuote, from: &str, name: Option<&str>, workspace: &st
         }
         (_, None) => {
             let (footage, stay) = match links {
-                true => ("footage leaves the cloud and review links stop", "The edits, their history and clients’ comments stay."),
+                true => ("footage leaves the cloud and review links stop", "The edits, their history and all comments stay."),
                 false => ("footage leaves the cloud", "The edits and their history stay."),
             };
             let text = format!("You keep {from} until {on}, and nothing more is charged. After that nothing new can be stored, and {footage} 30 days later. {stay}");
@@ -505,7 +505,7 @@ mod tests {
         let less = says(When::PeriodEnd, Some("aerolite"), Some("Aerolite"), true);
         assert!(less.ends_with("Aerolite has no review links, so they stop working 30 days later. Their comments stay."), "{less}");
         let none = says(When::PeriodEnd, None, None, true);
-        assert!(none.ends_with("footage leaves the cloud and review links stop 30 days later. The edits, their history and clients’ comments stay."), "{none}");
+        assert!(none.ends_with("footage leaves the cloud and review links stop 30 days later. The edits, their history and all comments stay."), "{none}");
         // Not where there are none, or where they go on.
         for text in [says(When::PeriodEnd, Some("aerolite"), Some("Aerolite"), false), says(When::PeriodEnd, None, None, false), says(When::PeriodEnd, Some("aero"), Some("Aero"), true)] {
             assert!(!text.contains("review links"), "{text}");
@@ -524,7 +524,7 @@ mod tests {
         };
         let (later, before) = ("2100-01-12T09:00:00.000Z", "2020-01-12T09:00:00.000Z");
         let (label, line) = ending(Some("aerolite"), true, later);
-        assert_eq!((&*label, &*line), ("Review Videos Leave the Cloud on Jan 12", "The workspace’s plan has no review links. Clients can watch them until then. Their comments stay."));
+        assert_eq!((&*label, &*line), ("Review Videos Leave the Cloud on Jan 12", "The workspace’s plan has no review links. They can be watched until then. The comments stay."));
         assert_eq!(ending(Some("aerolite"), true, before).0, "Review Videos Are Leaving the Cloud");
         assert!(ending(None, true, later).1.starts_with("The workspace has no plan any more."));
         assert_eq!(ending(Some("aerolite"), false, later).0, "Footage Leaves the Cloud on Jan 12");

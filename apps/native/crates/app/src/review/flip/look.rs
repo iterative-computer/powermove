@@ -1,6 +1,6 @@
-//! What lies over the client's video in the viewer, where the edit has its
+//! What lies over the watcher's video in the viewer, where the edit has its
 //! handles and guides: it moves the picture and takes nothing else. What the
-//! client wrote stays over it ([`crate::review::notes`]).
+//! watcher wrote stays over it ([`crate::review::notes`]).
 use super::{Controller, commands::told};
 use crate::{gizmo::{Navigate, ZoomInput}, v4_view::PanelDrag};
 use gpui::{

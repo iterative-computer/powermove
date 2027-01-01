@@ -302,6 +302,8 @@ pub struct Consumer {
     /// start is still being prepared and nothing audible is missing; the
     /// start's own accounting reports a late or missing first buffer).
     heard_epoch: Option<u32>,
+    #[cfg(all(target_os = "linux", feature = "output"))]
+    pub(crate) transition: Option<crate::device::linux::Transition>,
 }
 
 /// What a device buffer plays first.
@@ -322,6 +324,8 @@ impl Consumer {
             started: 0,
             skip: 0,
             heard_epoch: None,
+            #[cfg(all(target_os = "linux", feature = "output"))]
+            transition: None,
         }
     }
 
@@ -429,6 +433,16 @@ impl Consumer {
             // finished writing it and will not touch it until `tail` passes.
             let (tag, data) = unsafe { (*slot.tag.get(), &*slot.data.get()) };
             if tag.epoch < current || self.offset >= tag.frames as usize {
+                #[cfg(all(target_os = "linux", feature = "output"))]
+                if let Some(transition) = &mut self.transition
+                    && self.offset < tag.frames as usize
+                {
+                    transition.retire(
+                        tag.epoch,
+                        &data[self.offset * rc..tag.frames as usize * rc],
+                        ring.expecting.load(Ordering::Acquire),
+                    );
+                }
                 ring.retired.fetch_add(
                     (tag.frames as usize).saturating_sub(self.offset) as u64,
                     Ordering::Release,
@@ -480,6 +494,10 @@ impl Consumer {
             }
         }
         ring.played.fetch_add(frames as u64, Ordering::Relaxed);
+        #[cfg(all(target_os = "linux", feature = "output"))]
+        if let Some(transition) = &mut self.transition {
+            transition.apply(out, device_channels, first);
+        }
         first
     }
 }

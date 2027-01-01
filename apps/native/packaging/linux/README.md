@@ -1,0 +1,24 @@
+# Linux folder
+
+Use an x86-64 Ubuntu 22.04 build environment with Python 3, binutils and
+patchelf. Install libvulkan1, libwayland-client0, libegl1 and libxext6. Build the app,
+the shader compiler and the media libraries there.
+Set `PM_FFMPEG_DIR` and `OIDN_DIR` to the library prefixes. Pass the two
+built executables and a fresh output directory.
+
+```sh
+python3 package.py /path/to/powermove-native /path/to/pm-glsl-compiler out
+```
+
+The folder and tarball contain the same files. Extract the folder anywhere,
+then run `Powermove/bin/powermove-native`. A desktop session supplies
+the GPU driver and xdg-desktop-portal with a file chooser backend. OIDN
+loads its CUDA device only on machines with that driver.
+
+To register the app, run `Powermove/install-desktop` from the folder's final
+location. It needs Python 3 and shared-mime-info. Run it again after moving
+the folder. It installs the desktop entry, icon and project type under the
+user's XDG data directory. It leaves existing default applications alone.
+
+For a local test on a newer build system, `--local` produces only a
+`Powermove-local` folder. That folder may require a newer glibc.

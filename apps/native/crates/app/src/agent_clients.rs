@@ -306,13 +306,18 @@ pub fn copy_setup(cx: &mut App) {
     let text = serde_json::to_string_pretty(&json!({"mcpServers":{(pm_environment::MCP_NAME):{
         "command": executable, "args": [pm_services::surfaces::agent_clients::MCP_FLAG]}}}))
     .unwrap_or_default();
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-    use objc2_foundation::NSString;
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
-    board.setString_forType(&NSString::from_str(&text), unsafe {
-        NSPasteboardTypeString
-    });
+    #[cfg(not(target_os = "macos"))]
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        use objc2_foundation::NSString;
+        let board = NSPasteboard::generalPasteboard();
+        board.clearContents();
+        board.setString_forType(&NSString::from_str(&text), unsafe {
+            NSPasteboardTypeString
+        });
+    }
     if cx.has_global::<Clients>() {
         cx.global_mut::<Clients>()
             .notes

@@ -1,4 +1,4 @@
-//! The client's side of the editor: the viewer plays the very video they
+//! The watcher's side of the editor: the viewer plays the very video they
 //! watched, and the timeline shows the edit it was made from. It is for
 //! looking. The editor's own edit stands as they left it, and nothing here
 //! writes to it: no undo step, no save, no other selection or playhead.
@@ -18,7 +18,9 @@ mod film;
 pub(crate) mod look;
 mod stills;
 
-use crate::{gizmo::ViewPlacement, playback::Placeholder, review::{files, links}, session::Controller};
+#[cfg(target_os = "macos")]
+use crate::playback::Placeholder;
+use crate::{gizmo::ViewPlacement, review::{files, links}, session::Controller};
 use film::{Frames, Screen, seconds};
 use gpui::{Context, Entity};
 use pm_cloud_client::{Error, wire::{Uuid, reviews::{Review, ReviewVideo, VideoState}}};
@@ -26,6 +28,10 @@ use pm_engine_service::{PlaybackTick, Viewer};
 use pm_kernel::Looks;
 use pm_protocol::{clock::{ClockSample, SeekMode, TransportCommand, TransportState}, common::PlaybackRate};
 use std::{cell::Cell, rc::Rc, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+
+/// Only the Mac has layers to stand a picture over the viewer in.
+#[cfg(not(target_os = "macos"))]
+enum Placeholder {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picture {
@@ -66,7 +72,7 @@ const PATIENCE: Duration = Duration::from_millis(70);
 const BACK: Duration = Duration::from_millis(150);
 
 /// What a window has of it: the side that is looked at, and what is kept of
-/// the client's for the next turn.
+/// the watcher's for the next turn.
 #[derive(Default)]
 pub(crate) struct Side {
     on: Option<On>,
@@ -85,7 +91,7 @@ pub(crate) struct Side {
     /// The turn an answer is for.
     turn: u64,
 }
-/// The client's side while it is looked at.
+/// The watcher's side while it is looked at.
 struct On {
     review: Review,
     video: ReviewVideo,
@@ -128,10 +134,11 @@ pub fn state(v: &Controller) -> Option<Flip> {
         plays: on.plays,
     })
 }
-/// Turns to the client's side, at `frame`; without one, at the moment that
+/// Turns to the watcher's side, at `frame`; without one, at the moment that
 /// was looked at. From another video it goes there.
 pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Option<u32>, cx: &mut Context<Controller>) {
-    if v.session.is_none() || v.published.is_none() {
+    // A client's video comes with an account.
+    if cfg!(not(target_os = "macos")) || v.session.is_none() || v.published.is_none() {
         return;
     }
     if v.flip.on.as_ref().is_some_and(|on| on.video.id == video.id) {
@@ -200,7 +207,10 @@ pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Op
     let layer = layer.unwrap_or_else(|| film::layer(v));
     {
         let mut host = v.host.borrow_mut();
+        #[cfg(target_os = "macos")]
         host.viewer_over(layer);
+        #[cfg(not(target_os = "macos"))]
+        let _ = layer;
         let scale = v.view.shown_scale(v.dimensions, host.viewer_zoom_limit(v.dimensions));
         host.viewer_transform(v.dimensions, Some(scale), v.view.shown_pan());
         host.place_viewer();
@@ -316,7 +326,7 @@ pub fn fetch_ahead(v: &mut Controller, review: &Review, video: &ReviewVideo, cx:
 pub(crate) fn is_on(v: &Controller) -> bool {
     v.flip.on.is_some()
 }
-/// Whether that is a client's video, and not only on its way.
+/// Whether that is a watcher's video, and not only on its way.
 pub(crate) fn shows_film(v: &Controller) -> bool {
     v.flip.on.is_some() && v.flip.screen.is_some()
 }
@@ -454,7 +464,7 @@ fn play_file(v: &mut Controller, cx: &mut Context<Controller>) {
     };
     let video = on.video.clone();
     if let Some(held) = files::hold(&v.profile, &file.sha256) {
-        let layer = v.host.borrow().viewer_layer();
+        let layer = film::own_layer(v);
         match Screen::open(v, &video, &frames, held, &layer) {
             Ok(screen) => {
                 v.flip.screen = Some(screen);
@@ -530,8 +540,13 @@ fn stand(v: &mut Controller, cx: &mut Context<Controller>) {
     let note = links::notes(&on.review.id, cx).into_iter().find(|note| note.video_id == on.video.id && note.frame == Some(on.frame));
     let note = note.and_then(|note| links::still(&on.review.id, &note, cx)).map(|file| (file, stills::WHOLE));
     let picture = note.or_else(|| stills::kept(&v.profile, &on.video).of(&on.video, on.frame));
+    #[cfg(not(target_os = "macos"))]
+    let small = picture.and(None::<Placeholder>);
+    #[cfg(target_os = "macos")]
     let (layer, tokens) = (v.host.borrow().viewer_layer(), v.host.borrow().tokens.clone());
+    #[cfg(target_os = "macos")]
     let small = picture.and_then(|(file, part)| Placeholder::over(&layer, &file, 0, part));
+    #[cfg(target_os = "macos")]
     let small = small.or_else(|| Placeholder::empty(&layer, on.picture.why(), &tokens));
     let Some(on) = &mut v.flip.on else { return };
     on.small = small;
@@ -559,6 +574,9 @@ fn pause_film(v: &Controller, on: &mut On) {
 }
 /// The film's layer goes back to it.
 fn put_away(v: &mut Controller) {
+    #[cfg(not(target_os = "macos"))]
+    let layer = None;
+    #[cfg(target_os = "macos")]
     let layer = v.host.borrow_mut().viewer_back();
     if let Some(screen) = &mut v.flip.screen {
         screen.layer = layer;

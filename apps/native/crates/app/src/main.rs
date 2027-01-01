@@ -1,4 +1,6 @@
 #![cfg_attr(test, recursion_limit = "256")]
+// What the Mac alone has leaves helpers and imports behind elsewhere.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 
 // Rust allocations use the system allocator. The bundle launches with
 // `MallocLargeCache=0` (Info.plist LSEnvironment, `packaging/package.py`), so
@@ -44,6 +46,8 @@ mod entry;
 mod effect_lab;
 mod error_log;
 mod export_coordinator;
+#[cfg_attr(not(target_os = "macos"), path = "export_form_absent.rs")]
+mod export_form;
 mod extension_exports;
 mod render_queue;
 mod render_request;
@@ -66,10 +70,11 @@ mod fork_auto_rebase;
 mod library_sync;
 mod sharing;
 mod sign_in;
+#[cfg(target_os = "macos")]
 mod first_run_stage;
 // Development builds only (it draws with `pm_shell::capture_app`); the
 // stage tests run in them.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_os = "macos"))]
 mod stage_capture;
 mod generated_panel;
 mod comment_attach;
@@ -216,6 +221,7 @@ mod dialogue;
 mod transcripts;
 mod updates;
 mod user_mcp;
+#[cfg(target_os = "macos")]
 mod whats_new_sheet;
 mod v4_compile;
 mod v4_control;
@@ -254,7 +260,7 @@ fn export_folder(profile: &std::path::Path, home: Option<std::ffi::OsString>) ->
     let home = home.filter(|home| !home.is_empty()).map(PathBuf::from);
     match home {
         Some(home)
-            if pm_first_launch::default_paths(&home.join("Library/Application Support"))
+            if pm_first_launch::default_paths(&pm_environment::folders_in(&home).data)
                 .native_profile
                 == profile =>
         {
@@ -342,7 +348,7 @@ fn profile_refusal(
         }
     };
     let home = home.filter(|h| !h.is_empty()).map(PathBuf::from)?;
-    let support = home.join("Library/Application Support");
+    let support = pm_environment::folders_in(&home).data;
     let mine = resolved(&given);
     // Every app's native profile (this environment's, Powermove's and
     // Powermove Preview's) and v1's.
@@ -413,7 +419,7 @@ mod profile_guard_tests {
         );
         // The product's native (Powermove and Preview) and v1 profiles,
         // spelled any way, refuse.
-        let support = home.path().join("Library/Application Support");
+        let support = pm_environment::folders_in(home.path()).data;
         std::fs::create_dir_all(support.join("com.zellzoi.powermove.native-beta")).unwrap();
         let native = support.join("com.zellzoi.powermove.native-beta");
         let roundabout = support.join("Powermove/../com.zellzoi.powermove.native-beta");
@@ -500,7 +506,7 @@ fn main() -> Result<()> {
             std::process::exit(64);
         }
     }
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--capture-settings-form") {
         let inputs = args
             .get(1)
@@ -517,7 +523,7 @@ fn main() -> Result<()> {
     gpui_system::launch::mark("main");
     // Development builds: the first-run stage drawn offscreen (stills, a
     // recording and frame costs) into a folder; no window opens.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--stage-capture") {
         let out = args.get(1).context(
             "Usage: powermove-native --stage-capture <folder> [stills|reduced|pacing|window]",
@@ -547,10 +553,10 @@ fn main() -> Result<()> {
         return pm_engine_service::jobs::run_child();
     }
     if args.first().is_some_and(|a| a == "--smoke") {
-        #[cfg(debug_assertions)]
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         return pm_shell::smoke();
-        #[cfg(not(debug_assertions))]
-        anyhow::bail!("--smoke needs a development build");
+        #[cfg(not(all(debug_assertions, target_os = "macos")))]
+        anyhow::bail!("--smoke needs a development build on a Mac");
     }
     if args.first().is_some_and(|a| a == "--gate-p1-smoke") {
         let manifest = args
@@ -623,7 +629,7 @@ fn main() -> Result<()> {
         transcription::install(&profile);
         cloud::headless_account(profile.clone());
         pm_agents::skills::install(&profile);
-        return mcp_services::headless(profile, exports, launch, None, true);
+        return mcp_services::headless(profile, exports, launch, true);
     }
     // A person's app is never started with a profile or a lane flag.
     let development = args.iter().any(|a| a == "--profile")
@@ -659,11 +665,20 @@ fn main() -> Result<()> {
     );
     let exports = export_folder(&profile, std::env::var_os("HOME"));
     if mcp_mode {
-        if pm_mcp::transport::has_running_host(&profile)? {
-            anyhow::ensure!(
-                launch.is_none(),
-                "Open projects in the running app before attaching MCP"
-            );
+        let running = pm_mcp::transport::has_running_host(&profile)?;
+        anyhow::ensure!(
+            !running || launch.is_none(),
+            "Open projects in the running app before attaching MCP"
+        );
+        let migrating = plan.launch == pm_first_launch::Launch::Migrate;
+        // The app's own runs end with it, and a library still being copied is
+        // the app's alone: neither helper may ever become the host. Any other
+        // works through the app while it is open and by itself afterwards.
+        anyhow::ensure!(
+            running || agent_run.is_none(),
+            "The Powermove that started this agent run has closed"
+        );
+        if running && (agent_run.is_some() || migrating) {
             return std::thread::spawn(move || pm_mcp::transport::proxy_stdio(&profile, agent_run))
                 .join()
                 .map_err(|_| anyhow::anyhow!("MCP proxy panicked"))?
@@ -671,13 +686,17 @@ fn main() -> Result<()> {
         }
         // A library made here would stop the first launch copy from ever running.
         anyhow::ensure!(
-            plan.launch != pm_first_launch::Launch::Migrate,
+            !migrating,
             "Open Powermove once to finish copying your library"
         );
-        transcription::install(&profile);
-        return mcp_services::headless(profile, exports, launch, agent_run, false);
+        return mcp_services::headless(profile, exports, launch, false);
     }
     std::fs::create_dir_all(&profile)?;
+    // A second start on this profile hands what it was given to the first.
+    #[cfg(target_os = "linux")]
+    if platform::forward_launch(&profile, launch.take()) {
+        return Ok(());
+    }
     transcription::install(&profile);
     // The app (never a headless host) moves an existing profile's speech
     // model; an unset Cloud | Local choice waits for the plan (`cloud`).
@@ -707,7 +726,7 @@ fn main() -> Result<()> {
             backup_root: Some(worker_profile.join("backups")),
             project_files: Some(mcp_services::project_files(&worker_profile)),
             defer_backup_retention: true,
-            write_coordinator: Some(file_coordination::system()),
+            write_coordinator: file_coordination::coordinator(),
             trash: Some(file_coordination::trash()),
             idle_memory_relief: Some(pm_engine_service::memory::pressure_relief),
             ..Default::default()
@@ -758,8 +777,16 @@ fn main() -> Result<()> {
     // Filled once the library is attached; the MCP server waits for that too.
     let server = Arc::new(std::sync::Mutex::new(None));
     let handle = actor.handle();
+    #[cfg(target_os = "macos")]
     let device = engine.metal_device();
-    let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, &device);
+    #[cfg(target_os = "macos")]
+    let card_bytes: telemetry::CardBytes = {
+        let device = device.clone();
+        Some(Arc::new(move || device.current_allocated_size()))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let card_bytes = None;
+    let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, card_bytes);
     diag::line(serde_json::json!({"telemetry": format!("{telemetry_mode:?}")}));
     let service = Rc::new(RefCell::new(
         FontService::new().map_err(anyhow::Error::msg)?,
@@ -767,6 +794,20 @@ fn main() -> Result<()> {
     let started = Rc::new(Cell::new(false));
     let electron = plan.electron();
     let gate = first_run::gate(plan, handle.clone(), tools, server.clone());
+    #[cfg(not(target_os = "macos"))]
+    let gate: pm_shell::Gate = Box::new(move |finish, cx| {
+        // The interface's own faces, before a window draws a word.
+        #[cfg(target_os = "linux")]
+        {
+            let fonts = pm_text::registry::BUNDLED_FONTS.iter().map(|f| (*f).into()).collect();
+            if let Err(error) = cx.text_system().add_fonts(fonts) {
+                eprintln!("The interface’s fonts couldn’t be read: {error:#}");
+            }
+            platform::receive_launches(cx);
+        }
+        sheets::install(cx);
+        gate(finish, cx)
+    });
     // Projects open as tabs or in windows of their own, by the setting,
     // before any window is restored.
     pm_shell::set_tabs_mode(tabs::setting(&handle));
@@ -774,6 +815,7 @@ fn main() -> Result<()> {
     let launch = Cell::new(launch);
     let drop_directory = profile.join("media/received");
     let result = pm_shell::run_gated(
+        #[cfg(target_os = "macos")]
         device,
         Rc::new({
             let engine = engine.clone();
@@ -783,7 +825,7 @@ fn main() -> Result<()> {
                     diag::line(serde_json::json!({"startup":"window"}));
                     // Development builds: the first-run intro again, over the
                     // app (`--replay-onboarding 1`), as Help › Replay Intro.
-                    #[cfg(debug_assertions)]
+                    #[cfg(all(debug_assertions, target_os = "macos"))]
                     if std::env::var_os("PM_NATIVE_REPLAY_ONBOARDING").is_some() {
                         cx.defer(first_run_stage::replay);
                     }

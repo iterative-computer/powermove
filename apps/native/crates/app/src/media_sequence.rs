@@ -266,6 +266,8 @@ impl Controller {
             (host.window.clone(), host.tokens.clone())
         };
         let (open, duration) = sheet(&choice, &fps, &window, &tokens);
+        #[cfg(not(target_os = "macos"))]
+        let text = pm_shell::theme::window_tokens(&tokens).colors.text;
         let open = Rc::new(open);
         let actions = open.actions.clone();
         cx.spawn(async move |this, cx| {
@@ -273,9 +275,12 @@ impl Controller {
             while let Ok(action) = actions.recv().await {
                 let rate = open.text("fps");
                 if action == "changed:fps" {
+                    #[cfg(target_os = "macos")]
                     duration.setStringValue(&objc2_foundation::NSString::from_str(
                         &choice.duration(&rate),
                     ));
+                    #[cfg(not(target_os = "macos"))]
+                    duration.set(&choice.duration(&rate), text);
                     open.enable("import", choice.can_import(&rate));
                     continue;
                 }
@@ -343,20 +348,21 @@ impl Controller {
     }
 }
 
+#[cfg(target_os = "macos")]
+type Duration = objc2::rc::Retained<objc2_app_kit::NSTextField>;
+#[cfg(not(target_os = "macos"))]
+type Duration = crate::dialogs::sheet_layout::native::Label;
+
 /// The sheet on the shared Settings-sheet recipe, and its duration label.
 fn sheet(
     choice: &Choice,
     fps: &str,
     window: &pm_shell::OsWindowRef,
     tokens: &pm_design::Tokens,
-) -> (OpenSheet, objc2::rc::Retained<objc2_app_kit::NSTextField>) {
-    use crate::dialogs::sheet_layout::native::{Sheet, colour};
-    use objc2_app_kit::{NSAccessibility, NSFont, NSTextField};
-    use objc2_foundation::NSString;
-    let mtm = objc2::MainThreadMarker::new().expect("sheets open on the main thread");
+) -> (OpenSheet, Duration) {
     let warning = choice.warning();
     let tokens = &pm_shell::theme::window_tokens(tokens);
-    let mut sheet = Sheet::new(TITLE, tokens, false, mtm);
+    let mut sheet = crate::collab::form::blank(TITLE, tokens);
     let (body, minimum) = (
         f64::from(tokens.typography.body),
         f64::from(tokens.typography.minimum),
@@ -366,13 +372,26 @@ fn sheet(
     sheet.line(&choice.files(), minimum, tokens.colors.muted);
     sheet.number("fps", "Frame rate", fps, "fps", true);
     sheet.note("1–240 fps", "1–240 fps", tokens.colors.muted);
-    let duration = NSTextField::labelWithString(&NSString::from_str(&choice.duration(fps)), mtm);
-    duration.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
-        body, 0.,
-    )));
-    duration.setTextColor(Some(&colour(tokens.colors.text)));
-    duration.setAccessibilityLabel(Some(&NSString::from_str("Clip duration")));
-    sheet.row("Clip duration", &duration);
+    #[cfg(not(target_os = "macos"))]
+    let duration = {
+        sheet.heading("Clip duration");
+        sheet.line(&choice.duration(fps), body, tokens.colors.text)
+    };
+    #[cfg(target_os = "macos")]
+    let duration = {
+        use crate::dialogs::sheet_layout::native::colour;
+        use objc2_app_kit::{NSAccessibility, NSFont, NSTextField};
+        use objc2_foundation::NSString;
+        let mtm = objc2::MainThreadMarker::new().expect("sheets open on the main thread");
+        let duration = NSTextField::labelWithString(&NSString::from_str(&choice.duration(fps)), mtm);
+        duration.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            body, 0.,
+        )));
+        duration.setTextColor(Some(&colour(tokens.colors.text)));
+        duration.setAccessibilityLabel(Some(&NSString::from_str("Clip duration")));
+        sheet.row("Clip duration", &duration);
+        duration
+    };
     if let Some((title, text)) = &warning {
         sheet.line(title, body, tokens.colors.text);
         sheet.line(text, minimum, tokens.colors.muted);

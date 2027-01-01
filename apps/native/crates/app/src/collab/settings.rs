@@ -1138,7 +1138,7 @@ fn press(id: &str, action: &str, target: &Value, workspace: Workspace, at: At, c
             let link = page_read(cx).and_then(|read| read.reviews.iter().find(|link| target.as_str() == Some(link.id.as_str()))).cloned();
             match link {
                 Some(link) if action == "link" => review_links::manage(row, link, at, cx),
-                Some(link) => review_links::end(row, link.id, &link.client, &at.window, cx),
+                Some(link) => review_links::end(row, link.id, &link.title, &at.window, cx),
                 None => {}
             }
         }

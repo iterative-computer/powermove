@@ -1632,6 +1632,10 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().background_appearance
     }
 
+    fn set_handle(&self, handle: AnyWindowHandle) {
+        self.0.state.borrow_mut().handle = handle;
+    }
+
     fn set_visible(&self, visible: bool) {
         let mut state = self.0.state.borrow_mut();
         if state.visible == visible {

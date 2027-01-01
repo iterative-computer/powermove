@@ -1,8 +1,16 @@
 import { HostClient, json, type Json } from "../../src";
-import { LinkDraft, validSending, type Sending } from "./link";
+import {
+  LinkDraft,
+  playable,
+  unplayable,
+  validSending,
+  type Problem,
+  type Sending,
+} from "./link";
 import {
   actions,
   audioCodings,
+  builtIns,
   codecs,
   colorTags,
   extensions,
@@ -64,6 +72,8 @@ export type Options = {
 };
 /** Presets saved before profile, codec and depth existed keep today's output. */
 const withDefaults = (o: Options): Options => ({ ...fieldDefaults, ...o });
+const same = (a: unknown, b: unknown) =>
+  JSON.stringify(a) === JSON.stringify(b);
 export type Run =
   | {
       phase:
@@ -103,8 +113,8 @@ export type QueueJob = {
   finishedAt?: number;
   path: string;
   status: "Pending" | "Rendering" | "Sending" | "Interrupted" | "Done" | "Failed" | "Cancelled";
-  /** A video on its way to a client: whose, and which ("Alder · V3"). */
-  client?: string;
+  /** A video on its way to a review link: which ("Launch Film · V3"). */
+  link?: string;
   progress: number;
   error: string;
 };
@@ -195,7 +205,7 @@ function validOptions(x: unknown): x is Options {
       (v) => typeof v === "number" && Number.isFinite(v) && v > 0,
     ) &&
     ["work", "all"].includes(x.range as string) &&
-    ["draft", "high", "max"].includes(x.quality as string) &&
+    ["draft", "social", "high", "max"].includes(x.quality as string) &&
     ["none", "srt", "vtt"].includes(x.captionsSidecar as string) &&
     [x.mblur, x.audio, x.alpha, x.captionsBurn].every(
       (v) => typeof v === "boolean",
@@ -206,7 +216,7 @@ function validOptions(x: unknown): x is Options {
     (x.studioRender === undefined ||
       studioRenders.some((r) => r.v === x.studioRender)) &&
     (x.profile === undefined || profiles.some((p) => p.v === x.profile)) &&
-    (x.codec === undefined || codecs.some((c) => c.v === x.codec)) &&
+    (x.codec === undefined || codecs.includes(x.codec as Codec)) &&
     (x.depth === undefined || x.depth === 8 || x.depth === 16) &&
     (x.colorTag === undefined || colorTags.some((c) => c.v === x.colorTag)) &&
     (x.timecode === undefined || typeof x.timecode === "string") &&
@@ -433,14 +443,21 @@ export class ExportModel {
     );
   }
   presetName = "";
-  chosenPreset = "";
+  private chosenPreset = "";
+  /** The settings are being given a name. */
+  naming = false;
+  /** The settings few people change are shown too. */
+  more = false;
   open = false;
   queueOpen = false;
   /** Rendered here, or by someone else in the project. */
   by: "here" | "someone" = "here";
   private chosenPerson = "";
-  /** The video becomes a file, or goes to a client. */
+  /** The video becomes a file, or goes to a review link. */
   goes: "file" | "link" = "file";
+  /** What the sheet was set to before it turned to a link, and what of it
+   * was changed for one. */
+  private asFile?: { options: Options; preset: string; changed: Options };
   link = new LinkDraft(() => this.current.send);
   error?: string;
   planningError?: string;
@@ -489,15 +506,48 @@ export class ExportModel {
     this.by = by;
     this.changed();
   }
-  /** The video goes to a client. */
+  /** The video goes to a review link. */
   get linking() {
     return (
       this.goes === "link" && !!this.current.send && this.kind === "video"
     );
   }
+  /** Where the video goes. Its settings stay: only what a page can't play
+   * changes on the way to a link, and comes back on the way to a file. */
   goTo(goes: "file" | "link") {
-    if (this.locked || this.disposed) return;
+    if (this.locked || this.disposed || goes === this.goes) return;
     this.goes = goes;
+    const { project, send } = this.current;
+    if (this.linking) {
+      const changed = playable(this.options, project!, send!.most);
+      this.asFile = {
+        options: this.options,
+        preset: this.chosenPreset,
+        changed,
+      };
+      this.options = changed;
+      this.chosenPreset = "";
+    } else if (this.asFile) {
+      const { options, preset, changed } = this.asFile;
+      this.asFile = undefined;
+      // What was set since stays set.
+      const back = Object.fromEntries(
+        Object.keys(changed)
+          .filter((key) => same(this.options[key], changed[key]))
+          .map((key) => [key, options[key]]),
+      );
+      this.options = { ...this.options, ...back };
+      this.chosenPreset = this.chosenPreset || preset;
+    }
+    this.sizeDraft = undefined;
+    this.remembered.video = this.options.format;
+    this.replan();
+  }
+  /** The options changed: they are checked, shown and planned anew. */
+  private replan() {
+    this.draftVersion++;
+    this.readyPlanVersion = -1;
+    this.validateSize();
     this.changed();
   }
   /** Changes what the next link's video is sent with. */
@@ -509,15 +559,33 @@ export class ExportModel {
     if (this.current.send?.refused)
       void this.pressLink("changed").catch(() => {});
   }
+  /** What stands between these settings and a link. */
+  get linkProblem(): Problem | undefined {
+    const { send, project } = this.current;
+    if (!send || !project) return undefined;
+    return send.problem ?? unplayable(this.options, project, send.most);
+  }
   get canSend() {
-    return this.linking && !this.locked && !this.fault && this.link.ready;
+    return (
+      this.linking &&
+      !this.locked &&
+      !this.fault &&
+      !this.error &&
+      !this.planningError &&
+      this.current.capabilities.mp4.available &&
+      this.link.ready &&
+      !this.linkProblem
+    );
   }
   async send() {
     if (!this.canSend) return;
     this.busy = true;
     this.changed();
     try {
-      await this.command("export.send", this.link.input);
+      await this.command("export.send", {
+        ...this.link.input,
+        options: json(this.options),
+      });
     } finally {
       this.busy = false;
       this.changed();
@@ -652,6 +720,9 @@ export class ExportModel {
       this.queueOpen = false;
       this.by = "here";
       this.goes = "file";
+      this.asFile = undefined;
+      this.chosenPreset = "";
+      this.naming = false;
       this.link = new LinkDraft(() => this.current.send);
       this.draftVersion++;
       replaceDraft = true;
@@ -674,9 +745,10 @@ export class ExportModel {
   }
   /** The host asks for a link: to the one it names, or to choose. */
   private turnToLink() {
-    this.goes = "link";
     this.queueOpen = false;
     if (this.kind !== "video") this.chooseKind("video");
+    this.goTo("link");
+    void this.refreshPlan().catch(() => {});
     this.link = new LinkDraft(() => this.current.send);
     this.link.choose(this.current.send!.to ?? undefined);
   }
@@ -731,20 +803,26 @@ export class ExportModel {
     this.options = next;
     if (key === "scale") this.sizeDraft = undefined;
     this.remembered[this.kind] = this.options.format;
-    this.draftVersion++;
-    this.readyPlanVersion = -1;
-    this.validateSize();
-    this.changed();
+    this.chosenPreset = "";
+    this.replan();
+  }
+  /** The Format row's choice, which says an MP4's codec too. */
+  setFormat(choice: string) {
+    if (choice === "hevc") {
+      this.set("format", "mp4");
+      this.set("codec", "hevc");
+    } else {
+      this.set("format", choice as Format);
+      if (choice === "mp4") this.set("codec", "h264");
+    }
   }
   chooseKind(kind: Kind) {
     if (this.locked || this.disposed) return;
     // Changing kind must still expose an unavailable remembered format, with
     // its reason and a disabled default action; never choose a fallback codec.
     this.options = { ...this.options, format: this.remembered[kind] };
-    this.draftVersion++;
-    this.readyPlanVersion = -1;
-    this.validateSize();
-    this.changed();
+    this.chosenPreset = "";
+    this.replan();
   }
   customSize(axis: "width" | "height", value: number) {
     if (this.locked || this.disposed || !this.current.project) return;
@@ -774,10 +852,8 @@ export class ExportModel {
         width: pair.width,
         height: pair.height,
       };
-    this.draftVersion++;
-    this.readyPlanVersion = -1;
-    this.validateSize();
-    this.changed();
+    this.chosenPreset = "";
+    this.replan();
   }
   private validateSize() {
     this.error =
@@ -830,20 +906,56 @@ export class ExportModel {
       else this.changed();
     }
   }
+  /** The preset the sheet is set to: the one chosen until something is
+   * changed, or the one of ours that says the same. "" for neither. */
+  get preset(): string {
+    return (
+      this.chosenPreset ||
+      (builtIns.find(
+        (p) =>
+          p.set.format === this.options.format &&
+          Object.entries(p.set).every(([key, value]) =>
+            same(this.options[key] ?? (key === "dynamicRange" ? "sdr" : null), value),
+          ),
+      )?.id ??
+        "")
+    );
+  }
+  /** Whether what `options` make plays on a page: H.264, in standard color. */
+  plays(o: Partial<Options>) {
+    return (
+      o.format === "mp4" &&
+      (o.codec ?? "h264") === "h264" &&
+      (o.dynamicRange ?? "sdr") === "sdr"
+    );
+  }
   async choosePreset(id: string) {
     if (this.locked) return;
-    const preset = this.current.presets.find((p) => p.id === id);
-    if (!preset || !this.current.capabilities[preset.options.format].available)
+    const own = builtIns.find((p) => p.id === id);
+    const saved = this.current.presets.find((p) => p.id === id);
+    const options = own
+      ? { ...this.options, ...own.set }
+      : saved && withDefaults(structuredClone(saved.options));
+    if (!options || !this.current.capabilities[options.format].available)
       return;
-    this.options = withDefaults(structuredClone(preset.options));
+    if (this.linking && !this.plays(options)) return;
+    this.options = options;
     this.sizeDraft = undefined;
     this.remembered[this.kind] = this.options.format;
     this.chosenPreset = id;
-    this.draftVersion++;
-    this.readyPlanVersion = -1;
-    this.validateSize();
-    this.changed();
+    this.naming = false;
+    this.replan();
     await this.refreshPlan();
+  }
+  /** Turns the sheet to naming its settings, or back. */
+  name(on: boolean) {
+    if (this.locked) return;
+    this.naming = on;
+    this.changed();
+  }
+  showMore(on: boolean) {
+    this.more = on;
+    this.changed();
   }
   namePreset(name: string) {
     if (!this.locked) {
@@ -868,6 +980,8 @@ export class ExportModel {
           .reverse()
           .find((p) => p.name === this.presetName.trim())?.id ??
         this.chosenPreset;
+      this.naming = false;
+      this.presetName = "";
     } catch (error) {
       this.presetError = true;
       this.presetFault = error;
@@ -1003,6 +1117,10 @@ export class ExportModel {
     }
     if (presetField && key === "Enter") {
       await this.savePreset();
+      return true;
+    }
+    if (key === "Escape" && this.naming) {
+      this.name(false);
       return true;
     }
     if (key === "Escape" && this.current.run.phase === "idle") {

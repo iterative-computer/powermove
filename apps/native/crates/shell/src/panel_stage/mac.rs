@@ -1,6 +1,6 @@
 //! The Mac's stage: the panels' pictures on Core Animation layers, in a window
 //! over the editor's that no event reaches.
-use super::{Card, FADE, Home, Landing, Look, Scene, Tab};
+use super::{FADE, Home, Landing, Look, Scene, Tab, Tear};
 use crate::{layout::Rect, window_capture::Picture};
 use gpui_macos::composition::NeverWaits;
 use objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, runtime::{AnyClass, AnyObject}};

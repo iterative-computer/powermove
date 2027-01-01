@@ -128,6 +128,16 @@ pub fn glyph(name: &str) -> Option<Glyph> {
             full_color: true,
         }),
         "minus" => g(pierre!("Minus")),
+        // Apple's own on the Mac, and the bar of a window with no system frame.
+        #[cfg(not(target_os = "macos"))]
+        "square.and.arrow.up" => g(drawn!("export")),
+        #[cfg(not(target_os = "macos"))]
+        "hand.raised" => g(drawn!("hand")),
+        #[cfg(not(target_os = "macos"))]
+        "rotate.right" => g(pierre!("Reload")),
+        "window.menu" => g(drawn!("menu")),
+        "window.maximize" => g(drawn!("maximize")),
+        "window.restore" => g(drawn!("restore")),
         "xmark" => g(pierre!("X")),
         "ellipsis" => g(pierre!("Ellipsis")),
         "eyedropper" => g(drawn!("eyedropper")),
@@ -302,6 +312,10 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
+        // The system has the rest on the Mac.
+        #[cfg(not(target_os = "macos"))]
+        _ => crate::symbol::elsewhere(name),
+        #[cfg(target_os = "macos")]
         _ => None,
     }
 }
@@ -479,6 +493,9 @@ mod tests {
         "provider.compatible",
         "provider.powermove",
         "minus",
+        "window.menu",
+        "window.maximize",
+        "window.restore",
         "xmark",
         "ellipsis",
         "scale.horizontal",

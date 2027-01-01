@@ -1036,4 +1036,74 @@ mod tests {
 
         Ok(())
     }
+
+    /// P-WGPU-TEXTURE, and P-WGPU-SHARED's feature on the device it is made on.
+    #[test]
+    fn a_texture_is_painted_over_what_is_there() -> anyhow::Result<()> {
+        let context = WgpuContext::new_headless(None)?;
+        let shared = wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD;
+        assert_eq!(
+            context.device.features() & shared,
+            context.adapter.features() & shared
+        );
+
+        // Half of a red, premultiplied, above a blue.
+        let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("app's picture"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        context.queue.write_texture(
+            texture.as_image_copy(),
+            &[128, 0, 0, 128, 0, 0, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(4),
+                ..Default::default()
+            },
+            texture.size(),
+        );
+        let bounds = test_bounds(0.0, 0.0, 8.0, 8.0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(test_quad(bounds, bounds, white()));
+        scene.insert_primitive(gpui::PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: gpui::ContentMask {
+                bounds: test_bounds(0.0, 0.0, 6.0, 8.0),
+                ..Default::default()
+            },
+            source: gpui::SurfaceSource::Texture {
+                texture: Arc::new(texture),
+                size: gpui::size(DevicePixels(1), DevicePixels(2)),
+            },
+        });
+        scene.finish();
+        let mut renderer =
+            WgpuRenderer::new_headless(&context, gpui::size(DevicePixels(8), DevicePixels(8)))?;
+        let image = renderer.render_to_image(&scene)?;
+        for (x, y, expected) in [
+            (2, 0, [255, 127, 127, 255]),
+            (2, 7, [0, 0, 255, 255]),
+            (7, 0, [255; 4]),
+        ] {
+            let actual = image.get_pixel(x, y).0;
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= MAX_CROSS_BACKEND_CHANNEL_DELTA),
+                "({x}, {y}): {actual:?}, expected {expected:?}"
+            );
+        }
+        Ok(())
+    }
 }

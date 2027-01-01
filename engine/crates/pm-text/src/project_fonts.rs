@@ -531,6 +531,16 @@ pub fn is_apples(data: &[u8], index: u32) -> bool {
     })
 }
 
+/// A project carries whole files. An Apple face anywhere in a collection
+/// rules out the whole collection, even when the requested face is another.
+#[cfg(target_os = "linux")]
+pub fn apple_file(data: &[u8]) -> bool {
+    let Ok(file) = read_fonts::FileRef::new(data) else { return false };
+    file.fonts().enumerate().any(|(i, face)| {
+        i >= MAX_FACES || face.is_err() || is_apples(data, i as u32)
+    })
+}
+
 fn names_apple(text: &str) -> bool {
     text.trim() == "apple" || text.contains("apple inc") || text.contains("apple computer")
 }
@@ -730,6 +740,10 @@ impl FontSet {
                         }
                         if sha256_hex(data.as_slice()) != file.sha256 {
                             return Err(Refusal::Changed);
+                        }
+                        #[cfg(target_os = "linux")]
+                        if apple_file(data.as_slice()) {
+                            return Err(Refusal::Unreadable);
                         }
                         Ok(data)
                     })
