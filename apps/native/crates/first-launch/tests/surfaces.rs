@@ -115,7 +115,7 @@ fn n003_summary_omits_zero_rows_and_report_promises_no_way_back() {
         kind: m::ReportKind::Conflicts,
     });
     assert_eq!(report.sections().len(), 1);
-    assert_eq!(m::ReportKind::Conflicts.section().1, "Show in Finder");
+    assert_eq!(m::ReportKind::Conflicts.section().1, pm_environment::SHOW_IN_FOLDER);
     assert!(
         report
             .footer_actions()

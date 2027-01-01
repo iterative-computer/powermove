@@ -391,7 +391,7 @@ impl StoreWindow {
             options.push(json!({"label": "Withdraw Version…"}));
         }
         if folder.is_some() {
-            options.push(json!({"label": "Show in Finder"}));
+            options.push(json!({"label": pm_environment::SHOW_IN_FOLDER}));
         }
         let version = version.map(str::to_owned);
         let listing = listing.clone();
