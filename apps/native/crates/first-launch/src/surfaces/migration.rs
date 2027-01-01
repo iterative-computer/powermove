@@ -32,7 +32,7 @@ pub enum Failure {
 impl Failure {
     pub fn informative(self) -> &'static str {
         match self {
-            Self::Permission => "Check its sharing and permissions in Finder.",
+            Self::Permission => pm_environment::CHECK_PERMISSIONS,
             Self::InvalidData => "The file may be damaged.",
             Self::Unknown => "Try again. If it keeps happening, the Details below can help.",
         }
@@ -492,12 +492,12 @@ impl Summary {
 pub const LIBRARY_READY: &str = "Your library is ready";
 pub const REPORT_SECTIONS: [(&str, &str); 8] = [
     ("Projects Without Undo History", "Open"),
-    ("Projects With Nothing Saved", "Show in Finder"),
+    ("Projects With Nothing Saved", pm_environment::SHOW_IN_FOLDER),
     ("Waiting for Media", "Relink…"),
     ("Proxy-Only Media", "Relink…"),
     ("Media Not Reached", "Relink…"),
-    ("Kept Aside", "Show in Finder"),
-    ("Conflicts", "Show in Finder"),
+    ("Kept Aside", pm_environment::SHOW_IN_FOLDER),
+    ("Conflicts", pm_environment::SHOW_IN_FOLDER),
     ("Sign-Ins Not Copied", "Set Up…"),
 ];
 
@@ -554,7 +554,11 @@ impl Report {
     pub fn footer_actions(&self) -> Vec<Button> {
         vec![
             Button::new("copy_report", "Copy Report"),
-            Button::new("show_library", "Show Library in Finder"),
+            Button::new("show_library", if cfg!(target_os = "macos") {
+                "Show Library in Finder"
+            } else {
+                "Show Library in Folder"
+            }),
             Button::new("about_native_files", "About Going Back…"),
         ]
     }

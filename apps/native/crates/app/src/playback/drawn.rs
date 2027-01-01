@@ -182,7 +182,9 @@ impl Stage {
         let held = self.pick(&viewer, v, window);
         self.place_time(seen.map(|(at, _)| at), v, cx);
         self.placeholder_shows = !crate::panels::ghost_shows(v, "viewer");
-        busy || held || falls || self.wants_display
+        // Nothing else tells when 3D has waited long enough to say so.
+        let prepares = pm_engine_service::preparing::lasts().is_some();
+        busy || held || falls || prepares || self.wants_display
     }
 
     fn bind(&mut self, viewer: &Viewer, v: &mut Controller, cx: &mut Context<Controller>) {
@@ -322,8 +324,12 @@ impl Stage {
             crate::error_log::shared(cx).borrow_mut().push("Viewer", e);
             format!("Viewer: {first} Details are in Window ▸ Error Log.")
         });
+        let prepares = pm_engine_service::preparing::is_long();
         let line = error
+            .or_else(|| prepares.then(|| "Preparing 3D…".into()))
             .or_else(|| self.told.notice.line(status))
+            // The same for each 3D layer: said at once, not layer by layer.
+            .or_else(|| status.refused_3d().map(|why| format!("{why}.")))
             .or_else(|| failures_line(status, v.published.as_deref()))
             .or_else(|| status.notice());
         if line == self.told.line {

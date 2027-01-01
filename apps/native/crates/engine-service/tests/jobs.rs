@@ -1760,11 +1760,34 @@ fn cube_request(destination: std::path::PathBuf, seconds: i32) -> ExportRequest 
     request_for(&root.to_string(), destination, seconds)
 }
 
+/// Off a Mac a card that doesn't trace rays draws no 3D, and software Vulkan
+/// counts as one. An export says so in a sentence.
+#[cfg(feature = "kernel")]
+fn refuses_3d() -> bool {
+    let renderer = pm_render::Renderer::headless().unwrap();
+    if cfg!(target_os = "macos") || pm_studio3d_engine::allowed::traces(renderer.device()) {
+        return false;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let child = ExportHandle::start(
+        Path::new(env!("CARGO_BIN_EXE_pm-engine-service")),
+        cube_request(dir.path().join("cube"), 1),
+    )
+    .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.state, JobState::Failed, "{status:?}");
+    let error = status.error.unwrap().message;
+    assert_eq!(error, "3D needs a graphics card with hardware ray tracing, and Powermove found none.");
+    true
+}
+
 /// PM-513: an export of a composition with a 3D cube produces every frame.
 #[cfg(feature = "kernel")]
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "3D is refused off the Mac until its pictures are compared: Renderer::set_draws_3d")]
 fn a_composition_with_a_3d_cube_exports_every_frame() {
+    if refuses_3d() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let destination = dir.path().join("cube");
     let child = ExportHandle::start(
@@ -1781,8 +1804,10 @@ fn a_composition_with_a_3d_cube_exports_every_frame() {
 /// export: a plain export afterwards completes.
 #[cfg(feature = "kernel")]
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "3D is refused off the Mac until its pictures are compared: Renderer::set_draws_3d")]
 fn a_cancelled_3d_export_is_followed_by_a_plain_export_that_completes() {
+    if refuses_3d() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let cancelled = dir.path().join("cube");
     let child = ExportHandle::start(

@@ -504,6 +504,7 @@ pub struct StudioService {
     renderer: Option<Renderer>,
     pub(crate) synchronous_metalfx_init: bool,
     shared_device: Option<(wgpu::Device, wgpu::Queue)>,
+    room: Option<std::sync::Arc<crate::allowed::Room>>,
     extractor: Extractor,
     fast: Option<Box<dyn FastRenderer>>,
     previous: Option<(SceneRequest, Vec<u8>)>,
@@ -731,6 +732,14 @@ impl StudioService {
         }
     }
 
+    /// See [`crate::allowed`].
+    fn may_draw(&mut self, request: &SceneRequest) -> Result<(), String> {
+        match self.gpu() {
+            Some((device, _)) => crate::allowed::may_draw(&device, (request.width, request.height), &mut self.room),
+            None => Ok(()),
+        }
+    }
+
     fn ensure_renderer(&mut self, width: u32, height: u32) -> Result<&mut Renderer, String> {
         if self.renderer.is_none() {
             let mut renderer = if let Some((device, queue)) = &self.shared_device {
@@ -847,6 +856,7 @@ impl StudioService {
         if request.width == 0 || request.height == 0 {
             return Err("Studio output is empty".into());
         }
+        self.may_draw(&request)?;
         if !matches!(tier, Tier::QualityLive | Tier::QualityPlayback)
             && source.is_cancellable_preview()
             && source.preview_cancelled(&request)
@@ -1695,6 +1705,7 @@ impl StudioService {
         let mut timings = FrameTimings::default();
         if request.width == 0 || request.height == 0 {return Err("Studio output is empty".into())}
         if tier == Tier::Fast {
+            self.may_draw(&request)?;
             self.last_instant_export = None;
             self.last_preview_camera = None;
             self.last_trace_size = None;

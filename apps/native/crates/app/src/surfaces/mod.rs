@@ -3,8 +3,6 @@
 //! still waits for its owner is marked here.
 pub mod sheet_layout;
 
-/// The button and menu row that show a file where it lies.
-pub const SHOW_FILE: &str = if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Folder" };
 /// This computer, in a sentence.
 pub const HERE: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
 

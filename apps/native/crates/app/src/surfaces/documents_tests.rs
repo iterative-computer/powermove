@@ -69,7 +69,7 @@ fn service_copy_table_is_exact() {
             PermissionDenied,
             (
                 "You don’t have permission to open “Film”.",
-                CHECK_PERMISSIONS,
+                pm_environment::CHECK_PERMISSIONS,
             ),
         ),
         (

@@ -139,9 +139,11 @@ struct Project {
     drawn: BTreeMap<Drawn, BTreeSet<char>>,
 }
 
-/// A font an extension set its canvas to.
+/// A font an extension or a model chose at draw time.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Drawn {
+    #[cfg(all(target_os = "linux", feature = "kernel"))]
+    model: Option<String>,
     family: String,
     /// `f32` bits.
     weight: u32,
@@ -168,12 +170,27 @@ impl ProjectFontHost {
     /// `broker`: the app's own, which every renderer asks.
     pub fn new(broker: FontBroker, profile: &Path) -> Arc<Self> {
         *guard(&CACHE) = Some(FontCache::of_profile(profile));
-        Arc::new(ProjectFontHost {
+        let host = Arc::new(ProjectFontHost {
             broker,
             cache: FontCache::of_profile(profile),
             projects: Mutex::default(),
             known: Mutex::default(),
-        })
+        });
+        #[cfg(all(target_os = "linux", feature = "kernel"))]
+        {
+            let weak = Arc::downgrade(&host);
+            host.broker.set_model_text(Arc::new(move |id, code, family, weight, text| {
+                let Some(host) = weak.upgrade() else { return };
+                let key = Drawn {
+                    model: Some(code.to_owned()),
+                    family: family.unwrap_or_default().into(),
+                    weight: weight.to_bits(),
+                    italic: false,
+                };
+                host.remember(id, key, text);
+            }));
+        }
+        host
     }
 
     /// The fonts missing or different in an open project, as last looked at.
@@ -393,10 +410,16 @@ impl ProjectFontHost {
     /// Nothing in the document names it, so it is remembered for the lock.
     pub fn drew(&self, doc_id: u64, family: &str, desc: &FontDesc, text: &str) {
         let key = Drawn {
+            #[cfg(all(target_os = "linux", feature = "kernel"))]
+            model: None,
             family: family.to_owned(),
             weight: desc.weight.to_bits(),
             italic: desc.italic,
         };
+        self.remember(doc_id, key, text);
+    }
+
+    fn remember(&self, doc_id: u64, key: Drawn, text: &str) {
         let mut projects = guard(&self.projects);
         let Some(project) = projects.get_mut(&doc_id) else {
             return;
@@ -507,9 +530,13 @@ fn want(uses: &mut Uses, content: TextContent, chars: &BTreeSet<char>, layer: &s
 fn uses(document: &Document, drawn: &BTreeMap<Drawn, BTreeSet<char>>) -> Uses {
     let mut uses = Uses::new();
     if let Some(root) = document.root() {
-        walk(root, "", &mut uses);
+        walk(root, "", &mut uses, drawn);
     }
     for (font, chars) in drawn {
+        #[cfg(all(target_os = "linux", feature = "kernel"))]
+        if font.model.is_some() {
+            continue;
+        }
         let content = TextContent {
             font: Some(font.family.clone()),
             weight: Some(f32::from_bits(font.weight).into()),
@@ -526,9 +553,32 @@ fn text_of(node: Option<&Node>) -> Option<String> {
     string(node).map(|s| s.to_string_lossy())
 }
 
-fn walk(node: &Node, layer: &str, uses: &mut Uses) {
+#[cfg(all(target_os = "linux", feature = "kernel"))]
+fn model_text(d: &Node, layer: &str, uses: &mut Uses, drawn: &BTreeMap<Drawn, BTreeSet<char>>) {
+    if text_of(member(Some(d), "definition")).as_deref() != Some("powermove.3d.object") {
+        return;
+    }
+    let source = ["data", "object", "source", "code"].into_iter().fold(Some(d), member);
+    let Some(code) = text_of(source) else { return };
+    let mut add = |family: Option<&str>, weight, chars: &BTreeSet<char>| {
+        let content = pm_text::render::solid::content(family, weight);
+        want(uses, content, chars, layer, Said::Text);
+    };
+    pm_scene3d::code::text_fonts(&code, |family, weight, words| {
+        add(family, weight, &words.chars().collect());
+    });
+    // A model can compute its family and words. Forget those answers as
+    // soon as the document no longer contains the code which produced them.
+    for (font, chars) in drawn {
+        if font.model.as_deref() == Some(code.as_str()) {
+            add(Some(&font.family), f32::from_bits(font.weight), chars);
+        }
+    }
+}
+
+fn walk(node: &Node, layer: &str, uses: &mut Uses, drawn: &BTreeMap<Drawn, BTreeSet<char>>) {
     match node.kind() {
-        NodeKind::Array(items) => items.iter().for_each(|n| walk(n, layer, uses)),
+        NodeKind::Array(items) => items.iter().for_each(|n| walk(n, layer, uses, drawn)),
         NodeKind::Object(map) => {
             let ty = text_of(member(Some(node), "type"));
             let content = member(Some(node), "d");
@@ -537,6 +587,11 @@ fn walk(node: &Node, layer: &str, uses: &mut Uses) {
                 .unwrap_or_default();
             let layer = if named.is_empty() { layer } else { &named };
             let is_text = match (ty.as_deref(), content) {
+                #[cfg(all(target_os = "linux", feature = "kernel"))]
+                (Some("extension"), Some(d)) => {
+                    model_text(d, layer, uses, drawn);
+                    false
+                }
                 (Some("text"), Some(d)) => {
                     text_layer(d, layer, uses);
                     true
@@ -559,7 +614,7 @@ fn walk(node: &Node, layer: &str, uses: &mut Uses) {
                         }
                     }
                 }
-                walk(value, layer, uses);
+                walk(value, layer, uses, drawn);
             }
         }
         _ => {}
@@ -1722,6 +1777,32 @@ mod tests {
             assert_eq!(notice.layers, ["Title"]);
             assert!(saved.files.is_empty());
         }
+        #[cfg(feature = "kernel")]
+        {
+            let model = |code: &str| {
+                let root = serde_json::json!({"layers":[{"type":"extension","name":"Logo","d":{
+                    "definition":"powermove.3d.object","data":{"object":{"source":{"code":code}}}
+                }}]});
+                Document::new(Some(pm_model::json::parse(&root.to_string()).unwrap()), 1)
+            };
+            for (code, name) in [
+                ("text('CODE', {font: 'Helvetica', weight: 700})", "Helvetica"),
+                ("text('CODE')", PREFERRED),
+            ] {
+                let saved = host.lock(1, &model(code)).unwrap();
+                assert!(saved.files.is_empty());
+                assert_eq!(saved.report.fonts.len(), 1);
+                let notice = &saved.report.fonts[0];
+                assert_eq!(notice.family, name);
+                assert_eq!(notice.drawn, "Inter");
+                assert_eq!(notice.layers, ["Logo"]);
+            }
+            let code = "f = 'Missing Face 7'; text('O', {font: f})";
+            host.broker.for_project(1).model_text(code, Some("Missing Face 7"), 700., "O");
+            let report = host.look(1, &model(code)).unwrap();
+            assert_eq!(report.fonts[0].family, "Missing Face 7");
+            assert!(host.look(1, &model("text('O', {font: 'Inter'})")).unwrap().fonts.is_empty());
+        }
         let saved = host.lock(1, &title(Some("Apple Color Emoji"), "🌍")).unwrap();
         assert_eq!(saved.report.fonts.len(), 1);
         assert_eq!(saved.report.fonts[0].drawn, "Noto Color Emoji");
@@ -1766,6 +1847,20 @@ mod tests {
 
         // Keep the original fallback even when Inter itself covers its text.
         let (_, _, file) = saved.lock.files().next().unwrap();
+        #[cfg(feature = "kernel")]
+        {
+            // The project's Inter answers to the name of another local
+            // family. Both the model cache and the glyph cache must follow.
+            let mut carried = FontsLock::default();
+            carried.insert("JetBrains Mono", "Regular", LockedFace::File(file.clone()));
+            assert!(host.register(5, carried, &read).is_empty());
+            let project = host.broker.for_project(5).project_fonts();
+            let build = || pm_scene3d::code::build("text('III', {font:'JetBrains Mono', weight:400})", Default::default()).unwrap();
+            let local = build();
+            let own = pm_scene3d::letters::with_project(project, build);
+            assert_ne!(local.bounds(), own.bounds());
+            assert_eq!(local.bounds(), build().bounds());
+        }
         let mut fallback = file.clone();
         fallback.descriptors.asked.clear();
         fallback.descriptors.fall_back(Fallback {

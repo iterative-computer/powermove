@@ -1945,7 +1945,7 @@ impl Renderer {
             Ok((pixels, _)) => {
                 if cancelled() { return Err(crate::SUPERSEDED.into()); }
                 self.last_zc_oidn_timings = Some(crate::oidn::FilterTimings {
-                    backend: denoise::BACKEND,
+                    backend: self.oidn_zc.as_ref().map_or(denoise::BACKEND, |zc| denoise::backend(zc.device)),
                     guide_scale: 1,
                     total_ms: self.timings.denoise_ms,
                     beauty_pixels: u64::from(self.width) * u64::from(self.height) * layers.get(),
@@ -3150,7 +3150,7 @@ impl Renderer {
 
         let oidn_gpu_ms = t_oidn.elapsed().as_secs_f64() * 1000.0;
         self.last_zc_oidn_timings = Some(crate::oidn::FilterTimings {
-            backend: denoise::BACKEND,
+            backend: denoise::backend(zc.device),
             cpu_fallback: false,
             guide_scale: 1,
             beauty_ms: oidn_gpu_ms,
@@ -4027,7 +4027,7 @@ fn adaptive_still_honors_custom_sample_bounds_and_reports_metal_timings() {
         r.samples
     );
     let timings = r.last_zc_oidn_timings.expect("zero-copy Metal OIDN timings recorded");
-    assert_eq!(timings.backend, crate::denoise::BACKEND);
+    assert_eq!(timings.backend, crate::denoise::backend(r.oidn_zc.as_ref().unwrap().device));
     assert_eq!(timings.beauty_pixels, u64::from(w) * u64::from(h));
     assert!(timings.total_ms > 0.0);
 

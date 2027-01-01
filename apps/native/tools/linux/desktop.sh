@@ -9,6 +9,7 @@
 #   move <x> <y>             the pointer, in the screen's pixels
 #   click [left|right|middle], and press, release: what is moved between is a pull
 #   wheel <notches>          down, or up when negative
+#   pull <dx> <dy>           from where the pointer is, with the button down
 #   type <text>, key <name>  wtype: `key Return`, `key -M ctrl z -m ctrl`
 #   resize <w> <h>           the focused window, which floats
 #   wait_window [seconds]    until a window is there
@@ -45,6 +46,7 @@ press() { button press "$@"; }
 release() { button release "$@"; }
 click() { press "$@"; release "$@"; }
 wheel() { "$(dirname "$0")/pointer.py" wheel "$1"; }
+pull() { "$(dirname "$0")/pointer.py" pull "$1" "$2"; }
 type() { wtype -- "$1"; }
 key() { if (($# == 1)); then wtype -k "$1"; else wtype "$@"; fi; }
 resize() { swaymsg -q "resize set width $1 px height $2 px"; }

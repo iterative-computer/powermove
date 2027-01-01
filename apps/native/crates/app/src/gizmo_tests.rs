@@ -4578,15 +4578,16 @@ fn the_mouse_wheel_zooms_in_blenders_steps_and_pans_with_ctrl_or_shift(cx: &mut 
     in_3d(&mut s, cx);
     let h = applied(&s);
     let a = view(&s);
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), Modifiers::none());
+    let notch = gpui::ScrollDelta::Lines(point(0., super::studio3d::NOTCH_LINES));
+    scroll(&mut s, cx, notch, Modifiers::none());
     let b = view(&s);
     assert!((reach(a) / reach(b) - 1.2).abs() < 1e-6, "{} {}", reach(a), reach(b));
     assert_eq!(b.target, a.target, "toward the view centre");
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), ctrl());
+    scroll(&mut s, cx, notch, ctrl());
     let c = view(&s);
     assert!((reach(c) - reach(b)).abs() < 1e-6 && c.target != b.target);
     assert!((c.target[1] - b.target[1]).abs() < 1e-6, "⌃: sideways only");
-    scroll(&mut s, cx, gpui::ScrollDelta::Lines(point(0., 1.)), Modifiers::shift());
+    scroll(&mut s, cx, notch, Modifiers::shift());
     let d = view(&s);
     assert!(d.target[1] != c.target[1], "⇧: up and down");
     // The shot never moved.

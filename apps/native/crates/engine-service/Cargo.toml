@@ -56,6 +56,8 @@ block = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+# No other denoiser cleans 3D off a Mac, and the library is always shipped.
+pm-studio3d-engine = { path = "../studio3d-engine", features = ["oidn"] }
 # The disk cache's frames (frame_codec.rs).
 zstd = { version = "0.14", default-features = false }
 
