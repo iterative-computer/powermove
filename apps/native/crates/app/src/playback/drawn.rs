@@ -10,7 +10,7 @@ use gpui::{
     EntityId, IntoElement, PaintQuad, ParentElement as _, Pixels, Render, RenderImage, Styled as _,
     WeakEntity, Window, WindowTextSystem, canvas, div, point, px, rgb, size,
 };
-use pm_engine_service::{PlaybackTick, ScreenPicture, Viewer, trace};
+use pm_engine_service::{PlaybackTick, Viewer, screen::ScreenPicture, trace};
 use pm_protocol::clock::{ClockSample, TransportState};
 use pm_shell::{ViewerPlace, layout};
 use std::{
