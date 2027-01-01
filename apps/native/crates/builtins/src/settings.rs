@@ -115,8 +115,8 @@ impl Backend {
         rows.splice(last..last, macs);
         rows.extend(self.workspace_rows("workspaces"));
         rows.extend(self.providers_rows());
-        // Only the Mac's are sent so far.
-        if cfg!(target_os = "macos") {
+        // A Linux desktop without a notification service has none to offer.
+        if cfg!(target_os = "macos") || NOTIFICATIONS.load(std::sync::atomic::Ordering::Acquire) == 1 {
             rows.push(notification_row());
         }
         rows.extend(agent_client_rows(&self.native.facts["agentClients"]));
@@ -1902,7 +1902,7 @@ fn protected_folders_row(folders: &Value) -> Option<Value> {
         "actionLabel":action,"disabled":false,"detail":detail.join(" ")}),
     )
 }
-/// macOS's answer about agent notifications (S114), as the app last read it.
+/// The system's answer about agent notifications (S114), as the app last read it.
 static NOTIFICATIONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The app records the notification center's answer whenever it changes.
 pub fn set_notification_status(status: pm_services::surface_backing::authorization::Authorization) {

@@ -7216,6 +7216,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "foreign-types",
+ "futures-lite",
  "gif",
  "gpui-ce",
  "gpui_ce_apple",
