@@ -672,9 +672,9 @@ impl NumberFacts {
         text
     }
 }
-/// Whether AppKit's own form shows what is in `node`.
+/// Whether a form of the window's own shows what is in `node`.
 pub(crate) fn is_form(node: &Node) -> bool {
-    cfg!(target_os = "macos") && node.props.get("metadata").is_some_and(|m| m["settingsLayout"] == "page")
+    node.props.get("metadata").is_some_and(|m| m["settingsLayout"] == "page")
 }
 fn in_form(surface: &Surface, node: &Node) -> bool {
     std::iter::successors(node.parent.and_then(|id| surface.node(id)), |on| {
@@ -724,7 +724,7 @@ impl Prepared {
         let clip_styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
         let timecode_style = pm_panel_timeline::render::TimecodeStyle::read(&meta["timecodeStyle"]);
         for node in surface.nodes().values() {
-            // AppKit's own form shows these (`export_form`).
+            // The window's own form shows these (`export_form`).
             if in_form(&surface, node) {
                 continue;
             }
