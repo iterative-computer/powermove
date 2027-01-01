@@ -46,11 +46,26 @@ pub(crate) const FLAGS: &str = if cfg!(feature = "macos-sandbox") {
 /// The process's V8 platform: its foreground tasks for an isolate run only
 /// when that isolate's owner pumps them ([`pump_platform`]).
 static PLATFORM: OnceLock<v8::SharedRef<v8::Platform>> = OnceLock::new();
+/// Starts V8 from the program's main thread, before it has another.
+///
+/// On Linux V8 keeps its code and its table of entry points behind memory
+/// protection keys, which only the threads that come from the one that started
+/// it can open: an isolate on any other ends the process.
+pub fn start() {
+    begin(true);
+}
+/// Where nobody called [`start`]. A test's threads are started by its harness,
+/// beside the one that gets here first, so a development build on Linux then
+/// goes without the keys; a release build never does.
 pub(crate) fn initialize() {
+    begin(cfg!(not(all(target_os = "linux", debug_assertions))));
+}
+fn begin(protected: bool) {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         v8::V8::set_flags_from_string(v8_flags!());
-        let platform = v8::new_default_platform(2, false).make_shared();
+        let platform = if protected { v8::new_default_platform(2, false) } else { v8::new_unprotected_default_platform(2, false) };
+        let platform = platform.make_shared();
         PLATFORM.set(platform.clone()).ok();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
