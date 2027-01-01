@@ -10,6 +10,9 @@ use std::{
     rc::Rc,
 };
 
+/// The name of our desktop file, by which the desktop finds a window's icon.
+pub const APP_ID: &str = "com.zellzoi.powermove";
+
 thread_local! {
     static PLATFORM: RefCell<Option<Rc<dyn Platform>>> = const { RefCell::new(None) };
     /// The left button went down over an editor window and has not come up.
@@ -87,6 +90,7 @@ pub(super) fn window_options() -> WindowOptions {
     WindowOptions::new()
         .linux_window_background(LinuxWindowBackground::Transparent)
         .window_decorations(Some(WindowDecorations::Client))
+        .app_id(APP_ID.to_owned())
 }
 pub(super) fn install_host(
     window: &mut Window,

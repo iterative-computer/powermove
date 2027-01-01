@@ -534,7 +534,7 @@ pub fn is_apples(data: &[u8], index: u32) -> bool {
 /// A project carries whole files. An Apple face anywhere in a collection
 /// rules out the whole collection, even when the requested face is another.
 #[cfg(target_os = "linux")]
-pub(crate) fn apple_file(data: &[u8]) -> bool {
+pub fn apple_file(data: &[u8]) -> bool {
     let Ok(file) = read_fonts::FileRef::new(data) else { return false };
     file.fonts().enumerate().any(|(i, face)| {
         i >= MAX_FACES || face.is_err() || is_apples(data, i as u32)

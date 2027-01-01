@@ -64,52 +64,6 @@ pub(super) fn image(picture: &Picture) -> Option<Retained<NSImage>> {
     Some(image)
 }
 
-/// How thick the corners round what changed are.
-pub const MARK: f64 = 1.5;
-/// The four corners that stand round `corners`, in points: each from one side
-/// of it, over it, to the other.
-pub fn corners_of(corners: [[f64; 2]; 4]) -> [[[f64; 2]; 3]; 4] {
-    short(clear_of(corners))
-}
-/// `corners`, in points, a little outside of what they stand round, so that the
-/// line doesn't run through letters.
-fn clear_of(corners: [[f64; 2]; 4]) -> [[f64; 2]; 4] {
-    const BY: f64 = 6.;
-    std::array::from_fn(|n| {
-        let [x, y] = corners[n];
-        let away = |[from_x, from_y]: [f64; 2]| {
-            let (dx, dy) = (x - from_x, y - from_y);
-            let long = dx.hypot(dy).max(1e-6);
-            [dx / long * BY, dy / long * BY]
-        };
-        let (one, other) = (away(corners[(n + 3) % 4]), away(corners[(n + 1) % 4]));
-        [x + one[0] + other[0], y + one[1] + other[1]]
-    })
-}
-/// Of the lines between `corners`, what is next to each: from one side of it,
-/// over it, to the other.
-fn short(corners: [[f64; 2]; 4]) -> [[[f64; 2]; 3]; 4] {
-    const LONG: f64 = 9.;
-    std::array::from_fn(|n| {
-        let [x, y] = corners[n];
-        let toward = |[to_x, to_y]: [f64; 2]| {
-            let (dx, dy) = (to_x - x, to_y - y);
-            let long = dx.hypot(dy).max(1e-6);
-            let by = LONG.min(long / 3.) / long;
-            [x + dx * by, y + dy * by]
-        };
-        [toward(corners[(n + 3) % 4]), [x, y], toward(corners[(n + 1) % 4])]
-    })
-}
-/// Whether `corners` stand round a small part of the frame: a line round most
-/// of it says nothing.
-pub fn small(corners: &[[f64; 2]; 4]) -> bool {
-    let side = |axis: usize| {
-        let at = corners.iter().map(|corner| corner[axis].clamp(0., 1.));
-        at.clone().fold(0., f64::max) - at.fold(1., f64::min)
-    };
-    (0.0001..0.5).contains(&(side(0) * side(1)))
-}
 /// `draw` with what it sets undone after.
 pub(super) fn drawn(draw: impl FnOnce()) {
     NSGraphicsContext::saveGraphicsState_class();
