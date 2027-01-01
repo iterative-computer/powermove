@@ -318,7 +318,7 @@ pub(super) fn follow_setting(number: isize, tabs: bool, cx: &mut App) {
             detach(tab, cx);
         }
     }
-    forward(number, cx);
+    trade(vec![], cx, move |cx| forward(number, cx));
 }
 /// The place a restored tab had, kept until it joins its window again.
 pub(super) fn set_restored_index(number: isize, index: usize) {
