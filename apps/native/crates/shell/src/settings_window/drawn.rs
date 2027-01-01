@@ -37,6 +37,32 @@ pub fn compact(window: &Window, s: &pm_design::Settings) -> bool {
     f32::from(window.viewport_size().width) < s.window_width - s.page_inset
 }
 
+/// A section's lit tile (or a kind of extension's), `side` points wide, the room
+/// for its shadow around it.
+pub fn tile(id: &str, side: f32, t: &Tokens) -> Option<Img> {
+    // These are bundled drawings. Keep the decoded tiles across windows
+    // so even the first frame has its icons, without a PNG round trip.
+    thread_local! {
+        static TILES: RefCell<HashMap<(String, bool, u32), Arc<RenderImage>>> = RefCell::default();
+    }
+    let dark = t.scheme == Scheme::Dark;
+    let image = TILES.with_borrow_mut(|cache| {
+        let key = (id.to_owned(), dark, side.to_bits());
+        if let Some(image) = cache.get(&key) {
+            return Some(image.clone());
+        }
+        let rgba = tile_pixels(id, dark, side as f64, 2.)?;
+        let image = crate::symbol::picture(rgba.width(), rgba.height(), rgba.into_raw())?;
+        cache.insert(key, image.clone());
+        Some(image)
+    })?;
+    Some(
+        img(image)
+            .flex_none()
+            .size(px(tile_image_size(side as f64).0 as f32)),
+    )
+}
+
 pub struct SettingsChrome {
     sender: async_channel::Sender<Event>,
     sections: RefCell<Vec<Section>>,
@@ -131,31 +157,6 @@ impl SettingsChrome {
         field
     }
 
-    fn tile(id: &str, t: &Tokens) -> Option<impl IntoElement + use<>> {
-        // These are bundled drawings. Keep the decoded tiles across windows
-        // so even the first frame has its icons, without a PNG round trip.
-        thread_local! {
-            static TILES: RefCell<HashMap<(String, bool, u32), Arc<RenderImage>>> = RefCell::default();
-        }
-        let dark = t.scheme == Scheme::Dark;
-        let side = t.settings.sidebar_tile;
-        let image = TILES.with_borrow_mut(|cache| {
-            let key = (id.to_owned(), dark, side.to_bits());
-            if let Some(image) = cache.get(&key) {
-                return Some(image.clone());
-            }
-            let rgba = tile_pixels(id, dark, side as f64, 2.)?;
-            let image = crate::symbol::picture(rgba.width(), rgba.height(), rgba.into_raw())?;
-            cache.insert(key, image.clone());
-            Some(image)
-        })?;
-        Some(
-            img(image)
-                .flex_none()
-                .size(px(tile_image_size(side as f64).0 as f32)),
-        )
-    }
-
     pub fn render(
         self: &Rc<Self>,
         page: AnyElement,
@@ -240,7 +241,7 @@ impl SettingsChrome {
                     - tile_image_size(s.sidebar_tile as f64).0 as f32)
                     / 2.))
                 .rounded(px(s.tile_radius + inset))
-                .children(Self::tile(&section.id, t))
+                .children(tile(&section.id, s.sidebar_tile, t))
                 .child(section.title.clone());
             if section.dim {
                 row = row.opacity(t.translucency.faint);
