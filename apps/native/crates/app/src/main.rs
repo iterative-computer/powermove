@@ -716,6 +716,9 @@ fn main() -> Result<()> {
     if platform::forward_launch(&profile, launch.take()) {
         return Ok(());
     }
+    // A locked keyring's question waits for the window (`cloud::init`).
+    #[cfg(target_os = "linux")]
+    pm_cloud_client::keyring::starting();
     transcription::install(&profile);
     // The app (never a headless host) moves an existing profile's speech
     // model; an unset Cloud | Local choice waits for the plan (`cloud`).
@@ -849,6 +852,10 @@ fn main() -> Result<()> {
             let engine = engine.clone();
             let broker = broker.clone();
             move |host, window, cx| {
+                #[cfg(target_os = "linux")]
+                if let Some(context) = gpui_wgpu::WgpuContextHandle::from_window(window) {
+                    engine.window_on(context.device());
+                }
                 if !started.replace(true) {
                     diag::line(serde_json::json!({"startup":"window"}));
                     // Development builds: the first-run intro again, over the

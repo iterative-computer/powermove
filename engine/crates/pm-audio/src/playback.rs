@@ -804,6 +804,15 @@ impl Playback {
         let info = crate::device::linux::playback_info();
         #[cfg(not(all(target_os = "linux", feature = "output")))]
         let info = crate::device::default_output_info()?;
+        let ring_channels = info.channels.min(crate::ring::MAX_CHANNELS);
+        // Keep both sides of the stereo mix if a mono output is replaced
+        // by headphones. The Linux output folds to mono at the PCM instead.
+        #[cfg(all(target_os = "linux", feature = "output"))]
+        let ring_channels = if format.channels() == 2 {
+            2
+        } else {
+            ring_channels
+        };
         // The real stream gets its actual device schedule after open.
         // Its temporary context is Mach-only, never a headless interval.
         let initial_schedule =
@@ -813,7 +822,7 @@ impl Playback {
             cache,
             config,
             info.sample_rate,
-            info.channels.min(crate::ring::MAX_CHANNELS),
+            ring_channels,
             info.latency_us(),
             initial_schedule,
         )?;
@@ -821,9 +830,9 @@ impl Playback {
         let stream = {
             side.consumer.transition = Some(crate::device::linux::Transition::new(
                 info.sample_rate,
-                info.channels.min(crate::ring::MAX_CHANNELS),
+                ring_channels,
             ));
-            OutputStream::with_info(info, move |out, channels, host_us| {
+            OutputStream::with_info(info, ring_channels, move |out, channels, host_us| {
                 side.callback(out, channels, host_us)
             })?
         };
@@ -836,8 +845,11 @@ impl Playback {
             .latency_us
             .store(stream.info.latency_us(), Ordering::Relaxed);
         let rate = stream.info.sample_rate;
+        // ALSA replaces the PCM behind the same ring and presentation
+        // clock. A second, producer-side route change would seek backwards
+        // and replay part of the buffer a second after the switch.
         #[cfg(all(target_os = "linux", feature = "output"))]
-        let watch = stream.watcher();
+        let watch = || None;
         #[cfg(not(all(target_os = "linux", feature = "output")))]
         let watch = move || crate::device::default_output_state(rate);
         let device = watch().map(|(id, _)| id);
@@ -1374,6 +1386,10 @@ impl Playback {
 
     /// The device's sample rate.
     pub fn device_rate(&self) -> u32 {
+        #[cfg(all(target_os = "linux", feature = "output"))]
+        if let Some(stream) = &self.stream {
+            return stream.pcm_rate();
+        }
         self.shared.device_rate
     }
 

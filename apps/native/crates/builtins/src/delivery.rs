@@ -177,6 +177,28 @@ pub struct Plan {
     pub captions: usize,
     pub has_audio: bool,
 }
+fn video_size(mbps: f64, seconds: f64, codec: &str) -> String {
+    let mb = (mbps * seconds / 8. * 10.).round() / 10.;
+    format!("≈ {mb} MB · {mbps} Mbps {codec}")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn processor_note(settings: &ExportSettings) -> String {
+    // To keep every 4K frame, OpenH264 can overshoot low targets several
+    // times over. A size calculated from the target would be misleading.
+    if matches!(settings.quality, QualityTier::Draft | QualityTier::Social)
+        && u64::from(settings.size.width) * u64::from(settings.size.height) >= 3840 * 2160
+    {
+        return "4K files can be much larger than the target size on the processor.".into();
+    }
+    let span = settings.range.end.get() - settings.range.start.get();
+    video_size(
+        pm_export::movie::openh264_mbps(settings.quality).into(),
+        pm_time::seconds_from_ticks(span),
+        "H.264",
+    )
+}
+
 /// v1's line under the summary: a video's rough size at its data rate, how
 /// many PNG files; ProRes says nothing (its profile row does).
 fn note(options: &Options, seconds: f64, frames: u64) -> String {
@@ -187,10 +209,7 @@ fn note(options: &Options, seconds: f64, frames: u64) -> String {
         "max" => 40.,
         _ => 16.,
     };
-    let size = |codec: &str| {
-        let mb = (mbps * seconds / 8. * 10.).round() / 10.;
-        format!("≈ {mb} MB · {mbps} Mbps {codec}")
-    };
+    let size = |codec: &str| video_size(mbps, seconds, codec);
     match options.format {
         Format::Mp4 => size(
             if options.codec == pm_promedia::export_panel::Codec::Hevc
@@ -668,6 +687,14 @@ pub fn capabilities(
             }
             if needs_cpu {
                 result[name]["needsOpenH264"] = json!(true);
+                #[cfg(target_os = "linux")]
+                {
+                    use pm_export::movie::openh264_mbps;
+                    result[name]["processorMbps"] = json!({
+                        "high": openh264_mbps(QualityTier::High),
+                        "max": openh264_mbps(QualityTier::Max),
+                    });
+                }
             }
             if no_hevc {
                 result[name]["noHevc"] = json!(true);
@@ -912,6 +939,16 @@ mod tests {
         // 1.05 s at 16 Mbps.
         let p = plan(&fixture(",\"work\":[2,3.05]"), &o, 0.).unwrap();
         assert_eq!(p.note, "≈ 2.1 MB · 16 Mbps H.264");
+        #[cfg(target_os = "linux")]
+        {
+            let mut settings = p.settings.unwrap();
+            assert_eq!(processor_note(&settings), "≈ 3.2 MB · 24 Mbps H.264");
+            settings.size = pm_protocol::common::Size::new(2160, 3840);
+            for tier in [QualityTier::Draft, QualityTier::Social] {
+                settings.quality = tier;
+                assert!(processor_note(&settings).contains("much larger"));
+            }
+        }
         o.format = Format::Png;
         o.alpha = true;
         let p = plan(&fixture(",\"work\":[2,3.05]"), &o, 0.).unwrap();
