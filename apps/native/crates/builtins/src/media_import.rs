@@ -1631,6 +1631,14 @@ pub fn read_as_source(asset: &mut serde_json::Value, source: &serde_json::Value)
     }
 }
 
+/// Whether `asset`, a cutout in the project already, is read as a new one of
+/// `source` would be ([`read_as_source`]).
+pub fn reads_as_source(asset: &serde_json::Value, source: &serde_json::Value) -> bool {
+    let mut anew = asset.clone();
+    read_as_source(&mut anew, source);
+    ["timing", "videoColor", "cameraLog", "interpret"].iter().all(|key| anew.get(key) == asset.get(key))
+}
+
 /// What a transient edit refuses, as opposed to what retrying cannot fix.
 fn edit_open(error: &KernelError) -> bool {
     matches!(
@@ -4757,6 +4765,9 @@ mod tests {
         assert_eq!(root["assets"].as_object().unwrap().len(), 2, "the deleted layer's cutout isn't added");
         assert_eq!((&asset["cameraLog"], &asset["interpret"]), (&json!("slog3"), &json!({"frameRate":24})));
         assert_eq!(asset["folder"], "takes");
+        assert!(reads_as_source(asset, &source));
+        let recoloured = json!({"cameraLog":"slog3","interpret":{"frameRate":24,"transfer":"linear"}});
+        assert!(!reads_as_source(asset, &recoloured), "its source is read another way since");
         assert_eq!(published.history.undo_label.as_deref(), Some("Cut Out Subject"));
         let undo = Request::new(Caller::native(), pm_kernel::HistoryCall::Undo);
         kernel.call("p", undo).wait().unwrap().unwrap();

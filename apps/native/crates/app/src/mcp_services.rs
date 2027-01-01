@@ -2571,7 +2571,12 @@ impl MediaImporter for EngineJobs {
         };
         if request.replace.is_none()
             && let Some(entry) = published.media.iter().find(|entry| {
-                same_bytes(entry) && project["assets"][entry.id.to_string()].is_object()
+                let asset = &project["assets"][entry.id.to_string()];
+                same_bytes(entry)
+                    && asset.is_object()
+                    && request.cut_out_of.as_ref().is_none_or(|source| {
+                        pm_builtins::media_import::reads_as_source(asset, source)
+                    })
             })
         {
             let asset = entry.id.to_string();
