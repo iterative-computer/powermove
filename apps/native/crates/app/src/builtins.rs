@@ -9239,7 +9239,7 @@ pub(crate) fn agent_environment(
     let open = if switch {
         crate::provider_keys::attach(&mut environment)
     } else {
-        Arc::new(pm_agents::account::open_in_browser)
+        Arc::new(crate::platform::open_sign_in)
     };
     (environment, open)
 }

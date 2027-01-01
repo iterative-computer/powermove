@@ -118,18 +118,8 @@ fn system(profile: &Path) -> Result<Registration, String> {
     } else {
         PathBuf::from("/Applications")
     };
-    let executable = program().map_err(|e| e.to_string())?;
+    let executable = pm_agents::launch::program().map_err(|e| e.to_string())?;
     registration(profile, &home, &applications, executable)
-}
-/// What an agent app starts: this program, and the Linux package's launcher
-/// rather than the `.bin` beside it, which finds no library by itself.
-fn program() -> std::io::Result<PathBuf> {
-    let program = std::env::current_exe()?;
-    Ok(if cfg!(target_os = "linux") && program.extension().is_some_and(|e| e == "bin") {
-        program.with_extension("")
-    } else {
-        program
-    })
 }
 /// `install-desktop --remove` starts the app with this: Powermove goes out of
 /// every agent app it was added to. What was set up by hand stays.
@@ -334,7 +324,7 @@ fn run(id: String, add: bool, cx: &mut App) {
 }
 /// Any Other Agent › Copy Setup: the standard MCP entry most apps accept.
 pub fn copy_setup(cx: &mut App) {
-    let Ok(executable) = program() else {
+    let Ok(executable) = pm_agents::launch::program() else {
         return;
     };
     let text = serde_json::to_string_pretty(&json!({"mcpServers":{(pm_environment::MCP_NAME):{

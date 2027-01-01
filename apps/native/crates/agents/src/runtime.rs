@@ -1,5 +1,6 @@
 //! Native-only pinned npm runtime installer. Registry/network and executable
 //! probes are injectable; OAuth homes are not inputs to this API.
+use crate::edge::{Chunk, Net, NetRequest};
 use crate::error;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
@@ -55,6 +56,8 @@ pub fn current_arch() -> Arch {
         Arch::Arm64
     }
 }
+/// npm's word for this system: each has builds of its own.
+pub const SYSTEM: &str = if cfg!(target_os = "linux") { "linux" } else { "darwin" };
 impl Arch {
     fn name(self) -> &'static str {
         match self {
@@ -62,10 +65,13 @@ impl Arch {
             Self::X64 => "x64",
         }
     }
-    fn triple(self) -> &'static str {
-        match self {
-            Self::Arm64 => "aarch64-apple-darwin",
-            Self::X64 => "x86_64-apple-darwin",
+    /// The folder of Codex's archive that holds this system's build.
+    pub fn triple(self) -> &'static str {
+        match (self, cfg!(target_os = "linux")) {
+            (Self::Arm64, false) => "aarch64-apple-darwin",
+            (Self::X64, false) => "x86_64-apple-darwin",
+            (Self::Arm64, true) => "aarch64-unknown-linux-musl",
+            (Self::X64, true) => "x86_64-unknown-linux-musl",
         }
     }
 }
@@ -79,14 +85,14 @@ pub struct Pin {
 impl Pin {
     pub fn package(&self) -> String {
         match self.provider {
-            Runtime::Claude => format!("@anthropic-ai/claude-code-darwin-{}", self.arch.name()),
+            Runtime::Claude => format!("@anthropic-ai/claude-code-{SYSTEM}-{}", self.arch.name()),
             Runtime::Codex => "@openai/codex".into(),
         }
     }
     pub fn package_version(&self) -> String {
         match self.provider {
             Runtime::Claude => self.version.clone(),
-            Runtime::Codex => format!("{}-darwin-{}", self.version, self.arch.name()),
+            Runtime::Codex => format!("{}-{SYSTEM}-{}", self.version, self.arch.name()),
         }
     }
     pub fn registry_url(&self) -> io::Result<String> {
@@ -303,7 +309,8 @@ pub fn install_with(
         armed: true,
     };
     let archive = target.join("package.tgz");
-    let total = registry.length(url).filter(|&n| n > 0);
+    let pinned = pinned_size(&pin.integrity);
+    let total = pinned.or_else(|| registry.length(url)).filter(|&n| n > 0);
     if !progress(Phase::Downloading { received: 0, total }) {
         return Err(cancelled());
     }
@@ -335,7 +342,7 @@ pub fn install_with(
     if !progress(Phase::Verifying) {
         return Err(cancelled());
     }
-    if n > limit || digest_file(&archive)? != pin.integrity {
+    if n > limit || pinned.is_some_and(|size| size != n) || digest_file(&archive)? != pin.integrity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             Unfit("The downloaded runtime didn’t match its published checksum.".into()),
@@ -609,8 +616,8 @@ pub fn bundled_pin(provider: Runtime, arch: Arch) -> Pin {
     let pins: Value = serde_json::from_str(include_str!("../fixtures/runtime-pins.json"))
         .expect("reviewed runtime pins");
     let package = match provider {
-        Runtime::Claude => format!("@anthropic-ai/claude-code-darwin-{}", arch.name()),
-        Runtime::Codex => format!("@openai/codex-darwin-{}", arch.name()),
+        Runtime::Claude => format!("@anthropic-ai/claude-code-{SYSTEM}-{}", arch.name()),
+        Runtime::Codex => format!("@openai/codex-{SYSTEM}-{}", arch.name()),
     };
     let integrity = pins["pins"]
         .as_array()
@@ -634,12 +641,22 @@ pub fn bundled_pin(provider: Runtime, arch: Arch) -> Pin {
     }
 }
 
-/// Public npm HTTPS adapter using the OS curl executable. Invoked on an agent
-/// worker, never on the UI thread. No auth commands, cookies or credential files.
+/// The size of the archive pinned by `integrity`, where the pin says.
+fn pinned_size(integrity: &str) -> Option<u64> {
+    let pins: Value = serde_json::from_str(include_str!("../fixtures/runtime-pins.json")).ok()?;
+    pins["pins"].as_array()?.iter().find(|p| p["integrity"] == integrity)?["size"].as_u64()
+}
+
+/// Public npm HTTPS adapter: the system's curl on the Mac, the app's own
+/// network client on Linux, where a desktop may have no curl. Invoked on an
+/// agent worker, never on the UI thread. No auth commands, cookies or
+/// credential files.
 #[derive(Default)]
 pub struct NpmRegistry {
     /// A development build's loopback stand-in for npm (same paths).
     mirror: Option<String>,
+    /// The app's network client, where that is what asks.
+    net: Option<Arc<dyn Net>>,
     /// Set, every request in flight ends at once (Cancel), however stalled.
     stop: Arc<AtomicBool>,
 }
@@ -651,14 +668,21 @@ impl NpmRegistry {
     /// npm itself; a development build given `PM_AGENT_FAKE_REGISTRY`
     /// (`http://127.0.0.1:<port>`) asks that local server instead, so a lane
     /// shows a real download without the network. Release builds never do.
-    pub fn for_vars(vars: &std::collections::BTreeMap<String, String>) -> Self {
-        let mirror = vars
+    pub fn of(environment: &crate::launch::Environment) -> Self {
+        let mirror = environment
+            .vars
             .get("PM_AGENT_FAKE_REGISTRY")
             .filter(|base| cfg!(debug_assertions) && base.starts_with("http://127.0.0.1:"))
             .map(|base| base.trim_end_matches('/').to_owned());
-        Self { mirror, ..Self::default() }
+        let net = match &mirror {
+            _ if cfg!(target_os = "macos") => None,
+            Some(_) => Some(Arc::new(crate::edge::Loopback) as Arc<dyn Net>),
+            None => environment.net.clone(),
+        };
+        Self { mirror, net, ..Self::default() }
     }
-    fn curl(&self, url: &str, max_bytes: u64, extra: &[&str]) -> io::Result<Download> {
+    /// Starts a request: `extra` is what curl is told besides.
+    fn get(&self, url: &str, max_bytes: u64, extra: &[&str]) -> io::Result<Download> {
         let path = match url.strip_prefix("https://registry.npmjs.org/") {
             Some(path) if !url.contains(['\r', '\n', '\\']) => path,
             None if [Runtime::Claude, Runtime::Codex]
@@ -673,6 +697,9 @@ impl NpmRegistry {
             Some(base) => (format!("{base}/{path}"), "=http"),
             None => (url.to_owned(), "=https"),
         };
+        if let Some(net) = &self.net {
+            return self.through(net.clone(), url, max_bytes);
+        }
         let mut child = std::process::Command::new("/usr/bin/curl")
             .arg("--disable")
             .args(extra)
@@ -716,7 +743,53 @@ impl NpmRegistry {
             return Err(error);
         }
         Ok(Download {
-            child,
+            from: Source::Curl(child),
+            chunks,
+            chunk: vec![],
+            at: 0,
+            finished: false,
+            stop: self.stop.clone(),
+        })
+    }
+    /// The request through the app's network client, on a thread of its own.
+    /// Ends when nothing has arrived for 30 seconds.
+    fn through(&self, net: Arc<dyn Net>, url: String, max_bytes: u64) -> io::Result<Download> {
+        let (send, chunks) = std::sync::mpsc::sync_channel(4);
+        let quit = Arc::new(AtomicBool::new(false));
+        let halt = quit.clone();
+        let worker = std::thread::Builder::new()
+            .name("pm-runtime-download".into())
+            .spawn(move || {
+                let net = crate::edge::Idle { inner: net, after: Duration::from_secs(30) };
+                let request = NetRequest { method: "GET", url: &url, headers: &[], body: &[] };
+                let (mut left, mut why) = (max_bytes, None);
+                let result = net.stream(&request, &halt, &mut |chunk| {
+                    let refused = match chunk {
+                        Chunk::Status(200) => None,
+                        Chunk::Status(_) => Some((io::ErrorKind::Other, "npm refused the request")),
+                        Chunk::Data(bytes) if bytes.len() as u64 > left => {
+                            Some((io::ErrorKind::InvalidData, "npm sent more than expected"))
+                        }
+                        Chunk::Data(bytes) => {
+                            left -= bytes.len() as u64;
+                            return send.send(bytes.to_vec()).map_err(|_| "Nobody reads this any more.".into());
+                        }
+                    };
+                    match refused {
+                        Some((_, text)) => {
+                            why = refused;
+                            Err(text.into())
+                        }
+                        None => Ok(()),
+                    }
+                });
+                result.map_err(|error| {
+                    let (kind, text) = why.unwrap_or((io::ErrorKind::NotConnected, error.as_str()));
+                    io::Error::new(kind, format!("npm runtime download failed: {text}"))
+                })
+            })?;
+        Ok(Download {
+            from: Source::Net { quit, worker: Some(worker) },
             chunks,
             chunk: vec![],
             at: 0,
@@ -732,14 +805,44 @@ impl NpmRegistry {
         let max = crate::approved::MAX_BYTES;
         let mut bytes = vec![];
         let url = format!("{}{}", crate::approved::BASE, crate::approved::path(runtime));
-        self.curl(&url, max, &["--max-time", "10"])?
+        self.get(&url, max, &["--max-time", "10"])?
             .take(max)
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 }
+/// What a download's bytes come from.
+enum Source {
+    Curl(std::process::Child),
+    Net { quit: Arc<AtomicBool>, worker: Option<std::thread::JoinHandle<io::Result<()>>> },
+}
+impl Source {
+    /// Stops it short.
+    fn stop(&mut self) {
+        match self {
+            Self::Curl(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            // The thread sees it within a moment and ends by itself.
+            Self::Net { quit, .. } => quit.store(true, Ordering::Release),
+        }
+    }
+    /// How it ended, once its last bytes are read.
+    fn end(&mut self) -> io::Result<()> {
+        match self {
+            Self::Curl(child) => match child.wait()? {
+                status if status.success() => Ok(()),
+                status => Err(curl_failure(status.code())),
+            },
+            Self::Net { worker, .. } => worker
+                .take()
+                .map_or(Ok(()), |w| w.join().unwrap_or_else(|_| Err(error("The download broke off")))),
+        }
+    }
+}
 struct Download {
-    child: std::process::Child,
+    from: Source,
     chunks: std::sync::mpsc::Receiver<Vec<u8>>,
     chunk: Vec<u8>,
     at: usize,
@@ -755,8 +858,7 @@ impl Read for Download {
             }
             if self.stop.load(Ordering::Acquire) {
                 self.finished = true;
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                self.from.stop();
                 // Not `Interrupted`, which `read_to_end` would retry.
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "The download was cancelled."));
             }
@@ -765,10 +867,7 @@ impl Read for Download {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.finished = true;
-                    let status = self.child.wait()?;
-                    if !status.success() {
-                        return Err(curl_failure(status.code()));
-                    }
+                    self.from.end()?;
                 }
             }
         }
@@ -781,8 +880,7 @@ impl Read for Download {
 impl Drop for Download {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            self.from.stop();
         }
     }
 }
@@ -803,7 +901,7 @@ fn curl_failure(code: Option<i32>) -> io::Error {
 impl Registry for NpmRegistry {
     fn metadata(&mut self, url: &str) -> io::Result<Value> {
         // A small request: done within a minute.
-        let mut download = self.curl(url, 1024 * 1024, &["--max-time", "60"])?;
+        let mut download = self.get(url, 1024 * 1024, &["--max-time", "60"])?;
         let mut bytes = vec![];
         Read::by_ref(&mut download)
             .take(1024 * 1024 + 1)
@@ -818,8 +916,12 @@ impl Registry for NpmRegistry {
     /// (a server that ignores the range sends the whole length, and curl
     /// stops at the headers: the size limit is one byte).
     fn length(&mut self, url: &str) -> Option<u64> {
+        // The app's network client reports no headers: a pin names the size.
+        if self.net.is_some() {
+            return None;
+        }
         let download = self
-            .curl(
+            .get(
                 url,
                 1,
                 &[
@@ -842,7 +944,7 @@ impl Registry for NpmRegistry {
     fn download(&mut self, url: &str) -> io::Result<Box<dyn Read>> {
         // The archive (~180 MB) takes as long as the connection needs; a
         // stall (under 1 KB/s for 30 s) ends it.
-        Ok(Box::new(self.curl(
+        Ok(Box::new(self.get(
             url,
             512 * 1024 * 1024,
             &["--speed-limit", "1024", "--speed-time", "30"],
@@ -870,7 +972,7 @@ pub fn archive_size(headers: &str) -> Option<u64> {
 pub struct NativeProbe;
 impl Probe for NativeProbe {
     fn version(&mut self, binary: &Path) -> io::Result<String> {
-        let mut child = crate::child::own_signals(
+        let mut child = crate::child::own_group(
             std::process::Command::new(binary)
                 .arg("--version")
                 .env_clear()
@@ -901,8 +1003,7 @@ impl Probe for NativeProbe {
                     .map_err(|_| error("Runtime version was not UTF-8"));
             }
             if std::time::Instant::now() >= end {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::child::end(&mut child, Duration::ZERO);
                 return Err(error("Runtime version probe timed out"));
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

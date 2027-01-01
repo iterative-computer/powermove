@@ -48,7 +48,8 @@ impl Net for SystemNet {
                 method: request.method.into(),
                 headers: request.headers.to_vec(),
                 body: request.body.to_vec(),
-                max_response_bytes: 64 << 20,
+                // An agent's program (`runtime::install_with`) is the largest.
+                max_response_bytes: 512 << 20,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(3600),
             },
             Reach::Origin(crate::providers::origin_static(origin)),
@@ -124,7 +125,7 @@ pub fn attach(environment: &mut pm_agents::launch::Environment) -> Arc<pm_agents
             Ok(())
         })
     } else {
-        Arc::new(pm_agents::account::open_in_browser)
+        Arc::new(crate::platform::open_sign_in)
     }
 }
 fn follow_loopback(url: &str) {

@@ -253,6 +253,32 @@ pub struct Environment {
     /// default).
     pub runtime_updates: std::sync::Arc<crate::approved::Switch>,
 }
+/// What starts this app again: the program, and the Linux package's launcher
+/// rather than the `.bin` beside it, which finds no library by itself.
+pub fn program() -> std::io::Result<PathBuf> {
+    let program = std::env::current_exe()?;
+    Ok(if cfg!(target_os = "linux") && program.extension().is_some_and(|e| e == "bin") {
+        program.with_extension("")
+    } else {
+        program
+    })
+}
+/// Takes out what the Linux package's launcher (in `bin`) set for the app
+/// alone: an agent, and every program it runs, has this system's libraries.
+#[cfg(target_os = "linux")]
+fn without_launchers(vars: &mut BTreeMap<String, String>, bin: &Path) {
+    for name in ["LD_LIBRARY_PATH", "FONTCONFIG_FILE", "XKB_CONFIG_ROOT"] {
+        let Some(value) = vars.get_mut(name) else {
+            continue;
+        };
+        let theirs: Vec<_> = value.split(':').filter(|path| !Path::new(path).starts_with(bin)).collect();
+        if theirs.is_empty() {
+            vars.remove(name);
+        } else {
+            *value = theirs.join(":");
+        }
+    }
+}
 impl Environment {
     /// The tools a run of `access` is offered by name.
     fn tools_for(&self, access: Access) -> Vec<String> {
@@ -273,7 +299,7 @@ impl Environment {
 
     /// Reads this process. Safe mode would drop the run's own MCP server.
     pub fn current(profile: PathBuf, tools: Vec<String>, composition_tools: Vec<String>) -> Self {
-        let executable = std::env::current_exe().unwrap_or_default();
+        let executable = program().unwrap_or_default();
         let resources = executable
             .parent()
             .and_then(Path::parent)
@@ -281,6 +307,8 @@ impl Environment {
             .filter(|path| path.is_dir());
         let mut vars = std::env::vars().collect::<BTreeMap<_, _>>();
         vars.remove("CLAUDE_CODE_SAFE_MODE");
+        #[cfg(target_os = "linux")]
+        without_launchers(&mut vars, executable.parent().unwrap_or(Path::new("/")));
         Self {
             profile,
             resources,
@@ -1569,6 +1597,23 @@ pub fn reply_text(text: &str) -> String {
 }
 #[cfg(test)]
 mod tests {
+    /// An agent runs with the person's own paths, not the ones Powermove's
+    /// launcher added for the app.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agent_gets_none_of_the_launchers_paths() {
+        let mut vars = std::collections::BTreeMap::from(
+            [
+                ("LD_LIBRARY_PATH", "/their/lib:/app/bin/../lib/stand-in/a:/app/bin/../lib/stand-in/b"),
+                ("FONTCONFIG_FILE", "/app/bin/../share/fontconfig/fonts.conf"),
+                ("XKB_CONFIG_ROOT", "/their/xkb"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned())),
+        );
+        super::without_launchers(&mut vars, std::path::Path::new("/app/bin"));
+        let left: Vec<_> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(left, [("LD_LIBRARY_PATH", "/their/lib"), ("XKB_CONFIG_ROOT", "/their/xkb")]);
+    }
     #[test]
     fn editor_launch_offers_powermove_edits_without_provider_shell_or_files() {
         let config = super::editor_config(
