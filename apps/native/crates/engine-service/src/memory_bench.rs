@@ -193,14 +193,14 @@ pub fn run() -> anyhow::Result<()> {
     };
     let seconds: u32 = arg("seconds", "20").parse()?;
     anyhow::ensure!((1..=300).contains(&seconds), "seconds must be 1..300");
-    let mut font_service = objc2::rc::autoreleasepool(|_| pm_text::host::FontService::new())
+    let mut font_service = pm_gpu::autoreleasepool(|| pm_text::host::FontService::new())
         .map_err(anyhow::Error::msg)?;
     let fonts = pm_text::host::FontBroker::new();
     fonts.set_wake(Arc::new(|| {}));
     fonts.set_generation(font_service.generation());
     let mut h = Headless::with_fonts(pm_render::text::host::RenderFonts::new(fonts.clone()))?;
     let mut pump = || {
-        objc2::rc::autoreleasepool(|_| {
+        pm_gpu::autoreleasepool(|| {
             pm_text::host::serve(&mut font_service, fonts.take_asks());
         })
     };
