@@ -111,13 +111,8 @@ impl Render for Question {
         let view = window.viewport_size();
         let width = (t.metrics.sheet_width - 2. * inset).min(f32::from(view.width) - 2. * t.space.lg);
         let least = 2. * t.metrics.form_row;
-        let widths = self.buttons.iter().map(|(_, button)| {
-            button.update(cx, |button, _| {
-                button.answer(least);
-                button.width()
-            })
-        });
-        let across: f32 = widths.map(|width| width + gap).sum::<f32>() - gap;
+        let buttons: Vec<_> = self.buttons.iter().map(|b| b.1.clone()).collect();
+        let across: f32 = buttons.iter().map(|b| b.update(cx, |b, _| b.large(least)) + gap).sum::<f32>() - gap;
         let stacked = across > width - 2. * inset;
         div()
             .id("question")
@@ -164,11 +159,10 @@ impl Render for Question {
                     .mt(px(inset))
                     .gap(px(gap))
                     .map(|d| if stacked { d.flex_col() } else { d.flex_row_reverse() })
-                    .children(self.buttons.iter().map(|(_, button)| {
+                    .children(buttons.into_iter().inspect(|button| {
                         if stacked {
                             button.update(cx, |button, _| button.wide(width - 2. * inset));
                         }
-                        button.clone()
                     })),
             )
     }

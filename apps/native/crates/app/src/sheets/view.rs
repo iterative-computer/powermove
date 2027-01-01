@@ -453,7 +453,7 @@ impl SheetView {
             let mut row = div().flex().gap(px(t.space.md));
             for id in ids {
                 if let Some(Shows::Control(button)) = self.held.get(id).map(|held| &held.view) {
-                    button.update(cx, |button, _| button.answer(least));
+                    button.update(cx, |button, _| button.large(least));
                     row = row.child(button.clone());
                 }
             }
