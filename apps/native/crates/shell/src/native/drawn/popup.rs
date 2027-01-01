@@ -1133,6 +1133,7 @@ mod tests {
                         "viewer.safeAreas",
                         "viewer.guides",
                         "viewer.comments",
+                        "viewer.popout",
                         "viewer.toggleProxies",
                         "toggleSkimming",
                         "toggleAudioSkimming",
