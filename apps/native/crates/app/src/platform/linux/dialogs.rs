@@ -196,8 +196,19 @@ fn save_path(
         let Some(platform) = pm_shell::launch::platform() else {
             return Ok(None);
         };
-        let suggested = name.as_deref().and_then(Path::to_str);
-        let Some(chosen) = platform.prompt_for_new_path(&start, suggested).await?? else {
+        // Only the editable stem goes in the field. The filter still
+        // shows the format when the person types a name without a suffix.
+        let selected = match suffix.as_deref().and_then(OsStr::to_str) {
+            Some(ext) => {
+                let stem = name
+                    .as_deref()
+                    .and_then(Path::file_stem)
+                    .and_then(OsStr::to_str);
+                platform.prompt_for_new_path_with_extension(&start, stem, Some(ext))
+            }
+            None => platform.prompt_for_new_path(&start, name.as_deref().and_then(Path::to_str)),
+        };
+        let Some(chosen) = selected.await?? else {
             return Ok(None);
         };
         let Some(ext) = suffix else {
