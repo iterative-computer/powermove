@@ -1,4 +1,4 @@
-//! A client's comments stand on the Mac's glass over the picture. Elsewhere
+//! A watcher's comments stand on the Mac's glass over the picture. Elsewhere
 //! no editor has them yet, and the viewer's header has no switch to them.
 use crate::session::Controller;
 use gpui::{App, Context, Empty, IntoElement, Render, Window};
@@ -6,8 +6,8 @@ use pm_cloud_client::wire::reviews::NoteState;
 
 pub const SWITCH: &str = "viewer.review";
 
-pub enum ClientNotes {}
-impl ClientNotes {
+pub enum LinkNotes {}
+impl LinkNotes {
     pub fn turn(&mut self, _: &mut Context<Self>) {
         match *self {}
     }

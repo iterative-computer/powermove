@@ -48,7 +48,7 @@ async function dtos(db: Db, env: CloudflareBindings, links: (Link & { may: Revie
   return Promise.all(links.map(async (link): Promise<Review> => {
     const secret = link.may === 'send' ? await unlock(env, LOCK, link.secretLocked) : null, count = notes.find(({ reviewId }) => reviewId === link.id);
     return {
-      id: link.id, workspaceId: link.workspaceId, documentId: link.documentId, projectId: link.projectId, comp: link.comp, client: link.client, title: link.title, state: stateOf(link, linked.get(link.workspaceId)!),
+      id: link.id, workspaceId: link.workspaceId, documentId: link.documentId, projectId: link.projectId, comp: link.comp, title: link.title, state: stateOf(link, linked.get(link.workspaceId)!),
       url: secret && `${env.REVIEW_ORIGIN}/${secret}`, password: link.password !== null, endsAt: link.endsAt?.toISOString() ?? null, download: link.download, comments: link.comments, by: someone(people, link.by), createdAt: link.createdAt.toISOString(), may: link.may,
       videos: videos.filter(({ video }) => video.reviewId === link.id).map(({ video, file }) => {
         const at = (one: { reviewId: string; videoId: string }) => one.reviewId === link.id && one.videoId === video.id;
@@ -80,14 +80,14 @@ export async function ofProject(db: Db, env: CloudflareBindings, caller: Caller,
 }
 export async function ofWorkspace(db: Db, caller: Caller, asked: string): Promise<z.output<typeof ReviewRow>[]> {
   const { workspaceId, role } = await memberOf(db, caller, asked), mine = await readable(db, caller, sql`r.workspace_id = ${workspaceId}::uuid`), linked = canLink(await workspacePlan(db, workspaceId));
-  type Row = { id: string; client: string; title: string; by: string | null; projectName: string | null; createdAt: string; sentAt: string | null; suspendedAt: string | null; offAt: string | null; endsAt: string | null; videos: number; bytes: string };
-  const found = rowsOf<Row>(await db.execute(sql`select r.id, r.client, r.title, r.by, p.name as "projectName", r.created_at as "createdAt", r.suspended_at as "suspendedAt", r.off_at as "offAt", r.ends_at as "endsAt",
+  type Row = { id: string; title: string; by: string | null; projectName: string | null; createdAt: string; sentAt: string | null; suspendedAt: string | null; offAt: string | null; endsAt: string | null; videos: number; bytes: string };
+  const found = rowsOf<Row>(await db.execute(sql`select r.id, r.title, r.by, p.name as "projectName", r.created_at as "createdAt", r.suspended_at as "suspendedAt", r.off_at as "offAt", r.ends_at as "endsAt",
       (select max(v.at) from review_videos v where v.review_id = r.id and v.state <> 'withdrawn') as "sentAt", (select count(*)::int from review_videos v where v.review_id = r.id and v.state <> 'withdrawn') as videos,
       (select coalesce(sum(f.size), 0) from review_files f where f.review_id = r.id) as bytes
     from reviews r left join projects p on p.id = r.project_id where r.workspace_id = ${workspaceId}::uuid and r.ended_at is null and p.deleted_at is null order by r.created_at desc, r.id`));
   const people = await peopleById(db, found.map(({ by }) => by), false), date = (text: string | null) => text === null ? null : new Date(text);
   return found.filter(({ id }) => role === 'owner' || mine.has(id)).map((row) => ({
-    id: row.id, client: row.client, title: row.title, projectName: row.projectName, by: someone(people, row.by), createdAt: date(row.createdAt)!.toISOString(), sentAt: date(row.sentAt)?.toISOString() ?? null,
+    id: row.id, title: row.title, projectName: row.projectName, by: someone(people, row.by), createdAt: date(row.createdAt)!.toISOString(), sentAt: date(row.sentAt)?.toISOString() ?? null,
     state: stateOf({ suspendedAt: date(row.suspendedAt), offAt: date(row.offAt), endsAt: date(row.endsAt) }, linked), videos: row.videos, bytes: Number(row.bytes), mine: row.by === caller.userId,
   }));
 }

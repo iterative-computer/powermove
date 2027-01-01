@@ -25,7 +25,7 @@ export const Projects = {
   /** POST /v2/projects, members of the workspace. The same document again answers with the project that is there. */
   Create: { Req: Req(Empty, Empty, z.object({
     workspaceId: Uuid, documentId: DocumentId, name: Name,
-    /** The review links the caller made of it before, with what clients wrote there, go along. Only if they said so: until then
+    /** The review links the caller made of it before, with what was written there, go along. Only if they said so: until then
         nobody else reads those. */
     reviews: z.boolean().default(false),
   })), Res: ProjectDto },
