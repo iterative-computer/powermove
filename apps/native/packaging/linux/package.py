@@ -137,7 +137,12 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
     copy(fonts / "inter/InterVariable.ttf", root / "share/fonts/InterVariable.ttf")
     for license_path in fonts.glob("*/*.txt"):
         copy(license_path, root / "share/doc/powermove/fonts" / license_path.relative_to(fonts))
-    runpy.run_path(str(HERE / "notices.py"))["write"](root, sources, ffmpeg, oidn)
+    # Desktop tests can assemble a throwaway folder on a bare system from
+    # binaries alone. A distribution archive always needs the full notices.
+    if local and not shutil.which("cargo"):
+        print("No Cargo on this test desktop. This local folder lacks notices and cannot be distributed.")
+    else:
+        runpy.run_path(str(HERE / "notices.py"))["write"](root, sources, ffmpeg, oidn)
 
 
 def main():

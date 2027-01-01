@@ -10,7 +10,8 @@ the app, the shader compiler and the media libraries there. Package from
 that checkout with the Cargo cache, Rust standard library notices, installed
 JavaScript dependencies and Debian copyright files still present. The
 packager reads them offline. About Powermove opens the credits and licences
-in `share/doc/powermove/NOTICE.txt`.
+in `share/doc/powermove/NOTICE.txt`. On a desktop without Cargo the
+`--local` test folder omits the generated notices and must stay local.
 Set `PM_FFMPEG_DIR` and `OIDN_DIR` to the library prefixes. For video
 thumbnails, filmstrips and skim previews in the Project panel, build
 `ffmpeg` and `ffprobe` under `$PM_FFMPEG_DIR/bin` with the `scale`,
