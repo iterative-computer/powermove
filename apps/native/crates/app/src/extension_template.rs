@@ -1,13 +1,20 @@
 //! The two shipped starter extensions, installed into the current profile.
+use crate::dialogs::{DialogId, Field, NativePiece, Surface, WindowId};
+#[cfg(target_os = "macos")]
 use crate::{
-    dialogs::{DialogId, Field, NativePiece, Surface, WindowId, sheet_layout::native::colour},
+    dialogs::sheet_layout::native::colour,
     sheets::{OpenSheet, SheetParts},
 };
+#[cfg(target_os = "macos")]
 use gpui::App;
+#[cfg(target_os = "macos")]
 use objc2::{AnyThread, runtime::AnyObject};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSBezelStyle, NSButton, NSColor, NSForegroundColorAttributeName};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSAttributedString, NSDictionary};
 use pm_compat_runner::{ext_write, manifest};
+#[cfg(target_os = "macos")]
 use pm_design::Tokens;
 use serde_json::{Value, json};
 use std::{
@@ -107,12 +114,14 @@ pub(crate) fn surface() -> Surface {
     surface
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn native_sheet(tokens: &Tokens) -> SheetParts {
     let parts = crate::sheets::from_surface(&surface(), tokens);
     parts.0.buttons["apply"].setBezelStyle(NSBezelStyle::Push);
     parts
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn set_create_enabled(button: &NSButton, enabled: bool, tokens: &Tokens) {
     button.setEnabled(enabled);
     // AppKit mutes the default bezel when the sheet is inactive. Keep the same
@@ -144,6 +153,7 @@ pub(crate) fn set_create_enabled(button: &NSButton, enabled: bool, tokens: &Toke
     }
 }
 
+#[cfg(target_os = "macos")]
 fn name_text(sheet: &OpenSheet) -> String {
     sheet
         .sheet
@@ -153,6 +163,7 @@ fn name_text(sheet: &OpenSheet) -> String {
         .map_or_else(|| sheet.text("name"), |editor| editor.string().to_string())
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn open(
     profile: PathBuf,
     owner: &pm_shell::OsWindowRef,

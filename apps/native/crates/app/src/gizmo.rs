@@ -2949,12 +2949,14 @@ impl GizmoSurface {
     }
     /// Content and handles reach the compositor as one navigation frame.
     fn zoom_view(&mut self, change: Navigate, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         unsafe {
             let _: () = objc2::msg_send![objc2::class!(CATransaction), begin];
             let _: () = objc2::msg_send![objc2::class!(CATransaction), setDisableActions:true];
         }
         self.host.navigate(change, cx);
         self.draw(cx);
+        #[cfg(target_os = "macos")]
         unsafe { let _: () = objc2::msg_send![objc2::class!(CATransaction), commit]; }
     }
     fn on_wheel(&mut self, event: &ScrollWheelEvent, line: Pixels, cx: &mut Context<Self>) {

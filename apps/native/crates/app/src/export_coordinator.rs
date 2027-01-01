@@ -475,10 +475,11 @@ impl Controller {
                     // sheet that waits for its answer would never show.
                     let asked = this.update(cx, |v, _| {
                         let host = v.host.borrow();
-                        match host.window.attachedSheet() {
-                            Some(sheet) => replace_question(&existing).sheet(&sheet),
-                            None => replace_question(&existing).sheet(&host.window),
+                        #[cfg(target_os = "macos")]
+                        if let Some(sheet) = host.window.attachedSheet() {
+                            return replace_question(&existing).sheet(&sheet);
                         }
+                        replace_question(&existing).sheet(&host.window)
                     });
                     match asked {
                         Ok(rx) if rx.recv().await == Ok(Some(true)) => Some((destination, true)),
@@ -1255,7 +1256,7 @@ async fn execute_inner(
     let mut queue_foreground = None;
     loop {
         if frozen.queue.is_some() {
-            let foreground = objc2_app_kit::NSRunningApplication::currentApplication().isActive();
+            let foreground = crate::gpui_system::in_front();
             if queue_foreground != Some(foreground) {
                 if let Some(handle) = job.handle.lock().unwrap().as_ref() { handle.queue_foreground(foreground); }
                 queue_foreground = Some(foreground);
@@ -1668,7 +1669,7 @@ pub(crate) fn draw(
         .map_err(|e| e.to_string())?;
     let (mut goes_on, mut in_front) = (true, None);
     loop {
-        let front = Some(objc2_app_kit::NSRunningApplication::currentApplication().isActive());
+        let front = Some(crate::gpui_system::in_front());
         if in_front != front {
             in_front = front;
             handle.queue_foreground(front == Some(true));

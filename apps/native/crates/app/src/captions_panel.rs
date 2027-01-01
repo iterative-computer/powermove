@@ -918,6 +918,10 @@ impl Controller {
             MenuEntry::item("Generate Captions", "generateCaptions"),
             MenuEntry::item("Export Captions…", "exportCaptions"),
         ];
+        let items: Vec<_> = items
+            .into_iter()
+            .filter(|i| pm_shell::menu::is_here(&i.command))
+            .collect();
         self.host
             .borrow()
             .context_menu(&items, f32::from(at.x), f32::from(at.y));
@@ -1074,10 +1078,15 @@ fn render(
                 },
             ))
         };
+        let generates = pm_shell::menu::is_here("generateCaptions");
         return pm_shell::view::empty_state(
             &t,
             "No Captions",
-            "Import an SRT or WebVTT file, or select a clip and generate captions from its speech.",
+            if generates {
+                "Import an SRT or WebVTT file, or select a clip and generate captions from its speech."
+            } else {
+                "Import an SRT or WebVTT file."
+            },
         )
         .h(px(height))
         .child(
@@ -1086,7 +1095,7 @@ fn render(
                 .flex()
                 .gap(px(m.gap))
                 .child(button("Import…", "importCaptions"))
-                .child(button("Generate", "generateCaptions")),
+                .children(generates.then(|| button("Generate", "generateCaptions"))),
         )
         .into_any_element();
     };

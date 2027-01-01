@@ -37,6 +37,8 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
     if !copies && !pm_environment::STAGING {
         return Ok(());
     }
+    // Only the Mac has a wall to put around the other Powermove's library.
+    anyhow::ensure!(cfg!(target_os = "macos"), "{} needs a Mac", preview::identity().name);
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
     let own = match (profile, &home) {
         (Some(profile), _) => profile.to_owned(),
@@ -84,9 +86,11 @@ pub fn start(profile: Option<&Path>, development: bool) -> Result<()> {
     } else {
         Guard::for_folders(&protected, &helper)
     };
-    guard
-        .with_agent_clis(&clis)
-        .apply()?;
+    let guard = guard.with_agent_clis(&clis);
+    #[cfg(target_os = "macos")]
+    guard.apply()?;
+    #[cfg(not(target_os = "macos"))]
+    drop(guard);
     #[cfg(feature = "staging")]
     crate::staging::reset_if_asked(&own)?;
     #[cfg(debug_assertions)]

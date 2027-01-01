@@ -4,6 +4,7 @@
 use super::{form::Form, person::At, share_sheet::listed};
 use crate::dialogs::sheet_layout::native::Sheet;
 use gpui::App;
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -194,6 +195,7 @@ impl Between {
         format!("{who} {did} {a} {by}-second gap at {at} s. Move what {other} added after it too?")
     }
 }
+#[cfg(target_os = "macos")]
 fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sheet {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let c = &tokens.colors;
@@ -235,7 +237,19 @@ fn sheet(clashes: &[Clash], between: &Between, tokens: &pm_design::Tokens) -> Sh
     sheet.footer(&["cancel", "apply"], Some("agent"));
     sheet
 }
+/// Nothing asks this off the Mac yet, so nothing is settled.
+#[cfg(not(target_os = "macos"))]
+pub fn open(
+    _: Vec<Clash>,
+    _: &Between,
+    _: &At,
+    cx: &mut App,
+    settled: impl FnOnce(Settled, &mut App) + 'static,
+) {
+    cx.defer(|cx| settled(Settled::NotNow, cx));
+}
 /// Asks about `clashes`.
+#[cfg(target_os = "macos")]
 pub fn open(
     mut clashes: Vec<Clash>,
     between: &Between,

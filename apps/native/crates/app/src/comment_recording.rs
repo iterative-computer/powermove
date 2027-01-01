@@ -8,9 +8,13 @@
 //! Frames are read, fitted and piped to the bundled FFmpeg on one worker
 //! thread at a constant rate that follows the clock, so a slow read repeats
 //! a frame and never drifts from the voice.
+#[cfg(target_os = "macos")]
 use objc2::rc::{Allocated, Retained};
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyObject, Bool};
+#[cfg(target_os = "macos")]
 use objc2::{class, msg_send};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSBundle, NSError, NSNumber, NSString, NSURL};
 use pm_shell::window_capture::Area;
 use std::io::Write as _;
@@ -35,6 +39,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(target_os = "macos")]
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {
     static AVFormatIDKey: &'static NSString;
@@ -67,6 +72,7 @@ fn silence(ffmpeg: &Path, to: &Path) -> Result<(), String> {
 /// Asks for the microphone (the system asks once); the answer comes on the
 /// channel. A process without the usage string would be ended by the system,
 /// so one is never asked for it.
+#[cfg(target_os = "macos")]
 pub fn ask_microphone() -> async_channel::Receiver<Result<(), String>> {
     let (tx, rx) = async_channel::bounded(1);
     #[cfg(debug_assertions)]
@@ -93,9 +99,19 @@ pub fn ask_microphone() -> async_channel::Receiver<Result<(), String>> {
     }
     rx
 }
+#[cfg(not(target_os = "macos"))]
+pub fn ask_microphone() -> async_channel::Receiver<Result<(), String>> {
+    let (tx, rx) = async_channel::bounded(1);
+    let _ = tx.try_send(Err(NOT_STARTED.into()));
+    rx
+}
 
 /// AVAudioRecorder writing AAC. Main thread.
+#[cfg(target_os = "macos")]
 pub(crate) struct Microphone(Retained<AnyObject>);
+#[cfg(not(target_os = "macos"))]
+pub(crate) enum Microphone {}
+#[cfg(target_os = "macos")]
 impl Microphone {
     fn start(file: &Path) -> Option<Self> {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
@@ -132,6 +148,19 @@ impl Microphone {
         ((power + 56.) / 56.).clamp(0., 1.)
     }
 }
+#[cfg(not(target_os = "macos"))]
+impl Microphone {
+    fn start(_: &Path) -> Option<Self> {
+        None
+    }
+    fn running(&self) -> bool {
+        match *self {}
+    }
+    fn level(&self) -> f32 {
+        match *self {}
+    }
+}
+#[cfg(target_os = "macos")]
 impl Drop for Microphone {
     fn drop(&mut self) {
         unsafe {
@@ -233,6 +262,7 @@ pub fn window_camera(shot: Shot) -> Option<image::RgbaImage> {
 
 /// Where the pointer is, in global top-left points. Any thread; asks for no
 /// permission.
+#[cfg(target_os = "macos")]
 fn pointer() -> Option<[f64; 2]> {
     use std::ffi::c_void;
     #[repr(C)]
@@ -260,6 +290,10 @@ fn pointer() -> Option<[f64; 2]> {
         CFRelease(event);
         Some([x, y])
     }
+}
+#[cfg(not(target_os = "macos"))]
+fn pointer() -> Option<[f64; 2]> {
+    None
 }
 
 /// The arrow, its tip at the origin, in points.

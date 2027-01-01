@@ -48,7 +48,10 @@ impl pm_agents::compatible::ChatHost for Chat {
             .filter(|saved| !saved.model.is_empty() && !saved.base_url.is_empty())
     }
     fn key(&self, endpoint: &str) -> Option<String> {
+        #[cfg(target_os = "macos")]
         let bytes = Keychain::named("Model Provider", endpoint).read().ok()??;
+        #[cfg(not(target_os = "macos"))]
+        let bytes = crate::cloud::keychain::read("Model Provider", endpoint).ok()??;
         String::from_utf8(bytes).ok()
     }
     fn stream(

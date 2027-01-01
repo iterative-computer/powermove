@@ -66,6 +66,7 @@ fn delete_alert() -> Alert<bool> {
     )
 }
 /// A scrolling text view to read, select and copy from, never to type in.
+#[cfg(target_os = "macos")]
 fn text_view(text: &str) -> objc2::rc::Retained<objc2_app_kit::NSScrollView> {
     use objc2_app_kit::NSAccessibility as _;
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -105,8 +106,9 @@ impl Controller {
         let window = self.settings_window(cx);
         if input["action"] == "notes.show" {
             let text = notes_text(pm_kernel::memory_metadata::notes(root));
+            #[cfg(target_os = "macos")]
             let view = text_view(&text);
-            let answer = Alert::new(
+            let question = Alert::new(
                 "Old Notes",
                 "An earlier version of Powermove kept these in the project file.",
                 vec![
@@ -114,8 +116,11 @@ impl Controller {
                     Button::new("Copy All", Read::Copy),
                 ],
             )
-            .notice()
-            .sheet_with(&window, |a| a.setAccessoryView(Some(&view)));
+            .notice();
+            #[cfg(target_os = "macos")]
+            let answer = question.sheet_with(&window, |a| a.setAccessoryView(Some(&view)));
+            #[cfg(not(target_os = "macos"))]
+            let answer = question.sheet(&window);
             cx.spawn(async move |_, cx| {
                 if answer.recv().await == Ok(Some(Read::Copy)) {
                     cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text)));
