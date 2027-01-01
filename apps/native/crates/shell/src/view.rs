@@ -1176,6 +1176,10 @@ impl Editor {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark => pm_design::Scheme::Dark,
                 _ => pm_design::Scheme::Light,
             };
+            #[cfg(not(target_os = "macos"))]
+            let fallback = cx.try_global::<crate::theme::ProfileScheme>()
+                .and_then(|profile| profile.0)
+                .unwrap_or(fallback);
             let tokens = crate::theme::effective_tokens_for_look(
                 &self.look,
                 fallback,
