@@ -496,7 +496,7 @@ fn every_movie_encoder_passes_the_same_check() {
             println!("{backend:?} {name}: {} bytes, {}", made.report.bytes, made.report.codec);
             keep(&spec.destination);
         }
-        match (first, Encoder::new(&spec)) {
+        match (first, Encoder::new(&spec, None)) {
             (Some(hardware), Ok(encoder)) => assert_eq!(encoder.hardware(), hardware),
             (None, Err(Error::NeedsOpenH264)) if h264 => (),
             (None, Err(Error::Card(_))) if !h264 => (),
@@ -526,6 +526,22 @@ fn software_movie_at_sixty_frames_per_second() {
     }
     let made = to.finish().unwrap();
     assert_eq!((made.report.frames, made.report.hardware_encoder), (3600, Some(false)));
+}
+
+#[cfg(not(feature = "lossless"))]
+#[test]
+fn a_recording_asks_only_its_own_provider_and_only_on_the_processor() {
+    let dir = Scratch::new("recording");
+    let spec = ExportSpec { destination: dir.0.join("film.mp4"), ..card::h264() };
+    for name in ["first", "second"] {
+        let result = MovieSink::with_openh264(&spec, move || Err(Error::OpenH264(name.into())));
+        match result {
+            Ok(sink) => assert!(sink.hardware_encoder()),
+            Err(Error::OpenH264(message)) => assert_eq!(message, name),
+            Err(other) => panic!("{other}"),
+        }
+    }
+    assert!(dir.names().is_empty());
 }
 
 #[cfg(not(feature = "lossless"))]
@@ -600,7 +616,7 @@ fn a_lossless_movie_holds_the_very_frames() {
             destination: dir.0.join(name),
             ..spec
         };
-        let _ = Encoder::new(&spec).unwrap();
+        let _ = Encoder::new(&spec, None).unwrap();
         let mut export = export(spec.clone()).unwrap();
         let given = frames(&spec);
         for input in &given {
