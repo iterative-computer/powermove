@@ -1,7 +1,7 @@
 # The app as a person has it who installs it: the packed file, unpacked in an
 # empty place, registered with the desktop and started from a project file, with
-# nothing of a build around it. Then the whole walk with that program, and its
-# removal.
+# nothing of a build around it, and removed from it again. Then the whole walk
+# with that program.
 #
 #   run.sh env PACKAGE=<the packed file> PROJECT=<.pmv> desktop.sh walk/installed.sh      (see walk.sh)
 unset LD_LIBRARY_PATH PM_FFMPEG_DIR PM_MEDIA_NATIVE_DIR OIDN_DIR POWERMOVE_FFMPEG
@@ -32,10 +32,7 @@ foreign=$(grep -oE '/[^ ]+\.so[.0-9]*$' "/proc/$program/maps" | sort -u | grep -
 grep -q "$APP/.*libOpenImageDenoise" "/proc/$program/maps" || broken "no denoiser of its own"
 kill "$program"
 wait "$program" 2>/dev/null
-step ""
-rm -rf "${empty:?}"
-source "$here/walk.sh"
-
+while [[ -e /proc/$program ]]; do sleep 0.2; done
 step "removed, it leaves projects and settings"
 mkdir -p "$HOME/.cursor"
 printf '{"mcpServers":{"other":{"command":"x"},"powermove":{"command":"%s","args":["--powermove-mcp"]}}}' \
@@ -49,4 +46,5 @@ left=$(find "$HOME" -path "$kept" -prune -o -path "$HOME/Videos" -prune -o -inam
   grep -rIil powermove "$HOME" --exclude-dir="${kept##*/}" --exclude='*.pmv' --exclude=recently-used.xbel --exclude='.powermove-archive-*')
 [[ -z $left ]] || broken "it left $left"
 step ""
-echo REMOVED
+rm -rf "${empty:?}"
+source "$here/walk.sh"
