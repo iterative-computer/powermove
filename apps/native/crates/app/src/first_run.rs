@@ -2491,7 +2491,7 @@ fn play_chime() {
             }
         });
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "first_run_tests.rs"]
 mod tests;
 

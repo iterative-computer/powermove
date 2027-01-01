@@ -1797,10 +1797,7 @@ mod gesture_tests {
                 &MouseDownEvent {
                     position: from,
                     button: MouseButton::Left,
-                    modifiers: Modifiers {
-                        platform: true,
-                        ..Modifiers::none()
-                    },
+                    modifiers: Modifiers::secondary_key(),
                     click_count: 1,
                     first_mouse: false
                 },

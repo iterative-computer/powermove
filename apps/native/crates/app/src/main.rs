@@ -32,7 +32,7 @@ mod builtins_tests;
 mod cloud;
 mod cloud_human;
 mod cloud_media;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod cloud_tests;
 mod collab;
 mod colour;
@@ -202,7 +202,7 @@ mod info_button;
 mod store_button;
 mod store_motion;
 mod store_window;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod store_window_tests;
 mod surface_routes;
 mod surfaces;

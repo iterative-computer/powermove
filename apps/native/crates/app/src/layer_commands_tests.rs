@@ -400,7 +400,11 @@ fn every_seeded_effect_adds_through_the_kernel_and_draws_in_the_viewer_path() {
                 select: None,
             },
         );
-        if draw(&mut headless, &kernel) != plain {
+        // Another card rounds the last bit its own way: less than a step of
+        // ten bits is the same picture.
+        let least = if cfg!(target_os = "macos") { 0. } else { 1. / 1024. };
+        let drawn = draw(&mut headless, &kernel);
+        if drawn.iter().zip(&plain).any(|(a, b)| a.iter().zip(b).any(|(a, b)| (a - b).abs() > least)) {
             changed.push(entry.id.clone());
         } else if let Some(failure) = headless.definition_failure() {
             failed.push(format!("{}: {failure}", entry.id));

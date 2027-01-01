@@ -1476,6 +1476,7 @@ impl Render for NativeControl {
         let marks = matches!(self.kind, Kind::Checkbox | Kind::Radio);
         div()
             .id("native-control")
+            .debug_selector(|| self.id.to_string())
             .relative()
             .flex()
             .items_center()

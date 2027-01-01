@@ -5659,6 +5659,7 @@ mod relink_tests {
     /// `videoColor`), natively (Rec. 709), and with a matrix chosen in
     /// Interpret Footage over the v1 reading (the native picture again).
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "the FFmpeg shipped here reads no FFV1")]
     fn the_agents_source_frames_follow_interpret_footage_and_the_v1_reading() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();

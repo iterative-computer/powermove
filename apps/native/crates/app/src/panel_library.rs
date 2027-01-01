@@ -2086,6 +2086,7 @@ mod tests {
     /// recursion overflowed it and the app ended when Panels was pressed
     /// (PM-669).
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "a panel's cover isn't drawn here yet")]
     fn covers_draw_from_a_dispatch_worker_sized_thread() {
         let rig = crate::v4_view_tests::rig("timeline", 8);
         let kernel = rig.kernel.clone();

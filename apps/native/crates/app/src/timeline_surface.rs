@@ -9625,6 +9625,15 @@ mod review_tests {
         });
         s.surface.update(&mut s.vcx, |t, cx| t.set_review(Arc::default(), Default::default(), cx));
         s.idle(cx);
+        // The bar sinks over some frames and takes its room along, where the
+        // window holds one of glass: a test's does off the Mac.
+        for _ in 0..1000 {
+            if s.vcx.update(|window, cx| window.simulate_next_frame(cx)) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            s.idle(cx);
+        }
         s.surface.read_with(&s.vcx, |t, _| assert_eq!(last(t), room.bottom()));
     }
     #[gpui::test]
