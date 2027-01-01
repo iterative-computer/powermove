@@ -225,9 +225,11 @@ impl Shared {
                 key,
                 scene,
                 surface,
-                outcome: Outcome::Failed(anyhow::anyhow!(
-                    "Drawing a settled picture panicked: {why}"
-                )),
+                outcome: Outcome::Failed(if why == RAN_OUT {
+                    anyhow::anyhow!("{why}")
+                } else {
+                    anyhow::anyhow!("Drawing a settled picture panicked: {why}")
+                }),
                 fonts: None,
                 reads: Vec::new(),
                 timing: Timing {
@@ -245,12 +247,23 @@ impl Shared {
         }
     }
 }
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
-    panic
+
+/// What a person reads when the graphics card had no memory left.
+pub(crate) const RAN_OUT: &str = "The graphics card ran out of memory. Close other programs that use it or choose a smaller size, then try again.";
+
+/// Why a thread that draws ended. wgpu panics when the card has no memory
+/// left: from then on 3D asks for more than it had.
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    let why = panic
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
         .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if cfg!(target_os = "macos") || !why.starts_with("wgpu error: Out of Memory") {
+        return why;
+    }
+    pm_studio3d_engine::allowed::ran_out();
+    RAN_OUT.into()
 }
 
 pub(crate) struct Settler {

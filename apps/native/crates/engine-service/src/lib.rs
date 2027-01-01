@@ -3557,11 +3557,10 @@ fn supervise(engine: render::Engine, shared: Arc<Shared>, wakes: std::sync::mpsc
         #[cfg(target_os = "macos")]
         shared.device.clear_poison();
         shared.scopes.clear_poison();
-        let detail = panic
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_owned())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unknown cause".into());
+        let mut detail = settle::panic_message(&*panic);
+        if detail.is_empty() {
+            detail = "unknown cause".into();
+        }
         eprintln!("Viewer worker panicked: {detail}");
         let now = std::time::Instant::now();
         recent.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
@@ -3582,7 +3581,9 @@ fn supervise(engine: render::Engine, shared: Arc<Shared>, wakes: std::sync::mpsc
         for v in state.views.values_mut() {
             surface::cancel(v, "surface query frame changed after worker restart");
             export_estimate::cancel(v, "export estimate worker restarted");
-            v.status.error = Some(if restarted {
+            v.status.error = Some(if detail == settle::RAN_OUT {
+                detail.clone()
+            } else if restarted {
                 format!("The viewer restarted after an internal error.\n{detail}")
             } else {
                 format!("The viewer stopped after an internal error.\n{detail}")

@@ -1967,7 +1967,10 @@ fn child() -> Result<()> {
     }
     let result = worker
         .join()
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("export worker panicked")));
+        .unwrap_or_else(|panic| match crate::settle::panic_message(&*panic) {
+            why if why == crate::settle::RAN_OUT => Err(anyhow::anyhow!(why)),
+            _ => Err(anyhow::anyhow!("export worker panicked")),
+        });
     match result {
         // The worker's output was dropped unpublished: its temporary is gone.
         Err(_) if low_disk.load(Ordering::Acquire) => emit(status(
