@@ -496,85 +496,19 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         if !playing_now {
                             let expected = last_activity_gen;
                             let gen_ref = activity_gen.clone();
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor()
-                                    .timer(std::time::Duration::from_secs(3))
-                                    .await;
-                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
-                                    return;
-                                }
-                                let _ = this.update(cx, |v, _| {
-                                    if v.playing() {
-                                        return;
-                                    }
-                                    if let Some(runtime) = &v.builtins.runtime {
-                                        runtime.memory_pressure();
-                                    }
-                                    if let Some(host) = &v.extensions.host {
-                                        host.memory_pressure();
-                                    }
-                                    pm_engine_service::memory::pressure_relief();
-                                });
-                            })
-                            .detach();
+                            rest_when_idle(gen_ref, expected, cx);
                         }
                     }
                     if !film && last_playing_event != Some(playing_now) {
                         last_playing_event = Some(playing_now);
-                        if let Some(runtime) = &v.builtins.runtime {
-                            let seconds = clock.media_time.get() as f64
-                                / pm_protocol::common::TICKS_PER_SECOND as f64;
-                            runtime.emit_event(
-                                "playback",
-                                &serde_json::json!({
-                                    "playing": playing_now,
-                                    "time": seconds,
-                                    "rate": clock.rate.num as f64 / clock.rate.den.max(1) as f64,
-                                }),
-                            );
-                        }
+                        playback_event(v, &clock, playing_now);
                         if !playing_now {
                             let expected = last_activity_gen;
                             let gen_ref = activity_gen.clone();
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor()
-                                    .timer(std::time::Duration::from_secs(3))
-                                    .await;
-                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
-                                    return;
-                                }
-                                let _ = this.update(cx, |v, _| {
-                                    if v.playing() {
-                                        return;
-                                    }
-                                    if let Some(runtime) = &v.builtins.runtime {
-                                        runtime.memory_pressure();
-                                    }
-                                    if let Some(host) = &v.extensions.host {
-                                        host.memory_pressure();
-                                    }
-                                    pm_engine_service::memory::pressure_relief();
-                                });
-                            })
-                            .detach();
+                            rest_when_idle(gen_ref, expected, cx);
                         }
                     }
-                    // The playhead for extensions (`events.on("time")`): about
-                    // thirty times a second while it moves, and wherever it
-                    // lands when stopped, so a panel never polls for it.
-                    let seconds = clock.media_time.get() as f64
-                        / pm_protocol::common::TICKS_PER_SECOND as f64;
-                    let due = match last_time_event {
-                        None => true,
-                        Some((at, when)) => {
-                            (seconds - at).abs() > 1e-6
-                                && (!playing_now || when.elapsed() >= std::time::Duration::from_millis(33))
-                        }
-                    };
-                    if due && !film && let Some(runtime) = &v.builtins.runtime {
-                        last_time_event = Some((seconds, std::time::Instant::now()));
-                        runtime.emit_event("time", &serde_json::json!({ "time": seconds, "playing": playing_now }));
-                    }
+                    time_event(v, &clock, playing_now, film, &mut last_time_event);
                     // Playing, the head and timecode show the time at the vsync this
                     // tick lands on. A sample's own time only moves when a new one
                     // arrives, so a late sample held the head a frame, then jumped two.

@@ -360,7 +360,6 @@ impl Stage {
         cx: &mut Context<Controller>,
     ) {
         let ticks = clock.media_time.get();
-        let seconds = ticks as f64 / TICKS_PER_SECOND as f64;
         let told = &mut self.told;
         let turned = told.playing.replace(playing) != Some(playing);
         if told.activity.replace(ticks) != Some(ticks) || playing || turned {
@@ -369,32 +368,10 @@ impl Stage {
                 rest_when_idle(told.activity_gen.clone(), now, cx);
             }
         }
-        let Some(runtime) = &v.builtins.runtime else {
-            return;
-        };
         if turned {
-            runtime.emit_event(
-                "playback",
-                &serde_json::json!({
-                    "playing": playing,
-                    "time": seconds,
-                    "rate": clock.rate.num as f64 / clock.rate.den.max(1) as f64,
-                }),
-            );
+            playback_event(v, clock, playing);
         }
-        // The playhead (`events.on("time")`): about thirty times a second
-        // while it moves, and wherever it lands when stopped, so a panel never
-        // polls for it.
-        let due = told.time.is_none_or(|(at, when)| {
-            (seconds - at).abs() > 1e-6 && (!playing || when.elapsed() >= Duration::from_millis(33))
-        });
-        if due {
-            told.time = Some((seconds, Instant::now()));
-            runtime.emit_event(
-                "time",
-                &serde_json::json!({ "time": seconds, "playing": playing }),
-            );
-        }
+        time_event(v, clock, playing, false, &mut told.time);
     }
 
     /// Takes the engine's newest picture, with the outline that belongs to
@@ -715,29 +692,6 @@ fn meter_covered(
         head.is_some_and(|view| view.read(cx).head_control_over(area))
     })
 }
-/// Gives memory back once nothing has moved for three seconds.
-fn rest_when_idle(generation: Arc<AtomicU64>, expected: u64, cx: &mut Context<Controller>) {
-    cx.spawn(async move |this, cx| {
-        cx.background_executor().timer(Duration::from_secs(3)).await;
-        if generation.load(Ordering::Acquire) != expected {
-            return;
-        }
-        let _ = this.update(cx, |v, _| {
-            if v.playing() {
-                return;
-            }
-            if let Some(runtime) = &v.builtins.runtime {
-                runtime.memory_pressure();
-            }
-            if let Some(host) = &v.extensions.host {
-                host.memory_pressure();
-            }
-            pm_engine_service::memory::pressure_relief();
-        });
-    })
-    .detach();
-}
-
 fn bounds(r: layout::Rect) -> Bounds<Pixels> {
     Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)))
 }

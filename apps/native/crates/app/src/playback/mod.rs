@@ -38,6 +38,76 @@ impl Controller {
     }
 }
 
+/// Gives memory back once nothing has moved for three seconds.
+fn rest_when_idle(
+    gen_ref: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    expected: u64,
+    cx: &mut gpui::Context<Controller>,
+) {
+    use gpui::AppContext as _;
+    cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+        if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
+            return;
+        }
+        let _ = this.update(cx, |v, _| {
+            if v.playing() {
+                return;
+            }
+            if let Some(runtime) = &v.builtins.runtime {
+                runtime.memory_pressure();
+            }
+            if let Some(host) = &v.extensions.host {
+                host.memory_pressure();
+            }
+            pm_engine_service::memory::pressure_relief();
+        });
+    })
+    .detach();
+}
+
+fn playback_event(v: &Controller, clock: &pm_protocol::clock::ClockSample, playing_now: bool) {
+    if let Some(runtime) = &v.builtins.runtime {
+        let seconds = clock.media_time.get() as f64
+            / pm_protocol::common::TICKS_PER_SECOND as f64;
+        runtime.emit_event(
+            "playback",
+            &serde_json::json!({
+                "playing": playing_now,
+                "time": seconds,
+                "rate": clock.rate.num as f64 / clock.rate.den.max(1) as f64,
+            }),
+        );
+    }
+}
+
+fn time_event(
+    v: &Controller,
+    clock: &pm_protocol::clock::ClockSample,
+    playing_now: bool,
+    film: bool,
+    last_time_event: &mut Option<(f64, std::time::Instant)>,
+) {
+    // The playhead for extensions (`events.on("time")`): about
+    // thirty times a second while it moves, and wherever it
+    // lands when stopped, so a panel never polls for it.
+    let seconds = clock.media_time.get() as f64
+        / pm_protocol::common::TICKS_PER_SECOND as f64;
+    let due = match *last_time_event {
+        None => true,
+        Some((at, when)) => {
+            (seconds - at).abs() > 1e-6
+                && (!playing_now || when.elapsed() >= std::time::Duration::from_millis(33))
+        }
+    };
+    if due && !film && let Some(runtime) = &v.builtins.runtime {
+        *last_time_event = Some((seconds, std::time::Instant::now()));
+        runtime.emit_event("time", &serde_json::json!({ "time": seconds, "playing": playing_now }));
+    }
+}
+
 /// When panels hear about the transport: every paused time change, and only
 /// the start and end of playback (S3: no GPUI repaint while playing).
 #[derive(Default)]
