@@ -40,9 +40,11 @@ const CHOSEN: f32 = 0.09;
 const LOUD_BEHIND: [f32; 2] = [0.15, 0.19];
 /// Clear of the tools in the middle, on both sides.
 const CLEAR: f32 = 16.;
-/// From a button's end to its words, and from its glyph to them.
+/// From a button's end to its words, and from its ring or its glyph to them;
+/// a glyph has air of its own.
 const WORDS_PAD: f32 = 12.;
 const WORDS_GAP: f32 = 6.;
+const GLYPH_GAP: f32 = 2.;
 /// What a button's variants add to its width, and their chevron, this far
 /// from the button's end.
 const VARIANTS: f32 = 12.;
@@ -519,7 +521,7 @@ impl Chrome {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(WORDS_GAP))
+            .gap(px(words_gap(b)))
             .h(px(high))
             .w(px(button_width(b, seat, t, window)))
             .rounded(px(radius))
@@ -696,6 +698,9 @@ impl Chrome {
 fn opens_under(b: &Button) -> bool {
     b.act == Act::Open && b.words.is_empty()
 }
+fn words_gap(b: &Button) -> f32 {
+    if matches!(b.lead, Lead::Ring(_)) { WORDS_GAP } else { GLYPH_GAP }
+}
 /// The room of a button's glyph.
 fn glyph_width(seat: Seat, t: &Tokens) -> f32 {
     if seat == Seat::Set { TOOL } else { seat.height(t) }
@@ -711,9 +716,9 @@ fn button_width(b: &Button, seat: Seat, t: &Tokens, window: &Window) -> f32 {
         return glyph_width(seat, t) + variants;
     }
     let lead = match b.lead {
-        Lead::Ring(_) => RING + WORDS_GAP,
+        Lead::Ring(_) => RING + words_gap(b),
         Lead::Glyph if b.glyph.is_empty() => 0.,
-        Lead::Glyph => points(&b.glyph, t) + WORDS_GAP,
+        Lead::Glyph => points(&b.glyph, t) + words_gap(b),
     };
     let words = wide(&b.words, t.typography.label, t.typography.medium_weight, window);
     (2. * WORDS_PAD + lead + words).ceil() + variants

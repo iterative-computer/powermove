@@ -399,6 +399,17 @@ impl Host {
             }
             let field = window.context_stack().iter().any(|c| c.contains("TextField"));
             if !window.has_active_prompt() && !host.borrow().keys.recording {
+                // Nothing in the window has the keyboard: Tab starts at the bar.
+                let m = event.keystroke.modifiers;
+                if event.keystroke.key == "tab"
+                    && !(m.control || m.alt || m.platform)
+                    && window.focused(cx).is_none_or(|focus| focus == *back)
+                    && !host.borrow().composition_canvas_focused()
+                    && host.borrow().focus_toolbar(m.shift)
+                {
+                    host.borrow().keyboard_navigated.set(true);
+                    return true;
+                }
                 if let Some((command, args)) = host.borrow().moves_on(event, field, on_bar) {
                     host.borrow().keyboard_navigated.set(true);
                     host.borrow().send_command(command, args);
