@@ -34,6 +34,10 @@ pub mod model;
 #[path = "library_places.rs"]
 pub mod places;
 
+#[cfg(target_os = "macos")]
+#[path = "project_sheet.rs"]
+pub mod project_sheet;
+
 #[cfg(test)]
 #[path = "library_tests.rs"]
 mod tests;
