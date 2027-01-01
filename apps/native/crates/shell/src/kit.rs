@@ -315,61 +315,6 @@ pub fn well_button(
         .text_color(rgb(if on { t.colors.text } else { t.colors.muted }))
         .child(label)
 }
-/// A few exclusive choices as one well (language §9), as tall and as square
-/// as the wells beside it: the choices share it equally and the chosen one is
-/// a step brighter, concentric inside it. As wide as it is given.
-/// `on_choose` hears a choice that isn't `chosen` already.
-pub fn choices<L: Into<SharedString>>(
-    t: &Tokens,
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    options: impl IntoIterator<Item = L>,
-    chosen: Option<usize>,
-    on: bool,
-    on_choose: impl Fn(usize, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let (c, m, tr) = (&t.colors, &t.metrics, &t.translucency);
-    let pad = m.control_radius - m.inner_radius;
-    let on_choose = std::rc::Rc::new(on_choose);
-    let (over, lit) = (ink(c.text, tr.hover), ink(c.text, tr.selected));
-    div()
-        .id(id)
-        .role(Role::RadioGroup)
-        .aria_label(label.into())
-        .w_full()
-        .h(px(m.field))
-        .p(px(pad))
-        .gap(px(pad))
-        .flex()
-        .well(t, m.inner_radius)
-        .children(options.into_iter().enumerate().map(|(i, option)| {
-            let (option, selected) = (option.into(), chosen == Some(i));
-            let on_choose = on_choose.clone();
-            div()
-                .id(i)
-                .role(Role::RadioButton)
-                .aria_label(option.clone())
-                .aria_toggled(if selected { Toggled::True } else { Toggled::False })
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px((m.inner_radius - pad).max(t.radius.xs)))
-                .text_color(rgb(match (on, selected) {
-                    (false, _) => c.muted,
-                    (_, true) => c.text,
-                    _ => c.secondary,
-                }))
-                .when(selected, |d| d.bg(lit))
-                .when(on && !selected, |d| {
-                    d.hover_style(move |s| s.bg(over))
-                        .on_click(move |_, window, cx| on_choose(i, window, cx))
-                })
-                .child(div().truncate().child(option))
-        }))
-}
 /// The filled part of a `level`'s well, on its own: a flat bar in the well,
 /// out to its corners where the well has no line, else a hair in from it. The value is written over it.
 pub fn level_bar(t: &Tokens, fraction: f32) -> Div {
@@ -434,8 +379,48 @@ pub enum Button {
     /// A neutral button whose label is `danger`.
     Destructive,
 }
+/// The measures of a push button.
+#[derive(Clone, Copy, Debug)]
+pub struct ButtonSize {
+    pub height: f32,
+    pub radius: f32,
+    /// Room at each end of its content.
+    pub padding: f32,
+    pub text: f32,
+    pub weight: f32,
+}
+impl ButtonSize {
+    /// The size buttons have unless a surface asks for another.
+    pub fn regular(t: &Tokens, kind: Button) -> Self {
+        let height = t.metrics.control;
+        Self {
+            height,
+            radius: if t.aqua() { height / 2. } else { t.metrics.control_radius },
+            padding: if kind == Button::Quiet { t.space.md } else { t.space.lg },
+            text: t.typography.label,
+            weight: t.typography.medium_weight,
+        }
+    }
+}
+/// One segment of [`Kit::choices`].
+pub struct Choice {
+    pub label: SharedString,
+    /// Drawn in place of the label, which is then its tooltip.
+    pub symbol: Option<String>,
+    pub tip: Option<SharedString>,
+    pub on: bool,
+    /// Its width; segments that share the well equally have none.
+    pub width: Option<f32>,
+}
+/// Room between the well of [`Kit::choices`] and its segments, and between
+/// one segment and the next.
+pub fn choice_gap(t: &Tokens) -> f32 {
+    t.metrics.control_radius - t.metrics.inner_radius
+}
 /// Reports a control (by key) hovered or left.
 type Hover = Rc<dyn Fn(u64, bool, [Preset; 2], &mut App)>;
+/// A slider's knob, across.
+pub const SLIDER_KNOB: f32 = 14.;
 const WASH: [Preset; 2] = [Preset::HoverIn, Preset::HoverOut];
 
 /// `d` with the style's border, no thinner than `least`, drawn by `side`
@@ -565,6 +550,7 @@ pub struct Kit {
     washes: HashMap<u64, f32>,
     values: Rc<RefCell<HashMap<u64, Animated<1>>>>,
     hover: Hover,
+    pressed: Option<Option<u64>>,
 }
 impl Kit {
     /// `motion` reaches the view's own [`Motion`]; hovers update it and
@@ -583,6 +569,7 @@ impl Kit {
             scale: window.scale_factor(),
             washes: motion.washes(),
             values: motion.values.clone(),
+            pressed: None,
             hover: Rc::new(move |key, hovered, springs, cx| {
                 let _ = weak.update(cx, |view, cx| {
                     access(view).hovers.hover_on(key, hovered, springs, &tokens);
@@ -590,6 +577,51 @@ impl Kit {
                 });
             }),
         }
+    }
+    /// For a view that follows the press itself: the control (by key) that is
+    /// pressed with the pointer still on it. A kit that isn't told leaves the
+    /// pressed look to GPUI, which keeps it on when the pointer slides off.
+    pub fn with_press(mut self, pressed: Option<u64>) -> Self {
+        self.pressed = Some(pressed);
+        self
+    }
+    fn is_pressed(&self, key: u64) -> bool {
+        self.pressed.flatten() == Some(key)
+    }
+    /// `style` on `d` while the control `key` is pressed.
+    fn active(
+        &self,
+        mut d: Stateful<Div>,
+        key: u64,
+        style: impl FnOnce(StyleRefinement) -> StyleRefinement,
+    ) -> Stateful<Div> {
+        match self.pressed {
+            None => d.active_style(style),
+            Some(pressed) => {
+                if pressed == Some(key) {
+                    let pressed = style(StyleRefinement::default());
+                    d.style().refine(&pressed);
+                }
+                d
+            }
+        }
+    }
+    /// How much stronger a mark (a check, a switch, a slider's bar) is drawn
+    /// under the pointer and while pressed, as `text` ink.
+    fn lift(&self, key: u64) -> f32 {
+        self.t.translucency.hover * self.hovered(key)
+            + if self.is_pressed(key) { self.t.translucency.pressed } else { 0. }
+    }
+    /// The keyboard's ring round a control with corner `radius`, a hair off
+    /// it: neutral, and concentric with it.
+    pub fn focus_ring(&self, radius: f32) -> Div {
+        const OFF: f32 = 3.;
+        div()
+            .absolute()
+            .inset(px(-OFF))
+            .rounded(px(radius + OFF))
+            .border(px(1.5))
+            .border_color(ink(self.t.colors.focus, 0.7))
     }
     /// Attaches a [`ControlStyleRegistry`] override set for this frame.
     pub fn with_controls(mut self, controls: &ControlStyleRegistry) -> Self {
@@ -764,16 +796,49 @@ impl Kit {
         trail: Option<&str>,
         resolved: &ResolvedControlStyle,
     ) -> Stateful<Div> {
-        let (t, id, label) = (&self.t, id.into(), label.into());
+        let (t, label) = (&self.t, label.into());
         let (c, m) = (&t.colors, &t.metrics);
+        let fg = resolved.text().unwrap_or(Self::button_ink(t, kind));
+        let content = lead
+            .map(|s| self.symbol(s, m.symbol_inline, Weight::Medium, fg))
+            .into_iter()
+            .chain([label.clone().into_any_element()])
+            .chain(trail.map(|s| {
+                self.symbol(
+                    s,
+                    m.symbol_inline - 2.,
+                    Weight::Medium,
+                    resolved.muted_text_color.unwrap_or(c.muted),
+                )
+            }))
+            .collect();
+        self.push_button(id, label, kind, ButtonSize::regular(t, kind), content, resolved)
+    }
+    /// The ink of a button's words.
+    pub fn button_ink(t: &Tokens, kind: Button) -> u32 {
+        match kind {
+            // The editor's accent takes white; `selected_text` is for rows.
+            Button::Primary if t.aqua() => 0xffffff,
+            Button::Primary => t.colors.selected_text,
+            Button::Neutral => t.colors.text,
+            Button::Quiet => t.colors.secondary,
+            Button::Destructive => t.colors.danger,
+        }
+    }
+    /// A push button of any `size` around `content`; `label` names it.
+    pub fn push_button(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        kind: Button,
+        size: ButtonSize,
+        content: Vec<AnyElement>,
+        resolved: &ResolvedControlStyle,
+    ) -> Stateful<Div> {
+        let (t, id) = (&self.t, id.into());
+        let c = &t.colors;
         let k = key(&id);
-        let default_fg = match kind {
-            Button::Primary => c.selected_text,
-            Button::Neutral => c.text,
-            Button::Quiet => c.secondary,
-            Button::Destructive => c.danger,
-        };
-        let fg = resolved.text().unwrap_or(default_fg);
+        let fg = resolved.text().unwrap_or(Self::button_ink(t, kind));
         let pressed = t.translucency.pressed;
         let d = div()
             .id(id)
@@ -782,52 +847,158 @@ impl Kit {
             .items_center()
             .justify_center()
             .gap(px(t.space.xs))
-            .h(px(m.control))
-            .px(px(if kind == Button::Quiet {
-                t.space.md
-            } else {
-                t.space.lg
-            }))
-            .rounded(px(if t.aqua() { m.control / 2. } else { m.control_radius }))
+            .h(px(size.height))
+            .px(px(size.padding))
+            .rounded(px(size.radius))
             .text_role(t, Text::Label)
+            .text_size(px(size.text))
+            .font_weight(FontWeight(size.weight))
             .text_color(rgb(fg))
             .role(Role::Button)
-            .aria_label(label.clone())
-            .children(lead.map(|s| self.symbol(s, m.symbol_inline, Weight::Medium, fg)))
-            .child(label)
-            .children(trail.map(|s| {
-                self.symbol(
-                    s,
-                    m.symbol_inline - 2.,
-                    Weight::Medium,
-                    resolved.muted_text_color.unwrap_or(c.muted),
-                )
-            }));
+            .aria_label(label.into())
+            .children(content);
         let d = match kind {
             Button::Primary => {
-                let (accent, edge) = (c.accent, pm_design::mix(c.accent, 0x000000, 0.28));
-                d.bg(rgb(accent))
+                let edge = pm_design::mix(c.accent, 0x000000, 0.28);
+                d.bg(rgb(c.accent))
                     .shadow(vec![
                         shadow(ink(0xffffff, 0.24), 0.5, 0., 0., true),
                         shadow(ink(edge, 0.9), 0., 0., 0.5, false),
                         shadow(ink(edge, 0.35), 1., 2., 0., false),
                     ])
-                    .when(t.aqua(), |d| d.shadow_none().text_color(rgb(0xffffff)))
-                    .active_style(move |s| s.bg(rgb(pm_design::mix(accent, 0x000000, 0.12))))
+                    .when(t.aqua(), |d| d.shadow_none())
             }
             Button::Neutral | Button::Destructive => {
-                let (raised, text) = (c.raised, c.text);
-                d.bg(rgb(raised))
-                    .shadow(control_edge(t))
-                    .active_style(move |s| s.bg(rgb(pm_design::mix(raised, text, pressed))))
+                d.bg(rgb(c.raised)).shadow(control_edge(t))
             }
-            Button::Quiet => {
-                let text = c.text;
-                d.active_style(move |s| s.bg(ink(text, pressed)))
-            }
+            Button::Quiet => d,
         };
         let d = apply_resolved_interactive(d, resolved);
-        if resolved.hover_fill.is_some() { d } else { self.wash(d, k, resolved.radius) }
+        let active = resolved.active_fill.map(rgb).unwrap_or(match kind {
+            Button::Primary => rgb(pm_design::mix(c.accent, 0x000000, 0.12)),
+            Button::Neutral | Button::Destructive => rgb(pm_design::mix(c.raised, c.text, pressed)),
+            Button::Quiet => ink(c.text, pressed),
+        });
+        let d = self.active(d, k, |s| s.bg(active));
+        if resolved.hover_fill.is_some() { d } else { self.wash(d, k, resolved.radius_or(size.radius)) }
+    }
+    /// A few exclusive choices as one well (language §9), `height` high: the
+    /// chosen one is a step brighter, concentric inside it, and the brighter
+    /// step glides to the next choice. With widths of their own the segments
+    /// stand side by side; without, they share the room the well is given.
+    pub fn choices(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        options: &[Choice],
+        chosen: Option<usize>,
+        height: f32,
+        resolved: &ResolvedControlStyle,
+    ) -> Stateful<Div> {
+        let (t, id) = (&self.t, id.into());
+        let (c, m) = (&t.colors, &t.metrics);
+        let pad = choice_gap(t);
+        let radius = resolved.radius_or(if height < m.control { m.inner_radius } else { m.control_radius });
+        let inner = t.radius.nested(radius, pad);
+        let n = options.len().max(1) as f32;
+        let widths: Option<Vec<f32>> = options.iter().map(|o| o.width).collect();
+        // Where the brighter step is: it glides from choice to choice.
+        let step = chosen.filter(|i| *i < options.len()).map(|i| {
+            let lit = div()
+                .h_full()
+                .rounded(px(inner))
+                .bg(resolved.selected_fill.map_or(ink(c.text, t.translucency.selected), rgb));
+            let glide = |part: &str, to: f32| {
+                self.animate(key(&format!("{id}.{part}")), to, Some(Preset::Layout))
+            };
+            match &widths {
+                Some(w) => {
+                    let x = pad + w[..i].iter().map(|w| w + pad).sum::<f32>();
+                    lit.absolute().top(px(pad)).bottom(px(pad)).h_auto()
+                        .left(px(glide("x", x)))
+                        .w(px(glide("w", w[i])))
+                        .into_any_element()
+                }
+                // The track reaches one gap past the last segment, so each
+                // takes the same share of it.
+                None => div()
+                    .absolute()
+                    .top(px(pad)).bottom(px(pad)).left(px(pad)).right(px(0.))
+                    .child(
+                        div()
+                            .absolute()
+                            .h_full()
+                            .left(relative(glide("at", i as f32) / n))
+                            .w(relative(1. / n))
+                            .pr(px(pad))
+                            .child(lit),
+                    )
+                    .into_any_element(),
+            }
+        });
+        let d = div()
+            .id(id.clone())
+            .role(Role::RadioGroup)
+            .aria_label(label.into())
+            .relative()
+            .h(px(height))
+            .p(px(pad))
+            .gap(px(pad))
+            .flex()
+            .text_role(t, Text::Body)
+            .well(t, radius);
+        apply_resolved_box(d, &resolved.clone().with_stock_radius(radius))
+            .children(step)
+            .children(options.iter().enumerate().map(|(i, option)| {
+                let selected = chosen == Some(i);
+                let id: SharedString = format!("{id}.{i}").into();
+                let k = key(&id);
+                let fg = if !option.on {
+                    c.faint
+                } else if selected {
+                    resolved.selected_text().unwrap_or(c.text)
+                } else {
+                    resolved.text().unwrap_or(c.secondary)
+                };
+                let tip = option.tip.clone().or(option.symbol.is_some().then(|| option.label.clone()));
+                let d = div()
+                    .id(id)
+                    .role(Role::RadioButton)
+                    .aria_label(option.label.clone())
+                    .aria_toggled(if selected { Toggled::True } else { Toggled::False })
+                    .aria_position_in_set(i + 1)
+                    .aria_size_of_set(options.len())
+                    .aria_disabled(!option.on)
+                    .h_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(inner))
+                    .text_color(rgb(fg))
+                    .map(|d| match option.width {
+                        Some(w) => d.flex_none().w(px(w)),
+                        None => d.flex_1(),
+                    })
+                    .when_some(tip.filter(|tip| option.symbol.is_some() || *tip != option.label), |d, tip| {
+                        d.tooltip(self.tooltip(tip))
+                    })
+                    .child(match &option.symbol {
+                        Some(name) => self.symbol(name, m.symbol_panel, Weight::Regular, fg),
+                        None => div()
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .text_fade(px(12.))
+                            .child(option.label.clone())
+                            .into_any_element(),
+                    });
+                if !option.on {
+                    return d;
+                }
+                let d = self.active(d, k, |s| s.bg(ink(c.text, t.translucency.pressed)));
+                if selected { self.track_hover(d.relative(), k) } else { self.wash(d, k, inner) }
+            }))
+            .child(self.settle())
     }
     /// A square icon button; `selected` is the raised neutral on state.
     pub fn icon_button(
@@ -899,8 +1070,8 @@ impl Kit {
             .when(selected, |d| {
                 d.bg(rgb(c.raised)).shadow(control_edge(t))
             })
-            .when(!selected, |d| {
-                d.active_style(move |s| s.bg(ink(text, pressed)))
+            .map(|d| {
+                if selected { d } else { self.active(d, k, |s| s.bg(ink(text, pressed))) }
             });
         let d = apply_resolved_interactive(d, &resolved.clone().when_selected(selected));
         if selected || resolved.hover_fill.is_some() {
@@ -948,12 +1119,24 @@ impl Kit {
     /// macOS 26 (54×28 at regular size: a wide capsule knob in a capsule
     /// track) at the small size, and its knob slides on the layout spring.
     pub fn switch(&self, id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-        let (t, id) = (&self.t, id.into());
+        let id = id.into();
+        let resolved = self.resolve_control("switch", "panel", "kit.switch", id.as_ref());
+        self.switch_with_resolved(id, on, &resolved)
+    }
+    /// How wide and high a switch is.
+    pub fn switch_size(t: &Tokens) -> (f32, f32) {
+        if t.aqua() { (32., 18.) } else { (36., 19.) }
+    }
+    pub(crate) fn switch_with_resolved(
+        &self,
+        id: SharedString,
+        on: bool,
+        resolved: &ResolvedControlStyle,
+    ) -> Stateful<Div> {
+        let t = &self.t;
         let c = &t.colors;
         let k = key(&id);
-        let resolved = self.resolve_control("switch", "panel", "kit.switch", id.as_ref());
-        let (w, h, pad): (f32, f32, f32) =
-            if t.aqua() { (32., 18., 2.) } else { (36., 19., 2.) };
+        let ((w, h), pad) = (Self::switch_size(t), 2.);
         let at = animate(&self.values, k, f32::from(on), t.spring(Preset::Layout)).clamp(-0.1, 1.1);
         let values = self.values.clone();
         let knob = h - 2. * pad;
@@ -962,6 +1145,7 @@ impl Kit {
         let on_bg = resolved.selected_fill.or(resolved.accent)
             .unwrap_or(if t.aqua() { 0xf86a19 } else { c.text });
         let track_bg = pm_design::mix(off_bg, on_bg, at.clamp(0., 1.));
+        let track_bg = pm_design::mix(track_bg, if on { c.panel } else { c.text }, self.lift(k));
         let mut knob_div = div()
             .absolute()
             .top(px(pad))
@@ -1003,20 +1187,33 @@ impl Kit {
         if resolved.explicit_radius {
             d = d.rounded(px(resolved.radius));
         }
-        framed(d, &resolved, 1., Styled::border).when(resolved.hidden, |d| d.hidden())
+        framed(d, resolved, 1., Styled::border).when(resolved.hidden, |d| d.hidden())
     }
     /// A checkbox (16 pt, 4 pt corner) or, with `round`, a radio button. On
     /// is a fill in the check's ink with the mark in the panel colour; off
     /// is a wash and a ring of the same ink. The ink is the look's
     /// checkbox family (`checkbox.ink`), `text` in the stock look.
     pub fn check(&self, id: impl Into<SharedString>, on: bool, round: bool) -> Stateful<Div> {
-        let (t, id) = (&self.t, id.into());
+        let id = id.into();
+        let resolved = self.resolve_control("checkbox", "panel", "kit.checkbox", id.as_ref());
+        self.mark(id, if on { Toggled::True } else { Toggled::False }, round, resolved)
+    }
+    /// [`Self::check`], which may also stand between on and off (`Mixed`):
+    /// some of what it stands for is on. A dash says so.
+    pub(crate) fn mark(
+        &self,
+        id: SharedString,
+        state: Toggled,
+        round: bool,
+        resolved: ResolvedControlStyle,
+    ) -> Stateful<Div> {
+        let t = &self.t;
+        let on = state != Toggled::False;
+        let lift = self.lift(key(&id));
         let c = &t.colors;
         let check = t.look_ink(Slot::checkbox_ink(on), Host::Kit).rgb;
         let size = 16.;
-        let resolved = self
-            .resolve_control("checkbox", "panel", "kit.checkbox", id.as_ref())
-            .with_stock_radius(t.radius.xs);
+        let resolved = resolved.with_stock_radius(t.radius.xs);
         let d = div()
             .id(id)
             .flex()
@@ -1030,7 +1227,7 @@ impl Kit {
             } else {
                 Role::CheckBox
             })
-            .aria_toggled(if on { Toggled::True } else { Toggled::False });
+            .aria_toggled(state);
         let d = if on {
             let on_fill = resolved
                 .selected_fill
@@ -1038,19 +1235,20 @@ impl Kit {
                 .or(resolved.fill)
                 .unwrap_or(check);
             let mark_color = resolved.active_text_color.unwrap_or(c.panel);
-            d.bg(rgb(on_fill)).child(if round {
+            d.bg(rgb(pm_design::mix(on_fill, c.panel, lift))).child(if round {
                 div()
                     .size(px(6.))
                     .rounded_full()
                     .bg(rgb(mark_color))
                     .into_any_element()
             } else {
-                self.symbol("checkmark", 10., Weight::Semibold, mark_color)
+                let name = if state == Toggled::Mixed { "minus" } else { "checkmark" };
+                self.symbol(name, 10., Weight::Semibold, mark_color)
             })
         } else {
             let off = d.bg(match resolved.fill {
-                Some(fill) => rgb(fill),
-                None => ink(check, t.translucency.hover),
+                Some(fill) => rgb(pm_design::mix(fill, c.text, lift)),
+                None => ink(check, t.translucency.hover + lift),
             });
             if resolved.shadow == Some(false) {
                 off
@@ -1063,9 +1261,18 @@ impl Kit {
     /// A slider at `value` (0–1): a hairline track, the travelled part in
     /// `text` ink, a raised round knob. The view handles the drag.
     pub fn slider(&self, id: impl Into<SharedString>, value: f32) -> Stateful<Div> {
-        let (t, c, id) = (&self.t, &self.t.colors, id.into());
+        let id = id.into();
         let resolved = self.resolve_control("slider", "panel", "kit.slider", id.as_ref());
-        let (knob, value) = (14., value.clamp(0., 1.));
+        self.slider_with_resolved(id, value, &resolved)
+    }
+    pub(crate) fn slider_with_resolved(
+        &self,
+        id: SharedString,
+        value: f32,
+        resolved: &ResolvedControlStyle,
+    ) -> Stateful<Div> {
+        let (t, c, k) = (&self.t, &self.t.colors, key(&id));
+        let (knob, value) = (SLIDER_KNOB, value.clamp(0., 1.));
         let mut track = div()
             .w_full()
             .h(px(4.))
@@ -1076,7 +1283,7 @@ impl Kit {
             .h_full()
             .w(relative(value))
             .rounded_full()
-            .bg(travelled.map_or(ink(c.text, 0.62), rgb));
+            .bg(travelled.map_or(ink(c.text, 0.62 + self.lift(k)), rgb));
         let mut knob_el = div()
             .absolute()
             .left(relative(value))
@@ -1091,7 +1298,12 @@ impl Kit {
                 c.raised
             }))
             // The editor's knob has no line: its ink parts it from the track.
-            .when(!t.aqua(), |d| d.shadow(control_edge(t)));
+            .when(!t.aqua(), |d| d.shadow(control_edge(t)))
+            .when(self.is_pressed(k), |d| {
+                let halo = shadow(ink(c.text, t.translucency.pressed), 0., 0., 4., false);
+                let edge = if t.aqua() { vec![] } else { control_edge(t) };
+                d.shadow([vec![halo], edge].concat())
+            });
         if resolved.explicit_radius {
             let radius = px(resolved.radius);
             track = track.rounded(radius);
