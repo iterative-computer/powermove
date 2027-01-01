@@ -2902,7 +2902,13 @@ struct Tip {
     controls: ControlStyleRegistry,
 }
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // A menu that is open has said it already. The Mac's own menus take
+        // the pointer, and the tip goes with it.
+        #[cfg(not(target_os = "macos"))]
+        if crate::native::popup::is_open(_window) {
+            return div();
+        }
         let t = &self.tokens;
         let resolved = self
             .controls
