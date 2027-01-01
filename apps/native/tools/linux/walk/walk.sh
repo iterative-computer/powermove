@@ -12,6 +12,7 @@
 #   GRAB     a point of the viewer where that layer can be pulled, and
 #   SIZE     its width and height, 1280,720, and
 #   PICTURE  a piece of the viewer where it has a colour, "660,360 160x40"
+#   SILENT=1 where the app runs there is no sound device: it says so and plays
 #   QUICK=1  without video, sound and export: what software drawing can do
 #
 # PM_SCREEN and PM_SCALE are desktop.sh's: 2400x1500 at 1.5 is the same walk.
@@ -177,7 +178,9 @@ if [[ -z ${QUICK:-} ]]; then
     sleep 0.5
   fi
   key space
-  sleep 2
+  sleep 1
+  [[ -z ${SILENT:-} ]] || want 'No sound device' "$STATUS"
+  sleep 1
   second=$(grab "$seen")
   pic playing
   sleep 4
@@ -185,7 +188,9 @@ if [[ -z ${QUICK:-} ]]; then
   sleep 0.5
   [[ $first != "$second" ]] || broken "the picture stands still"
   ! find_words '00:00:00:00' 90,570,190,592 >/dev/null || broken "the time stands still"
-  if [[ -z ${PROJECT:-} ]]; then
+  if [[ -n ${SILENT:-} ]]; then
+    step "no sound device: it says so and plays in silence"
+  elif [[ -z ${PROJECT:-} ]]; then
     step "the sound of it"
     kill "$recorder"
     heard=$("$here/hear.py" "$OUT/played.raw")

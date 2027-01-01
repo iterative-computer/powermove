@@ -4454,8 +4454,9 @@ impl Controller {
             let first_draw = gpui_macos::hierarchy::DisplayPass::enter();
             let result = cx.open_window(
                 options
-                    // Settings uses AppKit chrome under its toolbar.
-                    .titlebar(settings.then(|| TitlebarOptions {
+                    // Settings uses AppKit chrome under its toolbar. Elsewhere
+                    // it draws the window's buttons itself.
+                    .titlebar((settings && cfg!(target_os = "macos")).then(|| TitlebarOptions {
                         title: Some("Settings".into()),
                         appears_transparent: false,
                         ..Default::default()
@@ -4470,6 +4471,7 @@ impl Controller {
                     }
                     #[cfg(not(target_os = "macos"))]
                     let chrome = if settings {
+                        window.set_window_title("Settings");
                         crate::settings_window::install(owner.clone(), cx)
                     } else {
                         None

@@ -105,6 +105,8 @@ struct Stage {
 struct Told {
     easing_skim: Option<Ticks>,
     updates: ViewerUpdates,
+    /// Since when sound plays that no device takes, and whether it was said.
+    unheard: Option<(Instant, bool)>,
     playing: Option<bool>,
     /// The playhead as extensions last heard it (`time`), and when.
     time: Option<(f64, Instant)>,
@@ -253,15 +255,40 @@ impl Stage {
             v.sync_easing_skim(&mut self.told.easing_skim, self.playing || playing, cx);
             self.tell_time(&clock, playing, v, cx);
         }
+        let peaks = meter_peaks(status);
+        self.say_unheard(status.audio_without_device, peaks, v, cx);
         let Some(timeline) = v.builtins.timeline.clone() else {
             return false;
         };
-        let peaks = meter_peaks(status);
         self.meter.step(
             peaks,
             self.playing,
             timeline.read(cx).audio_meter_reset_gen(),
         )
+    }
+
+    /// A computer without a sound device plays in silence: said once, when
+    /// there is something to hear. A device takes a moment to open.
+    fn say_unheard(
+        &mut self,
+        without_device: bool,
+        peaks: Option<[f64; 2]>,
+        v: &mut Controller,
+        cx: &mut Context<Controller>,
+    ) {
+        let said = self.told.unheard.is_some_and(|(_, said)| said);
+        if !without_device || !(self.playing || said) {
+            self.told.unheard = None;
+            return;
+        }
+        if peaks.is_none_or(|p| p.iter().all(|p| *p <= 0.)) {
+            return;
+        }
+        let (since, said) = self.told.unheard.get_or_insert((Instant::now(), false));
+        if !*said && since.elapsed() > Duration::from_secs(1) {
+            *said = true;
+            v.note("No sound device found. Playing without sound.".into(), cx);
+        }
     }
 
     /// Extensions hear of the transport, and caches go once it rests.

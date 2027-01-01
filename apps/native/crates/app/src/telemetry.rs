@@ -74,6 +74,13 @@ fn append_bounded_panic_log(path: &Path, entry: &str) {
     }
 }
 
+/// Where the program lies in memory: its headers are in its first page.
+#[cfg(target_os = "linux")]
+fn program_start() -> u64 {
+    // SAFETY: reads a number the kernel gave this process.
+    (unsafe { libc::getauxval(libc::AT_PHDR) }) & !0xfff
+}
+
 /// Persists every panic's location, payload message, and backtrace to a
 /// bounded local-only file (`<profile>/diagnostics/last-panic.log`) before
 /// unwinding can hit a non-unwinding FFI boundary (`extern "C" fn step` ->
@@ -105,7 +112,13 @@ fn install_local_panic_log(profile: &Path, app_version: &str, build: &str) {
             } else {
                 "<non-string panic payload>".to_owned()
             };
-            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let bt = std::backtrace::Backtrace::force_capture();
+            // The packed program holds no names: its addresses are read with
+            // the debug file of the same build (tools/linux/trace.py).
+            #[cfg(target_os = "linux")]
+            let bt = format!("program at {:#x}\n{bt:#}", program_start());
+            #[cfg(not(target_os = "linux"))]
+            let bt = bt.to_string();
             let entry = format_local_panic_entry(
                 now_ms,
                 &version,
