@@ -207,12 +207,16 @@ export interface ExportSnapshot {
     {
       available: boolean;
       never?: boolean;
+      /** H.264 can use the processor on a computer without HEVC. */
+      noHevc?: boolean;
+      needsOpenH264?: boolean;
       /** The codec an MP4 can be made in where the chosen one can't. */
       codec?: Codec;
       reason?: string;
       detail?: string;
     }
   >;
+  openH264?: boolean;
   run: Run;
 }
 const object = (x: unknown): x is Record<string, unknown> =>
@@ -870,6 +874,7 @@ export class ExportModel {
   /** Whether this computer makes a video of `options`, as far as is known. */
   makes({ format, codec }: { format: Format; codec?: Codec }) {
     const c = this.current.capabilities[format];
+    if (format === "mp4" && codec === "hevc" && c.noHevc) return false;
     return c.available || (!!c.codec && c.codec === (codec ?? "h264"));
   }
   chooseKind(kind: Kind) {
@@ -923,13 +928,16 @@ export class ExportModel {
   }
   /** Planner is native: exact ticks, endpoint rules and codec constraints stay in Rust.
    * Older async plan acks cannot overwrite a newer draft/summary. */
-  async refreshPlan() {
+  async refreshPlan(openH264?: boolean) {
     const version = ++this.planVersion;
     const draft = this.draftVersion;
     if (this.error) return;
     let ack;
     try {
-      ack = await this.command("export.plan", { options: json(this.options) });
+      ack = await this.command("export.plan", {
+        options: json(this.options),
+        ...(openH264 === undefined ? {} : { openH264 }),
+      });
     } catch (error) {
       if (
         !this.disposed &&
