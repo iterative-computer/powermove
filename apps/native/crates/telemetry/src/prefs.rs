@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 pub struct State {
     /// The distinct id: random, made on the first launch that sends.
     pub install_id: Option<String>,
+    /// The person has been told that this app sends (`lib::NOTICE`).
+    #[cfg(target_os = "linux")]
+    pub noticed: bool,
     /// Set while a session runs; still set at the next launch means the
     /// session did not end with a clean quit.
     pub session_open: bool,

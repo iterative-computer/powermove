@@ -95,8 +95,8 @@ stay. The `build=` in both is the commit:
 tools/linux/trace.py Powermove-debug last-panic.log
 ```
 
-Libraries that the graphics driver or the sound system also load come from
-the system. `lib/stand-in` holds ours for a system without them.
+Libraries that the graphics driver or the sound system also load, and
+Fontconfig, come from the system. `lib/stand-in` holds ours for a system without them.
 
 The folder and tarball contain the same files. Extract the folder anywhere,
 then run `Powermove/bin/powermove-native`. A desktop session supplies

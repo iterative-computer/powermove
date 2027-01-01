@@ -13,8 +13,11 @@ use fontique::{Collection, CollectionOptions, GenericFamily, SourceKind};
 use icu_properties::{PropertyNamesShort, props::Script};
 use read_fonts::{FileRef, TableProvider};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{CStr, OsStr};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::SystemTime;
 
 // Some advances differ between the designer’s Inter Variable and Google’s
 // Inter. Keep the latter for projects so existing titles wrap as before.
@@ -83,9 +86,69 @@ fn files(collection: &mut Collection) -> BTreeSet<PathBuf> {
 }
 
 pub(crate) fn available_files() -> Vec<PathBuf> {
-    files(&mut Collection::new(Default::default()))
-        .into_iter()
-        .collect()
+    files(&mut installed()).into_iter().collect()
+}
+
+/// The installed fonts as fontconfig lists them, read once and again only
+/// when one of its files or font folders changed: reading takes some
+/// milliseconds, and every edit, job and registry asks. A change met here
+/// is told like any other ([`system_fonts::changed`]), so call it without a
+/// lock a listener may want.
+fn installed() -> Collection {
+    static READ: Mutex<Option<(Places, Collection)>> = Mutex::new(None);
+    let mut read = READ.lock().unwrap();
+    if let Some((places, collection)) = read.as_ref()
+        && places.iter().all(|(path, then)| changed_at(path) == *then)
+    {
+        return collection.clone();
+    }
+    // Looked at before the fonts are read: a change meanwhile is seen next time.
+    let places = places();
+    let collection = Collection::new(CollectionOptions::default());
+    let again = read.replace((places, collection.clone())).is_some();
+    drop(read);
+    if again {
+        system_fonts::changed();
+    }
+    collection
+}
+
+/// Fontconfig's own files and the folders it looks for fonts in, there or
+/// not, each with when it last changed.
+type Places = Vec<(PathBuf, Option<SystemTime>)>;
+
+fn changed_at(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn places() -> Places {
+    use fontconfig_sys as fc;
+    let mut places = Places::new();
+    // SAFETY: the configuration is ours until destroyed, each list until
+    // done, and a name until the next one is asked for.
+    unsafe {
+        let config = fc::FcInitLoadConfigAndFonts();
+        if config.is_null() {
+            return places;
+        }
+        for list in [
+            fc::FcConfigGetConfigFiles(config),
+            fc::FcConfigGetFontDirs(config),
+        ] {
+            if list.is_null() {
+                continue;
+            }
+            while let Some(name) = fc::FcStrListNext(list).as_ref() {
+                let name = CStr::from_ptr(std::ptr::from_ref(name).cast()).to_bytes();
+                let path = PathBuf::from(OsStr::from_bytes(name));
+                let then = changed_at(&path);
+                places.push((path, then));
+            }
+            fc::FcStrListDone(list);
+        }
+        fc::FcConfigDestroy(config);
+    }
+    places
 }
 
 #[derive(Clone, Hash, Eq, PartialEq)]
@@ -223,25 +286,29 @@ impl Catalog {
         }
     }
 
-    fn current(collection: Option<&mut Collection>) -> Arc<Self> {
+    fn current() -> Arc<Self> {
         static CACHE: Mutex<Option<Arc<Catalog>>> = Mutex::new(None);
-        let mut cache = CACHE.lock().unwrap();
-        if let Some(c) = cache.as_ref()
-            && c.epoch == system_fonts::epoch()
-        {
-            return c.clone();
+        let known = |cache: &Option<Arc<Catalog>>| {
+            cache
+                .clone()
+                .filter(|catalog| catalog.epoch == system_fonts::epoch())
+        };
+        if let Some(catalog) = known(&CACHE.lock().unwrap()) {
+            return catalog;
         }
-        let catalog = Arc::new(match collection {
-            Some(collection) => Self::new(collection),
-            None => Self::new(&mut Collection::new(Default::default())),
-        });
+        let mut collection = installed();
+        let mut cache = CACHE.lock().unwrap();
+        if let Some(catalog) = known(&cache) {
+            return catalog;
+        }
+        let catalog = Arc::new(Self::new(&mut collection));
         *cache = Some(catalog.clone());
         catalog
     }
 }
 
 pub fn installed_family_axes(name: &str) -> Option<Vec<Axis>> {
-    let catalog = Catalog::current(None);
+    let catalog = Catalog::current();
     catalog
         .bundle
         .family(name)
@@ -275,11 +342,9 @@ pub struct LinuxRegistry {
 
 impl LinuxRegistry {
     pub fn new() -> Self {
-        let mut collection = Collection::new(CollectionOptions::default());
-        let catalog = Catalog::current(Some(&mut collection));
         Self {
-            collection,
-            catalog,
+            collection: installed(),
+            catalog: Catalog::current(),
             project: None,
             projects: HashMap::new(),
             files: HashMap::new(),
@@ -294,7 +359,7 @@ impl LinuxRegistry {
     }
 
     pub fn family_names(&self) -> Vec<String> {
-        let catalog = Catalog::current(None);
+        let catalog = Catalog::current();
         let mut names: Vec<_> = catalog
             .installed
             .families
@@ -383,8 +448,8 @@ impl LinuxRegistry {
 
     fn sync(&mut self) {
         if self.catalog.epoch != system_fonts::epoch() {
-            self.collection = Collection::new(Default::default());
-            self.catalog = Catalog::current(Some(&mut self.collection));
+            self.collection = installed();
+            self.catalog = Catalog::current();
             self.files.clear();
         }
     }
