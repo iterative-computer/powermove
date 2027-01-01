@@ -700,7 +700,7 @@ impl NpmRegistry {
         if let Some(net) = &self.net {
             return self.through(net.clone(), url, max_bytes);
         }
-        let mut child = std::process::Command::new("/usr/bin/curl")
+        let mut child = pm_environment::curl()?
             .arg("--disable")
             .args(extra)
             .args([

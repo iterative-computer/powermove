@@ -138,6 +138,7 @@ impl Download {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadFailure {
+    MissingCurl,
     Offline,
     Checksum,
     Cancelled,
@@ -145,6 +146,9 @@ pub enum DownloadFailure {
 }
 impl DownloadFailure {
     fn of(error: &std::io::Error) -> Self {
+        if error.get_ref().is_some_and(|e| e.is::<pm_environment::MissingCurl>()) {
+            return Self::MissingCurl;
+        }
         match error.kind() {
             std::io::ErrorKind::Interrupted => Self::Cancelled,
             std::io::ErrorKind::NotConnected | std::io::ErrorKind::TimedOut => Self::Offline,
@@ -155,6 +159,7 @@ impl DownloadFailure {
     /// One short line (Settings shows it under the row's title).
     pub fn message(self, runtime: &str) -> String {
         match self {
+            Self::MissingCurl => pm_environment::MissingCurl.to_string(),
             Self::Offline => format!("Couldn’t reach npm to download {runtime}. Check your connection."),
             Self::Checksum => "Download failed its checksum.".into(),
             Self::Cancelled => "Download cancelled.".into(),
@@ -3309,6 +3314,13 @@ for line in sys.stdin:
                 assert!(profile.path().join("codex-runtime/auth.json").exists());
             }
         }
+    }
+    #[test]
+    fn only_a_missing_curl_shows_the_install_instructions() {
+        let kind = std::io::ErrorKind::NotFound;
+        let error = std::io::Error::new(kind, pm_environment::MissingCurl);
+        assert_eq!(DownloadFailure::of(&error).message("Codex"), error.to_string());
+        assert_eq!(DownloadFailure::of(&kind.into()), DownloadFailure::Other);
     }
     #[test]
     fn a_network_failure_says_npm_couldnt_be_reached() {

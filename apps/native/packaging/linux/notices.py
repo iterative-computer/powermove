@@ -207,6 +207,7 @@ def write(root, sources, ffmpeg, oidn):
         shutil.copyfile(file, dest / f"{file.parent.name}-{file.name}")
     rust = Path(output("rustc", "--print", "sysroot")) / "share/doc/rust/COPYRIGHT-library.html"
     shutil.copyfile(rust, dest / "Rust-library.html")
+    speech = root / "lib/transcribe/contract.json"
     lines = [
         "Powermove credits and licences",
         "Powermove is distributed under the GNU Affero General Public License, version 3 or later (LICENSE).",
@@ -215,6 +216,8 @@ def write(root, sources, ffmpeg, oidn):
         "This software is based in part on the work of the FreeType Team (https://freetype.org).",
         "Inter and the other bundled fonts: fonts/. Keyboard layouts: ../xkb-data/copyright.",
         "Open Image Denoise and oneTBB: ../oidn/. Rust standard library: Rust-library.html.",
+        *([f"transcribe.cpp {json.loads(speech.read_text())['version']} (MIT), ggml, miniz and Silero VAD: transcribe/."]
+          if speech.exists() else []),
         "System library copyright files refer to /usr/share/common-licenses. Copies are in common-licenses/.",
         "Rust and JavaScript licences follow below. Crate sources, including MPL-covered files,",
         "are available by name and version at https://crates.io.",

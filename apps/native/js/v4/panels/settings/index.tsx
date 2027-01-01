@@ -519,6 +519,20 @@ function SpeechRow({
     !model.services ||
     model.pending.has(item.id) ||
     model.publication.speechLocal === false;
+  // The drawn form gives extra children of a row its full width. An
+  // installation hint beside Retry would squeeze the model name away.
+  const error = item.state === "error" && (
+    <div
+      role="status"
+      label={item.error ?? ""}
+      metadata={{
+        settingsLayout: "error",
+        symbol: "exclamationmark.triangle.fill",
+      }}
+    >
+      {item.error}
+    </div>
+  );
   return (
     <div role="group" label={item.name} metadata={{ settingsLayout: "row" }}>
       <RowCopy
@@ -568,16 +582,7 @@ function SpeechRow({
         )}
         {item.state === "error" && (
           <>
-            <div
-              role="status"
-              label={item.error ?? ""}
-              metadata={{
-                settingsLayout: "error",
-                symbol: "exclamationmark.triangle.fill",
-              }}
-            >
-              {item.error}
-            </div>
+            {!model.publication.drawn && error}
             <Button
               label="Retry"
               disabled={disabled}
@@ -586,6 +591,7 @@ function SpeechRow({
           </>
         )}
       </div>
+      {model.publication.drawn && error}
     </div>
   );
 }
