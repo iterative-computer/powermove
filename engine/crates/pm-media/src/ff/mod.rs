@@ -4,6 +4,7 @@
 
 pub mod alpha;
 pub mod decoder;
+pub(crate) mod hevc_item;
 mod sps;
 
 use crate::error::{MediaError, Result};
