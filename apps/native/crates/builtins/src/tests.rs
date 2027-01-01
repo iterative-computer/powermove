@@ -5449,6 +5449,11 @@ fn properties_show_the_3d_section_for_models_lights_and_cameras() {
     let p = presenter.snapshot(&mut model, 0., false).unwrap();
     assert_eq!(row(&p, "3d.extrude.surface").unwrap()["control"]["value"], "side");
     assert!(row(&p, "ms.front.roughness").is_none());
+    // Why the card draws no 3D is a sentence already; other reasons aren't.
+    presenter.failures = json!({"model": {"said": "3D needs another card."}, "lamp": "layer lamp: lost"});
+    assert_eq!(publish(&mut presenter, "model").1["target"]["first"]["error"], "3D needs another card.");
+    let lamp = publish(&mut presenter, "lamp").1;
+    assert!(lamp["target"]["first"]["error"].as_str().unwrap().starts_with("This 3D layer couldn’t"));
 }
 
 /// P1 (Sol, PM-750): Settings still says signed in, but Powermove refused

@@ -3166,8 +3166,9 @@ impl Window {
     }
 
     /// Returns the bounds of the current window in the global coordinate space, which could span across multiple displays.
+    /// Without the margin around it ([`Self::set_outer_margin`]).
     pub fn bounds(&self) -> Bounds<Pixels> {
-        self.platform_window.bounds()
+        self.platform_window.bounds().extend(self.margin.map(|side| -*side))
     }
 
     /// Renders the current frame's scene to a texture and returns the pixel data as an RGBA image.
@@ -10307,6 +10308,9 @@ mod tests {
                 assert_eq!(view.0, [point(px(10.), px(10.))], "the left side is tiled");
                 assert_eq!(window.outer_margin().left, px(0.));
                 assert_eq!(window.surface_bounds().size, full);
+                let platform = window.platform_window.bounds();
+                assert_eq!(window.bounds().size, view.1);
+                assert_eq!(window.bounds().origin, platform.origin + point(px(0.), px(24.)));
             })
             .unwrap();
 

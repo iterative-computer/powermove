@@ -20,10 +20,19 @@ pub fn traces(device: &wgpu::Device) -> bool {
         && device.adapter_info().device_type != wgpu::DeviceType::Cpu
 }
 
+/// Nobody has compared the pictures of other makers' cards yet. Who does sets
+/// `PM_3D_ANY_CARD=1`.
+fn tried(vendor: u32, any: bool) -> Result<(), String> {
+    if vendor == crate::NVIDIA || any {
+        return Ok(());
+    }
+    Err("3D isn’t available on AMD and Intel graphics cards yet".into())
+}
+
 /// The sentence of [`may_draw`] at the end of a failure that names the layer.
 pub fn refusal(failure: &str) -> Option<&str> {
     let why = failure.rsplit_once(": ").map_or(failure, |(_, why)| why);
-    (why.starts_with("3D needs ") || why.starts_with("3D at ")).then_some(why)
+    ["3D needs ", "3D at ", "3D isn’t "].iter().any(|s| why.starts_with(s)).then_some(why)
 }
 
 /// The memory all of this program's renderers were let have. It is given back
@@ -59,6 +68,7 @@ fn ask(
     if !traces(device) {
         return Err("3D needs a graphics card with hardware ray tracing, and Powermove found none".into());
     }
+    tried(device.adapter_info().vendor, std::env::var_os("PM_3D_ANY_CARD").is_some_and(|v| v == "1"))?;
     let mut shared = ROOM.lock().unwrap();
     let room = shared.upgrade();
     if !room.as_ref().is_some_and(enough) {
@@ -119,6 +129,17 @@ mod tests {
             assert!(held.is_none() && other.is_none() && ROOM.lock().unwrap().upgrade().is_none());
         } else {
             assert!(answer.unwrap_err().contains("doesn’t say how much is free"));
+        }
+    }
+
+    #[test]
+    fn other_makers_cards_wait_for_someone_to_try_them() {
+        let (amd, intel) = (0x1002, 0x8086);
+        assert!(tried(crate::NVIDIA, false).is_ok());
+        for card in [amd, intel] {
+            let why = format!("layer cube in c: {}", tried(card, false).unwrap_err());
+            assert_eq!(refusal(&why), Some("3D isn’t available on AMD and Intel graphics cards yet"));
+            assert!(tried(card, true).is_ok());
         }
     }
 

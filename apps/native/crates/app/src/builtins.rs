@@ -1356,7 +1356,10 @@ impl Controller {
             .map(|s| {
                 s.layer_failures
                     .iter()
-                    .map(|f| (f.layer.clone(), json!(f.message)))
+                    .map(|f| {
+                        let why = pm_engine_service::refusal_3d(&f.message);
+                        (f.layer.clone(), why.map_or(json!(f.message), |why| json!({"said": format!("{why}.")})))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -7311,6 +7314,10 @@ impl crate::gizmo::Host for ControllerDelegate {
     }
     fn outline_lock(&self, cx: &App) -> Option<crate::gizmo_layer::Lock> {
         Some(self.0.upgrade()?.read(cx).gizmo_lock.clone())
+    }
+    fn refuses_3d(&self, cx: &App) -> bool {
+        let viewer = self.0.upgrade();
+        viewer.is_some_and(|c| c.read(cx).viewer.as_ref().is_some_and(|v| v.status().refused_3d().is_some()))
     }
     fn pick_surface(
         &self,

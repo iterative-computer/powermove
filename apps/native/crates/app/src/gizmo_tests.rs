@@ -27,6 +27,7 @@ struct Recorder {
     /// How far the interface's one panel has moved.
     panel_shift: Cell<f64>,
     surface_pick: Cell<Option<SurfacePick>>,
+    refuses_3d: Cell<bool>,
     studio_view: Cell<Option<pm_engine_service::studio::FreeView>>,
     /// Every look handed to the viewer: `true` for the editor view.
     studio_looks: RefCell<Vec<bool>>,
@@ -295,6 +296,9 @@ impl Host for Recording {
     }
     fn focus_group(&self, group: Option<String>, _: &mut App) {
         self.0.focused_groups.borrow_mut().push(group);
+    }
+    fn refuses_3d(&self, _: &App) -> bool {
+        self.0.refuses_3d.get()
     }
     fn pick_surface(
         &self,
@@ -3543,6 +3547,26 @@ fn selected_2d_layer_drags_without_waiting_for_a_3d_surface(cx: &mut TestAppCont
     assert!(s.recorder.surface_pick.take().is_none());
 }
 
+/// Where the card draws no 3D, a click goes to what can be seen: a flat layer
+/// is chosen and dragged in one go, and the engine isn't asked for a surface.
+#[gpui::test]
+fn without_3d_a_flat_layer_takes_the_click(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    s.recorder.refuses_3d.set(true);
+    let before = s.pose().position;
+    let (body, ..) = s.points();
+    let (_sender, reply) = async_channel::bounded(1);
+    s.recorder.surface_pick.set(Some(reply));
+    select_ids(&mut s, cx, &[]);
+    click(&mut s, cx, body, Modifiers::none(), 1);
+    settle(cx, |_| selected(&s) == ["l0"]);
+    assert!(s.recorder.surface_pick.take().is_some());
+    s.refresh(cx);
+    let at = s.point_of(body);
+    s.drag(cx, at, point(px(40.), px(-10.)), Modifiers::secondary_key());
+    assert_eq!(s.pose().position, [before[0] + 40., before[1] - 10.]);
+}
+
 /// The engine's answer to the next surface question: `layer`, or nothing.
 fn surface_answers(s: &Stage, layer: Option<&str>) {
     let (sender, reply) = async_channel::bounded(1);
@@ -4578,7 +4602,7 @@ fn the_mouse_wheel_zooms_in_blenders_steps_and_pans_with_ctrl_or_shift(cx: &mut 
     in_3d(&mut s, cx);
     let h = applied(&s);
     let a = view(&s);
-    let notch = gpui::ScrollDelta::Lines(point(0., super::studio3d::NOTCH_LINES));
+    let notch = gpui::ScrollDelta::Lines(point(0., crate::gizmo::studio3d::NOTCH_LINES));
     scroll(&mut s, cx, notch, Modifiers::none());
     let b = view(&s);
     assert!((reach(a) / reach(b) - 1.2).abs() < 1e-6, "{} {}", reach(a), reach(b));
