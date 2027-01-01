@@ -942,7 +942,6 @@ fn words_new_extension_sheet_uses_the_standard_name_and_kind_fields() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "the File menu makes no extension here yet")]
 fn words_file_new_menu_offers_extension_creation() {
     let menus = pm_shell::menu::menus();
     let file = menus.iter().find(|(name, _)| *name == "File").unwrap();

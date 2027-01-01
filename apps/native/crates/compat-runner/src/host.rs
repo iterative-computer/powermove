@@ -732,6 +732,8 @@ struct Shared {
     /// pump): an export waits for its page as in a window, and a layout read
     /// waits the headless waits.
     paged: AtomicBool,
+    /// This system has no page to show one in (`no_page_comes`).
+    pageless: AtomicBool,
     wake: Arc<dyn Fn() + Send + Sync>,
     /// Running exports' realms and their pages.
     exports: Mutex<export::Exports>,
@@ -991,7 +993,8 @@ impl RealmEvents for Arc<Events> {
         // waits.
         let reading =
             self.shared.reader.load(Ordering::Acquire) == u64::from(self.writer.generation);
-        let missed = self.page_missed.load(Ordering::Acquire);
+        let missed = self.page_missed.load(Ordering::Acquire)
+            || self.shared.pageless.load(Ordering::Acquire);
         let headless = self.shared.paged.load(Ordering::Acquire);
         let wait = match (reading, missed, headless) {
             (false, true, _) => Duration::ZERO,
@@ -1309,6 +1312,7 @@ impl ExtensionHost {
             gates: Mutex::default(),
             reader: AtomicU64::new(0),
             paged: AtomicBool::new(false),
+            pageless: AtomicBool::new(false),
             wake: config.wake.clone(),
             exports: Mutex::default(),
             effects: Arc::default(),
@@ -1583,6 +1587,11 @@ impl ExtensionHost {
     /// for it before drawing, as in a window, instead of measuring nothing.
     pub fn pages_shown_without_a_window(&self) {
         self.shared.paged.store(true, Ordering::Release);
+    }
+    /// Where there is no WebKit: nothing waits for a page, and what an
+    /// extension measures in one has no size.
+    pub fn no_page_comes(&self) {
+        self.shared.pageless.store(true, Ordering::Release);
     }
     /// Feedback from an export realm's page, on a forwarding thread.
     pub fn export_page_sink(&self, job: &str) -> impl Fn(Value) + Send + 'static + use<> {
@@ -2184,8 +2193,9 @@ impl Owner {
                     kernel: self.config.kernel.clone(),
                     shared: self.shared.clone(),
                     closing: self.closing.clone(),
-                    pageless: self.config.owner.is_none()
-                        && !self.shared.paged.load(Ordering::Acquire),
+                    pageless: self.shared.pageless.load(Ordering::Acquire)
+                        || self.config.owner.is_none()
+                            && !self.shared.paged.load(Ordering::Acquire),
                     progress,
                 };
                 let spawned = thread::Builder::new()
