@@ -3384,6 +3384,14 @@ impl Controller {
                     .into_any_element(),
             );
         }
+        // Off the Mac its sheet is a card over the editor, which takes the
+        // panel's own height (`sheets::export`).
+        if id == "export" && !cfg!(target_os = "macos") {
+            let top = self.slot_elements("export.top", &t, window, cx);
+            let bottom = self.slot_elements("export.bottom", &t, window, cx);
+            let body = div().relative().flex().flex_col().min_h_0().children(top);
+            return Some(body.child(view).children(bottom).child(keep).into_any_element());
+        }
         let handle = self.builtins.scrolls.entry(id.into()).or_default().clone();
         let thumb = PanelThumb::sync(
             &mut self.builtins.thumbs,

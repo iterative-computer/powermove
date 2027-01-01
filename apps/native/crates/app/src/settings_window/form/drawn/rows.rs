@@ -175,7 +175,7 @@ impl Draw<'_, '_> {
                     field.set_placeholder(placeholder);
                 }
                 if number {
-                    field.set_number_reader(Rc::new(crate::v4_view::read_number));
+                    field.set_number_reader(std::rc::Rc::new(crate::v4_view::read_number));
                     field.set_unit(
                         node.props.get("unit").and_then(Value::as_str).map(|unit| unit.to_owned().into()),
                     );
