@@ -90,10 +90,7 @@ impl std::fmt::Debug for RenderFonts {
 impl RenderFonts {
     pub fn new(broker: FontBroker) -> Self {
         #[cfg(target_os = "linux")]
-        if !pm_text::registry::BUNDLED_FONTS.is_empty() {
-            pm_media::image::svg::set_desktop_fonts(svg_fonts::selector);
-            pm_vector::render::svg::set_desktop_fonts(svg_fonts::selector);
-        }
+        install_svg_fonts();
         RenderFonts {
             broker,
             health: FontHealth::default(),
@@ -166,8 +163,16 @@ impl RenderFonts {
     }
 }
 
-/// Only the app and its rendering child construct a live RenderFonts.
-/// A sent folder must never acquire a worker's local fonts.
+/// Desktop SVG imports can precede the first renderer (including in MCP).
+/// A replay-only worker has no bundled fonts and must require outlines.
+#[cfg(target_os = "linux")]
+pub fn install_svg_fonts() {
+    if !pm_text::registry::BUNDLED_FONTS.is_empty() {
+        pm_media::image::svg::set_desktop_fonts(svg_fonts::selector);
+        pm_vector::render::svg::set_desktop_fonts(svg_fonts::selector);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod svg_fonts {
     use pm_media::image::svg::usvg::{self, fontdb};
