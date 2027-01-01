@@ -75,7 +75,7 @@ pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
         .map(|(index, l)| {
             let d = &l["d"];
             let remapped = switched_on(&d["timeRemap"]) && d["sourceTime"].is_object();
-            let varying = animated(&d["speed"]) || remapped;
+            let varying = animated(&d["speed"]) || animated(&d["trim"]) || remapped;
             let speed = number(&d["speed"], 1.);
             Target {
                 name: l["name"].as_str().unwrap_or("Clip").into(),
@@ -752,6 +752,9 @@ mod tests {
         assert_eq!(found[0].linear, Some((3., 2.)));
         assert_eq!(found[0].index, 0);
         assert_eq!(found[1].linear, None);
+        let keyed = json!({"layers":[{"id":"a","type":"video","name":"A","from":0,"dur":4,
+            "d":{"asset":"m1","trim":{"v":0,"kf":[{"t":0,"v":0},{"t":4,"v":10}]}}}]});
+        assert_eq!(targets(&keyed, &["a".into()])[0].linear, None, "its trim is read at each time");
         assert!(targets(&comp, &["b".into()]).is_empty());
     }
     /// A vertical composition's captions are cut for short lines: w188's
