@@ -126,8 +126,9 @@ impl Refresh {
         self.pending = None;
         self.retry_pending = false;
     }
-    /// A file became available without changing the document's inputs.
-    /// Keep the display paths and coalesce retries behind any current read.
+    /// A linked folder was scanned or a cloud file became available.
+    /// Keep the current paths until the next read lands. Resetting here
+    /// would let an export freeze an empty catalog during a rescan.
     pub(crate) fn retry(&mut self) {
         self.settled = None;
         self.resolved = false;

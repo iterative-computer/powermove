@@ -2621,7 +2621,7 @@ impl Controller {
         }
         if let Some(runtime) = self.builtins.runtime.clone() {
             if self.linked_sync.update(&p, runtime) {
-                self.media_refresh.reset();
+                self.media_refresh.retry();
             }
         }
         self.refresh_media(cx);
