@@ -279,15 +279,46 @@ pub(super) fn join_group(leader: isize, number: isize, at: Option<usize>, cx: &m
     });
     sync(old.tabs.into_iter().chain(group_of(number).tabs));
 }
+fn only_home(number: isize) -> bool {
+    host_of(number).is_some_and(|host| host.try_borrow().is_ok_and(|host| host.only_home()))
+}
 /// Every other window's tabs come into `number`'s, which goes on showing it.
+/// A window with nothing but Home closes.
 pub(super) fn merge_all(number: isize, cx: &mut App) {
-    let others: Vec<isize> = GROUPS.with_borrow(|groups| {
-        groups.iter().filter(|g| !g.tabs.contains(&number)).flat_map(|g| g.tabs.clone()).collect()
+    let others = GROUPS.with_borrow(|groups| {
+        groups.iter().filter(|g| !g.tabs.contains(&number)).map(|g| g.tabs.clone()).collect::<Vec<_>>()
     });
-    for other in others {
-        join_group(number, other, None, cx);
+    if others.is_empty() {
+        return;
+    }
+    for tabs in others {
+        match tabs[..] {
+            [tab] if only_home(tab) => route(tab, "closeTab"),
+            _ => tabs.into_iter().for_each(|tab| join_group(number, tab, None, cx)),
+        }
     }
     select(number, cx);
+}
+/// "Open Projects In" changed: Tabs joins the windows into `number`'s,
+/// Separate Windows gives every tab behind another a window of its own.
+pub(super) fn follow_setting(number: isize, tabs: bool, cx: &mut App) {
+    if tabs {
+        return merge_all(number, cx);
+    }
+    let behind: Vec<isize> = GROUPS.with_borrow(|groups| {
+        groups.iter().flat_map(|g| g.tabs.iter().copied().filter(|tab| *tab != g.front)).collect()
+    });
+    if behind.is_empty() {
+        return;
+    }
+    for tab in behind {
+        if only_home(tab) {
+            route(tab, "closeTab");
+        } else {
+            detach(tab, cx);
+        }
+    }
+    forward(number, cx);
 }
 /// The place a restored tab had, kept until it joins its window again.
 pub(super) fn set_restored_index(number: isize, index: usize) {
