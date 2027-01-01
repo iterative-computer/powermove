@@ -15,7 +15,7 @@ use crate::trace::{Trace, now};
 use anyhow::{Context, Result, bail};
 use pm_gpu::{
     Gpu,
-    share::{OpenedPicture, SharedPicture},
+    share::{Card, OpenedPicture, ShareError, SharedPicture},
 };
 use pm_protocol::{
     common::{Size, Ticks},
@@ -114,6 +114,7 @@ pub(crate) fn read(surface: &Surface) -> (usize, Vec<u8>) {
 /// The device of the present pass: one for all engines of the process.
 struct Presenter {
     gpu: Gpu,
+    card: Card,
     layout: wgpu::BindGroupLayout,
     /// Into the window's picture, a capture's, and a plain copy.
     window: wgpu::RenderPipeline,
@@ -121,22 +122,30 @@ struct Presenter {
     copy: wgpu::RenderPipeline,
     lost: Arc<AtomicBool>,
 }
+static PRESENTER: Mutex<Weak<Presenter>> = Mutex::new(Weak::new());
+/// The engine leaves its card: see [`crate::window_card::keep`].
+pub(crate) fn keep_presenter() {
+    if let Some(presenter) = PRESENTER.lock().unwrap_or_else(|e| e.into_inner()).upgrade() {
+        crate::window_card::keep(presenter.gpu.device.clone());
+    }
+}
 impl Presenter {
-    /// The one in use, or another when it was lost.
-    fn get() -> Result<Arc<Self>> {
-        static PRESENTER: Mutex<Weak<Presenter>> = Mutex::new(Weak::new());
+    /// The one in use, or another when it was lost or isn't on `card`, the
+    /// engine's.
+    fn get(card: Card) -> Result<Arc<Self>> {
         let mut kept = PRESENTER.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(presenter) = kept.upgrade()
+            && presenter.card == card
             && !presenter.lost.load(Ordering::Acquire)
         {
             return Ok(presenter);
         }
-        let presenter = Arc::new(Self::new()?);
+        let presenter = Arc::new(Self::new(card)?);
         *kept = Arc::downgrade(&presenter);
         Ok(presenter)
     }
-    fn new() -> Result<Self> {
-        let gpu = Gpu::new("pm-screen")?;
+    fn new(card: Card) -> Result<Self> {
+        let gpu = Gpu::on(card, "pm-screen")?;
         let device = &gpu.device;
         let lost = Arc::new(AtomicBool::new(false));
         let flag = lost.clone();
@@ -230,6 +239,7 @@ impl Presenter {
             copy,
             lost,
             gpu,
+            card,
         })
     }
     fn draw(
@@ -381,9 +391,10 @@ struct Reading {
 /// is while a clone of this is held.
 #[derive(Clone)]
 pub struct ScreenPicture {
-    /// On the window's device: display-encoded sRGB, opaque, of `output`'s
-    /// size.
+    /// On `device`, the window's: display-encoded sRGB, opaque, of `output`'s
+    /// size. No other device can paint it.
     pub texture: Arc<wgpu::Texture>,
+    pub device: wgpu::Device,
     pub stamp: Stamp,
     /// The start of the frame it shows.
     pub time: Ticks,
@@ -483,12 +494,20 @@ impl Slot {
         let shown = slots.shown.as_mut()?;
         if shown.lent.as_ref().is_none_or(|(on, _)| on != device) {
             let opened = shown.picture.on(device);
-            let opened = opened.inspect_err(|error| eprintln!("Viewer picture: {error}")).ok()?;
+            // One of the card before, until the engine has followed the window.
+            let opened = opened
+                .inspect_err(|error| {
+                    if !matches!(error.downcast_ref(), Some(ShareError::OtherCard)) {
+                        eprintln!("Viewer picture: {error}");
+                    }
+                })
+                .ok()?;
             let texture = opened.lend(shown.picture.clone());
             shown.lent = Some((device.clone(), Arc::new(texture)));
         }
         Some(ScreenPicture {
             texture: shown.lent.as_ref()?.1.clone(),
+            device: device.clone(),
             stamp: shown.stamp,
             time: shown.time,
             output: shown.output,
@@ -618,14 +637,14 @@ impl Display {
             }
         })?;
         let (shows, show) = mpsc::channel::<Option<Show>>();
-        let far = progress.clone();
+        let (far, card) = (progress.clone(), Card::of(&gpu.device));
         threads.spawn("pm-screen", move || {
             crate::qos::set_interactive_qos();
             // Held until a picture holds it (`expect_picture`).
             let mut ready = None;
             for show in show {
                 let Some(show) = show else {
-                    ready = Presenter::get().ok();
+                    ready = card.and_then(|card| Presenter::get(card).ok());
                     continue;
                 };
                 let mut state = far.state.lock().unwrap();
@@ -827,7 +846,7 @@ impl Show {
     }
     /// The same picture for the second window, after the viewer has its own.
     fn draw_beside(&self, beside: &Beside, stamp: Stamp) -> Result<()> {
-        let presenter = Presenter::get()?;
+        let presenter = Presenter::get(self.surface.shared.card())?;
         let source = self.surface.on(&presenter)?;
         let output = beside.output;
         let target = beside.slot.free(&presenter, Size::new(output.width, output.height))?;
@@ -855,7 +874,7 @@ impl Show {
         Ok(())
     }
     fn draw(&self) -> Result<()> {
-        let presenter = Presenter::get()?;
+        let presenter = Presenter::get(self.surface.shared.card())?;
         let source = self.surface.on(&presenter)?;
         let size = Size::new(self.output.width, self.output.height);
         let mut encoder = presenter.gpu.device.create_command_encoder(&Default::default());

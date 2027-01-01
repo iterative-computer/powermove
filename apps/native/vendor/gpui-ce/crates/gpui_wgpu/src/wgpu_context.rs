@@ -749,8 +749,8 @@ impl WgpuContext {
         // 1. ZED_DEVICE_ID match — explicit user override
         // 2. Device type (Discrete > Integrated > Other > Virtual > Cpu).
         //    "Other" ranks above "Virtual" because OpenGL seems to count as "Other".
-        //    Powermove: before the compositor's GPU, because the engine takes the
-        //    fastest card and its pictures only reach a window on the same one.
+        //    Powermove: before the compositor's GPU, because the engine draws on
+        //    the card chosen here, and has the most to draw.
         // 3. Compositor GPU match — the GPU the display server is rendering on
         // 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
         adapters.sort_by_key(|adapter| {

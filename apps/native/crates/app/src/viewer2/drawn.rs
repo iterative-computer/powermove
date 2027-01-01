@@ -143,8 +143,12 @@ impl Picture {
         if fits != self.output.get() || self.second.missed() {
             let _ = self.controller.update(cx, |v, _| v.options_applied());
         }
-        let context = gpui_wgpu::WgpuContextHandle::from_window(window);
-        if let Some(new) = context.and_then(|context| self.second.picture(context.device()))
+        let Some(context) = gpui_wgpu::WgpuContextHandle::from_window(window) else { return };
+        // A window on a new device can't paint the one it had.
+        if self.shown.as_ref().is_some_and(|old| old.device != *context.device()) {
+            self.shown = None;
+        }
+        if let Some(new) = self.second.picture(context.device())
             && Some((new.output.width, new.output.height))
                 == self.output.get().map(|o| (o.width, o.height))
             && self.shown.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.texture, &new.texture))
