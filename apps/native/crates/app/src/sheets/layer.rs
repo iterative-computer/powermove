@@ -211,15 +211,22 @@ impl Layer {
         window.refresh();
     }
     fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(card) = self.cards.last() else { return false };
+        let Some((card, below)) = self.cards.split_last() else { return false };
+        // A sheet's first field asks for the keyboard as it is drawn, which
+        // may be after the question over it did: the topmost has it.
+        let below = below.iter().any(|card| card.focus.contains_focused(window, cx));
+        if below {
+            card.focus.focus(window, cx);
+        }
         // An open menu has the keyboard to itself.
         let own = window.focused(cx).is_none_or(|f| f == self.focus) || card.focus.contains_focused(window, cx);
-        if !own {
+        if !own && !below {
             return false;
         }
         // The window below keeps its shortcuts to itself: only those that
         // edit a field are let through.
         (card.key)(key, window, cx)
+            || below
             || (key.modifiers.secondary() || key.modifiers.alt)
                 && key.key_char.is_none()
                 && !matches!(
