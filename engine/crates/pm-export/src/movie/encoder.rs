@@ -194,6 +194,12 @@ impl Encoder {
             c.max_b_frames = if backend == Backend::Nvenc && !web { 3 } else { 0 };
             c.bit_rate = i64::from(spec.codec.bitrate_bps().unwrap_or(0));
             c.rc_max_rate = 2 * c.bit_rate;
+            // OpenH264 otherwise writes one slice on one core. Keep small
+            // pictures whole, where the extra slice edges cost more.
+            if backend == Backend::OpenH264 && c.width * c.height >= 1920 * 1080 {
+                c.slices = 4;
+                c.thread_count = 4;
+            }
             let (primaries, transfer, matrix) = spec.tags.cicp();
             c.color_primaries = primaries.into();
             c.color_trc = transfer.into();

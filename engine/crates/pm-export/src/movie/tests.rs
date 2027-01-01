@@ -530,6 +530,42 @@ fn software_movie_at_sixty_frames_per_second() {
 
 #[cfg(not(feature = "lossless"))]
 #[test]
+#[ignore = "needs Cisco’s OpenH264 library loaded in the test process"]
+fn software_uhd_at_sixty_frames_per_second() {
+    use crate::convert::{Plane, PlaneData};
+    pm_media::ff::init();
+    let dir = Scratch::new("uhd");
+    let spec = ExportSpec {
+        width: 3840,
+        height: 2160,
+        frames: 60,
+        rate: Rate::FPS_60,
+        codec: Codec::H264 { bitrate_bps: 40_000_000, web: false },
+        destination: dir.0.join("movie.mp4"),
+        ..card::h264()
+    };
+    let input = EncoderInput {
+        format: spec.input_format(),
+        width: spec.width,
+        height: spec.height,
+        planes: [2160, 1080]
+            .into_iter()
+            .map(|rows| Plane { data: PlaneData::U8(vec![128; rows * 3840]), row_samples: 3840, rows })
+            .collect(),
+        light: None,
+    };
+    let encoder = Encoder::open(&spec, encoder::Backend::OpenH264).unwrap();
+    let sink = MovieSink::with_encoder(&spec, encoder).unwrap();
+    let mut to = Pipeline::new(spec.clone(), sink).unwrap();
+    for _ in 0..spec.frames {
+        to.push_encoder_input(&input).unwrap();
+    }
+    let made = to.finish().unwrap();
+    assert_eq!((made.report.frames, made.report.hardware_encoder), (60, Some(false)));
+}
+
+#[cfg(not(feature = "lossless"))]
+#[test]
 fn a_recording_asks_only_its_own_provider_and_only_on_the_processor() {
     let dir = Scratch::new("recording");
     let spec = ExportSpec { destination: dir.0.join("film.mp4"), ..card::h264() };
