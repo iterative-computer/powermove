@@ -1036,6 +1036,8 @@ struct Billed {
 pub fn init(profile: PathBuf, cx: &mut App) {
     let origin = store_install::origin();
     let worker_profile = profile.clone();
+    #[cfg(target_os = "linux")]
+    ask_under_no_window(cx);
     init_with(
         profile,
         origin,
@@ -1059,6 +1061,26 @@ pub fn init(profile: PathBuf, cx: &mut App) {
         },
         cx,
     );
+}
+/// A locked keyring is asked for once the app's window is up, or the window
+/// would cover the desktop's question.
+#[cfg(target_os = "linux")]
+fn ask_under_no_window(cx: &mut App) {
+    use pm_cloud_client::keyring;
+    use std::time::Duration;
+    keyring::starting();
+    cx.spawn(async move |cx| {
+        for _ in 0..50 {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            if cx.update(|cx| cx.active_window().is_some()) {
+                // Active a moment before it is drawn.
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                break;
+            }
+        }
+        keyring::started();
+    })
+    .detach();
 }
 /// Where the account's session is kept: nowhere but in memory on a system
 /// without a store for it, so nobody is signed in there.

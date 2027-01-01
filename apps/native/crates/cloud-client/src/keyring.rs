@@ -6,7 +6,13 @@
 //! desktop opens when the person logs in. Every call blocks on D-Bus, and one
 //! that may ask waits for the person: never on the main thread.
 use oo7::dbus::{Collection, Error, Item, Service, ServiceError};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 /// Why the keyring gave or took nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +26,7 @@ pub enum Closed {
 impl std::fmt::Display for Closed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Missing => "Powermove keeps sign-ins in your desktop’s keyring, and none is running.",
+            Self::Missing => "Powermove keeps sign-ins and keys in your desktop’s keyring, and none is running.",
             Self::Locked => "Your desktop’s keyring is locked. Unlock it and try again.",
             Self::Failed => "Your desktop’s keyring didn’t answer. Try again.",
         })
@@ -65,6 +71,25 @@ pub enum Ask {
     Now,
 }
 static SAID_NO: AtomicBool = AtomicBool::new(false);
+/// The app is starting and its window isn't up: the desktop's question would
+/// come first and lie under it (KDE).
+static STARTING: AtomicBool = AtomicBool::new(false);
+
+/// From here on a locked keyring's question waits for [`started`].
+pub fn starting() {
+    STARTING.store(true, Ordering::Relaxed);
+}
+pub fn started() {
+    STARTING.store(false, Ordering::Relaxed);
+}
+/// So long at most: then it is asked, window or not.
+const STARTS: Duration = Duration::from_secs(20);
+fn has_started() {
+    let since = Instant::now();
+    while STARTING.load(Ordering::Relaxed) && since.elapsed() < STARTS {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 pub fn read(service: &str, account: &str, ask: Ask) -> Result<Option<Vec<u8>>, Closed> {
     zbus::block_on(async {
@@ -95,7 +120,7 @@ pub fn has(service: &str, account: &str) -> bool {
 pub fn ready() -> Result<(), Closed> {
     zbus::block_on(async {
         let keyring = Service::new().await?;
-        unlock(&keyring.default_collection().await?).await
+        unlock(&keyring.default_collection().await?, Ask::Now).await
     })
 }
 /// Keeps `bytes`, in place of what was there. Asks for the password of a
@@ -104,7 +129,7 @@ pub fn write(service: &str, account: &str, bytes: &[u8]) -> Result<(), Closed> {
     zbus::block_on(async {
         let keyring = Service::new().await?;
         let here = keyring.default_collection().await?;
-        unlock(&here).await?;
+        unlock(&here, Ask::Now).await?;
         let label = service.replacen(pm_environment::BUNDLE_ID, pm_environment::NAME, 1);
         here.create_item(&label, &named(service, account), bytes, true, None).await?;
         Ok(())
@@ -131,18 +156,31 @@ async fn find(here: &Collection, service: &str, account: &str, ask: Ask) -> Resu
     if here.is_locked().await? {
         let may = match ask {
             Ask::Never => false,
-            Ask::IfThere => !SAID_NO.load(Ordering::Relaxed) && !here.search_items(&name).await?.is_empty(),
+            Ask::IfThere => {
+                let there = !SAID_NO.load(Ordering::Relaxed) && !here.search_items(&name).await?.is_empty();
+                if there {
+                    has_started();
+                }
+                there
+            }
             Ask::Now => true,
         };
         if !may {
             return Err(Closed::Locked);
         }
-        unlock(here).await?;
+        unlock(here, ask).await?;
     }
     Ok(here.search_items(&name).await?.into_iter().next())
 }
-async fn unlock(here: &Collection) -> Result<(), Closed> {
+#[allow(clippy::await_holding_lock)] // One call is one thread's, and the next one waits.
+async fn unlock(here: &Collection, ask: Ask) -> Result<(), Closed> {
+    // Several readers, one question: the others have its answer.
+    static ASKING: Mutex<()> = Mutex::new(());
+    let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
     if here.is_locked().await? {
+        if ask == Ask::IfThere && SAID_NO.load(Ordering::Relaxed) {
+            return Err(Closed::Locked);
+        }
         let opened = here.unlock(None).await;
         SAID_NO.store(opened.is_err(), Ordering::Relaxed);
         opened?;
