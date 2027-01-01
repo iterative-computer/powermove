@@ -4,7 +4,7 @@
 #
 # The script has, besides what input.py does (move, press, release, wheel, swipe):
 #   click [left|right|middle], key [Modifier_L ...] <keysym>, type <text>
-#   shot <file.png>, scale <factor>, setting <dark|light>, buttons <left> <right>
+#   shot <file.png>, scale <factor>, screens <factor> <factor|off> (two, side by side), setting <dark|light>, buttons <left> <right>
 #   windows (x y width height class title and states, a line each, front last),
 #   wait_window [class], front <class>, place <class> <x> <y>, at <x> <y> (the
 #   pointer in the app's window, negative from its far side)
@@ -49,6 +49,24 @@ running=()
 trap 'kill "${running[@]}" 2>/dev/null || true' EXIT
 until_there() { local u=$((SECONDS + 40)); until "$@" >/dev/null 2>&1; do ((SECONDS < u)) || { echo "waited in vain for: $*" >&2; return 1; }; sleep 0.2; done; }
 
+# As KDE's settings do it: written, then told to who reads that file.
+kde_buttons() {
+  write --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft "$1"
+  write --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnRight "$2"
+  python3 - <<'PY'
+import dbus
+from dbus.lowlevel import SignalMessage
+told = SignalMessage("/kwinrc", "org.kde.kconfig.notify", "ConfigChanged")
+told.append({"org.kde.kdecoration2": [b"ButtonsOnLeft", b"ButtonsOnRight"]}, signature="a{saay}")
+bus = dbus.SessionBus()
+bus.send_message(told)
+bus.flush()
+PY
+  plain /KWin org.kde.KWin.reconfigure >/dev/null
+}
+write() { "kwriteconfig$KDE_SESSION_VERSION" "$@"; }
+plain() { gdbus call --session -d org.kde.KWin -o "$1" -m "$2" "${@:3}"; }
+
 case $desktop in
 gnome)
   # Mutter takes made-up input only where it could show its screen elsewhere.
@@ -59,7 +77,8 @@ gnome)
   gsettings set org.gnome.desktop.interface enable-animations false
   gsettings set org.gnome.desktop.interface enable-hot-corners false
   gsettings set org.gnome.shell welcome-dialog-last-shown-version 999
-  gnome-shell --wayland --headless --unsafe-mode --virtual-monitor "${wide}x$high" --wayland-display wayland-0 >"$log/shell.log" 2>&1 &
+  monitors=(); for ((i = 0; i < ${PM_SCREENS:-1}; i++)); do monitors+=(--virtual-monitor "${wide}x$high"); done
+  gnome-shell --wayland --headless --unsafe-mode "${monitors[@]}" --wayland-display wayland-0 >"$log/shell.log" 2>&1 &
   running+=($!)
   until_there test -S "$XDG_RUNTIME_DIR/wayland-0"
   evaluate() { gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Eval "$1"; }
@@ -70,18 +89,18 @@ gnome)
   place() { evaluate "global.get_window_actors().map(a => a.meta_window).filter(w => w.get_wm_class() == '$1').forEach(w => w.move_frame(true, $2, $3))" >/dev/null; }
   setting() { gsettings set org.gnome.desktop.interface color-scheme "$([[ $1 = dark ]] && echo prefer-dark || echo default)"; }
   buttons() { gsettings set org.gnome.desktop.wm.preferences button-layout "$1:$2"; }
-  scale() { python3 "$here/scale.py" "$1"; }
+  # The made-up mouse and keyboard end with the screens they were made for.
+  scale() { python3 "$here/scale.py" "$@" >/dev/null; sleep 1; [[ -z ${hands_up:-} ]] || until_there hands; }
+  screens() { scale "$@"; }
   # Starts in the overview when it has no window.
   says() { evaluate "$1" | grep -q "true, .$2"; }
   until_there says Main.layoutManager._startingUp false
   evaluate "Main.overview.hide()" >/dev/null
   until_there says Main.overview.visible false
-  # A new scale ends made-up input, so it comes before.
   [[ -z ${PM_SCALE:-} ]] || scale "$PM_SCALE"
   ;;
 kde)
   for service in pipewire wireplumber; do "$service" >"$log/$service.log" 2>&1 & running+=($!); done
-  write() { "kwriteconfig$KDE_SESSION_VERSION" "$@"; }
   # What may make up input says so in a file, as any program must. (To switch
   # KWin 5's asking off makes it read each program whole, seconds for ours.)
   mkdir -p "$HOME/.local/share/applications"
@@ -95,33 +114,26 @@ kde)
   write --file kdeglobals --group KDE --key AnimationDurationFactor 0
   for effect in blur contrast; do write --file kwinrc --group Plugins --key "${effect}Enabled" false; done
   card=(); [[ -z ${PM_CARD:-} ]] || card=(env -u LIBGL_ALWAYS_SOFTWARE)
-  QT_FORCE_STDERR_LOGGING=1 "${card[@]}" kwin_wayland --virtual --no-lockscreen --width "$wide" --height "$high" --scale "${PM_SCALE:-1}" --socket wayland-0 >"$log/shell.log" 2>&1 &
+  QT_FORCE_STDERR_LOGGING=1 "${card[@]}" kwin_wayland --virtual --no-lockscreen --width "$wide" --height "$high" --scale "${PM_SCALE:-1}" --output-count "${PM_SCREENS:-1}" --socket wayland-0 >"$log/shell.log" 2>&1 &
   running+=($!)
   until_there test -S "$XDG_RUNTIME_DIR/wayland-0"
   until_there gdbus call --session -d org.kde.KWin -o /KWin -m org.freedesktop.DBus.Peer.Ping
   for service in "kded$KDE_SESSION_VERSION" plasmashell; do "$service" >"$log/$service.log" 2>&1 & running+=($!); done
-  plain() { gdbus call --session -d org.kde.KWin -o "$1" -m "$2" "${@:3}"; }
   shot() { python3 "$here/kwin_shot.py" "$1"; }
   windows() { python3 "$here/kwin_windows.py" 2>/dev/null; }
   front() { python3 "$here/kwin_windows.py" "$1" >/dev/null 2>&1; }
   place() { python3 "$here/kwin_windows.py" "$@" >/dev/null 2>&1; }
   setting() { "plasma-apply-colorscheme" "$([[ $1 = dark ]] && echo BreezeDark || echo BreezeLight)" >/dev/null; }
-  # As KDE's settings do it: written, then told to who reads that file.
-  buttons() {
-    write --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft "$1"
-    write --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnRight "$2"
-    python3 - <<'PY'
-import dbus
-from dbus.lowlevel import SignalMessage
-told = SignalMessage("/kwinrc", "org.kde.kconfig.notify", "ConfigChanged")
-told.append({"org.kde.kdecoration2": [b"ButtonsOnLeft", b"ButtonsOnRight"]}, signature="a{saay}")
-bus = dbus.SessionBus()
-bus.send_message(told)
-bus.flush()
-PY
-    plain /KWin org.kde.KWin.reconfigure >/dev/null
+  buttons() { kde_buttons "$@"; }
+  scale() { kscreen-doctor "output.1.scale.$1" >/dev/null 2>&1; }
+  screens() {
+    local left
+    left=$(python3 -c "print(round($wide / $1))")
+    if [[ $2 = off ]]; then kscreen-doctor output.2.disable; else
+      kscreen-doctor output.2.enable "output.1.scale.$1" output.1.position.0,0 "output.2.scale.$2" "output.2.position.$left,0"
+    fi >/dev/null 2>&1
+    sleep 1
   }
-  scale() { "kscreen-doctor" "output.1.scale.$1" >/dev/null; }
   ;;
 x11)
   Xvfb :9 -screen 0 "${wide}x${high}x24" -dpi 96 >"$log/x.log" 2>&1 &
@@ -151,7 +163,13 @@ x11)
   front() { wmctrl -xa "$1"; }
   place() { wmctrl -xr "$1" -e "0,$2,$3,-1,-1"; }
   setting() { xfconf-query -c xsettings -np /Net/ThemeName -t string -s "$([[ $1 = dark ]] && echo Adwaita-dark || echo Adwaita)"; gsettings set org.gnome.desktop.interface color-scheme "$([[ $1 = dark ]] && echo prefer-dark || echo default)"; }
-  buttons() { gsettings set org.gnome.desktop.wm.preferences button-layout "$1:$2"; }
+  buttons() {
+    case $PM_WM in
+      kwin_x11) kde_buttons "$@" ;;
+      xfwm4) xfconf-query -c xsettings -np /Gtk/DecorationLayout -t string -s "$1:$2" ;;
+      *) gsettings set org.gnome.desktop.wm.preferences button-layout "$1:$2" ;;
+    esac
+  }
   ;;
 esac
 
@@ -168,10 +186,12 @@ else
   exec 9<>"$XDG_RUNTIME_DIR/hands"
   # KWin takes a moment to know who may make up input.
   hands() {
+    [[ -z ${hands_up:-} ]] || kill "$hands_up" 2>/dev/null
     PYTHONHOME=/usr "${hand:-python3}" "$here/input.py" "$desktop" "$XDG_RUNTIME_DIR/hands" >"$log/input.log" 2>&1 &
-    running+=($!)
+    hands_up=$!
+    running+=("$hands_up")
     sleep 1
-    kill -0 "${running[-1]}"
+    kill -0 "$hands_up"
   }
   until_there hands || { cat "$log/input.log" >&2; exit 1; }
   say() { echo "$*" >&9; sleep 0.03; }
