@@ -11,18 +11,18 @@ pub struct TextField {
     slot: Rc<NativeTextSlot>,
     /// Where the slot was painted inside a scroll layer, to follow it.
     kind: TextKind,
-    value: String,
+    pub(super) value: String,
     placeholder: SharedString,
     /// Drawn after the value in `muted` while not editing (`34 px`).
     unit: Option<SharedString>,
     tokens: pm_design::Tokens,
     /// A composer's last submitted text, cleared once the model empties it.
-    submitted: Option<String>,
-    composer_epoch: Option<u64>,
-    composer_optimistic: bool,
+    pub(super) submitted: Option<String>,
+    pub(super) composer_epoch: Option<u64>,
+    pub(super) composer_optimistic: bool,
     /// The newest host replacement this field took (see
     /// [`Self::set_value_from_host`]).
-    host_value: u64,
+    pub(super) host_value: u64,
     /// A multiline editor that takes its container's whole height (Shader Lab,
     /// Notes) instead of four rows.
     fill: bool,
@@ -484,27 +484,14 @@ impl TextField {
         }
         self.set_value(value, cx);
     }
-    /// Whether `revision` marks a value the host set since the last one here.
-    pub fn host_set(&self, revision: u64) -> bool {
-        revision > self.host_value
+    pub(super) fn composer_caret(&self, caret: usize, _: &mut Context<Self>) {
+        self.slot.set_selection(caret, caret);
     }
-    /// Words put in the composer for the person (`metadata.hostValue`): they
-    /// replace the draft mid-edit, with the caret (UTF-16) after what was put.
-    pub fn put_in_composer(
-        &mut self,
-        value: &str,
-        epoch: u64,
-        revision: u64,
-        caret: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        self.composer_epoch = Some(epoch);
-        self.submitted = None;
-        self.composer_optimistic = false;
-        self.set_value_from_host(value, revision, cx);
-        if let Some(caret) = caret {
-            self.slot.set_selection(caret, caret);
-        }
+    pub(super) fn composing(&self) -> bool {
+        self.slot.has_marked_text()
+    }
+    pub(super) fn set_editor_value(&self, value: &str) {
+        self.slot.set_value(value);
     }
     /// Desired height for a `TextKind::Composer` field, growing with wrapped
     /// lines up to `max_lines` before scrolling internally.
@@ -523,87 +510,6 @@ impl TextField {
     pub fn composer_height(&self, window: &mut Window) -> f32 {
         self.composer_height_capped(window, self.tokens.metrics.composer_max_lines)
     }
-    /// Send and Return sample the same native editor. Marked input belongs to
-    /// the input method until the person commits it.
-    pub fn composer_submission(&mut self) -> Option<String> {
-        if self.slot.has_marked_text() {
-            return None;
-        }
-        let text = self.slot.value();
-        self.submitted = Some(text.clone());
-        Some(text)
-    }
-
-    pub fn composer_epoch(&self) -> Option<u64> {
-        self.composer_epoch
-    }
-
-    pub fn set_composer_value(
-        &mut self,
-        value: &str,
-        epoch: u64,
-        sending: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let previous = self.composer_epoch.replace(epoch);
-        if let Some(sending) = sending {
-            if !self.composer_optimistic
-                && !self.slot.has_marked_text()
-                && self.slot.value() == sending
-            {
-                self.composer_optimistic = true;
-                self.replace_text(value, cx);
-            }
-            return;
-        }
-        if std::mem::take(&mut self.composer_optimistic) {
-            self.submitted = None;
-            if !self.slot.has_marked_text() {
-                let editing = self.slot.value();
-                if editing.is_empty() {
-                    self.replace_text(value, cx);
-                } else {
-                    // New input during submission belongs to the next draft.
-                    // Report it against the current epoch.
-                    cx.emit(TextEvent::Changed(editing));
-                }
-            }
-            return;
-        }
-        if !self.slot.is_editing() {
-            if self.value != value {
-                self.slot.set_value(value);
-                self.value = value.into();
-                cx.notify();
-            }
-            self.submitted = None;
-            return;
-        }
-        if !previous.is_some_and(|previous| previous < epoch) {
-            return;
-        }
-        let editing = self.slot.value();
-        let Some(sent) = self.submitted.take() else {
-            if editing.is_empty() && !value.is_empty() && !self.slot.has_marked_text() {
-                self.replace_text(value, cx);
-            }
-            return;
-        };
-        if editing == sent && !self.slot.has_marked_text() {
-            self.replace_text(value, cx);
-        } else if !self.slot.has_marked_text() {
-            // The person typed while the send was being admitted. Preserve
-            // that input and publish it against the newly opened draft.
-            let draft = if value.is_empty() {
-                editing.strip_prefix(&sent).unwrap_or(&editing)
-            } else {
-                &editing
-            };
-            self.replace_text(draft, cx);
-            cx.emit(TextEvent::Changed(draft.to_owned()));
-        }
-    }
-
     pub fn set_value(&mut self, value: &str, cx: &mut Context<Self>) {
         // A sent message leaves the composer once the model has taken it,
         // unless the person already typed on.
