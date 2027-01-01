@@ -138,6 +138,17 @@ test.each<[string, (s: ExportSnapshot) => void, string[]]>([
     ],
   ],
   [
+    "a format no computer of this kind writes",
+    (s) => {
+      s.capabilities.prores = {
+        available: false,
+        never: true,
+        reason: "ProRes is made on a Mac only",
+      };
+    },
+    ['~ ComboBox "Format" = "MP4 · H.264 or HEVC": MP4 · H.264 or HEVC | WebM · VP9'],
+  ],
+  [
     "no audio and no work area",
     (s) => {
       s.project!.hasAudio = false;

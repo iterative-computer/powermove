@@ -635,7 +635,11 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               {select(
                 "format",
                 formats
-                  .filter((f) => kindOf(f.v) === model.kind)
+                  .filter(
+                    (f) =>
+                      kindOf(f.v) === model.kind &&
+                      (f.v === o.format || !s.capabilities[f.v].never),
+                  )
                   .map((f) => ({
                     ...f,
                     disabled: !s.capabilities[f.v].available,
