@@ -10329,7 +10329,7 @@ mod tests {
         shown.simulate_input(press(5., 5.));
         assert_eq!(presses(cx), [0, 1]);
         assert_eq!(shown.0.lock().handle, b.into());
-        let asks = |window: &TestWindow| {
+        let asks = |window: &crate::TestWindow| {
             let mut handler = window.0.lock().should_close_handler.take().unwrap();
             handler()
         };

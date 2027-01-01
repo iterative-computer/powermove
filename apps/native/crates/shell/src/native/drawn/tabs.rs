@@ -1602,7 +1602,7 @@ mod tests {
         groups.iter().map(|g| g.tabs.clone()).collect()
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn a_joining_tab_leaves_its_window_and_an_empty_one_goes() {
         let mut g = groups(&[&[1, 2], &[3]]);
         assert!(join(&mut g, 1, 3, Some(1)));
@@ -1612,7 +1612,7 @@ mod tests {
         assert_eq!(tabs(&g), [vec![1, 3, 2]]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn a_closed_front_tab_leaves_the_one_after_it_in_front() {
         let mut g = groups(&[&[1, 2, 3]]);
         g[0].front = 2;
@@ -1622,7 +1622,7 @@ mod tests {
         assert_eq!(g[0].front, 1, "the last one's neighbour is before it");
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn tabs_move_inside_the_strip_and_the_choice_goes_round() {
         let mut g = groups(&[&[1, 2, 3]]);
         assert!(!shift(&mut g, 1, -1));
@@ -1633,7 +1633,7 @@ mod tests {
         assert_eq!(beside(&groups(&[&[1]])[0], 1, 1), None);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn a_carried_tab_changes_places_past_its_neighbours_middle() {
         let stood = [(1, 0., 100.), (2, 104., 60.), (3, 168., 140.)];
         assert_eq!(landing(&stood, 0, 0.), 0);

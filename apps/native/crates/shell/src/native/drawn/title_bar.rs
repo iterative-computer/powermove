@@ -905,7 +905,7 @@ impl Chrome {
 mod tests {
     use super::*;
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn the_tools_stand_in_the_windows_middle_while_they_can() {
         let wide = layout(1400., 80., 1300., 0., 200., 180.);
         assert_eq!(wide, Layout { title: 504., center: 600., trailing: 1120. });
@@ -916,7 +916,7 @@ mod tests {
         let tight = layout(600., 80., 500., 0., 200., 120.);
         assert_eq!((tight.center, tight.title), (80. + TITLE_MIN + CLEAR, TITLE_MIN));
     }
-    #[test]
+    #[::core::prelude::v1::test]
     fn without_tools_the_title_has_the_whole_room() {
         assert_eq!(layout(1000., 80., 900., 0., 0., 60.).title, 840. - CLEAR - 80.);
     }
