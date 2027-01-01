@@ -16,6 +16,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// Samples per model frame (20 ms at 16 kHz).
@@ -404,11 +405,16 @@ impl Aligner {
     /// Reads audio as it arrives: the network runs on each 15 s as soon as
     /// the second after it is here, so a long file never sits in memory.
     pub fn stream(&self) -> Stream<'_> {
-        Stream { aligner: self, samples: vec![], base: 0, received: 0, ready: 0, out: Emissions::default() }
+        static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+        self.stream_until(&NEVER_CANCEL)
+    }
+
+    pub(crate) fn stream_until<'a>(&'a self, cancel: &'a AtomicBool) -> Stream<'a> {
+        Stream { aligner: self, cancel, samples: vec![], base: 0, received: 0, ready: 0, out: Emissions::default() }
     }
 
     /// One window through the network.
-    fn forward(&self, samples: &[f32]) -> Vec<f32> {
+    fn forward(&self, samples: &[f32], cancel: &AtomicBool) -> Vec<f32> {
         if samples.len() < 400 {
             return vec![];
         }
@@ -431,6 +437,9 @@ impl Aligner {
             let block = (1 << 22) / cols.max(1);
             let mut col = vec![0f32; block.min(frames) * cols];
             for start in (0..frames).step_by(block) {
+                if cancel.load(Ordering::Relaxed) {
+                    return vec![];
+                }
                 let rows = block.min(frames - start);
                 for (r, window) in col.chunks_exact_mut(cols).take(rows).enumerate() {
                     let from = (start + r) * stride * width;
@@ -457,6 +466,9 @@ impl Aligner {
         let mut padded = vec![0f32; (t + 128) * HIDDEN];
         padded[64 * HIDDEN..(t + 64) * HIDDEN].copy_from_slice(&x);
         for g in 0..16 {
+            if cancel.load(Ordering::Relaxed) {
+                return vec![];
+            }
             for (tap, weight) in self.position.0[g * 128 * 48 * 48..(g + 1) * 128 * 48 * 48].chunks_exact(48 * 48).enumerate() {
                 add_matmul_t(&padded[tap * HIDDEN + g * 48..], weight, t, 48, HIDDEN, &mut pos[g * 48..]);
             }
@@ -482,6 +494,9 @@ impl Aligner {
         let mut tmp = vec![0f32; t * HIDDEN];
         let scale = 1. / 8.; // head width 64
         for layer in &self.layers {
+            if cancel.load(Ordering::Relaxed) {
+                return vec![];
+            }
             matmul_t(&x, &layer.q.0, t, HIDDEN, HIDDEN, &mut q);
             add_bias(&mut q, &layer.q.1);
             matmul_t(&x, &layer.k.0, t, HIDDEN, HIDDEN, &mut k);
@@ -552,6 +567,7 @@ impl Emissions {
 /// [`Aligner::stream`]: push audio in order, then finish.
 pub struct Stream<'a> {
     aligner: &'a Aligner,
+    cancel: &'a AtomicBool,
     /// Audio from sample `base` on.
     samples: Vec<f32>,
     base: usize,
@@ -596,7 +612,7 @@ impl Stream<'_> {
                 (at, from, (at + Self::core() + Self::context()).min(self.received))
             })
             .collect();
-        let (aligner, samples, base) = (self.aligner, &self.samples, self.base);
+        let (aligner, samples, base, cancel) = (self.aligner, &self.samples, self.base, self.cancel);
         let here = &crate::priority::here();
         let rows: Vec<Vec<f32>> = std::thread::scope(|s| {
             let runs: Vec<_> = spans
@@ -604,7 +620,7 @@ impl Stream<'_> {
                 .map(|&(_, from, to)| {
                     s.spawn(move || {
                         let _in = here.enter();
-                        aligner.forward(&samples[from - base..to - base])
+                        aligner.forward(&samples[from - base..to - base], cancel)
                     })
                 })
                 .collect();
