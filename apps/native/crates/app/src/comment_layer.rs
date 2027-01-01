@@ -35,6 +35,11 @@ impl Layer {
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(comments) = self.comments.upgrade() else { return };
         let Some(own) = ns_window(window) else { return };
+        // A child that hides as its app stops being active takes the editor
+        // window with it. This one only ever stands over the editor: it stays.
+        if own.hidesOnDeactivate() {
+            own.setHidesOnDeactivate(false);
+        }
         let taking = !comments.read(cx).lets_through();
         own.setIgnoresMouseEvents(!taking);
         let Some(parent) = own.parentWindow() else { return };
@@ -116,6 +121,9 @@ fn sync(controller: &WeakEntity<Controller>, cx: &mut App) {
     if let (true, Some(parent)) = (wanted, parent) {
         comments.update(cx, |c, cx| c.set_tokens(tokens, cx));
         let opened = open(&controller, &comments, parent, cx);
+        if let Some(layer) = opened {
+            let _ = layer.update(cx, |layer, window, cx| layer.follow(window, cx));
+        }
         controller.update(cx, |c, _| c.builtins.comment_layer = opened);
     }
 }
