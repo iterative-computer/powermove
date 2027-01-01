@@ -47,6 +47,16 @@ fn unique_suffix() -> String {
     format!("{mixed:016x}")
 }
 
+/// The start of a name, short enough that a temporary's or an archived file's
+/// own additions still fit a file name's 255 bytes.
+fn shortened(name: &str) -> &str {
+    let mut end = name.len().min(200);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 impl AtomicOutput {
     /// Prepares a temporary path next to `destination`. Fails when the folder does not
     /// exist or, with [`Overwrite::Fail`], when the destination already exists.
@@ -78,7 +88,7 @@ impl AtomicOutput {
             Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
             _ => (name.clone(), String::new()),
         };
-        let temp = folder.join(format!(".{stem}.{}.partial{ext}", unique_suffix()));
+        let temp = folder.join(format!(".{}.{}.partial{ext}", shortened(&stem), unique_suffix()));
         Ok(Self {
             ledger: record(&temp, false),
             destination: destination.to_path_buf(),
@@ -439,10 +449,18 @@ pub fn archive_existing(path: &Path) -> Result<(), Error> {
         Err(e) => return Err(e),
     }
     let mut name = std::ffi::OsString::from(format!("{}-", unique_suffix()));
-    name.push(
-        path.file_name()
-            .ok_or_else(|| Error::InvalidSpec("archive source has no name".into()))?,
-    );
+    let own = path
+        .file_name()
+        .ok_or_else(|| Error::InvalidSpec("archive source has no name".into()))?;
+    if name.len() + own.len() <= 255 {
+        name.push(own);
+    } else {
+        name.push(shortened(&path.file_stem().unwrap_or(own).to_string_lossy()));
+        if let Some(extension) = path.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+    }
     let to = archive.join(name);
     let mut source = fs::File::open(path).map_err(|e| Error::Io(e.to_string()))?;
     let mut options = fs::OpenOptions::new();
@@ -461,6 +479,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::ffi::OsStrExt;
+        let source = from;
         let from = std::ffi::CString::new(from.as_os_str().as_bytes())
             .map_err(|e| Error::Io(e.to_string()))?;
         let target = std::ffi::CString::new(to.as_os_str().as_bytes())
@@ -481,10 +500,13 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            return Err(Error::Exists(to.to_path_buf()));
+        match error.raw_os_error() {
+            _ if error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(Error::Exists(to.to_path_buf()))
+            }
+            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS) => copy_no_replace(source, to),
+            _ => Err(Error::Io(format!("atomic no-replace move: {error}"))),
         }
-        Err(Error::Io(format!("atomic no-replace move: {error}")))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -494,6 +516,30 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
             to.display()
         )))
     }
+}
+
+/// The move where a volume has neither hard links nor an exclusive rename
+/// (exFAT, some network shares): creating the name is the one call left that
+/// refuses a taken one. A copy that fails is removed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
+    let failed = |e: io::Error| Error::Io(format!("copying into {}: {e}", to.display()));
+    let mut source = fs::File::open(from).map_err(failed)?;
+    let mut target = fs::File::create_new(to).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => Error::Exists(to.to_path_buf()),
+        _ => failed(e),
+    })?;
+    if let Err(e) = io::copy(&mut source, &mut target).and_then(|_| target.sync_all()) {
+        drop(target);
+        let _ = fs::remove_file(to);
+        return Err(failed(e));
+    }
+    // Such a volume may keep no permissions of its own.
+    if let Ok(meta) = source.metadata() {
+        let _ = target.set_permissions(meta.permissions());
+    }
+    let _ = fs::remove_file(from);
+    Ok(())
 }
 
 fn create_private_dir(path: &Path) -> Result<(), Error> {
@@ -905,6 +951,24 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A name that fits the folder fits as an export, and as one replaced.
+    #[test]
+    fn names_as_long_as_a_folder_takes_are_written_and_archived() {
+        let dir = scratch("long-name");
+        let dest = dir.join(format!("{}.srt", "あ".repeat(83)));
+        write_file(&dest, b"first", Overwrite::Fail).unwrap();
+        write_file(&dest, b"second", Overwrite::Replace).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"second");
+        let archived: Vec<_> = fs::read_dir(dir.join(".powermove-export-archive"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(fs::read(&archived[0]).unwrap(), b"first");
+        assert_eq!(archived[0].extension().unwrap(), "srt");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn no_replace_rename_keeps_a_raced_destination() {
         let dir = scratch("rename-race");
@@ -920,6 +984,27 @@ mod tests {
         fs::remove_file(&to).unwrap();
         rename_no_replace(&from, &to).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_copy_into_place_keeps_a_raced_destination() {
+        let dir = scratch("copy-race");
+        let from = dir.join("temp");
+        let to = dir.join("destination");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"raced user file").unwrap();
+        assert!(matches!(
+            copy_no_replace(&from, &to),
+            Err(Error::Exists(_))
+        ));
+        assert_eq!(fs::read(&to).unwrap(), b"raced user file");
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        fs::remove_file(&to).unwrap();
+        copy_no_replace(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
