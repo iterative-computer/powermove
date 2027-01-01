@@ -171,9 +171,6 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         }),
         // Pierre's chevron points down; the others are it turned.
         "chevron.down" => g(pierre!("Chevron")),
-        // A pop-up's pair: both ways the value can go.
-        #[cfg(not(target_os = "macos"))]
-        "chevron.up.chevron.down" => g(drawn!("chevrons")),
         "chevron.left" => turned(pierre!("Chevron"), 1),
         "chevron.up" => turned(pierre!("Chevron"), 2),
         "chevron.right" => turned(pierre!("Chevron"), 3),
@@ -305,6 +302,10 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
+        // The system has the rest on the Mac.
+        #[cfg(not(target_os = "macos"))]
+        _ => crate::symbol::elsewhere(name),
+        #[cfg(target_os = "macos")]
         _ => None,
     }
 }

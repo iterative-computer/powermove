@@ -261,7 +261,7 @@ pub trait Recipes: Styled + Sized {
             me = me.letter_spacing(px(s.tracking));
         }
         if s.tabular {
-            me = me.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+            me = me.font_features(even_digits());
         }
         me
     }
@@ -416,6 +416,29 @@ pub struct Choice {
 /// one segment and the next.
 pub fn choice_gap(t: &Tokens) -> f32 {
     t.metrics.control_radius - t.metrics.inner_radius
+}
+/// How wide `text` stands on one line in the interface's font, rounded up;
+/// `tabular` digits are all as wide as each other.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn text_width(system: &WindowTextSystem, text: &str, size: f32, weight: f32, tabular: bool) -> f32 {
+    if text.is_empty() {
+        return 0.;
+    }
+    let text: SharedString = text.replace('\n', " ").into();
+    let run = text_style(weight, tabular).to_run(text.len());
+    f32::from(system.shape_line(text, px(size), &[run]).width).ceil() + 1.
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn text_style(weight: f32, tabular: bool) -> TextStyle {
+    TextStyle {
+        font_family: pm_design::TEXT_FONT.into(),
+        font_weight: FontWeight(weight),
+        font_features: if tabular { even_digits() } else { FontFeatures::default() },
+        ..Default::default()
+    }
+}
+pub(crate) fn even_digits() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 /// Reports a control (by key) hovered or left.
 type Hover = Rc<dyn Fn(u64, bool, [Preset; 2], &mut App)>;

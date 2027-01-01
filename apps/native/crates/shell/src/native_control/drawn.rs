@@ -38,6 +38,8 @@ enum Shape {
     Large { square: bool },
     Capsule { strong: bool },
     Circle,
+    /// In a floating bar, whose end its corner follows.
+    Bar,
 }
 
 /// A slider's knob in the hand.
@@ -52,6 +54,7 @@ pub struct NativeControl {
     kind: Kind,
     id: SharedString,
     name: RefCell<SharedString>,
+    help: RefCell<Option<SharedString>>,
     title: SharedString,
     /// A pop-up's own title (`display`).
     shown: Option<SharedString>,
@@ -171,6 +174,7 @@ impl NativeControl {
         let mut control = Self {
             kind,
             id: spec.identifier.to_owned().into(),
+            help: RefCell::default(),
             name: RefCell::new(spec.label.to_owned().into()),
             title: spec.label.to_owned().into(),
             shown: None,
@@ -421,6 +425,16 @@ impl NativeControl {
         self.describe(label);
         self.shaped(Shape::Circle, side, Some(side));
     }
+    /// A button of a floating bar (`glass_bar`), `width` wide: bare until the
+    /// pointer is on it, unless it stands in a card.
+    pub(crate) fn in_bar(&mut self, width: f32, height: f32, card: bool) {
+        self.inline = !card;
+        self.shaped(Shape::Bar, height, Some(width));
+    }
+    /// What it does, in words, for its tooltip.
+    pub(crate) fn help(&self, help: &str) {
+        self.help.replace(Some(help.to_owned().into()));
+    }
     /// Another title on a button that stays while the page under it changes.
     pub fn stand_for(&mut self, label: &str, identifier: &str) {
         self.id = identifier.to_owned().into();
@@ -526,17 +540,7 @@ impl NativeControl {
     }
 
     fn measure(&self, text: &str, size: f32, weight: f32) -> f32 {
-        if text.is_empty() {
-            return 0.;
-        }
-        let style = TextStyle {
-            font_family: TEXT_FONT.into(),
-            font_weight: FontWeight(weight),
-            ..Default::default()
-        };
-        let text: SharedString = text.replace('\n', " ").into();
-        let run = style.to_run(text.len());
-        f32::from(self.text.shape_line(text, px(size), &[run]).width).ceil() + 1.
+        kit::text_width(&self.text, text, size, weight, false)
     }
     /// The type of a pop-up's title.
     fn popup_type(&self) -> (f32, f32) {
@@ -569,6 +573,7 @@ impl NativeControl {
                 size.weight = if strong { t.typography.display_weight } else { t.typography.medium_weight };
             }
             Shape::Circle => (size.radius, size.padding) = (self.height / 2., 0.),
+            Shape::Bar => (size.radius, size.padding) = (self.height / 2., 0.),
         }
         size
     }
@@ -1052,6 +1057,7 @@ impl NativeControl {
         let (t, style, size, kind) = (&kit.t, self.style(), self.button_size(), self.button());
         let ink = style.text().unwrap_or(match (kind, self.tint) {
             (Button::Quiet, Some(tint)) => tint,
+            (Button::Quiet, _) if self.shape == Shape::Bar => t.colors.text,
             _ => Kit::button_ink(t, kind),
         });
         let mut content = vec![];
@@ -1082,13 +1088,16 @@ impl NativeControl {
             t.colors.secondary = ink;
             content = vec![crate::spinner::spinner_sized(spin, &t, 14.).into_any_element()];
         }
-        let lone = self.is_symbol_only() || self.shape == Shape::Circle;
+        let lone = self.title.is_empty() || self.shape == Shape::Circle;
         let name = self.name.borrow().clone();
         kit.push_button(self.id.clone(), name.clone(), kind, size, content, &style)
             .w_full()
             .min_w(px(0.))
             .when(lone, |d| d.px(px(0.)))
-            .when(lone && !name.is_empty(), |d| d.tooltip(kit.tooltip(name)))
+            .when_some(
+                self.help.borrow().clone().or((lone && !name.is_empty()).then_some(name)),
+                |d, help| d.tooltip(kit.tooltip(help)),
+            )
     }
     fn draw_popup(&self, kit: &Kit, window: &Window) -> Stateful<Div> {
         let (t, style) = (&kit.t, self.style());
