@@ -151,8 +151,9 @@ impl DeferredPriorityStackCache {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, Entity, StyleRefinement, TestAppContext, Window, anchored, deferred, div, point,
-        prelude::*, px, size,
+        App, Context, Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, PromptResponse,
+        StyleRefinement, TestAppContext, Window, anchored, deferred, div, point, prelude::*, px,
+        size,
     };
 
     /// A stand-in for a dock panel hosting a popover (deferred draw) whose
@@ -254,6 +255,63 @@ mod tests {
                         .get("NESTED_MENU")
                         .is_some()
                 );
+            })
+            .unwrap();
+    }
+
+    struct Question {
+        focus: FocusHandle,
+    }
+
+    impl EventEmitter<PromptResponse> for Question {}
+
+    impl Focusable for Question {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus.clone()
+        }
+    }
+
+    impl Render for Question {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                deferred(
+                    div()
+                        .debug_selector(|| "MENU_OF_PROMPT".into())
+                        .w(px(40.))
+                        .h(px(40.)),
+                )
+                .priority(1),
+            )
+        }
+    }
+
+    /// A prompt is laid out after the window's own deferred draws; its own
+    /// (a menu opened in it) used to be painted without having been prepainted.
+    #[gpui::test]
+    fn test_deferred_draw_in_a_prompt(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), |_, cx| RootView {
+            panel: cx.new(|_| PanelView),
+        });
+        let _answer = window
+            .update(cx, |_, window, cx| {
+                cx.set_prompt_builder(|_, _, _, _, handle, window, cx| {
+                    let question = cx.new(|cx| Question {
+                        focus: cx.focus_handle(),
+                    });
+                    handle.with_view(question, window, cx)
+                });
+                let answer = window.prompt::<&str>(PromptLevel::Info, "", None, &[], cx);
+                window.refresh();
+                answer
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                let frame = &window.rendered_frame;
+                assert_eq!(frame.deferred_draws.len(), 3);
+                assert!(frame.debug_bounds.contains_key("NESTED_MENU"));
+                assert!(frame.debug_bounds.contains_key("MENU_OF_PROMPT"));
             })
             .unwrap();
     }
