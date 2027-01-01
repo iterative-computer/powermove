@@ -10,6 +10,7 @@ use pm_shell::{
 };
 use std::collections::HashMap;
 
+mod extensions;
 mod rows;
 
 #[derive(Default)]
@@ -227,7 +228,11 @@ impl Draw<'_, '_> {
             } else {
                 self.control(node, kind, &value, options)
             };
-            return self.stop(id, control, focus).into_any_element();
+            return self
+                .stop(id, control, focus)
+                // A page's filter takes what its line has left.
+                .when(style == "filterField", |d| d.flex_1().min_w(px(s.filter_width)))
+                .into_any_element();
         }
         let mut view = div()
             .id(("settings-node", id))
@@ -426,7 +431,7 @@ impl Draw<'_, '_> {
         let (of, id, generation, t) = (self.form.of, node.id, self.generation, self.t);
         let style = layout(node);
         // What a row does, as its symbol alone: its tip and its name say it.
-        let bare = style == "rowAction";
+        let bare = matches!(style, "rowAction" | "detailChevron");
         let title = if bare {
             String::new()
         } else if matches!(kind, Kind::Push) {
