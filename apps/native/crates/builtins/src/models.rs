@@ -797,7 +797,7 @@ impl Backend {
         {
             vm.chrome.effective_quality = scale;
         }
-        // A client's video is looked at: its size, time and zoom are none of
+        // A watcher's video is looked at: its size, time and zoom are none of
         // the open composition's.
         let look = self.native.facts["look"].clone();
         let looks = look.is_object();
@@ -2399,12 +2399,12 @@ impl Backend {
                 "preset",
                 "presetName",
                 "includeExtensions",
-                "linkClient",
+                "person",
+                "link",
                 "linkTitle",
                 "linkPassword",
                 "linkEnds",
                 "linkDownload",
-                "linkPart",
                 "linkDone"
             ]))?;
             let fresh =
@@ -2448,6 +2448,10 @@ impl Backend {
             }
             self.native.export = json!({"version":1,"sequence":1,"project":null,"options":options,"bindings":fields,"presets":[],"capabilities":{},"run":{"phase":"idle"}});
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.native.export["system"] = json!("linux");
+        }
         self.native.export["extensions"] = self.native.export_extensions.clone();
         let options: pm_promedia::export_panel::Options =
             crate::delivery::options(&self.native.export["options"])?;
@@ -2479,7 +2483,7 @@ impl Backend {
             for format in crate::delivery::FORMATS {
                 if !self.native.export["capabilities"][*format].is_object() {
                     self.native.export["capabilities"][*format] =
-                        json!({"available":false,"reason":"Checking…"});
+                        crate::delivery::unchecked(format);
                 }
             }
             if !self.native.export["capabilities"]["json"].is_object() {
@@ -2677,7 +2681,7 @@ impl Backend {
         for format in crate::delivery::FORMATS {
             if !self.native.export["capabilities"][*format].is_object() {
                 self.native.export["capabilities"][*format] =
-                    json!({"available":false,"reason":"Checking…"});
+                    crate::delivery::unchecked(format);
             }
         }
         self.native.export["capabilities"]["json"] =
@@ -3816,7 +3820,7 @@ impl Backend {
                 self.native.platform.push((command.into(), args.clone()));
                 self.export_snapshot()?
             }
-            // To a client by a link: the host freezes the edit and sends it.
+            // To a watcher by a link: the host freezes the edit and sends it.
             "export.send" | "export.send.press" => {
                 self.native.platform.push((command.into(), args.clone()));
                 self.export_snapshot()?

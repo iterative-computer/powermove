@@ -1,6 +1,6 @@
 # Powermove review links: the page
 
-A client opens a link, watches a video and writes on it, without an account. This is the host those links are on:
+Somebody opens a link, watches a video and writes on it, without an account. This is the host those links are on:
 `review.trypowermove.com`, a Worker of its own.
 
 - `src/*.ts` is the Worker, `src/page` the page itself. What the page and the cloud say to each other is `ReviewPage` in

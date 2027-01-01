@@ -465,6 +465,13 @@ impl NativeControl {
     pub fn live_slider(&self) {
         self.live.set(true);
     }
+    /// Whether Return presses this button, which is then drawn in the accent.
+    pub fn default_button(&mut self, on: bool, cx: &mut Context<Self>) {
+        if matches!(self.kind, Kind::Push) && self.default != on {
+            self.default = on;
+            cx.notify();
+        }
+    }
     /// A push button's title follows the panel; its width follows the title.
     pub fn retitle(&mut self, title: &str, cx: &mut Context<Self>) {
         if matches!(self.kind, Kind::Push) && self.title != title {

@@ -29,24 +29,23 @@ fn role(role: Option<WorkspaceRole>) -> &'static str {
         _ => "a member",
     }
 }
-/// What a client did, in a line: “Alder left 3 comments on V2”.
+/// What was said at a review link, in a line: “3 new comments on V2”.
 pub fn round(round: &Round) -> String {
     did(round, "")
 }
 /// The same with `of` after the video: which project it is, where that isn't
 /// in front.
 fn did(round: &Round, of: &str) -> String {
-    let client = if round.client.is_empty() { "A client" } else { &round.client };
-    let notes = match round.notes {
-        0 => None,
-        1 => Some("a comment".to_owned()),
-        n => Some(format!("{n} comments")),
+    let comments = match round.notes {
+        1 => "comment",
+        _ => "comments",
     };
-    match (round.answer, notes) {
-        (Some(Answer::Approved), None) => format!("{client} approved V{}{of}", round.number),
-        (Some(Answer::Approved), Some(notes)) => format!("{client} approved V{}{of} and left {notes}", round.number),
-        (_, Some(notes)) => format!("{client} left {notes} on V{}{of}", round.number),
-        (_, None) => format!("{client} asks for changes to V{}{of}", round.number),
+    let (n, v) = (round.notes, round.number);
+    match (round.answer, n) {
+        (Some(Answer::Approved), 0) => format!("V{v}{of} was approved"),
+        (Some(Answer::Approved), _) => format!("V{v}{of} was approved, with {n} {comments}"),
+        (_, 0) => format!("Changes were asked for on V{v}{of}"),
+        (_, _) => format!("{n} new {comments} on V{v}{of}"),
     }
 }
 /// `None` for a kind this version doesn't know.
@@ -121,7 +120,7 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
         "project_finished" => {
             format!("{person} finished {project}. Its footage left the cloud; the edit and its history stay.")
         }
-        "review_round" => format!("{}.", detail.review.as_ref().map_or_else(|| "A client answered".into(), |round| did(round, &format!(" of “{}”", round.title)))),
+        "review_round" => format!("{}.", detail.review.as_ref().map_or_else(|| "There are new comments at a review link".into(), |round| did(round, &format!(" of “{}”", round.title)))),
         "mac_asking" => format!("{mac} asks to approve things for your account."),
         "mac_recovering" => format!(
             "{mac} is being let in by email. If that isn’t you, refuse it now."
@@ -313,17 +312,17 @@ mod tests {
         assert!(said("footage_ending", json!("too")).starts_with("Footage of Studio and the videos at its review links leave the cloud on"));
     }
     #[test]
-    fn a_clients_round_is_one_line() {
+    fn a_round_of_notes_is_one_line() {
         let said = |notes: u32, answer: Option<&str>| {
             let id = "00000000-0000-4000-8000-000000000001";
-            let of = json!({"id": id, "documentId": "P1", "client": "Alder", "title": "Film", "videoId": id, "number": 2, "notes": notes, "answer": answer});
+            let of = json!({"id": id, "documentId": "P1", "title": "Film", "videoId": id, "number": 2, "notes": notes, "answer": answer});
             text("review_round", &detail(json!({ "review": of }))).unwrap()
         };
-        assert_eq!(said(1, None), "Alder left a comment on V2 of “Film”.");
-        assert_eq!(said(3, Some("changes")), "Alder left 3 comments on V2 of “Film”.");
-        assert_eq!(said(0, Some("changes")), "Alder asks for changes to V2 of “Film”.");
-        assert_eq!(said(0, Some("approved")), "Alder approved V2 of “Film”.");
-        assert_eq!(said(2, Some("approved")), "Alder approved V2 of “Film” and left 2 comments.");
+        assert_eq!(said(1, None), "1 new comment on V2 of “Film”.");
+        assert_eq!(said(3, Some("changes")), "3 new comments on V2 of “Film”.");
+        assert_eq!(said(0, Some("changes")), "Changes were asked for on V2 of “Film”.");
+        assert_eq!(said(0, Some("approved")), "V2 of “Film” was approved.");
+        assert_eq!(said(2, Some("approved")), "V2 of “Film” was approved, with 2 comments.");
     }
     #[test]
     fn a_request_to_render_is_a_question_only_while_it_is_open() {

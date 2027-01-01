@@ -60,16 +60,14 @@ mod blas {
         );
     }
 }
-/// The one product the aligner asks of Accelerate, in plain loops: `a` as it
-/// stands, `b` as it stands or transposed, row-major.
+/// Accelerate's call for the ways it is asked here: rows first, `a` as it is,
+/// `b` as it is (111) or turned (112).
 #[cfg(not(target_os = "macos"))]
 mod blas {
-    /// # Safety
-    /// As `cblas_sgemm`'s: the sizes and row lengths lie within the memory.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn cblas_sgemm(
-        _: i32,
-        _: i32,
+        _order: i32,
+        _ta: i32,
         tb: i32,
         m: i32,
         n: i32,
@@ -83,30 +81,12 @@ mod blas {
         c: *mut f32,
         ldc: i32,
     ) {
-        let (m, n, k) = (m as usize, n as usize, k as usize);
-        let (lda, ldb, ldc) = (lda as usize, ldb as usize, ldc as usize);
-        for i in 0..m {
-            // SAFETY: row `i` of `a` and of `c`, by the caller's sizes.
-            let (row, out) = unsafe {
-                (
-                    std::slice::from_raw_parts(a.add(i * lda), k),
-                    std::slice::from_raw_parts_mut(c.add(i * ldc), n),
-                )
-            };
-            out.iter_mut().for_each(|c| *c = if beta == 0. { 0. } else { *c * beta });
-            if tb == 112 {
-                for (j, out) in out.iter_mut().enumerate() {
-                    // SAFETY: row `j` of `b`.
-                    let b = unsafe { std::slice::from_raw_parts(b.add(j * ldb), k) };
-                    *out += alpha * row.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
-                }
-            } else {
-                for (j, a) in row.iter().enumerate() {
-                    // SAFETY: row `j` of `b`.
-                    let b = unsafe { std::slice::from_raw_parts(b.add(j * ldb), n) };
-                    out.iter_mut().zip(b).for_each(|(c, b)| *c += alpha * a * b);
-                }
-            }
+        let (down, across) = if tb == 112 { (1, ldb) } else { (ldb, 1) };
+        unsafe {
+            matrixmultiply::sgemm(
+                m as usize, k as usize, n as usize, alpha, a, lda as isize, 1, b, down as isize,
+                across as isize, beta, c, ldc as isize, 1,
+            );
         }
     }
 }
@@ -1084,6 +1064,30 @@ fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_ways_of_multiplying_give_the_plain_sum() {
+        let (m, n, k) = (3, 4, 5);
+        let a: Vec<f32> = (0..m * k).map(|i| i as f32 - 6.).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| (i * i % 7) as f32 - 2.).collect();
+        let turned: Vec<f32> = (0..n * k).map(|i| b[i % k * n + i / k]).collect();
+        let sum = |i: usize| (0..k).map(|p| a[i / n * k + p] * b[p * n + i % n]).sum();
+        let plain: Vec<f32> = (0..m * n).map(sum).collect();
+        let mut c = vec![9.; m * n];
+        matmul(&a, &b, m, n, k, &mut c);
+        assert_eq!(c, plain);
+        c.fill(9.);
+        matmul_t(&a, &turned, m, n, k, &mut c);
+        assert_eq!(c, plain);
+        // Added to what is there, rows of a wider table, a square weight.
+        let (a, b) = (&a[..14], &b[..16]);
+        let sum = |i: usize| 1. + (0..4).map(|p| a[i / 4 * 5 + p] * b[i % 4 * 4 + p]).sum::<f32>();
+        let mut c = vec![1.; 14];
+        add_matmul_t(a, b, 3, 4, 5, &mut c);
+        for i in 0..12 {
+            assert_eq!(c[i / 4 * 5 + i % 4], sum(i));
+        }
+        assert_eq!((c[4], c[9]), (1., 1.));
+    }
     fn word(text: &str, start: f64, end: f64) -> Word {
         Word { text: text.into(), start, end, confidence: None }
     }

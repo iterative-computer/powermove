@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use pm_media::sys::ffmpeg as ff;
 use pm_time::{Rate, TimecodeFormat};
 
-use super::encoder::{Encoder, Parameters, Siting};
+use super::encoder::{self, Encoder, Parameters, Siting};
 use super::{MovieSink, examine, mux::Muxer};
 use crate::ff::{Demuxer, check, cstr, file_url};
 use crate::pipeline::Pipeline;
@@ -226,10 +226,10 @@ fn hevc() -> ExportSpec {
 }
 
 /// Left in the folder `PM_KEEP_MOVIES` names, to look at with other players.
-fn keep(written: &Written) {
+fn keep(path: &Path) {
     if let Some(dir) = std::env::var_os("PM_KEEP_MOVIES") {
-        let name = written.path.file_name().unwrap();
-        std::fs::copy(&written.path, Path::new(&dir).join(name)).unwrap();
+        let name = path.file_name().unwrap();
+        std::fs::copy(path, Path::new(&dir).join(name)).unwrap();
     }
 }
 
@@ -239,7 +239,7 @@ fn an_h264_mp4_passes_the_check() {
     let spec = h264();
     let sound = mix(&spec);
     let written = write(spec, dir.0.join("h264.mp4"), &sound, &[]);
-    keep(&written);
+    keep(&written.path);
     let (report, problems) = written.examine().unwrap();
     assert_eq!(problems, Vec::<String>::new());
     assert_eq!((report.codec.as_str(), report.frames), ("avc1", 75));
@@ -254,7 +254,7 @@ fn an_hdr_hevc_mov_passes_the_check() {
     let spec = hevc();
     let sound = mix(&spec);
     let written = write(spec, dir.0.join("hevc.mov"), &sound, &[]);
-    keep(&written);
+    keep(&written.path);
     let (report, problems) = written.examine().unwrap();
     assert_eq!(problems, Vec::<String>::new());
     assert_eq!((report.codec.as_str(), report.frames), ("hvc1", 75));
@@ -390,9 +390,136 @@ fn what_only_a_mac_makes_is_refused_by_name() {
     assert_eq!(dir.names(), Vec::<String>::new());
 }
 
+/// An encoder asks for its memory first: nothing is opened for a picture that
+/// would take the computer's last.
+#[test]
+fn an_encoder_that_would_take_the_last_memory_is_refused() {
+    let of = |width, height| ExportSpec {
+        width,
+        height,
+        ..card::hevc()
+    };
+    let gb = |n: u64| Some(n * 1_000_000_000);
+    let refused = encoder::room(&of(7680, 4320), gb(14)).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Not enough free memory for a video this size: it takes about 14.9 GB and 14.0 GB is free. \
+         Close other apps or export it smaller"
+    );
+    assert!(encoder::room(&of(7680, 4320), gb(20)).is_ok());
+    assert!(encoder::room(&of(3840, 2160), gb(6)).is_ok());
+    assert!(encoder::room(&of(3840, 2160), gb(4)).is_err());
+}
+
+/// WebM needs no card: libvpx and libopus write it here as on the Mac.
+#[test]
+fn a_webm_passes_the_check() {
+    let dir = Scratch::new("webm");
+    let bitrate_bps = 1_000_000;
+    let specs = [
+        ("vp9.webm", Codec::Vp9 { bitrate_bps }, AlphaOutput::None),
+        ("vp8.webm", Codec::Vp8 { bitrate_bps }, AlphaOutput::Straight),
+    ];
+    for (name, codec, alpha) in specs {
+        let spec = ExportSpec {
+            codec,
+            alpha,
+            container: Container::Webm,
+            audio: Some(AudioSpec::default_for(Container::Webm, 48_000, 2)),
+            destination: dir.0.join(name),
+            ..card::h264()
+        };
+        let mut to = export(spec.clone()).unwrap();
+        for input in &frames(&spec) {
+            to.push_encoder_input(input).unwrap();
+        }
+        to.push_audio(&mix(&spec)).unwrap();
+        let made = to.finish().unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((made.report.frames, made.report.alpha), (75, alpha != AlphaOutput::None));
+        keep(&dir.0.join(name));
+    }
+    assert_eq!(dir.names().len(), 2);
+}
+
+/// Whether this machine's card encodes. The tests of one say so and end
+/// where there is none, the test of a machine without one where there is.
+#[cfg(not(feature = "lossless"))]
+fn has_a_card() -> bool {
+    pm_media::ff::init();
+    let has = Encoder::new(&card::h264()).is_ok();
+    println!("a card that encodes: {has}");
+    has
+}
+
+/// The card's own streams: what it is asked for, made, opened and checked.
+#[cfg(not(feature = "lossless"))]
+#[test]
+fn a_cards_movies_pass_the_check() {
+    if !has_a_card() {
+        return;
+    }
+    let dir = Scratch::new("made");
+    let web = Codec::H264 {
+        bitrate_bps: 200_000,
+        web: true,
+    };
+    let eight = Codec::Hevc {
+        bitrate_bps: 200_000,
+        ten_bit: false,
+    };
+    let specs = [
+        ("h264.mp4", h264()),
+        ("page.mp4", ExportSpec { codec: web, ..h264() }),
+        ("hevc8.mp4", ExportSpec { codec: eight, ..h264() }),
+        ("hevc.mov", hevc()),
+    ];
+    for (name, spec) in specs {
+        let spec = ExportSpec {
+            destination: dir.0.join(name),
+            ..spec
+        };
+        let mut to = export(spec.clone()).unwrap();
+        for input in &frames(&spec) {
+            to.push_encoder_input(input).unwrap();
+        }
+        to.push_audio(&mix(&spec)).unwrap();
+        let made = to.finish().unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((made.report.frames, made.report.hardware_encoder), (75, Some(true)), "{name}");
+        println!("{name}: {} bytes, {}", made.report.bytes, made.report.codec);
+        keep(&dir.0.join(name));
+    }
+    assert_eq!(dir.names().len(), 4);
+}
+
+/// H.264 ends at 4096 on a side, and more is refused as the size it is, not as
+/// a card that encodes nothing. Narrow pictures: an encoder pins main memory by
+/// its area, and no limit on the process holds that back.
+#[cfg(not(feature = "lossless"))]
+#[test]
+fn a_card_says_which_size_is_too_much() {
+    if !has_a_card() {
+        return;
+    }
+    let of = |spec: ExportSpec, width, height| ExportSpec {
+        width,
+        height,
+        ..spec
+    };
+    for (width, height) in [(4096, 256), (256, 4096)] {
+        assert!(Encoder::new(&of(card::h264(), width, height)).is_ok(), "{width}x{height}");
+    }
+    for (width, height) in [(4098, 256), (256, 4098)] {
+        let refused = Encoder::new(&of(card::h264(), width, height)).err();
+        assert!(matches!(refused, Some(Error::Card(CardLacks::Size))), "{width}x{height}: {refused:?}");
+    }
+}
+
 #[cfg(not(feature = "lossless"))]
 #[test]
 fn a_machine_without_a_card_says_so() {
+    if has_a_card() {
+        return;
+    }
     let dir = Scratch::new("card");
     for (spec, name) in [(card::h264(), "a.mp4"), (card::hevc(), "a.mov")] {
         let spec = ExportSpec {

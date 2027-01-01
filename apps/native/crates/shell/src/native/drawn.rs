@@ -281,7 +281,8 @@ impl Host {
             });
         }
         let (under, over) = overlay.unzip();
-        let layer = |view: AnyView| div().absolute().size_full().child(view);
+        // Without a place of its own it would stand below the content.
+        let layer = |view: AnyView| div().absolute().inset_0().child(view);
         let tiling = match window.window_decorations() {
             Decorations::Client { tiling } if !window.is_fullscreen() && !window.is_maximized() => tiling,
             _ => Tiling::tiled(),
@@ -310,7 +311,7 @@ impl Host {
         let bar = chrome.clone().map(|chrome| {
             let height = px(title_bar::height(&tokens));
             let place = div().absolute().top_0().left_0().w_full().h(height).style().clone();
-            div().absolute().size_full().when(ink < 1., |d| d.opacity(ink)).child(AnyView::from(chrome).cached(place))
+            div().absolute().inset_0().when(ink < 1., |d| d.opacity(ink)).child(AnyView::from(chrome).cached(place))
         });
         let surround = host.borrow().viewer_rect.get().filter(|_| !aside);
         let inside = rounded(div())

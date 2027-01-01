@@ -864,41 +864,31 @@ fn content_height(scroll: &ScrollHandle) -> f32 {
     f32::from(bottom - top)
 }
 
-/// Fades over a scroller's viewport where content runs past an edge it
-/// scrolls to, into `ground` (the colour under it), a row deep: a region
-/// that draws no scroller still shows there is more. Drawn over the content
-/// in the viewport's own place, whatever the scroll.
-fn scroll_edges(
-    scroll: ScrollHandle,
-    axis: gpui::Axis,
-    ground: u32,
-    t: &pm_design::Tokens,
-) -> AnyElement {
-    use gpui::{Along, Axis};
+/// Fades over a sideways scroller's viewport where content runs past an edge,
+/// into `ground` (the colour under it): a region that draws no scroller still
+/// shows there is more. Drawn over the content in the viewport's own place,
+/// whatever the scroll. One that scrolls down fades by its own clip
+/// (`scroll_edge_fade_y`), and AppKit's controls in it along.
+fn side_edges(scroll: ScrollHandle, ground: u32, t: &pm_design::Tokens) -> AnyElement {
     let depth = px(t.metrics.form_row);
     canvas(
         |_, _, _| {},
         move |_, _, window, _| {
             let view = scroll.bounds();
-            let (offset, max) = (-scroll.offset().along(axis), scroll.max_offset().along(axis));
-            if max <= px(0.) || view.size.along(axis) <= depth * 2. {
+            let (offset, max) = (-scroll.offset().x, scroll.max_offset().x);
+            if max <= px(0.) || view.size.width <= depth * 2. {
                 return;
             }
-            let band = view.size.apply_along(axis, |_| depth);
-            let fade = |first: bool| {
-                let (from, to) = if first { (1., 0.) } else { (0., 1.) };
-                gpui::linear_gradient(
-                    if axis == Axis::Vertical { 180. } else { 90. },
-                    gpui::linear_color_stop(pm_shell::kit::ink(ground, from), 0.),
-                    gpui::linear_color_stop(pm_shell::kit::ink(ground, to), 1.),
-                )
+            let mut fade = |x: Pixels, from: f32, to: f32| {
+                let ink = |alpha, at| gpui::linear_color_stop(pm_shell::kit::ink(ground, alpha), at);
+                let band = Bounds::new(point(x, view.origin.y), size(depth, view.size.height));
+                window.paint_quad(gpui::fill(band, gpui::linear_gradient(90., ink(from, 0.), ink(to, 1.))));
             };
             if offset > px(1.) {
-                window.paint_quad(gpui::fill(Bounds::new(view.origin, band), fade(true)));
+                fade(view.left(), 1., 0.);
             }
             if offset < max - px(1.) {
-                let end = view.origin.apply_along(axis, |at| at + view.size.along(axis) - depth);
-                window.paint_quad(gpui::fill(Bounds::new(end, band), fade(false)));
+                fade(view.right() - depth, 0., 1.);
             }
         },
     )
@@ -2281,7 +2271,10 @@ impl SurfaceView {
             });
             if matches!(kind, crate::v4_control::Kind::Push) {
                 let label = pm_surface::kit::accessible_label(&self.publication.surface, node);
-                control.update(cx, |v, cx| v.retitle(&label, cx));
+                control.update(cx, |v, cx| {
+                    v.retitle(&label, cx);
+                    v.default_button(default_button(node), cx);
+                });
             }
             let options = match &segmented {
                 Some((options, _, _)) => options.clone(),
@@ -2331,21 +2324,8 @@ impl SurfaceView {
             Some((options, _, _)) => options,
             None => control_options(kind, node),
         };
-        let button_role = node
-            .props
-            .get("metadata")
-            .and_then(|m| m.get("pmKit"))
-            .and_then(|m| m.get("buttonRole"))
-            .and_then(Value::as_str);
-        let primary = button_role == Some("default")
-            || node.props.get("attr").and_then(|a| a.get("default-button"))
-                == Some(&Value::Bool(true))
-            || node
-                .props
-                .get("metadata")
-                .and_then(|m| m.get("export"))
-                .and_then(|e| e.get("default"))
-                == Some(&Value::Bool(true));
+        let button_role = button_role(node);
+        let primary = default_button(node);
         let tokens = self.table.tokens.clone();
         let resolved = self.resolve_native_control_style_for_node(
             id,
@@ -6170,6 +6150,9 @@ impl SurfaceView {
             }
             if node.scroll_y {
                 element = element.overflow_y_scroll();
+                if node.scroll_edge.is_some() {
+                    element = element.scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE));
+                }
             }
             // Project replays wheel steps within a viewport of its layout.
             let fits = scroll.max_offset().y <= px(0.);
@@ -6853,7 +6836,7 @@ impl SurfaceView {
                 self.table.tokens.radius.smoothing,
             ));
         }
-        let mut least = None;
+        let (mut least, mut tall) = (None, None);
         if let Some(surface) = &node.native
             && (!self.prepared.holds_picture
                 || !surface.starts_with("viewer.")
@@ -6864,6 +6847,18 @@ impl SurfaceView {
             if let Ok(switch) = view.clone().downcast::<crate::review::notes::Switch>() {
                 least = Some(switch.read(cx).least());
                 children.push(switch.into_any_element());
+            } else if let Ok(form) = view.clone().downcast::<crate::export_form::Place>() {
+                // As tall as its rows, up to what its panel gives it and
+                // what the screen, or off the Mac the window the sheet stands
+                // over, has beside the sheet's other parts.
+                let m = &self.table.tokens.metrics;
+                let screen = if cfg!(target_os = "macos") {
+                    window.display(cx).map_or(f32::MAX, |on| f32::from(on.bounds().size.height))
+                } else {
+                    f32::from(window.viewport_size().height)
+                };
+                tall = Some(form.read(cx).tall.min((screen - m.sheet_body_max / 2. - m.toolbar).max(m.form_row)));
+                children.push(form.into_any_element());
             } else {
                 children.push(
                     view.clone()
@@ -6879,25 +6874,25 @@ impl SurfaceView {
         if let Some(least) = least {
             element = element.min_w(px(least)).flex_shrink(100.);
         }
-        // Over the content, last: where it runs past the scroller's edges.
+        if let Some(tall) = tall {
+            element = element.h(px(tall));
+        }
+        // Over the content, last: where it runs past the scroller's sides.
         if let Some(ground) = node.scroll_edge
+            && node.scroll_x
             && let Some(scroll) = self.scrolls.get(&id)
         {
-            for (axis, on) in [(Axis::Vertical, node.scroll_y), (Axis::Horizontal, node.scroll_x)] {
-                if on {
-                    element = element.child(scroll_edges(
-                        scroll.clone(),
-                        axis,
-                        ground,
-                        &self.table.tokens,
-                    ));
-                }
-            }
+            element = element.child(side_edges(scroll.clone(), ground, &self.table.tokens));
         }
         if self.fitted_sheet(node, window) {
             // The sheet is its window's height: its actions stay on the bottom
             // edge while the body between gives way.
-            element = element.h(window.viewport_size().height);
+            element = if cfg!(target_os = "macos") {
+                element.h(window.viewport_size().height)
+            } else {
+                // Its card's own ground and corners (`sheets::export`).
+                element.bg(transparent_black())
+            };
         }
         let in_fitted_sheet = node
             .parent
@@ -6971,11 +6966,13 @@ impl SurfaceView {
             .child(rows)
             .into_any_element()
     }
-    /// A sheet shown in its own window (Export) is the whole window.
+    /// A sheet shown in its own window (Export) is the whole window; off the
+    /// Mac it is the whole of its card over the editor (`sheets::export`).
     fn own_sheet(&self, node: &NodeView, window: &Window) -> bool {
         node.component == Some(Component::SheetAnchor)
             && self.prepared.panel.export_surface
-            && window.viewport_size().width <= px(self.table.tokens.metrics.sheet_width_wide + 1.)
+            && (!cfg!(target_os = "macos")
+                || window.viewport_size().width <= px(self.table.tokens.metrics.sheet_width_wide + 1.))
     }
     /// An own-window sheet that names its body: the window follows the body's
     /// height on a spring instead of jumping to it.
@@ -6998,6 +6995,10 @@ impl SurfaceView {
         // A capped scroll region and the rows that stand over it.
         let tallest = t.metrics.sheet_body_max + 2. * t.metrics.form_row;
         let (wanted, values) = (self.sheet_fit.clone(), self.motion.values.clone());
+        // Off the Mac the body itself is on the spring: its card is as tall as
+        // what is in it.
+        let drawn = !cfg!(target_os = "macos");
+        let height = values.borrow().get(&id).filter(|_| drawn).map(|value| value.get());
         let content = div().flex_none().relative().child(element).child(
             canvas(
                 {
@@ -7010,8 +7011,11 @@ impl SurfaceView {
             .inset_0(),
         );
         div()
-            .flex_1()
-            .min_h(px(0.))
+            .map(|d| match height {
+                Some(height) => d.flex_none().h(px(height)),
+                None if drawn => d.flex_none(),
+                None => d.flex_1().min_h(px(0.)),
+            })
             .overflow_hidden()
             .relative()
             .child(content)
@@ -7021,7 +7025,11 @@ impl SurfaceView {
                         if wanted.get() < 1. {
                             return;
                         }
-                        let viewport = f32::from(window.viewport_size().height);
+                        let viewport = if drawn {
+                            f32::from(bounds.size.height)
+                        } else {
+                            f32::from(window.viewport_size().height)
+                        };
                         let target =
                             (viewport - f32::from(bounds.size.height) + wanted.get()).round();
                         let height = match values.borrow_mut().entry(id) {
@@ -7043,7 +7051,7 @@ impl SurfaceView {
                                 target
                             }
                         };
-                        if (height - viewport).abs() > 0.5 {
+                        if !drawn && (height - viewport).abs() > 0.5 {
                             // The most the sheet grows to: its body's cap.
                             let fixed = viewport - f32::from(bounds.size.height);
                             pm_shell::resize_from_top(window, height, fixed + tallest, cx);
@@ -7119,6 +7127,9 @@ impl SurfaceView {
         let origin = self.origin.get();
         // In its own sheet window (Export) the sheet is the whole window.
         let own_window = self.own_sheet(node, window);
+        if own_window && !cfg!(target_os = "macos") {
+            return element;
+        }
         let position = if node.component == Some(Component::SheetAnchor) {
             let width = window.viewport_size().width;
             if own_window {
@@ -8714,6 +8725,8 @@ impl Render for SurfaceView {
             // measured without what they stretched past their floor.
             let fillers: Vec<(Id, ScrollHandle, f32)> = scrolls
                 .iter()
+                // A sheet over the editor is as tall as its content.
+                .filter(|_| cfg!(target_os = "macos") || !self.prepared.panel.export_surface)
                 .filter_map(|(id, handle)| {
                     let node = self.prepared.node(*id)?;
                     (node.scroll_y && !node.hidden && !self.left_out(*id))
@@ -9076,6 +9089,24 @@ fn rich_text(
         })
         .flatten();
     StyledText::new(rich.text.clone()).with_highlights(highlights.collect::<Vec<_>>())
+}
+fn button_role(node: &pm_surface::Node) -> Option<&str> {
+    node.props
+        .get("metadata")
+        .and_then(|m| m.get("pmKit"))
+        .and_then(|m| m.get("buttonRole"))
+        .and_then(Value::as_str)
+}
+/// The one button of its window Return presses.
+fn default_button(node: &pm_surface::Node) -> bool {
+    button_role(node) == Some("default")
+        || node.props.get("attr").and_then(|a| a.get("default-button")) == Some(&Value::Bool(true))
+        || node
+            .props
+            .get("metadata")
+            .and_then(|m| m.get("export"))
+            .and_then(|e| e.get("default"))
+            == Some(&Value::Bool(true))
 }
 /// A segmented control's segments as the native control takes them (a label,
 /// and a symbol where the segment is a glyph), the selected one's index (-1

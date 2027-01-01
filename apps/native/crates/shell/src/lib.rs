@@ -108,7 +108,7 @@ pub use native::{
     viewer_slot, viewer_window,
 };
 #[cfg(target_os = "macos")]
-pub use appkit::haptic;
+pub use {appkit::haptic, native::agent_chooser::soft_ends};
 /// The alignment feedback a trackpad gives on the Mac.
 #[cfg(not(target_os = "macos"))]
 pub fn haptic() {}

@@ -8,7 +8,7 @@ use pm_text::host::{FontService, FontSource};
 use pm_text::project_fonts::{
     Descriptors, FileFace, FontSet, FontsLock, LockedFace, is_apples, sha256_hex,
 };
-use pm_text::registry::{BUNDLED_FONTS, LinuxRegistry, installed_family_axes};
+use pm_text::registry::{BUNDLED_FONTS, LinuxRegistry, installed_family_axes, interface_fonts};
 use std::sync::Arc;
 
 const DESC: FontDesc = FontDesc {
@@ -19,6 +19,14 @@ const DESC: FontDesc = FontDesc {
 
 #[test]
 fn the_bundle_has_licences_and_no_apple_faces() {
+    let ui: Vec<_> = interface_fonts().collect();
+    assert_eq!(&ui[2..], &BUNDLED_FONTS[2..]);
+    for face in &ui[..2] {
+        assert!(!BUNDLED_FONTS.contains(face));
+    }
+    for face in &BUNDLED_FONTS[..2] {
+        assert!(!ui.contains(face));
+    }
     let mut files = 0;
     for dir in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/fonts"))
         .unwrap()
@@ -27,14 +35,15 @@ fn the_bundle_has_licences_and_no_apple_faces() {
         if !dir.path().is_dir() {
             continue;
         }
-        let license = std::fs::read_to_string(dir.path().join("OFL.txt")).unwrap();
+        let name = if dir.file_name() == "inter" { "LICENSE.txt" } else { "OFL.txt" };
+        let license = std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert!(license.contains("SIL OPEN FONT LICENSE Version 1.1"));
         for file in std::fs::read_dir(dir.path()).unwrap().flatten() {
-            if file.file_name() == "OFL.txt" {
+            if file.file_name() == name {
                 continue;
             }
             let data = std::fs::read(file.path()).unwrap();
-            assert!(BUNDLED_FONTS.contains(&data.as_slice()));
+            assert!(BUNDLED_FONTS.contains(&data.as_slice()) || ui.contains(&data.as_slice()));
             for (index, face) in read_fonts::FileRef::new(&data).unwrap().fonts().enumerate() {
                 face.unwrap();
                 assert!(!is_apples(&data, index as u32));
@@ -42,7 +51,7 @@ fn the_bundle_has_licences_and_no_apple_faces() {
             files += 1;
         }
     }
-    assert_eq!(files, BUNDLED_FONTS.len());
+    assert_eq!(files, BUNDLED_FONTS.len() + 2);
 }
 
 #[test]

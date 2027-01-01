@@ -1107,11 +1107,6 @@ pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
     .detach();
     let weak = entity.downgrade();
     window.on_window_should_close(cx, move |_, cx| {
-        #[cfg(target_os = "linux")]
-        if crate::entry::editors(cx).len() <= 1 {
-            cx.defer(begin_quit);
-            return false;
-        }
         let _ = weak.update(cx, |v, cx| v.request_close(Intent::Window, cx));
         false
     });
@@ -1329,6 +1324,13 @@ impl Controller {
         .detach();
     }
     pub fn request_close(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        // The desktop close button and the Close Window command both
+        // come here. On Linux the last editor also closes the application.
+        #[cfg(target_os = "linux")]
+        if intent == Intent::Window && crate::entry::editors(cx).len() <= 1 {
+            cx.defer(begin_quit);
+            return;
+        }
         crate::diag::line(serde_json::json!({"quit":"request_close", "intent":format!("{intent:?}"), "pending":self.close_pending}));
         self.end_before_preview();
         if intent == Intent::Quit && cx.global::<QuitCoordinator>().terminating {

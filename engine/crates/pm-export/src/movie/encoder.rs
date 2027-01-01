@@ -44,6 +44,9 @@ impl Drop for Encoder {
 
 impl Encoder {
     pub fn new(spec: &ExportSpec) -> Result<Self, Error> {
+        if ON_A_CARD {
+            room(spec, available())?;
+        }
         match Self::open(spec) {
             Err(_) if ON_A_CARD => Err(Error::Card(lacks(spec))),
             opened => opened,
@@ -213,6 +216,33 @@ fn choice(spec: &ExportSpec) -> (&'static str, c_int, Vec<(&'static str, String)
         ("b_ref_mode", if for_a_page(spec) { "disabled" } else { "middle" }),
     ];
     (name, format, options.map(|(k, v)| (k, v.into())).to_vec())
+}
+
+/// What stays free for everything else on the computer.
+const SPARE: u64 = 1_500_000_000;
+
+/// Refuses an encoder that would take the computer's last memory. NVENC pins
+/// its frames in main memory, where they can't be swapped and no limit on the
+/// process holds them back: measured, up to 365 bytes a pixel for 8 bits and
+/// 441 for 10, over 12 GB for an 8K picture.
+pub fn room(spec: &ExportSpec, available: Option<u64>) -> Result<(), Error> {
+    let a_pixel = if spec.codec.depth() == 10 { 450 } else { 375 };
+    // H.264 ends at 4096: a card refuses more before it takes anything.
+    if matches!(spec.codec, Codec::H264 { .. }) && spec.width.max(spec.height) > 4096 {
+        return Ok(());
+    }
+    let needed = u64::from(spec.width) * u64::from(spec.height) * a_pixel;
+    match available {
+        Some(available) if available < needed + SPARE => Err(Error::Memory { needed, available }),
+        _ => Ok(()),
+    }
+}
+
+/// The memory a program can still take without anything being swapped out.
+fn available() -> Option<u64> {
+    let all = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = all.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    Some(line.trim().strip_suffix(" kB")?.parse::<u64>().ok()? * 1024)
 }
 
 /// What kept the card from opening an encoder for `spec`: smaller and

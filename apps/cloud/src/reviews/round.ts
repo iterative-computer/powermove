@@ -1,4 +1,4 @@
-/* A round of notes: from the first a client writes until they press an answer, or have been quiet for a while. Whoever reads
+/* A round of notes: from the first somebody writes until they press an answer, or all have been quiet for a while. Whoever reads
    the link is told once for all of it. */
 import { sql, type SQL } from 'drizzle-orm';
 import type { Data, Db } from '../db/client';
@@ -14,7 +14,7 @@ export const stir = (tx: Db, reviewId: string) => tx.execute(sql`update reviews 
 /** Ends the round of a link (`reviews r`) and tells of it: with their answer at once, otherwise only if they have been quiet for
     long enough. If not, answers with when they will have been. */
 export async function endRound(tx: Db, where: SQL, answer?: { videoId: string; answer: 'approved' | 'changes' }): Promise<number | null> {
-  const [round] = rowsOf<{ id: string; documentId: string; client: string; title: string; since: string | null; last: string | null }>(await tx.execute(sql`select r.id, r.document_id as "documentId", r.client, r.title, r.round_since as since, r.round_last as last from reviews r where r.ended_at is null and ${where} for update`));
+  const [round] = rowsOf<{ id: string; documentId: string; title: string; since: string | null; last: string | null }>(await tx.execute(sql`select r.id, r.document_id as "documentId", r.title, r.round_since as since, r.round_last as last from reviews r where r.ended_at is null and ${where} for update`));
   if (!round || !answer && !round.since) return null;
   const { since, last, ...about } = round, quiet = last ? new Date(last).getTime() + QUIET_MS : 0;
   // A timer and a clock needn't agree to the millisecond.
