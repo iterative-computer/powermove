@@ -36,13 +36,15 @@ pub fn required_features() -> wgpu::Features {
 /// and blending (32-bit precision), passthrough shaders (Metal's safe
 /// math mode for color-critical programs, `crate::msl`), pass timestamps
 /// (the job engine's GPU time per submission, contract 13), and on Linux
-/// memory that Studio's denoiser can open on the same card.
+/// memory that Studio's denoiser can open on the same card and compiled
+/// pipelines a host can keep between runs.
 pub fn optional_features() -> wgpu::Features {
     wgpu::Features::FLOAT32_FILTERABLE
         | wgpu::Features::FLOAT32_BLENDABLE
         | wgpu::Features::PASSTHROUGH_SHADERS
         | wgpu::Features::TIMESTAMP_QUERY
         | wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD
+        | wgpu::Features::PIPELINE_CACHE
 }
 
 impl Gpu {

@@ -126,6 +126,7 @@ impl ContextWgpuCore {
             id: device_id,
             error_sink: error_sink.clone(),
             features: desc.required_features,
+            pm_cache: Default::default(),
         };
         let queue = CoreQueue {
             context: self.clone(),
@@ -468,6 +469,8 @@ pub struct CoreDevice {
     id: wgc::id::DeviceId,
     error_sink: ErrorSink,
     features: Features,
+    // Powermove: the device's pipeline cache (POWERMOVE.md).
+    pub(crate) pm_cache: crate::pm_pipeline_cache::DeviceCache,
 }
 
 #[derive(Debug)]
@@ -952,6 +955,7 @@ impl dispatch::AdapterInterface for CoreAdapter {
             id: device_id,
             error_sink: error_sink.clone(),
             features: desc.required_features,
+            pm_cache: Default::default(),
         };
         let queue = CoreQueue {
             context: self.context.clone(),
@@ -1399,13 +1403,14 @@ impl dispatch::DeviceInterface for CoreDevice {
                 }
             }),
             multiview_mask: desc.multiview_mask,
-            cache: desc.cache.map(|cache| cache.inner.as_core().id),
+            cache: self.pm_cache.or(desc.cache).map(|cache| cache.inner.as_core().id),
         };
 
         let (id, error) = self
             .context
             .0
             .device_create_render_pipeline(self.id, &descriptor, None);
+        self.pm_cache.count();
         if let Some(cause) = error {
             if let wgc::pipeline::CreateRenderPipelineError::Internal { stage, ref error } = cause {
                 log::error!("Shader translation error for stage {stage:?}: {error}");
@@ -1495,13 +1500,14 @@ impl dispatch::DeviceInterface for CoreDevice {
                 }
             }),
             multiview: desc.multiview,
-            cache: desc.cache.map(|cache| cache.inner.as_core().id),
+            cache: self.pm_cache.or(desc.cache).map(|cache| cache.inner.as_core().id),
         };
 
         let (id, error) = self
             .context
             .0
             .device_create_mesh_pipeline(self.id, &descriptor, None);
+        self.pm_cache.count();
         if let Some(cause) = error {
             if let wgc::pipeline::CreateRenderPipelineError::Internal { stage, ref error } = cause {
                 log::error!("Shader translation error for stage {stage:?}: {error}");
@@ -1546,13 +1552,14 @@ impl dispatch::DeviceInterface for CoreDevice {
                     .compilation_options
                     .zero_initialize_workgroup_memory,
             },
-            cache: desc.cache.map(|cache| cache.inner.as_core().id),
+            cache: self.pm_cache.or(desc.cache).map(|cache| cache.inner.as_core().id),
         };
 
         let (id, error) = self
             .context
             .0
             .device_create_compute_pipeline(self.id, &descriptor, None);
+        self.pm_cache.count();
         if let Some(cause) = error {
             if let wgc::pipeline::CreateComputePipelineError::Internal(ref error) = cause {
                 log::error!(

@@ -617,7 +617,10 @@ impl Display {
     }
     #[cfg(test)]
     pub(crate) fn invalidate_submission(&self, submission: &mut Submission) {
-        submission.work = Mutex::new(Some(Box::new(|done| done.finish(false))));
+        // As the others end: not on the thread that submits.
+        submission.work = Mutex::new(Some(Box::new(|done| {
+            std::thread::spawn(move || done.finish(false));
+        })));
     }
     /// Counts a frame drawn into `surface`, which others may sample once the
     /// GPU has drawn it (and all submitted before it), and notes in `trace`
