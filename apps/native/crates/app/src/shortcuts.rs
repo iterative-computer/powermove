@@ -128,12 +128,20 @@ pub fn commands(table: &[Binding]) -> Vec<(String, String, String, String, Vec<V
     out
 }
 
+/// Leave unavailable commands in the portable keymap but do not offer
+/// their rows or claim their keys in this editor.
+fn active_keys(map: &Keymap) -> Vec<Binding> {
+    let mut table = keymap::effective(map);
+    table.retain(|b| menu::is_here(&b.command));
+    table
+}
+
 /// The Shortcuts page: each command's keys (as glyphs and as
 /// chords, for search), whether the person changed it, whether the menu bar
 /// owns it, and the keys two commands share. `recording` is the row whose
 /// next key is being taken.
 pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value {
-    let table = keymap::effective(map);
+    let table = active_keys(map);
     let entries = commands(&table);
     #[cfg(not(target_os = "macos"))]
     let table = keymap::platform_assignments(table);
@@ -305,7 +313,7 @@ pub enum Recorded {
 /// Who has `chord` besides row `id`: its row id, its name, and whether the
 /// menu bar owns it (such a key never moves).
 pub fn holder(map: &Keymap, id: &str, chord: &str) -> Option<(String, String, bool)> {
-    let table = keymap::effective(map);
+    let table = active_keys(map);
     #[cfg(not(target_os = "macos"))]
     let table = keymap::platform_bindings(table);
     let own = target(id);
@@ -632,6 +640,9 @@ mod tests {
             .filter_map(|r| r["id"].as_str())
             .collect();
         assert!(unnamed.is_empty(), "no names for {unnamed:?}");
+        assert!(page["rows"].as_array().unwrap().iter().all(|r| {
+            menu::is_here(menu::split_palette_command(r["id"].as_str().unwrap()).0)
+        }));
         let split_tool = row(&page, "timeline.tool:split");
         assert_eq!(split_tool["label"], "Split Tool");
         assert_eq!(split_tool["keys"], json!(["C"]));

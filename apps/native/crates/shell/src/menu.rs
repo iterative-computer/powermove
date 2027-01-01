@@ -1067,7 +1067,7 @@ mod sheet_tests {
             .map(|i| i.command)
             .collect();
         for name in BESIDE_SHEET {
-            assert!(commands.iter().any(|c| c == name), "{name}");
+            assert_eq!(commands.iter().any(|c| c == name), is_here(name), "{name}");
         }
         for held in [
             "save",

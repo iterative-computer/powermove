@@ -159,7 +159,7 @@ fn choices(state: &MenuState, contributed: &[Choice]) -> Vec<Choice> {
     let mut choices = vec![];
     add(menu_bar::entries(state), "", &mut choices);
     for (category, item) in menu::extras() {
-        if menu_bar::available(&item.command) && !state.disabled.contains(&item.command) {
+        if !state.disabled.contains(&item.command) {
             choices.push(
                 Choice::new(item.label, menu::palette_command(&item.command, &item.args))
                     .within(category)
@@ -362,5 +362,50 @@ impl Host {
         popup::post(self.window.handle().window_id(), |layer, window, cx| {
             layer.finish(None, window, cx)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MenuState, Picker, choices, menu};
+
+    #[test]
+    fn palette_skips_disabled_commands_and_finds_content_by_name() {
+        let mut state = MenuState {
+            palette_layers: vec![("layer-one".into(), "Sunrise".into())].into(),
+            palette_effects: vec![("fx-one".into(), "Ripple Glass".into())].into(),
+            ..Default::default()
+        };
+        state.disabled.insert("save".into());
+        let mut model = Picker {
+            choices: choices(&state, &[]),
+            ..Default::default()
+        };
+        assert!(
+            !model
+                .choices
+                .iter()
+                .any(|c| c.command == "save" || c.command == "palette")
+        );
+        assert!(model.choices.iter().any(|c| c.command == "saveAs"));
+        assert!(
+            model
+                .filtered()
+                .iter()
+                .all(|&i| !model.choices[i].search_only)
+        );
+        for (name, command, id) in [
+            ("sunrise", "palette.selectLayer", "layer-one"),
+            ("ripple glass", "palette.addEffect", "fx-one"),
+        ] {
+            model.search(name.into());
+            let key = menu::palette_command(command, &[id.into()]);
+            assert!(
+                model
+                    .filtered()
+                    .iter()
+                    .any(|&i| model.choices[i].command == key)
+            );
+        }
     }
 }
