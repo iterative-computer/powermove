@@ -44,7 +44,7 @@ use super::{
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    pressed_button_from_mask, xcb_flush, xsettings,
 };
 
 use crate::linux::{
@@ -62,7 +62,7 @@ use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, DisplayId, FileDropEvent, Keystroke,
     Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay, PlatformInput,
     PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta, Size,
-    TouchPhase, WindowButtonLayout, WindowParams, point, px,
+    TouchPhase, WindowAppearance, WindowButtonLayout, WindowParams, point, px,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -187,6 +187,10 @@ pub struct X11ClientState {
     pub(crate) xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
+    /// Who tells the desktop's settings where no portal does.
+    settings_owner: Option<xproto::Window>,
+    /// Whether the portal told its light or dark, and its buttons: it knows better.
+    portal_told: (bool, bool),
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
@@ -306,10 +310,24 @@ impl X11ClientStatePtr {
 pub(crate) struct X11Client(pub(crate) Rc<RefCell<X11ClientState>>);
 
 impl X11Client {
+    fn set_appearance(&self, appearance: WindowAppearance) {
+        self.with_common(|common| common.appearance = appearance);
+        for window in self.0.borrow_mut().windows.values_mut() {
+            window.window.set_appearance(appearance);
+        }
+    }
+
+    fn set_button_layout(&self, layout: WindowButtonLayout) {
+        self.with_common(|common| common.button_layout = layout);
+        for window in self.0.borrow_mut().windows.values_mut() {
+            window.window.set_button_layout();
+        }
+    }
+
     pub(crate) fn new() -> anyhow::Result<Self> {
         let event_loop = EventLoop::try_new()?;
 
-        let (common, main_receiver, wake_receiver) = LinuxCommon::new(event_loop.get_signal());
+        let (mut common, main_receiver, wake_receiver) = LinuxCommon::new(event_loop.get_signal());
 
         let handle = event_loop.handle();
 
@@ -382,6 +400,14 @@ impl X11Client {
             .context("Failed to get XCB atoms")?
             .reply()
             .context("Failed to get XCB atoms")?;
+
+        // At once, so that the first picture has them. A portal is asked for later.
+        let settings_owner = xsettings::watch(&xcb_connection, &atoms);
+        if let Some(owner) = settings_owner {
+            let told = xsettings::read(&xcb_connection, &atoms, owner);
+            common.appearance = told.appearance.unwrap_or(common.appearance);
+            common.button_layout = told.buttons.unwrap_or(common.button_layout);
+        }
 
         let root = xcb_connection.setup().roots[0].root;
         let compositor_present = check_compositor_present(&xcb_connection, root);
@@ -489,19 +515,15 @@ impl X11Client {
             .insert_source(XDPEventSource::new(&common.background_executor), {
                 move |event, _, client| match event {
                     XDPEvent::WindowAppearance(appearance) => {
-                        client.with_common(|common| common.appearance = appearance);
-                        for window in client.0.borrow_mut().windows.values_mut() {
-                            window.window.set_appearance(appearance);
-                        }
+                        client.0.borrow_mut().portal_told.0 = true;
+                        client.set_appearance(appearance);
                     }
                     XDPEvent::ButtonLayout(layout_str) => {
                         let layout = WindowButtonLayout::parse(&layout_str)
                             .log_err()
                             .unwrap_or_else(WindowButtonLayout::linux_default);
-                        client.with_common(|common| common.button_layout = layout);
-                        for window in client.0.borrow_mut().windows.values_mut() {
-                            window.window.set_button_layout();
-                        }
+                        client.0.borrow_mut().portal_told.1 = true;
+                        client.set_button_layout(layout);
                     }
                     XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                         // noop, X11 manages this for us.
@@ -534,6 +556,8 @@ impl X11Client {
             xcb_connection,
             xkb_device_id,
             client_side_decorations_supported,
+            settings_owner,
+            portal_told: (false, false),
             x_root_index,
             resource_database,
             atoms,
@@ -954,6 +978,18 @@ impl X11Client {
                     .set_bounds(bounds)
                     .context("X11: Failed to set window bounds")
                     .log_err();
+            }
+            Event::PropertyNotify(event) if self.0.borrow().settings_owner == Some(event.window) => {
+                let state = self.0.borrow();
+                let told = xsettings::read(&state.xcb_connection, &state.atoms, event.window);
+                let (appearance_told, layout_told) = state.portal_told;
+                drop(state);
+                if let Some(appearance) = told.appearance.filter(|_| !appearance_told) {
+                    self.set_appearance(appearance);
+                }
+                if let Some(layout) = told.buttons.filter(|_| !layout_told) {
+                    self.set_button_layout(layout);
+                }
             }
             Event::PropertyNotify(event) => {
                 let window = self.get_window(event.window)?;
