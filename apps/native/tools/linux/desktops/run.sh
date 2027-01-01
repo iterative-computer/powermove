@@ -32,10 +32,10 @@ args+=(--network none --shm-size 1g --tmpfs /run --tmpfs /tmp:exec --tmpfs /home
 if [[ -n ${PM_CARD:-} ]]; then
   for device in /dev/nvidia* /dev/dri/*[0-9]; do [[ -d $device ]] || args+=(--device "$device"); done
   from=/usr/lib/x86_64-linux-gnu to=$from; [[ $system = ubuntu ]] || to=/usr/lib64
-  for file in "$from"/lib*nvidia*.so* "$from"/gbm/nvidia-drm_gbm.so; do
+  for file in "$from"/lib*nvidia*.so* "$from"/lib{cuda,nvcuvid}.so* "$from"/gbm/nvidia-drm_gbm.so; do
     [[ ! -e $file ]] || args+=(-v "$(readlink -f "$file"):$to${file#"$from"}:ro")
   done
-  for file in /usr/share/glvnd/egl_vendor.d/10_nvidia.json /usr/share/egl/egl_external_platform.d/*nvidia*; do
+  for file in /usr/share/vulkan/icd.d/nvidia_icd.json /usr/share/glvnd/egl_vendor.d/10_nvidia.json /usr/share/egl/egl_external_platform.d/*nvidia*; do
     [[ ! -e $file ]] || args+=(-v "$file:$file:ro")
   done
 fi
