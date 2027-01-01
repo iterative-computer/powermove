@@ -48,7 +48,7 @@ remove() {
     for dir in mime/application mime/packages mime applications icons/hicolor/scalable/apps icons/hicolor/scalable icons/hicolor icons; do
         rmdir "$data/$dir" 2>/dev/null || true
     done
-    for dir in shader-cache font-cache caches media-cache; do rm -rf "${profile:?}/$dir"; done
+    for dir in shader-cache font-cache cache caches media-cache extensions-build; do rm -rf "${profile:?}/$dir"; done
     rm -rf "$data/Powermove Locks"
     printf 'Powermove is out of this desktop. Now delete %s\n' "$root"
     [ ! -d "$profile" ] || printf 'Your projects and settings are still in %s\n' "$profile"
