@@ -56,7 +56,7 @@ impl Net for SystemNet {
             Reach::Origin(crate::providers::origin_static(origin)),
             tx,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| plain(&e))?;
         let mut deliver = |chunk: Streamed| match chunk {
             Streamed::Status(code) => on(Chunk::Status(code)),
             Streamed::Data(bytes) => on(Chunk::Data(&bytes)),
@@ -78,7 +78,7 @@ impl Net for SystemNet {
                         while let Ok(chunk) = chunks.try_recv() {
                             deliver(chunk)?;
                         }
-                        return done.map(|_| ()).map_err(|e| e.to_string());
+                        return done.map(|_| ()).map_err(|e| plain(&e));
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -86,11 +86,16 @@ impl Net for SystemNet {
                         .poll()
                         .unwrap_or_else(|| Err(pm_runtime_v8::Error::Host("ended".into())))
                         .map(|_| ())
-                        .map_err(|e| e.to_string());
+                        .map_err(|e| plain(&e));
                 }
             }
         }
     }
+}
+
+/// Why a request ended, as a person reads it: a key's row says it.
+fn plain(error: &pm_runtime_v8::Error) -> String {
+    pm_runtime_v8::plain_error(&error.to_string())
 }
 
 /// The network client every agent that talks to a server needs (Aero's
