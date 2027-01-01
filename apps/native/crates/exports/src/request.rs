@@ -260,6 +260,21 @@ pub fn export_file_name(directory: &std::path::Path, name: &str, extension: &str
     }
 }
 
+/// What `replace` allows a file the export writes.
+pub fn overwrite(replace: bool) -> pm_export::Overwrite {
+    if replace { pm_export::Overwrite::Replace } else { pm_export::Overwrite::Fail }
+}
+
+/// Writes a caption file as an export is: whole or not at all, never over a
+/// file it was not told to replace, and a replaced one kept in the archive.
+pub(crate) fn write_text(path: &std::path::Path, text: &str, replace: bool) -> Result<()> {
+    pm_export::atomic::write_file(path, text.as_bytes(), overwrite(replace)).map_err(|e| Error {
+        code: "io_error".into(),
+        message: e.to_string(),
+        backing: None,
+    })
+}
+
 pub fn run_video(child: &dyn ExportChild, request: &VideoExportRequest) -> Result<Value> {
     let delivered = child.video(request)?;
     let path = &delivered.path;

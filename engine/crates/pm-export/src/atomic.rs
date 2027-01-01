@@ -245,7 +245,7 @@ impl AtomicOutput {
     }
 
     /// Moves the finished temporary file into place and returns the destination.
-    pub fn commit(mut self) -> Result<PathBuf, Error> {
+    pub fn commit(self) -> Result<PathBuf, Error> {
         if self.folder {
             return self.commit_folder();
         }
@@ -254,6 +254,10 @@ impl AtomicOutput {
         if meta.len() == 0 {
             return Err(Error::Io("the encoder wrote an empty file".into()));
         }
+        self.commit_file()
+    }
+
+    fn commit_file(mut self) -> Result<PathBuf, Error> {
         self.publish(|| self.move_file())?;
         self.committed = true;
         remove_sidecars(&self.temp);
@@ -339,6 +343,15 @@ impl AtomicOutput {
         forget(self.ledger.take().as_deref());
         Ok(self.destination.clone())
     }
+}
+
+/// Writes `bytes`, which may be none, as the file at `destination`: whole or not
+/// at all, and a file it replaces is archived.
+pub fn write_file(destination: &Path, bytes: &[u8], overwrite: Overwrite) -> Result<(), Error> {
+    let output = AtomicOutput::new(destination, overwrite, None)?;
+    fs::write(output.temp_path(), bytes)
+        .map_err(|e| Error::Io(format!("{}: {e}", destination.display())))?;
+    output.commit_file().map(drop)
 }
 
 // A volume may deny flag changes. Never discard a verified export over this.
@@ -866,6 +879,29 @@ mod tests {
         fs::write(out.temp_path(), b"would replace").unwrap();
         assert!(out.commit().is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"new export");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn written_files_may_be_empty_and_archive_what_they_replace() {
+        let dir = scratch("write-file");
+        let dest = dir.join("Film.srt");
+        write_file(&dest, b"", Overwrite::Fail).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"");
+        fs::write(&dest, b"by hand").unwrap();
+        assert!(matches!(
+            write_file(&dest, b"new", Overwrite::Fail),
+            Err(Error::Exists(_))
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), b"by hand");
+        write_file(&dest, b"new", Overwrite::Replace).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        let archived: Vec<_> = fs::read_dir(dir.join(".powermove-export-archive"))
+            .unwrap()
+            .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(archived, [b"by hand"]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 
