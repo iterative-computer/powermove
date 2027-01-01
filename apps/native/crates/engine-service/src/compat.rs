@@ -74,7 +74,14 @@ const RASTER_IDLE: Duration = Duration::from_secs(30);
 
 impl LayerRasters {
     pub fn start(
+        fonts: Option<pm_render::text::host::RenderFonts>,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::following(fonts, Default::default())
+    }
+    /// On the card of the windows, which `window` has.
+    pub(crate) fn following(
         mut fonts: Option<pm_render::text::host::RenderFonts>,
+        window: crate::window_card::WindowCard,
     ) -> anyhow::Result<Arc<Self>> {
         let (tx, rx) = channel::<Job>();
         std::thread::Builder::new()
@@ -101,8 +108,15 @@ impl LayerRasters {
                     let (request, reply) = job;
                     // This thread's implicit pool is never drained.
                     pm_gpu::autoreleasepool(|| {
+                        #[cfg(target_os = "linux")]
+                        if let Some((renderer, _)) = &worker
+                            && window.elsewhere(renderer.device()).is_some()
+                        {
+                            crate::window_card::keep(renderer.device().clone());
+                            worker = None;
+                        }
                         if worker.is_none() {
-                            match pm_gpu::Gpu::new("pm-layer-rasters") {
+                            match window.gpu("pm-layer-rasters") {
                                 Ok(gpu) => {
                                     let mut renderer = Renderer::new(gpu.device, gpu.queue);
                                     // The app's translated shaders: without
