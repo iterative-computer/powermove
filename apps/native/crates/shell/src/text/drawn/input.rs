@@ -308,6 +308,9 @@ impl EntityInputHandler for TextField {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if let Some(rect) = &self.canvas_rect {
+            return rect.get();
+        }
         self.refresh_layout(window);
         let r = bytes(&self.editor.text, r);
         Some(self.layout.as_ref()?.bounds(r, self.editor.selection.caret))
