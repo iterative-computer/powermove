@@ -296,7 +296,8 @@ const slots = (value: Data): unknown[] => {
 export class DocumentMirror {
   private root: Data;
   /** Lazily cloned from `root` before the first local mutation so read-only
-   * sessions never hold a duplicate 60+ MB copy of large projects in V8. */
+   * sessions never hold a duplicate 60+ MB copy of large projects in V8. Kept
+   * from then on: a session that writes would copy the project every time. */
   private base: Data | null = null;
   private dirty = new Set<object>();
   private links = new WeakMap<object, Link>();
@@ -644,19 +645,11 @@ export class DocumentMirror {
     }
     this.dirty.clear();
     this.sent();
-    if (this.adopted.size === 0 && !this.rawRoot) {
-      this.base = null;
-    }
   }
   /** Brings the live tree back to `base` wherever `ops` reached it, keeping
    * retained references. Whole-document publications reconcile everything. */
   settle(ops: { path: Path }[]): void {
-    if (this.base !== null) {
-      this.reconcileAt(outermost(ops.map((op) => op.path)));
-      if (this.dirty.size === 0 && this.adopted.size === 0 && !this.rawRoot) {
-        this.base = null;
-      }
-    }
+    this.reconcileAt(outermost(ops.map((op) => op.path)));
     this.sent();
   }
   private reconcileAt(paths: Path[]): void {
