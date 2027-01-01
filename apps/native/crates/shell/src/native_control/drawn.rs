@@ -417,6 +417,11 @@ impl NativeControl {
     pub fn wide(&mut self, width: f32) {
         self.shaped(Shape::Large { square: true }, LARGE, Some(width));
     }
+    /// A sheet's or a question's answer: as wide as its words, at least `least`.
+    pub fn answer(&mut self, least: f32) {
+        self.asked.1 = Some(least);
+        self.shaped(Shape::Large { square: true }, LARGE, None);
+    }
     /// Onboarding's way on, or beside it: a capsule `height` high, as wide as
     /// given or as its title; a page's one action (`strong`) has a heavier one.
     pub fn glass_capsule(&mut self, width: Option<f32>, height: f32, strong: bool) {
