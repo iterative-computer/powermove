@@ -51,6 +51,19 @@ fn on_stack<T: Send>(stack: usize, f: impl FnOnce() -> T + Send) -> Result<T> {
     })
 }
 
+/// The desktop renderer supplies the same local font selector to both
+/// SVG readers. A process that only replays pictures has no selector.
+#[cfg(not(target_os = "macos"))]
+type DesktopFonts = fn(std::sync::Arc<std::sync::OnceLock<String>>) -> usvg::FontSelectionFn<'static>;
+#[cfg(not(target_os = "macos"))]
+static DESKTOP_FONTS: std::sync::OnceLock<DesktopFonts> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn set_desktop_fonts(fonts: DesktopFonts) {
+    let _ = DESKTOP_FONTS.set(fonts);
+}
+
+#[cfg(target_os = "macos")]
 fn fonts() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
@@ -87,6 +100,7 @@ fn options(levels: usize) -> usvg::Options<'static> {
             // No external files or URLs.
             resolve_string: Box::new(|_, _| None),
         },
+        #[cfg(target_os = "macos")]
         fontdb: fonts(),
         ..usvg::Options::default()
     }
@@ -417,24 +431,23 @@ impl SvgDocument {
         let tree = on_stack(STACK + levels * STACK_PER_LEVEL, || {
             let mut options = options(levels);
             options.style_sheet = stylesheet;
-            // Off the Mac there are no system fonts: a text that asks for one
-            // refuses the document instead of being left out.
             #[cfg(not(target_os = "macos"))]
-            let wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let failed = Arc::new(OnceLock::new());
             #[cfg(not(target_os = "macos"))]
-            {
-                let wanted = wanted.clone();
+            if let Some(select) = DESKTOP_FONTS.get() {
+                options.font_family = "Inter".into();
+                options.font_resolver.select_font = select(failed.clone());
+            } else {
+                let failed = failed.clone();
                 options.font_resolver.select_font = Box::new(move |_, _| {
-                    wanted.store(true, Ordering::Relaxed);
+                    let _ = failed.set("its text needs the Mac's fonts".into());
                     None
                 });
             }
             let tree = usvg::Tree::from_str(text, &options).map_err(error)?;
             #[cfg(not(target_os = "macos"))]
-            if wanted.load(Ordering::Relaxed) {
-                return Err(MediaError::Image(
-                    "SVG: its text needs the Mac's fonts".into(),
-                ));
+            if let Some(why) = failed.get() {
+                return Err(MediaError::Image(format!("SVG: {why}")));
             }
             Ok::<_, MediaError>(tree)
         })??;
