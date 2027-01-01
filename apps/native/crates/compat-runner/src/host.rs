@@ -3069,6 +3069,8 @@ impl Owner {
             record["health"] = json!({"state":"build-error","error":UNACCEPTED});
         } else if wants_full_access {
             record["health"] = json!({"state":"needs-trust"});
+        } else if let Err(missing) = pm_runtime_v8::require_walls() {
+            record["health"] = json!({"state":"activation-error","error":plain_error(&missing.to_string())});
         } else if let Ok(graph) = graph {
             if surface {
                 // The panel host draws it as any v4 surface; its JavaScript

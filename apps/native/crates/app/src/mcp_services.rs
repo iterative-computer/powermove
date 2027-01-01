@@ -390,8 +390,6 @@ impl pm_mcp::store::StoreRead for StoreHttp {
         url.query_pairs_mut()
             .extend_pairs(request.query)
             .append_pair("api", &pm_services::store::EXTENSION_API.to_string());
-        pm_compat_runner::store_install::open_here(pm_compat_runner::store_install::origin())
-            .map_err(|closed| failed(&closed.to_string()))?;
         // Never leaves the Store's origin, even by redirect. Transport errors
         // can carry hosts and system detail: none crosses MCP.
         let response = pm_compat_runner::net::get_within(

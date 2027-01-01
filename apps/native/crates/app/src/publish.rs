@@ -1267,7 +1267,6 @@ fn existing_repo(detail: &Value, record: &Value) -> (String, Option<String>) {
 /// A v4 extension only compiles in the compat host: the check mounts its
 /// surface confined, so one whose `activate` throws fails with its reason.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "no Store extension runs here yet")]
 fn the_publish_check_starts_a_v4_extension_and_says_why_it_failed() {
     let files = |activate: &str| {
         vec![

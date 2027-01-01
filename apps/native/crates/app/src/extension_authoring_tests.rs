@@ -1269,7 +1269,6 @@ fn panel_header_fork_pixels_order_and_failure() {
 
 /// Its code calls home as it starts, which only one with full access can.
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "no Store extension runs here yet")]
 fn a_draft_of_what_nobody_accepted_is_tried_in_the_sandbox_alone() {
     use pm_ext_history::{History, registry::Registry};
     use std::{
