@@ -1105,6 +1105,11 @@ fn settle(
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+/// What a test's window shows: the stand-in where it hosts no controls (the
+/// Mac), the control itself where that is drawn too.
+fn on_screen(stand_in: &'static str, control: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") { stand_in } else { control }
+}
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
     let bounds = cx
@@ -1444,7 +1449,7 @@ fn kinds_and_search_narrow_the_catalog() {
     let (view, cx) = open(&mut cx, services(&f, true));
     settle(&view, cx, "storefront", |v| ready(&v.shelves));
     // The kind is the header's text action, a menu (as Home's sort).
-    assert!(cx.debug_bounds("store-kind").is_some());
+    assert!(cx.debug_bounds(on_screen("store-kind", "store.kinds")).is_some());
     assert!(cx.debug_bounds("store-sort").is_some());
     let panels = KINDS.iter().position(|(kind, _)| *kind == "panels");
     view.update(cx, |v, cx| v.set_kind_filter(panels, cx));
@@ -1778,13 +1783,13 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
         "library",
         |v| matches!(&v.library, crate::store_window::Load::Ready(items) if items.len() == 1),
     );
-    click(cx, "store-switch-soft-glow");
+    click(cx, on_screen("store-switch-soft-glow", "store.switch.soft-glow"));
     settle(&view, cx, "off", |_| !running(&f));
     assert!(
         profile.join("extensions/soft-glow").exists(),
         "off without uninstalling"
     );
-    click(cx, "store-switch-soft-glow");
+    click(cx, on_screen("store-switch-soft-glow", "store.switch.soft-glow"));
     settle(&view, cx, "on again", |_| running(&f));
     // The "…" menu is the system's: Uninstall… after a separator.
     click(cx, "store-more-soft-glow");

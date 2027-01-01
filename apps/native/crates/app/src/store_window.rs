@@ -3833,7 +3833,8 @@ impl StoreWindow {
             self.install(pick, cx);
             return;
         }
-        let Some(owner) = pm_shell::os_window(window) else {
+        // A test's window asks nobody, also where sheets are drawn in it.
+        let Some(owner) = pm_shell::os_window(window).filter(|_| !cfg!(test)) else {
             #[cfg(test)]
             if let Some(allowed) = consent_answer::get() {
                 if allowed {
