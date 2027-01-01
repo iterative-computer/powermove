@@ -184,6 +184,13 @@ fn video_size(mbps: f64, seconds: f64, codec: &str) -> String {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn processor_note(settings: &ExportSettings) -> String {
+    // To keep every 4K frame, OpenH264 can overshoot low targets several
+    // times over. A size calculated from the target would be misleading.
+    if matches!(settings.quality, QualityTier::Draft | QualityTier::Social)
+        && u64::from(settings.size.width) * u64::from(settings.size.height) >= 3840 * 2160
+    {
+        return "4K files can be much larger than the target size on the processor.".into();
+    }
     let span = settings.range.end.get() - settings.range.start.get();
     video_size(
         pm_export::movie::openh264_mbps(settings.quality).into(),
@@ -933,7 +940,15 @@ mod tests {
         let p = plan(&fixture(",\"work\":[2,3.05]"), &o, 0.).unwrap();
         assert_eq!(p.note, "≈ 2.1 MB · 16 Mbps H.264");
         #[cfg(target_os = "linux")]
-        assert_eq!(processor_note(p.settings.as_ref().unwrap()), "≈ 3.2 MB · 24 Mbps H.264");
+        {
+            let mut settings = p.settings.unwrap();
+            assert_eq!(processor_note(&settings), "≈ 3.2 MB · 24 Mbps H.264");
+            settings.size = pm_protocol::common::Size::new(2160, 3840);
+            for tier in [QualityTier::Draft, QualityTier::Social] {
+                settings.quality = tier;
+                assert!(processor_note(&settings).contains("much larger"));
+            }
+        }
         o.format = Format::Png;
         o.alpha = true;
         let p = plan(&fixture(",\"work\":[2,3.05]"), &o, 0.).unwrap();

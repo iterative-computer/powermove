@@ -330,6 +330,10 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
   const rates = cpu && o.format === "mp4" && o.codec === "h264" && !hdr
     ? s.capabilities.mp4.processorMbps
     : undefined;
+  const sizeWarning = rates && (o.quality === "draft" || o.quality === "social")
+    && sizeOf(o, p).width * sizeOf(o, p).height >= 3840 * 2160
+    ? p.note
+    : undefined;
   const qualityOptions = rates
     ? qualities.map((q) => {
         if (q.v === "high") return { ...q, label: `High · ${rates.high} Mbps` };
@@ -499,7 +503,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
                 ),
               )
             : null}
-          {shows(o, "quality") ? select("quality", qualityOptions) : null}
+          {shows(o, "quality") ? select("quality", qualityOptions, { note: sizeWarning }) : null}
           {shows(o, "depth") ? select("depth", depths) : null}
           {shows(o, "scale")
             ? select("scale", [
