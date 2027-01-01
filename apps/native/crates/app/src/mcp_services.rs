@@ -224,38 +224,37 @@ pub(crate) fn connect_engine_with_executable(
     automation.media_registry = Some(jobs.clone());
     automation.threads = Some(jobs.clone());
     automation.engine = Some(jobs.clone());
-    // Before any window scans: Store installs and fork updates a crash cut
-    // off are finished or undone, full access saved before it was tied to a
-    // publisher is tied to the one installed now, and the shipped app's Store
-    // installs get the Store record they need to update.
-    {
-        let profile = &tools.host.profile;
-        let history = pm_ext_history::History::new(profile);
-        if let Ok(held) = history.lock() {
-            for id in
-                pm_compat_runner::ext_write::recover(&history, &held, Some(&tools.host.kernel), None)
-            {
-                eprintln!("powermove: a change to extension {id} needs recovery; it is kept and tried again next launch");
-            }
-        }
-        pm_compat_runner::provenance::migrate(profile);
-        pm_compat_runner::store_install::claim_legacy_installs(
-            &tools.host.kernel,
-            profile,
-            "native",
-        );
-    }
     let extensions = crate::extension_authoring::AppExtensions::new(tools.host.profile.clone());
-    // Then finish or undo a promotion a crash interrupted.
-    if let Err(error) = pm_mcp::extensions::recover_all(&extensions) {
-        eprintln!("Extension change recovery failed: {error}");
-    }
-    // Then every extension's history: first versions, then the person's saves.
-    crate::extension_history::start(tools.host.profile.clone());
     automation.extensions = Some(Arc::new(extensions));
     automation.store_reads = Some(Arc::new(StoreHttp));
     automation.services = Some(jobs.clone());
     Ok(jobs)
+}
+
+/// Brings the profile's extensions up to date as Powermove starts. Call once
+/// the library is attached and before any window scans them: it writes to the
+/// profile, and the first launch copy of an original library needs a profile
+/// nothing has written to (2.2.0 did, and refused every such copy).
+pub(crate) fn settle_extensions(kernel: &KernelHandle, profile: &Path) {
+    // Store installs and fork updates a crash cut off are finished or undone,
+    // full access saved before it was tied to a publisher is tied to the one
+    // installed now, and the shipped app's Store installs get the Store
+    // record they need to update.
+    let history = pm_ext_history::History::new(profile);
+    if let Ok(held) = history.lock() {
+        for id in pm_compat_runner::ext_write::recover(&history, &held, Some(kernel), None) {
+            eprintln!("powermove: a change to extension {id} needs recovery; it is kept and tried again next launch");
+        }
+    }
+    pm_compat_runner::provenance::migrate(profile);
+    pm_compat_runner::store_install::claim_legacy_installs(kernel, profile, "native");
+    // Then finish or undo a promotion a crash interrupted.
+    let extensions = crate::extension_authoring::AppExtensions::new(profile.to_path_buf());
+    if let Err(error) = pm_mcp::extensions::recover_all(&extensions) {
+        eprintln!("Extension change recovery failed: {error}");
+    }
+    // Then every extension's history: first versions, then the person's saves.
+    crate::extension_history::start(profile.to_path_buf());
 }
 
 /// Live GPUI bridge delegate for `pm_mcp::services::McpServices` when running inside the app.
@@ -561,6 +560,7 @@ impl AdaptiveSession {
                 )?;
             }
             let tools = Tools::new(host, self.exports.clone());
+            settle_extensions(&tools.host.kernel, &tools.host.profile);
             let jobs = connect_engine(&tools, Default::default(), Default::default())?;
             // Start the opened project's extensions now, but answer the agent at
             // once: a slow or failing load is each job's to wait for or report,
@@ -853,6 +853,7 @@ pub fn headless(
                 )?;
             }
             let tools = Tools::new(host, exports);
+            settle_extensions(&tools.host.kernel, &tools.host.profile);
             let jobs = connect_engine(&tools, Default::default(), Default::default())?;
             if let Some(session) = tools.host.current()
                 && let Some(published) = tools.host.kernel.published(&session.project)

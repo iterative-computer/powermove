@@ -710,6 +710,27 @@ fn telemetry_files_written_before_the_gate_still_count_as_fresh() {
     );
 }
 
+/// 2.2.0 wrote these before the gate and refused the copy; a later version
+/// still brings the library in, and ties the settings that come with it.
+#[test]
+fn extension_files_2_2_0_wrote_before_the_gate_still_count_as_fresh() {
+    let t = tempdir().unwrap();
+    let config = profile(t.path());
+    let tied = config.native_profile.join(".extension-values-tied");
+    fs::create_dir_all(config.native_profile.join("extension-history")).unwrap();
+    fs::write(config.native_profile.join("extension-history/lock"), b"").unwrap();
+    fs::write(&tied, b"").unwrap();
+    run(&config, |_| Ok(())).unwrap();
+    assert!(!tied.exists());
+    assert_eq!(
+        LibraryStore::open(&config.native_profile)
+            .projects()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn linked_native_file_parent_cannot_create_folders_in_electron() {
     let t = tempdir().unwrap();
