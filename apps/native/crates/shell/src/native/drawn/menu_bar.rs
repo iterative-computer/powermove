@@ -18,6 +18,7 @@ use std::{
 
 fn role(name: &str) -> Option<&'static str> {
     match name {
+        "orderFrontStandardAboutPanel:" => Some("about"),
         menu::QUIT_ACTION => Some("quit"),
         "toggleFullScreen:" => Some("fullscreen"),
         "performMiniaturize:" => Some("minimize"),
@@ -630,6 +631,11 @@ impl Host {
 mod tests {
     use super::*;
     use gpui::{Keystroke, Modifiers};
+
+    #[test]
+    fn the_about_panel_has_a_drawn_action() {
+        assert_eq!(role("orderFrontStandardAboutPanel:"), Some("about"));
+    }
 
     #[test]
     fn fields_keep_their_editing_keys_and_follow_reassigned_save() {
