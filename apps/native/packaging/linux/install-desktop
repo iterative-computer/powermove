@@ -16,6 +16,9 @@ profile=$data/$app.native-beta
 entry=applications/$app.desktop
 icon=icons/hicolor/scalable/apps/$app.svg
 kind=mime/packages/$app.xml
+# What the system asks the person before Powermove shares or spends for them.
+# It reads such questions only from its own folder.
+questions=polkit-1/actions/$app.policy
 
 # The desktop's own lists of programs and kinds of files. One that hasn't
 # got the program for a list doesn't read that list either.
@@ -51,11 +54,16 @@ remove() {
     for dir in shader-cache font-cache cache caches media-cache extensions-build; do rm -rf "${profile:?}/$dir"; done
     rm -rf "$data/Powermove Locks"
     printf 'Powermove is out of this desktop. Now delete %s\n' "$root"
+    [ ! -e "/usr/share/$questions" ] || printf 'And for everyone on this computer: sudo rm /usr/share/%s\n' "$questions"
     [ ! -d "$profile" ] || printf 'Your projects and settings are still in %s\n' "$profile"
 }
 
 # What the app takes from the system (control) and this one hasn't got.
 missing() {
+    if ! cmp -s "$root/share/$questions" "/usr/share/$questions"; then
+        echo "To share projects, let the system ask for your password when Powermove needs your approval:" >&2
+        printf "  sudo install -Dm644 '%s' /usr/share/%s\n" "$(printf '%s' "$root/share/$questions" | sed "s/'/'\\\\''/g")" "$questions" >&2
+    fi
     [ -x /usr/bin/curl ] || echo "Install curl: Powermove gets agents and speech models with it." >&2
     for list in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
         /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do

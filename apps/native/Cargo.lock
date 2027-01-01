@@ -6705,6 +6705,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
+ "oo7",
  "pm-environment",
  "pm-ext-history",
  "pm-kernel",
@@ -6718,6 +6719,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "zbus 5.19.3",
 ]
 
 [[package]]

@@ -1349,6 +1349,13 @@ async fn handle(
                     outcome = Err(e);
                     break;
                 }
+                #[cfg(not(target_os = "macos"))]
+                if !matches!(&step, Step::Event(event) if !matches!(event, PlatformInput::MouseDown(_)))
+                    && let Err(e) = target.with(cx, |c, _, window, cx| unanswered(c, window, cx))
+                {
+                    outcome = Err(e);
+                    break;
+                }
                 if let Step::Type(text) = &step {
                     crate::gpui_system::feel::note_now("key");
                     #[cfg(target_os = "macos")]
@@ -1585,6 +1592,17 @@ fn uncovered(c: &Entity<Controller>, cx: &App) -> Result<()> {
         true => Err(Error::invalid(
             "The panel is covered by a sheet or menu. Close it, capture the panel again, then retry.",
         )),
+        false => Ok(()),
+    }
+}
+/// Off the Mac sheets, menus and the palette take their keys and clicks from
+/// the window the agent's go to. What one of them asks or offers (Share, Push)
+/// is the person's, whoever opened it and however far the input had come.
+#[cfg(not(target_os = "macos"))]
+fn unanswered(c: &Entity<Controller>, window: &Window, cx: &App) -> Result<()> {
+    uncovered(c, cx)?;
+    match pm_shell::menu_open(window) {
+        true => Err(Error::invalid("A menu is open over the panel. It waits for the person; use run_command instead.")),
         false => Ok(()),
     }
 }
@@ -2677,9 +2695,16 @@ enum Step {
     /// Text typed as the person types it (`type`), into what has focus.
     Type(String),
 }
+/// `chord` as the keymap writes it: Control is its `cmd` off the Mac.
+fn in_the_table(chord: String) -> String {
+    if cfg!(target_os = "macos") || !chord.contains("ctrl+") {
+        return chord;
+    }
+    format!("cmd+{}", chord.replace("cmd+", "").replace("ctrl+", ""))
+}
 /// The command `chord` runs in the person's keymap, if any.
 fn chord_command(chord: &str) -> Option<(String, Vec<Value>)> {
-    let chord = pm_shell::keymap::normalize(chord)?;
+    let chord = in_the_table(pm_shell::keymap::normalize(chord)?);
     pm_shell::keymap::current()
         .into_iter()
         .filter(|b| b.chord == chord)
@@ -2802,6 +2827,14 @@ mod tests {
             y: 20.,
             w: 100.,
             h: 50.,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn control_is_the_keymaps_command_key() {
+        for (typed, table) in [("ctrl+alt+p", "cmd+alt+p"), ("cmd+ctrl+p", "cmd+p"), ("cmd+p", "cmd+p"), ("f10", "f10")] {
+            let typed = pm_shell::keymap::normalize(typed).unwrap();
+            assert_eq!(super::in_the_table(typed), table);
         }
     }
     #[test]

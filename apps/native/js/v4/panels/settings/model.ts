@@ -424,8 +424,9 @@ export class SettingsModel {
   get availableSections() {
     if (this.publication.drawn)
       return sections.filter((s) =>
-        s === "general" || s === "playback" || s === "agents" || s === "extensions" ||
-        (s === "providers" && (this.publication.rows ?? []).some((r) => r.section === s)) ||
+        s === "account" || s === "general" || s === "playback" || s === "agents" || s === "extensions" ||
+        ((s === "providers" || s === "workspaces") &&
+          (this.publication.rows ?? []).some((r) => r.section === s)) ||
         (s === "shortcuts" && !!this.publication.shortcuts) ||
         (s === "transcription" && this.publication.speech.length > 0),
       );

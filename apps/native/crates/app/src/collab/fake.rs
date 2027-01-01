@@ -34,8 +34,14 @@ pub fn tell_links(story: &str) {
         super::fake_links::tell(&mut fake.0.lock().unwrap(), story);
     }
 }
-/// This Mac's keys in a review launch: they sign without Touch ID.
+/// This Mac's keys in a review launch: they sign without Touch ID, unless
+/// `PM_NATIVE_ASK` has Linux's own ask.
 pub fn keys() -> Keys {
+    #[cfg(target_os = "linux")]
+    if crate::sharing::asks_here() {
+        static OWN: LazyLock<Keys> = LazyLock::new(|| crate::sharing::in_the_keyring(ME));
+        return OWN.clone();
+    }
     static KEYS: LazyLock<[Arc<Pretend>; 2]> = LazyLock::new(Default::default);
     let [person, sync] = KEYS.clone();
     Keys { person, sync }

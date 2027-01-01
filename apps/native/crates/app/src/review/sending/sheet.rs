@@ -179,10 +179,6 @@ impl Controller {
     }
     fn link_facts(&mut self, cx: &App) -> Value {
         let Some(open) = self.published.clone() else { return Value::Null };
-        // Nobody can sign in off the Mac yet: the sheet offers a file only.
-        if cfg!(not(target_os = "macos")) && collab::cloud(cx).is_none() {
-            return Value::Null;
-        }
         let workspace = self.link_workspace(cx);
         let reads = matches!(workspace, Ok(None));
         let stands = match &workspace {
