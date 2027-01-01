@@ -10,7 +10,8 @@
 #   PROJECT  a project to open in place of the new one, with
 #   LAYER    a layer in it that begins at 0,
 #   GRAB     a point of the viewer where that layer can be pulled, and
-#   SIZE     its width and height, 1280,720
+#   SIZE     its width and height, 1280,720, and
+#   PICTURE  a piece of the viewer where it has a colour, "660,360 160x40"
 #   QUICK=1  without video, sound and export: what software drawing can do
 #
 # PM_SCREEN and PM_SCALE are desktop.sh's: 2400x1500 at 1.5 is the same walk.
@@ -111,6 +112,11 @@ else
   fi
 fi
 
+step "the picture is there"
+# A first start makes the programs that draw it: in software that takes a while.
+WAIT=90 coloured "${PICTURE:-660,360 160x40}"
+pic picture
+
 step "a selected layer fills Properties"
 on "$LAYER" "$ROWS"
 want "$LAYER" "$LAYER_NAME"
@@ -149,13 +155,13 @@ turns is "$stood" "$left"
 redo
 turns is "$moved" "$left"
 step "change a property"
-rotate 12
+rotate 25
 pic property
 step "undo and redo that"
 undo
-gone "^12\\b" "$box"
+gone "^25\\b" "$box"
 redo
-want "^12\\b" "$box"
+want "^25\\b" "$box"
 
 if [[ -z ${QUICK:-} ]]; then
   step "play"
@@ -205,7 +211,7 @@ key -M ctrl q -m ctrl
 quits
 step "open it again"
 start "$file"
-turned 12
+turned 25
 pic again
 
 if [[ -z ${QUICK:-} ]]; then
@@ -246,7 +252,7 @@ fi
 
 step "a crash keeps what wasn't saved"
 saved=$(md5sum <"$file")
-turned 12
+turned 25
 rotate 20
 sleep 3
 killed
