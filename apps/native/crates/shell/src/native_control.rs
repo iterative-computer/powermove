@@ -3220,6 +3220,19 @@ impl NativeControl {
             v.ivars().live.set(true);
         }
     }
+    /// Whether Return presses this button, which its window then draws in the
+    /// accent: a panel that turns one button into another (Add to Queue into
+    /// Create Link) keeps the control.
+    pub fn default_button(&mut self, on: bool) {
+        if let Control::Button(v) = &self.control
+            && matches!(self._target.ivars().kind, Kind::Push)
+        {
+            let key = NSString::from_str(if on { "\r" } else { "" });
+            if v.keyEquivalent() != key {
+                v.setKeyEquivalent(&key);
+            }
+        }
+    }
     pub fn retitle(&mut self, title: &str, cx: &mut Context<Self>) {
         let Control::Button(button) = &self.control else {
             return;
@@ -3673,7 +3686,6 @@ impl Render for NativeControl {
                                 false,
                             );
                         }
-                        keep_default(&native, cx);
                         if build.is_none()
                             && focus.get()
                             && let Some(window) = native.window()
@@ -3687,43 +3699,6 @@ impl Render for NativeControl {
                 .inset_0(),
             )
     }
-}
-
-/// The button Return presses is its window's default one, drawn in the accent.
-/// One that takes another's place (Create Link after Export) joins the window
-/// while the other is only hidden, which AppKit still counts as the default:
-/// this one is named.
-fn keep_default(control: &NSView, cx: &mut App) {
-    let Some(button) = control.downcast_ref::<NSButton>() else {
-        return;
-    };
-    if button.keyEquivalent().to_string() != "\r" {
-        return;
-    }
-    let stands = |button: &NSButton| {
-        let on = button.window().and_then(|window| window.defaultButtonCell());
-        on.is_some_and(|on| button.cell().is_some_and(|cell| std::ptr::addr_eq(&raw const *on, &raw const *cell)))
-    };
-    if stands(button) {
-        return;
-    }
-    let button = objc2::Message::retain(button);
-    cx.spawn(async move |cx| {
-        // It joins the window with the first frame that shows it.
-        for _ in 0..60 {
-            if button.window().is_some() {
-                break;
-            }
-            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-        }
-        if let Some(window) = button.window()
-            && !stands(&button)
-        {
-            let cell = button.cell().and_then(|cell| cell.downcast::<NSButtonCell>().ok());
-            window.setDefaultButtonCell(cell.as_deref());
-        }
-    })
-    .detach();
 }
 
 /// Record an opaque GPUI overlay rect so AppKit controls/text slots staged

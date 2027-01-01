@@ -2232,7 +2232,10 @@ impl SurfaceView {
             });
             if matches!(kind, crate::v4_control::Kind::Push) {
                 let label = pm_surface::kit::accessible_label(&self.publication.surface, node);
-                control.update(cx, |v, cx| v.retitle(&label, cx));
+                control.update(cx, |v, cx| {
+                    v.retitle(&label, cx);
+                    v.default_button(default_button(node));
+                });
             }
             let options = match &segmented {
                 Some((options, _, _)) => options.clone(),
@@ -2282,21 +2285,8 @@ impl SurfaceView {
             Some((options, _, _)) => options,
             None => control_options(kind, node),
         };
-        let button_role = node
-            .props
-            .get("metadata")
-            .and_then(|m| m.get("pmKit"))
-            .and_then(|m| m.get("buttonRole"))
-            .and_then(Value::as_str);
-        let primary = button_role == Some("default")
-            || node.props.get("attr").and_then(|a| a.get("default-button"))
-                == Some(&Value::Bool(true))
-            || node
-                .props
-                .get("metadata")
-                .and_then(|m| m.get("export"))
-                .and_then(|e| e.get("default"))
-                == Some(&Value::Bool(true));
+        let button_role = button_role(node);
+        let primary = default_button(node);
         let tokens = self.table.tokens.clone();
         let resolved = self.resolve_native_control_style_for_node(
             id,
@@ -8997,6 +8987,24 @@ fn rich_text(
         })
         .flatten();
     StyledText::new(rich.text.clone()).with_highlights(highlights.collect::<Vec<_>>())
+}
+fn button_role(node: &pm_surface::Node) -> Option<&str> {
+    node.props
+        .get("metadata")
+        .and_then(|m| m.get("pmKit"))
+        .and_then(|m| m.get("buttonRole"))
+        .and_then(Value::as_str)
+}
+/// The one button of its window Return presses.
+fn default_button(node: &pm_surface::Node) -> bool {
+    button_role(node) == Some("default")
+        || node.props.get("attr").and_then(|a| a.get("default-button")) == Some(&Value::Bool(true))
+        || node
+            .props
+            .get("metadata")
+            .and_then(|m| m.get("export"))
+            .and_then(|e| e.get("default"))
+            == Some(&Value::Bool(true))
 }
 /// A segmented control's segments as the native control takes them (a label,
 /// and a symbol where the segment is a glyph), the selected one's index (-1
