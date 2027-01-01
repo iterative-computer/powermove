@@ -3,7 +3,7 @@ use crate::{
     ArenaBox, Asset, AssetRegistry, BackgroundExecutor, Bounds, ClipboardItem, ClipboardReadError,
     CursorStyle, DispatchPhase, DisplayId, EventEmitter, ExternalDragPayload, FocusHandle,
     FocusMap, ForegroundExecutor, Global, HapticFeedbackStyle, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, LinuxWindowBackground, Menu, MenuItem, OwnedMenu, PathPromptOptions,
+    Keystroke, LayoutId, Menu, MenuItem, OwnedMenu, PathPromptOptions,
     Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point,
     Priority, PromptBuilder, PromptButton, PromptHandle, PromptLevel, Render, RenderImage,
     RenderablePromptHandle, Reservation, ScreenCaptureSource, SharedString, SubscriberSet,
@@ -752,7 +752,10 @@ impl WindowFrame {
             return (options, None);
         }
         options.window_decorations = Some(WindowDecorations::Client);
-        options.linux_window_background = LinuxWindowBackground::Transparent;
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            options.linux_window_background = crate::LinuxWindowBackground::Transparent;
+        }
         let titlebar = options.titlebar.clone();
         (options, Some((self, titlebar)))
     }
