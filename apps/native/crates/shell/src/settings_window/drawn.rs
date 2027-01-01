@@ -1,6 +1,9 @@
 //! Sidebar and keyboard navigation for the Settings window.
 use super::{Event, Section, tile_image_size, tile_png};
-use crate::text::{TextEvent, TextField, TextKind};
+use crate::{
+    native::preferences,
+    text::{TextEvent, TextField, TextKind},
+};
 use gpui::{prelude::*, *};
 use pm_design::{Scheme, Tokens};
 use std::{
@@ -10,16 +13,16 @@ use std::{
     sync::Arc,
 };
 
-thread_local! {
-    static LAST: RefCell<Option<String>> = const { RefCell::new(None) };
-}
+const LAST_SECTION: &str = "settings.section";
 
 pub fn remembered_section() -> Option<String> {
-    LAST.with_borrow(Clone::clone)
+    preferences::text(LAST_SECTION)
 }
 
 pub fn remember_section(id: &str) {
-    LAST.with_borrow_mut(|last| *last = Some(id.to_owned()));
+    if remembered_section().as_deref() != Some(id) {
+        preferences::set(LAST_SECTION, id.into());
+    }
 }
 
 /// Below the usual width, narrow the sidebar and stack the row controls.
