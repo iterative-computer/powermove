@@ -6051,6 +6051,7 @@ dependencies = [
  "tempfile",
  "wgpu",
  "wgpu-hal",
+ "zstd",
 ]
 
 [[package]]
@@ -6205,6 +6206,7 @@ dependencies = [
 name = "pm-gpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "glslang",
  "glslang-sys",
  "naga 30.0.1",
