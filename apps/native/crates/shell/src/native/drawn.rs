@@ -393,7 +393,7 @@ impl Host {
                 if event.keystroke.key == "tab"
                     && !(m.control || m.alt || m.platform)
                     && window.focused(cx).is_none_or(|focus| focus == *back)
-                    && !host.borrow().composition_canvas_focused()
+                    && !host.borrow().canvas_takes_tab(m.shift)
                     && host.borrow().focus_toolbar(m.shift)
                 {
                     host.borrow().keyboard_navigated.set(true);
@@ -424,16 +424,21 @@ impl Host {
         if m.alt || m.platform {
             return None;
         }
-        let points = || matches!(self.bar.borrow().tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
         match (event.keystroke.key.as_str(), m.control) {
             ("tab" | "f6", true) if m.shift => Some(("shellPanelPrevious", vec![])),
             ("tab" | "f6", true) => Some(("shellPanelNext", vec![])),
             ("tab", false) if field => None,
-            ("tab", false) if !on_bar && self.composition_canvas_focused() && (!m.shift || points()) => None,
+            ("tab", false) if !on_bar && self.canvas_takes_tab(m.shift) => None,
             ("tab", false) if m.shift => Some(("shellFocusPrevious", vec![on_bar.into()])),
             ("tab", false) => Some(("shellFocusNext", vec![on_bar.into()])),
             _ => None,
         }
+    }
+    /// On the canvas Tab goes through what is there, backwards only from one
+    /// point of a path to the last.
+    fn canvas_takes_tab(&self, reverse: bool) -> bool {
+        let points = || matches!(self.bar.borrow().tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        self.composition_canvas_focused() && (!reverse || points())
     }
     /// Return and the arrows are the focused control's, and Space when Tab
     /// went to it; after a click Space still plays.

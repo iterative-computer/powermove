@@ -73,6 +73,20 @@ fn request_for(source: &str, destination: std::path::PathBuf, seconds: i32) -> E
     )
     .unwrap()
 }
+/// What the tests write a QuickTime movie in: ProRes 422 HQ, which only
+/// macOS encodes, and 10-bit HEVC elsewhere.
+fn movie() -> ExportFormat {
+    if cfg!(target_os = "macos") {
+        ExportFormat::ProRes {
+            profile: pm_protocol::priority::ProResProfile::Hq,
+        }
+    } else {
+        ExportFormat::Hevc {
+            ten_bit: true,
+            container: pm_protocol::priority::Container::Mov,
+        }
+    }
+}
 #[test]
 fn child_export_starts_reports_progress_and_completes() {
     let dir = tempfile::tempdir().unwrap();
@@ -439,6 +453,9 @@ fn child_exports_prores_422_hevc_10_bit_and_16_bit_png() {
             16,
         ),
     ] {
+        if codec == "prores" && cfg!(not(target_os = "macos")) {
+            continue;
+        }
         let destination = dir.path().join(name);
         let mut request = request(destination.clone(), 1);
         let JobSpec::Export { settings, .. } = &mut request.spec;
@@ -588,9 +605,7 @@ fn going_without_offline_clips_never_drops_sound_the_export_would_hear() {
         let mut request = request_for(&project, dir.path().join("talk.mov"), 1);
         request.without_offline = without_offline;
         let JobSpec::Export { settings, .. } = &mut request.spec;
-        settings.format = ExportFormat::ProRes {
-            profile: pm_protocol::priority::ProResProfile::Hq,
-        };
+        settings.format = movie();
         settings.color = OutputColor::Rec709QuickTime {
             candidate: pm_protocol::color::QuickTimeTag::Cicp1_13_1,
         };
@@ -714,6 +729,9 @@ fn export_presets_keep_audio_and_sync_when_enabled() {
     let project = with_offline_audio();
     for (label, mut options, audio_codec) in presets {
         let format = options.format;
+        if format == Format::Prores && cfg!(not(target_os = "macos")) {
+            continue;
+        }
         for audio in [true, false] {
             options.audio = audio;
             let name = format!("{label}-audio-{audio}");
@@ -866,9 +884,7 @@ fn a_finished_export_says_its_sound_was_clipped_or_kept() {
         );
         request.originals.insert("Aloud".into(), wav.clone());
         let JobSpec::Export { settings, .. } = &mut request.spec;
-        settings.format = ExportFormat::ProRes {
-            profile: pm_protocol::priority::ProResProfile::Hq,
-        };
+        settings.format = movie();
         settings.color = OutputColor::Rec709QuickTime {
             candidate: pm_protocol::color::QuickTimeTag::Cicp1_13_1,
         };
@@ -1524,9 +1540,7 @@ fn a_damaged_file_of_an_image_sequence_stops_the_export_naming_it() {
     let mut request = request_for(&project, destination.clone(), 1);
     request.originals = media.originals.clone();
     let JobSpec::Export { settings, .. } = &mut request.spec;
-    settings.format = ExportFormat::ProRes {
-        profile: pm_protocol::priority::ProResProfile::Hq,
-    };
+    settings.format = movie();
     settings.color = OutputColor::Rec709QuickTime {
         candidate: pm_protocol::color::QuickTimeTag::Cicp1_13_1,
     };
@@ -1543,7 +1557,7 @@ fn a_damaged_file_of_an_image_sequence_stops_the_export_naming_it() {
 }
 #[test]
 fn an_image_sequence_read_in_place_exports_its_frames_at_their_times() {
-    use pm_protocol::{color::QuickTimeTag, priority::ProResProfile};
+    use pm_protocol::color::QuickTimeTag;
     let dir = tempfile::tempdir().unwrap();
     let frames = dir.path().join("frames");
     std::fs::create_dir(&frames).unwrap();
@@ -1553,12 +1567,7 @@ fn an_image_sequence_read_in_place_exports_its_frames_at_their_times() {
     };
     let formats = [
         ("h264.mp4", ExportFormat::H264),
-        (
-            "prores.mov",
-            ExportFormat::ProRes {
-                profile: ProResProfile::Hq,
-            },
-        ),
+        ("movie.mov", movie()),
     ];
     let request = |name: &str, format: ExportFormat| {
         let mut request = request_for(&project, dir.path().join(name), 1);
@@ -1600,18 +1609,16 @@ fn an_image_sequence_read_in_place_exports_its_frames_at_their_times() {
         assert!(!dir.path().join(&name).exists(), "{name}");
     }
 }
-/// A short ProRes export of the shapes fixture to `destination`.
-fn prores_request(destination: std::path::PathBuf) -> ExportRequest {
+/// A short movie export of the shapes fixture to `destination`.
+fn movie_request(destination: std::path::PathBuf) -> ExportRequest {
     let mut request = request(destination, 1);
-    as_prores(&mut request);
+    as_movie(&mut request);
     request
 }
-/// A fifth of a second of ProRes 422 HQ.
-fn as_prores(request: &mut ExportRequest) {
+/// A fifth of a second of a movie.
+fn as_movie(request: &mut ExportRequest) {
     let JobSpec::Export { settings, .. } = &mut request.spec;
-    settings.format = ExportFormat::ProRes {
-        profile: pm_protocol::priority::ProResProfile::Hq,
-    };
+    settings.format = movie();
     settings.color = OutputColor::Rec709QuickTime {
         candidate: pm_protocol::color::QuickTimeTag::Cicp1_13_1,
     };
@@ -1639,7 +1646,7 @@ fn an_existing_file_is_replaced_only_when_told_and_the_old_one_is_kept() {
     let film = dir.path().join("film.mov");
     let old = b"the last export".to_vec();
     std::fs::write(&film, &old).unwrap();
-    let untold = finish(prores_request(film.clone()));
+    let untold = finish(movie_request(film.clone()));
     assert_eq!(untold.state, JobState::Failed, "{untold:?}");
     assert!(untold.error.unwrap().message.contains("film.mov"));
     assert_eq!(std::fs::read(&film).unwrap(), old);
@@ -1652,13 +1659,13 @@ fn an_existing_file_is_replaced_only_when_told_and_the_old_one_is_kept() {
     std::fs::write(frames.join("shot.0004.png"), vec![0x5a; 4096]).unwrap();
     let mut failing = request_for(&project, film.clone(), 1);
     failing.originals = media.originals.clone();
-    as_prores(&mut failing);
+    as_movie(&mut failing);
     failing.replace = true;
     let failed = finish(failing);
     assert_eq!(failed.state, JobState::Failed, "{failed:?}");
     assert_eq!(std::fs::read(&film).unwrap(), old);
     assert!(archived(dir.path(), "film.mov").is_empty());
-    let mut told = prores_request(film.clone());
+    let mut told = movie_request(film.clone());
     told.replace = true;
     let done = finish(told);
     assert_eq!(done.state, JobState::Done, "{done:?}");
@@ -1687,7 +1694,7 @@ fn an_unreadable_file_of_an_image_sequence_says_why_it_could_not_be_read() {
     let destination = dir.path().join("locked.mov");
     let mut request = request_for(&project, destination.clone(), 1);
     request.originals = media.originals.clone();
-    as_prores(&mut request);
+    as_movie(&mut request);
     let status = finish(request);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(status.state, JobState::Failed, "{status:?}");
@@ -1756,6 +1763,7 @@ fn cube_request(destination: std::path::PathBuf, seconds: i32) -> ExportRequest 
 /// PM-513: an export of a composition with a 3D cube produces every frame.
 #[cfg(feature = "kernel")]
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "3D is refused off the Mac until its pictures are compared: Renderer::set_draws_3d")]
 fn a_composition_with_a_3d_cube_exports_every_frame() {
     let dir = tempfile::tempdir().unwrap();
     let destination = dir.path().join("cube");
@@ -1773,6 +1781,7 @@ fn a_composition_with_a_3d_cube_exports_every_frame() {
 /// export: a plain export afterwards completes.
 #[cfg(feature = "kernel")]
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "3D is refused off the Mac until its pictures are compared: Renderer::set_draws_3d")]
 fn a_cancelled_3d_export_is_followed_by_a_plain_export_that_completes() {
     let dir = tempfile::tempdir().unwrap();
     let cancelled = dir.path().join("cube");

@@ -5,14 +5,19 @@ Upstream: crates.io `naga` 30.0.1 (gfx-rs/wgpu, `naga/`), MIT OR Apache-2.0
 workspaces that build the engine, `engine/Cargo.toml` and
 `apps/native/Cargo.toml`, like `third_party/wgpu`.
 
-Two changes, one for each platform.
+Two changes for Vulkan and one for Metal.
 
-On Vulkan, `!(a > b)` of two floats (and `<`, `<=`, `>=`) is written as the one
-unordered comparison that means the same, `negated_comparison` in
+On Vulkan, `!(a > b)` of two floats (and the other five comparisons) is written
+as the one comparison that is its opposite, for a NaN too, `negated_comparison` in
 `src/back/spv/block.rs`. NVIDIA's compiler (driver 595.112) took upstream's
 comparison and `OpLogicalNot` for true inside a branch on `a > b`, and left out
-the camera curve of Color Space Transform. `pm-render`'s `grade_tools` test holds
-it to the reference.
+the camera curve of Color Space Transform. Two tests named `negated_comparisons`
+hold it: `pm-glsl`'s looks at the program and needs no card, `pm-gpu`'s asks the
+card, also for the forms that were never wrong.
+
+Also on Vulkan, `a != b` of two floats is `OpFUnordNotEqual`, true for a NaN;
+upstream writes `OpFOrdNotEqual`, and a shader that looks for a NaN with
+`x != x` never finds it. The same two tests hold it.
 
 On Metal, a ray query that only wants the nearest (or any)
 opaque triangle is written as one `intersector::intersect` call. Upstream writes
