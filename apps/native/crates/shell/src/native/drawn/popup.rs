@@ -545,7 +545,7 @@ thread_local! {
     static WINDOWS: RefCell<HashMap<WindowId, Route>> = RefCell::new(HashMap::new());
 }
 
-pub(super) fn is_open(window: &Window) -> bool {
+pub(crate) fn is_open(window: &Window) -> bool {
     WINDOWS.with_borrow(|map| {
         map.get(&window.window_handle().window_id())
             .is_some_and(|route| route.open.get().is_some())
