@@ -5426,13 +5426,17 @@ mod viewer_output_tests {
         };
         let d = absolute(&signal(&mut engine, unset), &hlg_file);
         eprintln!("HLG view against the HLG delivery's codes: {d:e}");
-        assert!(d < 0.5 / 1023., "HLG view {d:e}");
+        // And half a half float's step more where the card may round to
+        // either of two values (Vulkan).
+        let rounding = if cfg!(target_os = "macos") { 0. } else { 1. / 4096. };
+        assert!(d < 0.5 / 1023. + rounding, "HLG view {d:e}");
     }
     /// A gain-map still shows its HDR light on an HDR display: in an HDR
     /// project's EDR view (a display with 4× headroom) its bright half reads
     /// three times SDR white, as its gain map describes, and its 18 % grey
     /// stays 18 %; an SDR project's view shows the same still within white.
     /// Read back from the picture the view presents.
+    #[cfg_attr(not(target_os = "macos"), ignore = "a HEIC gain map is read on the Mac only")]
     #[test]
     fn a_gain_map_still_shows_its_light_above_white_in_the_edr_view() {
         let still = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
