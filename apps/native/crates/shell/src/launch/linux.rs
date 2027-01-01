@@ -60,6 +60,7 @@ fn launch(
         }
         cx.set_global(integration::AppIntegration(factory));
         native::install_menus();
+        cx.set_window_frame(native::side_window_frame(APP_ID));
         let finish: Finish = Rc::new(restore_session);
         match gate {
             Some(gate) => gate(finish, cx),

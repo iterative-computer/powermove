@@ -2951,7 +2951,7 @@ impl WindowOptions {
 ///     .appears_transparent(true)
 ///     .traffic_light_position(point(px(16.0), px(16.0)));
 /// ```
-#[derive(Debug, Default, derive_setters::Setters)]
+#[derive(Clone, Debug, Default, derive_setters::Setters)]
 #[setters(into)]
 pub struct TitlebarOptions {
     /// The initial title of the window
