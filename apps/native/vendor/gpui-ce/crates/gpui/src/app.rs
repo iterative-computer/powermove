@@ -748,7 +748,9 @@ impl WindowFrame {
         mut options: WindowOptions,
     ) -> (WindowOptions, Option<(Self, Option<TitlebarOptions>)>) {
         options.app_id.get_or_insert_with(|| self.app_id.clone());
-        if options.window_decorations.is_some() || options.kind != WindowKind::Normal {
+        if options.window_decorations.is_some()
+            || !matches!(options.kind, WindowKind::Normal | WindowKind::Floating)
+        {
             return (options, None);
         }
         options.window_decorations = Some(WindowDecorations::Client);
