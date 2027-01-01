@@ -388,10 +388,13 @@ impl Properties {
             && let Some(reason) = model
                 .primary()
                 .and_then(|id| self.failures.get(id))
-                .and_then(Value::as_str)
         {
-            // Failures are per layer: each layer reports only its own.
-            target["first"]["error"] = json!(failure_copy(reason, studio.is_some()));
+            // Failures are per layer: each layer reports only its own. One
+            // that is a sentence for the person already comes as `said`.
+            target["first"]["error"] = match reason.get("said") {
+                Some(said) => said.clone(),
+                None => json!(failure_copy(reason.as_str().unwrap_or_default(), studio.is_some())),
+            };
         }
         let mut sections = vec![];
         if let Some(layer) = model.primary().map(str::to_owned) {
