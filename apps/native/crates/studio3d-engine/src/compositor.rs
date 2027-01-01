@@ -1397,14 +1397,6 @@ impl Backend for Pass {
                 .is_ok_and(|splats| !splats.iter().any(|s| layers.contains(&s.id.as_str())))
     }
 }
-/// Whether 3D is drawn with `device`. Every Mac draws it, if need be with the
-/// tracer that asks no hardware. Elsewhere that one takes minutes before its
-/// first picture, and so does a processor standing in for a graphics card.
-fn traces_rays(device: &wgpu::Device) -> bool {
-    cfg!(target_os = "macos")
-        || device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            && device.adapter_info().device_type != wgpu::DeviceType::Cpu
-}
 /// Freeze a document source onto the generic compositor seam.
 pub struct Adapter(pub Arc<dyn Source>);
 impl RenderSource for Adapter {
@@ -1421,9 +1413,6 @@ impl RenderSource for Adapter {
         width: u32,
         height: u32,
     ) -> Result<Box<dyn Backend>, String> {
-        if !traces_rays(&device) {
-            return Err("3D needs a graphics card with ray tracing".into());
-        }
         let mut pass = Pass::new(self.0.clone());
         let mut service = StudioService::with_device(device, queue, width, height)?;
         service.synchronous_metalfx_init = self.0.is_offline_export();
