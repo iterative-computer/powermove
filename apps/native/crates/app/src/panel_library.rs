@@ -1181,8 +1181,10 @@ impl Render for PanelLibrary {
                 .on_click(cx.listener(move |v, _, _, cx| v.set_page(page, cx))),
             );
         }
-        let store = self.action(&kit, "store".into(), "Browse the Store…", false, window, cx);
-        sidebar = sidebar.child(div().flex_1()).child(div().flex().justify_center().child(store));
+        if pm_shell::menu::is_here("store") {
+            let store = self.action(&kit, "store".into(), "Browse the Store…", false, window, cx);
+            sidebar = sidebar.child(div().flex_1()).child(div().flex().justify_center().child(store));
+        }
         // The content: the page's title on the traffic lights' line, then
         // the cards, as many to a row as fit, the room shared out.
         let gap = t.space.lg;
@@ -1253,7 +1255,9 @@ impl Render for PanelLibrary {
                 }
             };
             let follow = match self.page {
-                Page::Panels(Some(Origin::Store)) if self.query.trim().is_empty() => {
+                Page::Panels(Some(Origin::Store))
+                    if self.query.trim().is_empty() && pm_shell::menu::is_here("store") =>
+                {
                     Some(self.action(&kit, "store".into(), "Browse the Store…", false, window, cx))
                 }
                 Page::Workspaces(Some(false)) if self.query.trim().is_empty() => Some(self.action(
