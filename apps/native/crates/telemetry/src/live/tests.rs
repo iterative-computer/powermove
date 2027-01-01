@@ -130,6 +130,16 @@ fn consent_offline_panic_and_opt_out_end_to_end() {
 
     // Settings says on: what waited in memory goes, folded.
     crate::set_sharing(true);
+    // Linux: not before the person has been told so.
+    #[cfg(target_os = "linux")]
+    {
+        flush();
+        assert!(seen.lock().unwrap().is_empty() && outbox_files(p) == 0);
+        assert!(crate::notice_waits() && !prefs::load(p).noticed);
+        crate::notice_shown();
+        flush();
+        assert!(!crate::notice_waits() && prefs::load(p).noticed);
+    }
     flush();
     let events: Vec<Value> = seen.lock().unwrap().iter().flatten().cloned().collect();
     let command = events
@@ -371,6 +381,16 @@ fn consent_offline_panic_and_opt_out_end_to_end() {
     for e in &sent {
         let tool = e["properties"]["tool_id"].as_str().unwrap_or("");
         assert!(!["text", "shape", "zoom", "hand"].contains(&tool), "{e}");
+    }
+
+    // Linux: who turns it off before the notice came isn't told any more.
+    #[cfg(target_os = "linux")]
+    {
+        *crate::notice() = true;
+        crate::set_sharing(false);
+        assert!(!crate::notice_waits());
+        crate::notice_shown();
+        assert!(!crate::enabled());
     }
 }
 

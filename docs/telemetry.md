@@ -29,7 +29,8 @@ range), number of displays and their largest scale, language and region codes.
 
 On Linux, in place of the macOS version: the distribution and its version, the
 desktop (one of a fixed list, else "other"), Wayland or X11, and the graphics
-card's model and driver. Never the computer's name.
+card's model and driver. Never the computer's name. There the first start says
+that Powermove shares this, and nothing is sent before it has.
 
 ## Events
 

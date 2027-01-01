@@ -33,6 +33,8 @@ Your IP address is discarded by the server that receives the reports.
 
 Open Settings › Privacy and turn off Share Anonymous Usage and Crash Reports. This stops reporting and deletes any queued reports.
 
+On Linux, Powermove says on its first start that it shares them, with a button that opens Settings. Nothing is sent before that.
+
 ## How am I identified?
 
 By a random install ID made on your computer. If you sign in to a Powermove Account, that ID is joined to your account's anonymous ID (never your email), so your computers count as one person.
