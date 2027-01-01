@@ -851,33 +851,12 @@ impl Controller {
         drop(host);
         Some((bare, parent, scale))
     }
-    /// Re-applies output mode, media, Preview Resolution and overlays to
-    /// every viewer of this editor (after any viewer is created or an option
-    /// changes).
-    pub fn apply_viewer_options(&mut self) {
-        let mtm = MainThreadMarker::new().unwrap();
-        let popout = self.popout.as_ref().and_then(|p| p.viewer.borrow().clone());
-        // Selection gizmos belong to the editing viewer alone.
-        let geometries = [
-            (self.viewer.as_ref(), self.overlay()),
-            (
-                popout.as_ref(),
-                OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides, &self.guide_look))
-                    .with_channels(self.channels),
-            ),
-        ];
-        for (viewer, geometry) in geometries {
-            let Some(viewer) = viewer else { continue };
-            if let Err(e) = viewer
-                .mastering(mtm, self.output_mode.mastering())
-                .and_then(|_| viewer.media_mode(self.media_mode))
-                .and_then(|_| viewer.quality(self.quality))
-                .and_then(|_| viewer.focus_group(self.focus_group.clone()))
-                .and_then(|_| viewer.safe_areas(geometry))
-            {
-                self.message = format!("Viewer: {e}");
-            }
-        }
+    /// The output transform, which the layer is labelled with too.
+    pub(super) fn master(&self, viewer: &pm_engine_service::Viewer) -> anyhow::Result<()> {
+        viewer.mastering(MainThreadMarker::new().unwrap(), self.output_mode.mastering())
+    }
+    /// The options have reached the viewers: the menu follows.
+    pub(super) fn options_applied(&mut self) {
         update_checks(
             self.output_mode,
             self.media_mode,
@@ -888,35 +867,15 @@ impl Controller {
             self.popout.is_some(),
         );
     }
-    pub fn toggle_popout(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = self.popout.take() {
-            p.shutdown();
-            self.apply_viewer_options();
-            cx.notify();
-            return;
-        }
-        let title = format!("{} — Viewer", self.host.borrow().window.title());
-        match Popout::open(&self.engine.metal_device(), &title) {
-            Ok((popout, closed)) => {
-                self.popout = Some(popout);
-                self.rebuild_popout_viewer();
-                cx.spawn(async move |this, cx| {
-                    if closed.recv().await.is_ok() {
-                        let _ = this.update(cx, |v, cx| {
-                            if let Some(p) = v.popout.take() {
-                                p.shutdown();
-                            }
-                            v.apply_viewer_options();
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-            }
-            Err(e) => self.message = format!("Popout viewer failed: {e}"),
-        }
-        self.apply_viewer_options();
-        cx.notify();
+    pub(super) fn window_title(&self) -> String {
+        self.host.borrow().window.title().to_string()
+    }
+    pub(super) fn open_popout(
+        &self,
+        title: &str,
+        _: &mut Context<Self>,
+    ) -> anyhow::Result<(Popout, async_channel::Receiver<()>)> {
+        Popout::open(&self.engine.metal_device(), title)
     }
     /// A new document (or a first popout) needs a popout viewer for it.
     pub fn rebuild_popout_viewer(&mut self) {

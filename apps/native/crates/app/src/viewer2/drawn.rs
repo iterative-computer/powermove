@@ -27,20 +27,19 @@ impl Popout {
 }
 
 impl Controller {
-    /// Re-applies output mode, media, Preview Resolution and overlays to the
-    /// viewer (after it is created or an option changes).
-    pub fn apply_viewer_options(&mut self) {
-        let Some(viewer) = &self.viewer else { return };
-        if let Err(e) = viewer
-            .mastering(self.output_mode.mastering())
-            .and_then(|_| viewer.media_mode(self.media_mode))
-            .and_then(|_| viewer.quality(self.quality))
-            .and_then(|_| viewer.focus_group(self.focus_group.clone()))
-            .and_then(|_| viewer.safe_areas(self.overlay()))
-        {
-            self.message = format!("Viewer: {e}");
-        }
+    pub(super) fn master(&self, viewer: &pm_engine_service::Viewer) -> anyhow::Result<()> {
+        viewer.mastering(self.output_mode.mastering())
     }
-    pub fn toggle_popout(&mut self, _: &mut Context<Self>) {}
+    pub(super) fn options_applied(&mut self) {}
+    pub(super) fn window_title(&self) -> String {
+        self.host.borrow().document_title().0
+    }
+    pub(super) fn open_popout(
+        &self,
+        _: &str,
+        _: &mut Context<Self>,
+    ) -> anyhow::Result<(Popout, async_channel::Receiver<()>)> {
+        anyhow::bail!("there is none yet")
+    }
     pub fn rebuild_popout_viewer(&mut self) {}
 }
