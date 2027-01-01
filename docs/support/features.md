@@ -10,7 +10,7 @@ Everything here is in the free editor. Only Aero, Powermove's own agent, needs t
 - Shape and Pen tools, solids, adjustment layers and null objects.
 - Masks and track mattes (alpha, alpha inverted, luma, luma inverted).
 - Pro editing: ripple trims and deletes, slip, slide, split and shuttle, Speed/Duration, Time-Reverse Layer and Freeze Frame.
-- Cut Out Subject: select video or image layers, then choose Composition › Cut Out Subject. The people in them, or what stands out when there are none, land on a layer of their own right above, so a title can go behind them. It runs on your Mac. WebM, MKV and AVI video and image sequences can't be cut out yet.
+- Cut Out Subject: select video or image layers, then choose Composition › Cut Out Subject. The people in a video (or what stands out when there are none), or what stands out in an image, land on a layer of their own right above, so a title can go behind them. The layer below still shows the subject too, so a blend mode or an opacity below 100% shows it twice. It runs on your Mac. WebM, MKV and AVI video and image sequences can't be cut out yet.
 - Transitions: Crossfade, Wipe, Slide and Zoom.
 - An Effects panel with built-in effects such as Gaussian Blur, Glow, Film Grain, Chromatic Aberration, Drop Shadow and more. You can add more from the Store or have the agent build one.
 - Audio: a Mixer panel with gain and mute, and Separate Audio.
