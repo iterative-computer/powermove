@@ -387,11 +387,15 @@ pub(crate) fn rows(status: &Value, payer: &Payer) -> Vec<Value> {
     // With no model (and the cloud off) nothing runs: the row says so and
     // points at the models.
     let installed = active.is_some() || in_cloud;
+    let computer = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
+    let local_detail = format!("Transcription runs on this {computer} and your audio is never uploaded.");
     let on_import = json!({"id":"speech.onImport","section":"transcription","group":"Import",
     "label":"Transcribe Speech on Import","control":"switch",
     "value": installed && status["transcribeOnImport"] != false,
     "disabled": !installed,
-    "detail": if installed {
+    "detail": if installed && cfg!(target_os = "linux") {
+        "Clips with speech are transcribed in the background as you import them. Transcription waits while you play or export."
+    } else if installed {
         "Clips with speech are transcribed in the background as you import them, so captions and your agent start at once. It waits while you play or export."
     } else {
         "Download a model below to transcribe clips with speech as you import them."
@@ -406,13 +410,13 @@ pub(crate) fn rows(status: &Value, payer: &Payer) -> Vec<Value> {
             "detail":detail,"disabled":!in_cloud && (active.is_none() || active.is_some_and(|m| m["languages"] == "en"))}),
         json!({"id":"speech.storage","section":"transcription","group":"Storage",
             "label":"Downloaded Models","control":"status",
-            "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { "No models on this Mac yet.".into() },
+            "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { format!("No models on this {computer} yet.") },
             "detail": if cloud {
                 "Your own ElevenLabs key is on: audio goes to ElevenLabs instead of these models."
             } else if in_cloud {
                 "Cloud is on: audio goes to Powermove Cloud instead of these models."
             } else {
-                "Transcription runs on this Mac and your audio is never uploaded."
+                &local_detail
             }}),
         ])
         .chain(cloud_rows(cloud))

@@ -48,6 +48,10 @@ pub fn detail(task: &Task) -> String {
             pm_promedia::tasks::TaskKind::Export => "Exported".into(),
             pm_promedia::tasks::TaskKind::Render => "Rendered".into(),
             pm_promedia::tasks::TaskKind::Import => "Imported".into(),
+            // A silent clip also completes successfully, with no cues added.
+            #[cfg(target_os = "linux")]
+            pm_promedia::tasks::TaskKind::Captions => "Finished".into(),
+            #[cfg(not(target_os = "linux"))]
             pm_promedia::tasks::TaskKind::Captions => "Added".into(),
             pm_promedia::tasks::TaskKind::Send => "Sent".into(),
             _ => "Created".into(),

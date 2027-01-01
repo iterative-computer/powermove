@@ -12,7 +12,7 @@ use pm_transcribe::{
     runtime::{Model, RunResult, Runtime},
     store::{Store, catalog_with_aligner},
 };
-use std::{path::PathBuf, process::Command, sync::{Arc, atomic::AtomicBool}, time::Duration};
+use std::{path::PathBuf, sync::{Arc, atomic::AtomicBool}, time::Duration};
 
 #[test]
 #[ignore = "downloads from Hugging Face: set PM_REAL_DOWNLOAD to catalogue ids"]
@@ -41,20 +41,8 @@ fn downloads_land_checked() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-fn say(text: &str) -> Vec<f32> {
-    let out = std::env::temp_dir().join(format!("pm-aligned-say-{}.wav", std::process::id()));
-    assert!(Command::new("/usr/bin/say")
-        .args(["--file-format=WAVE", "--data-format=LEF32@16000", "-o"])
-        .arg(&out)
-        .arg(text)
-        .status()
-        .unwrap()
-        .success());
-    let bytes = std::fs::read(&out).unwrap();
-    std::fs::remove_file(&out).unwrap();
-    let at = bytes.windows(4).position(|w| w == b"data").unwrap();
-    bytes[at + 8..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-}
+mod common;
+
 struct Samples(Vec<f32>, usize);
 impl Audio for Samples {
     fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, String> {
@@ -79,10 +67,10 @@ fn aligned_words_start_on_their_sound() {
     let aligner = Aligner::load(&var("PM_ALIGNER")).unwrap();
     // 1.5 s of silence, a sentence, 2 s of silence, another.
     let mut audio = vec![0f32; 24_000];
-    audio.extend(say("Um, so the quick brown fox jumps over the lazy dog."));
+    audio.extend(common::say("Um, so the quick brown fox jumps over the lazy dog."));
     audio.extend(vec![0f32; 32_000]);
     let second_at = audio.len() as f64 / 16_000.;
-    audio.extend(say("Okay, okay. That is the whole trick."));
+    audio.extend(common::say("Okay, okay. That is the whole trick."));
     let heard = pipeline::transcribe_aligned(
         &mut Engine(&mut model),
         &mut Samples(audio.clone(), 0),

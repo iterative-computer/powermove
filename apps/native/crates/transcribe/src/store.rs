@@ -1050,7 +1050,7 @@ impl Store {
                 // app quits or dies, curl's next write fails and it exits, so
                 // a relaunch never finds a second writer on the same file.
                 let offset = size_of(part).unwrap_or(0);
-                let mut child: Child = Command::new("/usr/bin/curl")
+                let mut child: Child = pm_environment::curl().map_err(|e| e.to_string())?
                     .args([
                         "-q",
                         "--silent",
@@ -1772,9 +1772,9 @@ mod tests {
         assert_eq!(fingerprint(&theirs), before);
         std::fs::remove_dir_all(root).unwrap();
     }
-    /// The clone helper: a clone on one volume, and never a write to the source.
+    /// macOS clones on APFS. The portable fallback copies to a new file.
     #[test]
-    fn taking_a_file_clones_it() {
+    fn taking_a_file_keeps_the_source_intact() {
         let root = scratch("take");
         let from = root.join("theirs.gguf");
         let bytes: Vec<u8> = (0..4u32 << 20).map(|i| (i % 253) as u8).collect();
@@ -1782,10 +1782,11 @@ mod tests {
         let link = root.join("link.gguf");
         std::os::unix::fs::symlink(&from, &link).unwrap();
         let before = fingerprint(&from);
-        assert_eq!(
-            found::take(&link, &root.join("ours.gguf")).unwrap(),
-            found::Taken::Cloned
-        );
+        let taken = found::take(&link, &root.join("ours.gguf")).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(taken, found::Taken::Cloned);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(taken, found::Taken::Copied);
         assert_eq!(std::fs::read(root.join("ours.gguf")).unwrap(), bytes);
         assert!(
             !std::fs::symlink_metadata(root.join("ours.gguf"))
