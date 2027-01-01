@@ -28,7 +28,8 @@ pub fn counts(root: &Node) -> Option<Value> {
 pub fn list(root: &Node) -> Vec<Value> {
     threads(root)
         .into_iter()
-        .filter_map(|t| {
+        .enumerate()
+        .filter_map(|(index, t)| {
             let comp_id = t["comp"].as_str();
             let comp = pm_kernel::model::comp_node(root, comp_id)?;
             let name = |node: Option<&Node>| node.map_or(Value::Null, |n| json_value(&n.to_value()));
@@ -41,6 +42,8 @@ pub fn list(root: &Node) -> Vec<Value> {
             let area = t["box"].as_array().filter(|b| b.len() == 4).cloned().unwrap_or_default();
             let mut out = Map::new();
             out.insert("id".into(), t["id"].clone());
+            // Match the pin and sidebar before filtering or sorting by time.
+            out.insert("number".into(), json!(index + 1));
             out.insert("status".into(), json!(if resolved(&t) { "resolved" } else { "open" }));
             out.insert(
                 "composition".into(),

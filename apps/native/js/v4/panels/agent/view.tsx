@@ -5239,10 +5239,8 @@ function Composer({
           )}
         </button>}
         {n.presentation === "docked" && <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />}
-        {/* The Comment tool: a click or a drag on the picture or anything
-            else in the window opens a comment to write, draw, attach and record on; posted, it is
-            attached to this message. It is the project's either way, so it
-            needs no agent signed in and no room in the message. */}
+        {/* Comments belong to the project. The Agent panel stays usable
+            while the tool is on, including when no agent is signed in. */}
         <button
           id="agent-comment"
           role="button"
@@ -5250,7 +5248,9 @@ function Composer({
           label="Comment"
           title={
             n.commenting
-              ? "Commenting is on. Click to turn it off"
+              ? n.presentation === "docked"
+                ? "Click to turn off Comments. Option-click to comment on the Agent panel."
+                : "Click to turn off Comments"
               : "Click or drag anything to comment, draw or record (⇧C)"
           }
           aria-pressed={n.commenting === true}

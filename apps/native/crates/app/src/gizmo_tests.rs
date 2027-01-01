@@ -81,6 +81,7 @@ struct Recorder {
     /// Where comments keep their files.
     folder: RefCell<Option<std::path::PathBuf>>,
     posted: Cell<usize>,
+    agent_requests: RefCell<Vec<String>>,
 }
 /// The canvas editor without AppKit: typing is an event, as from NSTextView.
 #[derive(Default)]
@@ -202,6 +203,9 @@ impl Host for Recording {
     }
     fn comment_posted(&self, _: &mut App) {
         self.0.posted.set(self.0.posted.get() + 1);
+    }
+    fn ask_agent(&self, prompt: String, _: &mut App) {
+        self.0.agent_requests.borrow_mut().push(prompt);
     }
     fn focus_canvas(&self, _: &mut gpui::Window, _: &mut App) {
         self.0.canvas_focuses.set(self.0.canvas_focuses.get() + 1);
@@ -6091,6 +6095,79 @@ fn the_comment_tool_marks_an_area_or_a_point_and_its_pin_opens_the_thread(cx: &m
     settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && !c.threads()[0].resolved));
 }
 #[gpui::test]
+fn ask_agent_targets_only_the_open_comment_and_keeps_the_tool(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let _kept = drop_comment(&mut s, cx);
+    assert!(s.vcx.debug_bounds("comment.agent").is_none());
+    comment(&mut s, cx, "First request", 1);
+    click(&mut s, cx, [100., 100.], Modifiers::none(), 1);
+    comment(&mut s, cx, "Second request", 2);
+    let threads = s.comments.read_with(&s.vcx, |c, _| c.threads().to_vec());
+    let pin = bounds(&mut s.vcx, &format!("comment.pin.{}", threads[1].id)).center();
+    s.vcx.simulate_click(pin, Modifiers::none());
+    s.vcx.run_until_parked();
+    let ask = bounds(&mut s.vcx, "comment.agent").center();
+    s.vcx.simulate_click(ask, Modifiers::none());
+    s.vcx.run_until_parked();
+    let requests = s.recorder.agent_requests.borrow();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains(&format!("pm.comments.get({:?})", threads[1].id)));
+    assert!(!requests[0].contains(&threads[0].id));
+    assert!(s.comments.read_with(&s.vcx, |c, _| !c.engaged() && c.threads() == threads));
+    assert_eq!(s.recorder.tool.get(), Some(Tool::Comment));
+    assert!(s.recorder.commands.borrow().is_empty());
+    drop(requests);
+
+    let id = threads[1].id.clone();
+    s.comments.update(&mut s.vcx, |c, cx| c.resolve(id.clone(), true, cx));
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && c.threads()[1].resolved));
+    s.comments.update(&mut s.vcx, |c, cx| c.show(id, cx));
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds("comment.card").is_some());
+    assert!(s.vcx.debug_bounds("comment.agent").is_none());
+}
+#[gpui::test]
+fn comment_popup_groups_reply_controls_and_reopens_a_resolved_thread(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let _kept = drop_comment(&mut s, cx);
+    comment(&mut s, cx, "Move the title", 1);
+    let id = s.comments.read_with(&s.vcx, |c, _| c.threads()[0].id.clone());
+    s.comments.update(&mut s.vcx, |c, cx| c.show(id.clone(), cx));
+    s.vcx.run_until_parked();
+    let pin = bounds(&mut s.vcx, &format!("comment.pin.{id}"));
+    let card = bounds(&mut s.vcx, "comment.card");
+    assert!(pin.right() < card.left() || pin.left() > card.right());
+    let reply = bounds(&mut s.vcx, "comment.reply");
+    for control in ["comment.attach", "comment.send"] {
+        let button = bounds(&mut s.vcx, control);
+        assert!(reply.contains(&button.center()));
+    }
+    assert!(bounds(&mut s.vcx, "comment.agent").bottom() < reply.top());
+
+    let more = bounds(&mut s.vcx, "comment.more").center();
+    s.vcx.simulate_click(more, Modifiers::none());
+    s.vcx.run_until_parked();
+    assert_eq!(crate::v4_native::last_menu(), [("Delete Comment".to_owned(), false)]);
+    assert_eq!(s.comments.read_with(&s.vcx, |c, _| c.threads().len()), 1);
+
+    let resolve = bounds(&mut s.vcx, "comment.resolve").center();
+    s.vcx.simulate_click(resolve, Modifiers::none());
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && c.threads()[0].resolved));
+    s.comments.update(&mut s.vcx, |c, cx| c.show(id, cx));
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds("comment.reply").is_none());
+    assert!(s.vcx.debug_bounds("comment.agent").is_none());
+    let reopen = bounds(&mut s.vcx, "comment.reopen").center();
+    s.vcx.simulate_click(reopen, Modifiers::none());
+    let comments = s.comments.clone();
+    settle(cx, move |cx| comments.read_with(cx, |c, _| c.idle() && !c.threads()[0].resolved));
+    s.vcx.run_until_parked();
+    assert!(s.vcx.debug_bounds("comment.reply").is_some());
+    assert!(s.vcx.debug_bounds("comment.agent").is_some());
+}
+#[gpui::test]
 fn a_canceled_or_empty_comment_writes_nothing(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     s.recorder.tool.set(Some(Tool::Comment));
@@ -6149,7 +6226,10 @@ fn a_comment_on_the_interface_follows_its_panel(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     assert!(over.read_with(vcx, |c, _| c.opened() == Some(thread.id.as_str()) && c.engaged()));
     assert!(s.recorder.seeks.borrow().is_empty());
-    over.update(vcx, |c, cx| c.close(cx));
+    let ask = bounds(vcx, "comment.agent").center();
+    vcx.simulate_click(ask, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(s.recorder.agent_requests.borrow()[0].contains(&thread.id));
     assert!(over.read_with(vcx, |c, _| c.lets_through()));
     // The picture has no such comment.
     s.comments.update(&mut s.vcx, |c, cx| c.refresh(cx));
@@ -6331,6 +6411,11 @@ fn reply_attachments_stay_with_their_message_across_retry_and_discard(cx: &mut T
     s.vcx.run_until_parked();
     board.clearContents();
     assert!(s.comments.read_with(&s.vcx, |c, cx| c.writing(cx)));
+    let ask = bounds(&mut s.vcx, "comment.agent").center();
+    s.vcx.simulate_click(ask, Modifiers::none());
+    s.vcx.run_until_parked();
+    assert!(s.recorder.agent_requests.borrow().is_empty());
+    assert!(s.comments.read_with(&s.vcx, |c, cx| c.opened().is_some() && c.writing(cx)));
 
     // Switching compositions parks the reply until its thread is visible again.
     for comp_id in ["c2", "c"] {

@@ -1328,6 +1328,8 @@ interface CommentListOpts {
 interface CommentArea { x: number; y: number; width: number; height: number }
 interface CommentPin {
   id: CommentId;
+  /** The number on the editor pin. Match “comment #2” by number, then use its id for replies and status changes. */
+  number: number;
   status: "open" | "resolved";
   composition: { id: CompositionId; name: string };
   /** The composition time it was written at: pm.look.frames([time]) shows what the person saw. */

@@ -7266,6 +7266,14 @@ impl crate::gizmo::Host for ControllerDelegate {
             cx.notify();
         });
     }
+    fn ask_agent(&self, prompt: String, cx: &mut App) {
+        crate::timeline_surface::Delegate::run(self, "agent.ask", vec![json!(prompt)], cx);
+    }
+    fn comment_pins(&self, pins: Vec<pm_shell::layout::Rect>, cx: &App) {
+        if let Some(controller) = self.0.upgrade() {
+            controller.read(cx).host.borrow().set_comment_pins(pins);
+        }
+    }
     fn free_view(&self, cx: &App) -> bool {
         self.0
             .upgrade()
