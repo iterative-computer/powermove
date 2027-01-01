@@ -2037,17 +2037,18 @@ impl PlatformWindow for WaylandWindow {
             return true;
         }
 
-        // Try to request an activation token. Even though the activation is likely going to be rejected,
-        // KWin and Mutter can use the app_id to visually indicate we're requesting attention.
+        // Granted when one of our windows has the keyboard. Else KWin and Mutter can use the app_id
+        // to visually indicate we're requesting attention.
         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
         {
             state.client.set_pending_activation(state.surface.id());
             let token = activation.get_activation_token(&state.globals.qh, ());
-            // The serial isn't exactly important here, since the activation is probably going to be rejected anyway.
-            let serial = state.client.get_serial(SerialKind::MousePress);
+            let (asking, serial) = state.client.asking();
             token.set_app_id(app_id);
-            token.set_serial(serial.as_raw(), &state.globals.seat);
-            token.set_surface(&state.surface);
+            if let Some(serial) = serial {
+                token.set_serial(serial, &state.globals.seat);
+            }
+            token.set_surface(asking.as_ref().unwrap_or(&state.surface));
             token.commit();
             true
         } else {

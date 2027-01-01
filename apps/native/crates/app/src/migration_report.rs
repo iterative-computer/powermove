@@ -4,7 +4,7 @@ use pm_first_launch::surfaces::migration::{Report, about_native_files};
 use pm_shell::{
     kit::{Button, Kit, Recipes},
     motion::Motion,
-    tokens,
+    side_window, tokens,
 };
 use std::path::PathBuf;
 
@@ -116,14 +116,10 @@ impl Render for ReportWindow {
 }
 const UNREADABLE: &str = "The Migration Report couldn’t be read.";
 pub fn open(profile: PathBuf, cx: &mut App) {
-    if let Some(window) = cx
-        .windows()
-        .into_iter()
-        .find(|w| w.downcast::<ReportWindow>().is_some())
-    {
-        let _ = window.update(cx, |_, w, _| w.activate());
+    if side_window::forward::<ReportWindow>(cx) {
         return;
     }
+    let asked = cx.active_window();
     let work = cx.background_executor().spawn({
         let profile = profile.clone();
         async move { pm_first_launch::report::load(&profile) }
@@ -145,7 +141,7 @@ pub fn open(profile: PathBuf, cx: &mut App) {
         let t = cx.update(|_| tokens());
         let _ = cx.update(|cx| {
             cx.open_window(
-                WindowOptions::new()
+                side_window::options(WindowOptions::new(), asked)
                     .titlebar(Some(TitlebarOptions {
                         title: Some("Migration Report".into()),
                         ..Default::default()

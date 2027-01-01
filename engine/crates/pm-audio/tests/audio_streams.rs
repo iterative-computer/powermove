@@ -346,7 +346,10 @@ fn a_spatial_audio_track_never_silences_the_stereo_one() {
     // The second track's sample entry becomes Apple's spatial codec.
     let mut bytes = std::fs::read(&plain).unwrap();
     let stsd = bytes.windows(4).rposition(|w| w == b"stsd").unwrap();
-    let at = stsd + bytes[stsd..].windows(4).position(|w| w == b"lpcm").unwrap();
+    // The first entry follows version/flags, entry count and entry size.
+    // FFmpeg writes 24-bit PCM as either version-one in24 or version-two lpcm.
+    let at = stsd + 16;
+    assert!(matches!(&bytes[at..at + 4], b"in24" | b"lpcm"));
     bytes[at..at + 4].copy_from_slice(b"apac");
     let phone = dir.join("phone.mov");
     std::fs::write(&phone, bytes).unwrap();

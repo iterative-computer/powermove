@@ -2893,13 +2893,27 @@ impl Controller {
         self.sync_v4_themes(&runtime, cx);
         self.sync_v4_chrome(&runtime, cx);
         for request in runtime.take_platform_requests() {
-            // The drawn window needs the title and sidebar on its first
-            // frame, before the editor next handles platform requests.
+            // Settings.show asks to present the window we are already
+            // opening. Install its sidebar and final scroll target together
+            // for the first draw, without another trip through the editor.
             #[cfg(not(target_os = "macos"))]
-            if request.operation == "settings.sidebar"
+            if request.panel == "settings"
                 && self.builtins.opening_windows.contains("settings")
+                && runtime.is_panel_generation("settings", request.generation)
             {
-                self.builtins.pending_settings_sidebar = Some(request.input);
+                match request.operation.as_str() {
+                    "settings.present" | "settings.title" => {}
+                    "settings.sidebar" => self.builtins.pending_settings_sidebar = Some(request.input),
+                    "settings.scroll" => {
+                        if let Some(section) = request.input["section"].as_str() {
+                            self.builtins.settings_reveal = Some(section.into());
+                        }
+                    }
+                    _ => {
+                        self.builtins.requests.push_back(request);
+                        continue;
+                    }
+                }
                 runtime.platform_reply(request.id, Ok(Value::Null));
                 continue;
             }
@@ -4324,7 +4338,8 @@ impl Controller {
         let popover = (id == "agent").then(|| self.host.borrow().tokens.clone());
         // Export is a sheet on the window that asked for it; the Agent popover
         // sits above it as its child window (P-CHILD).
-        let parent = (kind != WindowKind::Normal).then(|| window.window_handle());
+        let asked = window.window_handle();
+        let parent = (kind != WindowKind::Normal).then_some(asked);
         // Opening GPUI renders the new root synchronously. Do it after this
         // Controller update so the window can acquire its published panel safely.
         // The panel's first publication in this window already knows where it is shown.
@@ -4447,6 +4462,9 @@ impl Controller {
             let dialog = kind == WindowKind::Dialog;
             let mut options = WindowOptions::new().kind(kind);
             options.parent = parent;
+            if id == "settings" {
+                options = pm_shell::side_window::options(options, Some(asked));
+            }
             if popover.is_some() {
                 // AppKit never drags the popover: the app moves it by its
                 // header (`popover_drag`), held in the editor, no event
@@ -4621,13 +4639,29 @@ impl Controller {
                         }
                         if settings {
                             let owner = cx.entity().downgrade();
-                            v.builtins.settings_watch = Some(crate::settings_window::watch_close(
+                            let watch = crate::settings_window::watch_close(
                                 handle.window_id(),
-                                move |cx| {
-                                    let _ = owner.update(cx, |v, cx| v.settings_closed(cx));
+                                {
+                                    let owner = owner.clone();
+                                    move |cx| {
+                                        let _ = owner.update(cx, |v, cx| v.settings_closed(cx));
+                                    }
                                 },
                                 cx,
-                            ));
+                            );
+                            // It stands over its editor and goes with it.
+                            #[cfg(not(target_os = "macos"))]
+                            let watch = gpui::Subscription::join(
+                                watch,
+                                crate::settings_window::watch_close(
+                                    asked.window_id(),
+                                    move |cx| {
+                                        let _ = owner.update(cx, |v, cx| v.close_settings(cx));
+                                    },
+                                    cx,
+                                ),
+                            );
+                            v.builtins.settings_watch = Some(watch);
                         }
                         v.builtins.windows.insert(id, handle.into());
                         // Drawn Settings has just received its facts and

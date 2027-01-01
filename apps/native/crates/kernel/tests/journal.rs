@@ -591,7 +591,7 @@ fn quit_now_before_a_recovered_sessions_first_checkpoint_keeps_all_the_work() {
 
 mod save_points {
     use super::*;
-    use pm_kernel::journal::SaveFault;
+    use pm_kernel::journal::{DiskHook, DiskStep, SaveFault};
     use pm_kernel::session::{
         RecoveryDecision, RecoveryResult, SessionHandle, SessionSource, ShellCall, ShellReply,
     };
@@ -605,10 +605,19 @@ mod save_points {
     }
 
     fn kernel(journals: &Path, fault: Option<Arc<Mutex<Option<SaveFault>>>>) -> Kernel {
+        kernel_on(journals, fault, None)
+    }
+
+    fn kernel_on(
+        journals: &Path,
+        fault: Option<Arc<Mutex<Option<SaveFault>>>>,
+        disk: Option<DiskHook>,
+    ) -> Kernel {
         Kernel::new(KernelConfig {
             journal_root: Some(journals.to_path_buf()),
             journal: JournalConfig {
                 fail_save_point: fault,
+                disk,
                 ..Default::default()
             },
             ..Default::default()
@@ -713,6 +722,65 @@ mod save_points {
                     "{fault:?}"
                 );
             }
+        }
+    }
+
+    /// A torn save point that can neither be cut off nor left behind in a
+    /// new segment (the disk is full) stays in the way of nothing: the next
+    /// save cuts it off before its own line, and doesn't publish when it
+    /// can't.
+    #[test]
+    fn a_save_after_a_save_point_that_stayed_torn_cuts_it_off_first() {
+        for cut_fails in [false, true] {
+            let dir = TempDir::new("save-point-stays");
+            let file = file_project(&dir);
+            let before = std::fs::read(&file).unwrap();
+            let journals = dir.0.join("journals");
+            let inject = Arc::new(Mutex::new(None));
+            let failing: Arc<Mutex<Vec<DiskStep>>> = Arc::default();
+            let hook = {
+                let failing = failing.clone();
+                DiskHook(Arc::new(move |step, _, after| {
+                    if !after && failing.lock().unwrap().contains(&step) {
+                        return Err(std::io::Error::from_raw_os_error(28));
+                    }
+                    Ok(())
+                }))
+            };
+            let mut k = kernel_on(&journals, Some(inject.clone()), Some(hook));
+            let session = open(&mut k, &file);
+            handle(&mut k, rename("before save"));
+            k.durability_barrier().unwrap();
+            *inject.lock().unwrap() = Some(SaveFault::TornWriteUntruncatable);
+            *failing.lock().unwrap() = vec![DiskStep::Create];
+            k.shell(ShellCall::Save(session.clone())).unwrap_err();
+            if cut_fails {
+                failing.lock().unwrap().push(DiskStep::Cut);
+                let error = k.shell(ShellCall::Save(session.clone())).unwrap_err();
+                assert!(error.to_string().contains("Not saved"), "{error}");
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+            }
+            failing.lock().unwrap().clear();
+            // Edits go on while the save runs, so its line stays in use.
+            let save = k.prepare_session_save(session, None, false).unwrap();
+            handle(&mut k, rename("one"));
+            k.finish_session_save(save.run()).unwrap();
+            assert_ne!(std::fs::read(&file).unwrap(), before);
+            handle(&mut k, rename("two"));
+            k.durability_barrier().unwrap();
+            drop(k); // a crash
+
+            let (recovery, k) = reopen(&journals, &file);
+            assert!(
+                matches!(recovery, RecoveryResult::Recovered { truncated: false }),
+                "{cut_fails}: {recovery:?}"
+            );
+            let store = k.project("P").unwrap().store();
+            assert_eq!(layer_name(&store.snapshot().document), "two");
+            assert_eq!(
+                store.history().labels(),
+                ["Rename before save", "Rename one", "Rename two"]
+            );
         }
     }
 
