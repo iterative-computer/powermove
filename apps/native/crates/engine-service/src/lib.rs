@@ -3810,6 +3810,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     let _ = wakes.recv_timeout(left);
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            engine.let_go();
             let rebuilt = engine.rebuild();
             let mut state = shared.state.lock().unwrap();
             if state.stop {

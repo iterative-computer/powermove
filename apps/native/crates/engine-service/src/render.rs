@@ -1351,6 +1351,16 @@ impl Engine {
             });
         u
     }
+    /// The lost device's memory goes back to the card before a new one is asked
+    /// for: a card that ran out has none left for that either.
+    #[cfg(not(target_os = "macos"))]
+    pub fn let_go(&mut self) {
+        #[cfg(feature = "kernel")]
+        self.drop_studio_source();
+        self.settler = None;
+        self.gpu.device.destroy();
+        self.gpu.wait_idle();
+    }
     /// A fresh engine on a new device after `lost` reported a loss. Fonts
     /// carry over; every surface, cache and program is made again.
     pub fn rebuild(&self) -> Result<Self> {
