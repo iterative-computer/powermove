@@ -85,12 +85,15 @@ pub(crate) fn watch(news: Option<async_channel::Sender<()>>) {
     });
 }
 /// What is made while a 3D picture is drawn, and the tracer in its forms, by
-/// their labels, which other threads make too.
+/// their labels, which other threads make too. What is made ahead counts only
+/// while a picture waits for it.
 fn of_3d(label: &str) -> bool {
-    pm_studio3d_engine::drawing::here()
-        || ["trace ", "main", "studio native"]
-            .iter()
-            .any(|name| label.starts_with(name))
+    use pm_studio3d_engine::drawing;
+    drawing::here()
+        || !drawing::ahead()
+            && ["trace ", "main", "studio native"]
+                .iter()
+                .any(|name| label.starts_with(name))
 }
 
 #[cfg(test)]

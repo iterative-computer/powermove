@@ -7740,6 +7740,7 @@ dependencies = [
  "libloading",
  "matrixmultiply",
  "pm-environment",
+ "rayon",
  "realfft",
  "serde",
  "serde_json",
