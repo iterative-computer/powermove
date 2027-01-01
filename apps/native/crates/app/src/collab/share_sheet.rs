@@ -4,7 +4,7 @@
 use super::{
     ask_sheet::{self, Row, Said, Words},
     extensions::called,
-    form::Form,
+    form::{Form, blank},
     notices::verified,
     person::{At, agreed},
     settings,
@@ -15,12 +15,6 @@ use crate::{
     dialogs::sheet_layout::native::Sheet,
 };
 use gpui::App;
-#[cfg(target_os = "macos")]
-use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
-#[cfg(target_os = "macos")]
-use objc2_app_kit::{NSButton, NSPopUpButton};
-#[cfg(target_os = "macos")]
-use objc2_foundation::{NSRect, NSString};
 use pm_cloud_client::{
     Cloud, Error,
     person::Action,
@@ -113,17 +107,9 @@ fn went(sent: &Sent) -> String {
         false => format!("Invited {}. The email didn’t go out, so tell them to look in Powermove.", sent.invite.to),
     }
 }
-#[cfg(target_os = "macos")]
-pub(super) fn small(title: &str, mtm: MainThreadMarker) -> Retained<NSButton> {
-    let title = NSString::from_str(title);
-    unsafe { NSButton::buttonWithTitle_target_action(&title, None, None, mtm) }
-}
-#[cfg(target_os = "macos")]
 fn to_field(sheet: &mut Sheet, label: &str, to: &str) {
     sheet.text(TO, label, to, false, true);
-    if let Some(field) = sheet.fields.get(TO) {
-        field.setPlaceholderString(Some(&NSString::from_str(HOW)));
-    }
+    sheet.placeholder(TO, HOW);
 }
 
 /// What an invite sheet starts with, and who hears how it went.
@@ -147,13 +133,11 @@ pub fn invite_to_workspace(workspace: Workspace, fill: Fill, at: At, cx: &mut Ap
         }
     });
 }
-#[cfg(target_os = "macos")]
 fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
     let WorkspaceDetail { workspace, extensions, .. } = detail;
-    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (t, name) = (&at.tokens, workspace.name.clone());
     let (body, secondary) = (t.typography.body.into(), t.colors.secondary);
-    let mut sheet = Sheet::new(&format!("Invite to {name}"), t, false, mtm);
+    let mut sheet = blank(&format!("Invite to {name}"), t);
     let count = extensions.len();
     let says = move |who: &str, role| gives(&invited(who), role, &name, count);
     // Room for the longest address there is likely to be.
@@ -161,14 +145,10 @@ fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
     let as_ = if fill.owner { WorkspaceRole::Owner } else { WorkspaceRole::Member };
     let line = sheet.line_reserving(&says(&fill.to, as_), &longest, body, secondary);
     to_field(&mut sheet, "Invite", &fill.to);
-    let roles = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
-    for role in [WorkspaceRole::Member, WorkspaceRole::Owner] {
-        roles.addItemWithTitle(&NSString::from_str(settings::role(role)));
-    }
-    roles.selectItemAtIndex(fill.owner.into());
-    sheet.control("role", "They Join As", roles.into_super().into_super());
+    let roles = [WorkspaceRole::Member, WorkspaceRole::Owner].map(|role| settings::role(role).to_owned());
+    sheet.popup("role", "They Join As", roles.into(), fill.owner.into(), true);
     if count > 0 {
-        sheet.control("extensions", "Extensions They Can Use", small("Show…", mtm).into_super());
+        sheet.press("extensions", "Extensions They Can Use", "Show…");
     }
     sheet.button("cancel", "Done", true, false, true);
     sheet.button("apply", "Invite", addressed(&fill.to).is_some(), true, false);
@@ -182,7 +162,7 @@ fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
         let typed = form.open.text(TO);
         let to = addressed(&typed);
         if matches!(action, "changed:to" | "role") {
-            line.setStringValue(&NSString::from_str(&says(&typed, role)));
+            crate::sheets::retext(&line, &says(&typed, role), secondary);
         }
         match (action, to) {
             ("changed:to", to) => form.open.enable("apply", to.is_some()),
@@ -216,8 +196,6 @@ fn show_invite(detail: WorkspaceDetail, fill: Fill, at: At, cx: &mut App) {
         }
     });
 }
-#[cfg(not(target_os = "macos"))]
-fn show_invite(_: WorkspaceDetail, _: Fill, _: At, _: &mut App) {}
 /// The yes was to a list that is another by now.
 const ANOTHER: &str = "Its extensions changed since you looked. Press Done, then Invite… again to see them.";
 /// The extensions of a workspace, to read before inviting someone.
@@ -283,7 +261,6 @@ pub fn open(project: &Uuid, fill: Fill, at: At, cx: &mut App) {
         }
     });
 }
-#[cfg(target_os = "macos")]
 fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fill: Fill, at: At, cx: &mut App) -> Rc<Form> {
     let sheet = sheet(&project, &people, exposure.as_ref(), &fill.to, &at.tokens);
     let first = exposure.is_some().then_some(TO);
@@ -353,8 +330,6 @@ fn show(project: Project, people: ProjectPeople, exposure: Option<Exposure>, fil
         }
     })
 }
-#[cfg(not(target_os = "macos"))]
-fn show(_: Project, _: ProjectPeople, _: Option<Exposure>, _: Fill, _: At, _: &mut App) {}
 /// Lets guests read the extensions none of them could yet, then does `then`:
 /// without them the project has nothing for whoever joins.
 fn open_to_guests(
@@ -415,11 +390,9 @@ fn change(
         Err(error) => form.failed("", &super::why(&error)),
     });
 }
-#[cfg(target_os = "macos")]
 fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>, to: &str, tokens: &Tokens) -> Sheet {
-    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (body, c) = (tokens.typography.body.into(), &tokens.colors);
-    let mut sheet = Sheet::new(&format!("Share “{}”", project.name), tokens, false, mtm);
+    let mut sheet = blank(&format!("Share “{}”", project.name), tokens);
     if let Some(exposure) = exposure {
         sheet.line(&opens(project, exposure), body, c.secondary);
         to_field(&mut sheet, "Invite", to);
@@ -433,8 +406,7 @@ fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>,
     for one in people.people.iter().filter(|p| p.role != Role::Member) {
         let removable = exposure.is_some() && one.role == Role::Guest;
         if removable {
-            let remove = small("Remove…", mtm).into_super();
-            sheet.control(&format!("guest:{}", one.person.id), &one.person.name, remove);
+            sheet.press(&format!("guest:{}", one.person.id), &one.person.name, "Remove…");
         } else {
             let role = match one.role {
                 Role::Owner => "Owner",
@@ -456,7 +428,7 @@ fn sheet(project: &Project, people: &ProjectPeople, exposure: Option<&Exposure>,
     }
     for invite in &people.invites {
         if exposure.is_some() {
-            sheet.control(&format!("sent:{}", invite.id), &invite.to, small("Cancel Invite", mtm).into_super());
+            sheet.press(&format!("sent:{}", invite.id), &invite.to, "Cancel Invite");
         } else {
             sheet.fact(&invite.to, "Invited");
         }

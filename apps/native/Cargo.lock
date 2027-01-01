@@ -6705,6 +6705,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
+ "oo7",
  "pm-environment",
  "pm-ext-history",
  "pm-kernel",
@@ -6718,6 +6719,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "zbus 5.19.3",
 ]
 
 [[package]]
@@ -7160,6 +7162,7 @@ dependencies = [
  "image",
  "libc",
  "md-5",
+ "moxcms",
  "pm-color",
  "pm-perf",
  "pm-protocol",
@@ -7170,6 +7173,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "tiff",
 ]
 
 [[package]]

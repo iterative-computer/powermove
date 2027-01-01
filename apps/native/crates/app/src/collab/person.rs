@@ -13,6 +13,7 @@ use pm_cloud_client::{
     wire::people::{CodeApproves, Mac, MacState},
 };
 use pm_design::Tokens;
+use pm_kernel::error::local;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 /// Where a yes is asked for.
@@ -56,11 +57,6 @@ pub fn account(cx: &App) -> Option<String> {
     }
     crate::cloud::account_id(cx)
 }
-/// What names this Mac to a person, once it asked to be approved. Asks
-/// nothing.
-pub fn here(cx: &mut App) -> Option<String> {
-    person(cx)?.1.fingerprint().ok().flatten()
-}
 /// The answer of one try.
 enum Tried<T> {
     Done(T),
@@ -102,7 +98,7 @@ fn ask<T: Send + 'static>(
         Ok(Tried::No(why)) => done(Err(why), cx),
         Err(error) => done(Err(super::why(&error)), cx),
         Ok(Tried::Approve(..)) if !may_approve => {
-            done(Err("This Mac can’t approve things for your account yet.".into()), cx)
+            done(Err(local("This Mac can’t approve things for your account yet.").into_owned()), cx)
         }
         // Known already, as when it was added just now.
         Ok(Tried::Approve(mac, _)) if mac.state == MacState::Approved => {
@@ -148,16 +144,17 @@ fn said(why: &NoYes) -> String {
         why => why.to_string(),
     }
 }
-/// What another Mac's list shows this one as.
+/// What the list of another computer shows this one as.
 #[allow(deprecated)] // Nothing else gives the name System Settings shows.
 pub fn mac_name() -> String {
     #[cfg(target_os = "macos")]
     let name = objc2_foundation::NSHost::currentHost().localizedName();
     #[cfg(not(target_os = "macos"))]
-    let name = std::fs::read_to_string("/etc/hostname").ok();
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
     let name = name.map(|n| n.to_string()).unwrap_or_default();
     let name: String = name.trim().chars().take(80).collect();
-    if name.is_empty() { "Mac".into() } else { name }
+    let what = if cfg!(target_os = "macos") { "Mac" } else { "Linux computer" };
+    if name.is_empty() { what.into() } else { name }
 }
 /// `4f09 c2a7 1be3`, as both Macs show it.
 pub fn fingerprint(text: &str) -> String {

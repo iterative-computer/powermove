@@ -63,6 +63,27 @@ pub fn tile(id: &str, side: f32, t: &Tokens) -> Option<Img> {
     )
 }
 
+/// Who is signed in, over their email, or where to do it.
+fn account_lines(section: &Section, t: &Tokens) -> Div {
+    let name = section.account_name.clone();
+    let email = section.account_email.clone().filter(|email| !email.is_empty() && Some(email) != name.as_ref());
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(div().truncate().font_weight(FontWeight(t.settings.account_weight)).child(name.clone().unwrap_or_else(|| "Sign In".into())))
+        .when(name.is_some(), |d| {
+            d.child(
+                div()
+                    .truncate()
+                    .text_size(px(t.text_size.xs))
+                    .text_color(rgb(t.colors.secondary))
+                    .child(email.unwrap_or_else(|| "Account".into())),
+            )
+        })
+}
+
 pub struct SettingsChrome {
     sender: async_channel::Sender<Event>,
     sections: RefCell<Vec<Section>>,
@@ -227,6 +248,7 @@ impl SettingsChrome {
                 title.clone_from(&section.title);
             }
             let inset = (s.sidebar_row - s.sidebar_tile) / 2.;
+            let account = section.id == "account";
             let mut row = div()
                 .id(SharedString::from(section.id.clone()))
                 .role(Role::Button)
@@ -234,15 +256,25 @@ impl SettingsChrome {
                 .aria_selected(selected)
                 .flex()
                 .flex_none()
-                .h(px(s.sidebar_row))
                 .items_center()
-                .gap(px(t.space.sm))
-                .px(px((s.sidebar_row
-                    - tile_image_size(s.sidebar_tile as f64).0 as f32)
-                    / 2.))
-                .rounded(px(s.tile_radius + inset))
-                .children(tile(&section.id, s.sidebar_tile, t))
-                .child(section.title.clone());
+                .rounded(px(s.tile_radius + inset));
+            row = match account {
+                true => row
+                    .h(px(s.account_row))
+                    .gap(px(t.space.md))
+                    .px(px((s.account_row - s.avatar) / 2.))
+                    .child(match &section.avatar {
+                        Some(theirs) => crate::avatar::element(theirs, s.avatar).into_any_element(),
+                        None => kit.symbol("person.crop.circle.fill", s.avatar, crate::symbol::Weight::Regular, s.tile.account_glyph),
+                    })
+                    .child(account_lines(section, t)),
+                false => row
+                    .h(px(s.sidebar_row))
+                    .gap(px(t.space.sm))
+                    .px(px((s.sidebar_row - tile_image_size(s.sidebar_tile as f64).0 as f32) / 2.))
+                    .children(tile(&section.id, s.sidebar_tile, t))
+                    .child(section.title.clone()),
+            };
             if section.dim {
                 row = row.opacity(t.translucency.faint);
             } else {

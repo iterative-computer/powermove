@@ -168,6 +168,7 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
     (root / "control").write_text(version(app, local) + (HERE / "control").read_text())
     copy(HERE / f"{APP}.desktop", root / f"share/applications/{APP}.desktop")
     copy(HERE / f"{APP}.xml", root / f"share/mime/packages/{APP}.xml")
+    copy(HERE / f"{APP}.policy", root / f"share/polkit-1/actions/{APP}.policy")
     copy(HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg",
          root / f"share/icons/hicolor/scalable/apps/{APP}.svg")
     copy(HERE.parents[1] / "bundle/little-victory-deep.wav",

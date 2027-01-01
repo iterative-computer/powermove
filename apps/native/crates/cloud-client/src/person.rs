@@ -2,10 +2,11 @@
 //! so what lets someone in, shares code or spends money also needs a
 //! signature the cloud asks for by name (`wire/person.ts`), from a key in
 //! this Mac's Secure Enclave that signs only after Touch ID or the Mac's
-//! password.
+//! password. Linux keeps the key in the desktop's keyring and asks through
+//! polkit (`person/linux.rs` says what that is worth).
 //!
-//! The key is a [`Key`]: the real one is [`Enclave`], and everything that
-//! isn't a shipped app uses `Pretend`, so no test asks a person anything.
+//! The key is a [`Key`]: the real one is [`Enclave`] or `Kept`, and everything
+//! that isn't a shipped app uses `Pretend`, so no test asks a person anything.
 use crate::{
     Cloud, Error,
     wire::{
@@ -23,6 +24,10 @@ use std::{collections::BTreeSet, sync::Arc};
 mod enclave;
 #[cfg(target_os = "macos")]
 pub use enclave::Enclave;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{Kept, Polkit};
 #[cfg(debug_assertions)]
 mod pretend;
 #[cfg(debug_assertions)]
@@ -38,6 +43,16 @@ pub enum NoKey {
     /// The one kept here is from another Mac, or damaged. It is gone now:
     /// asking again makes a new one, which has to be approved.
     Gone,
+    /// Linux: no keyring is running to keep one in.
+    NoKeyring,
+    /// Linux: the keyring is locked, and stayed so.
+    Locked,
+    /// Linux: the system doesn't know Powermove's questions, or has no polkit.
+    NotInstalled,
+    /// Linux: nothing in this session can ask the person.
+    NoAgent,
+    /// Linux: the system says yes without asking anyone.
+    NobodyAsked,
 }
 /// One account's key on this Mac.
 pub trait Key: Send + Sync {
@@ -52,11 +67,10 @@ pub trait Key: Send + Sync {
     fn sign(&self, message: &[u8], reason: &str) -> Result<[u8; 64], NoKey>;
 }
 
-/// Off the Mac, where no key is kept yet: whatever needs a person's yes is
-/// refused.
-#[cfg(not(target_os = "macos"))]
+/// Where no key is kept yet: whatever needs a person's yes is refused.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub struct Absent;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl Key for Absent {
     fn public(&self) -> Result<[u8; 65], NoKey> {
         Err(NoKey::Unavailable)
@@ -392,14 +406,28 @@ impl From<NoKey> for NoYes {
 }
 impl std::fmt::Display for NoYes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const THIS: &str = if cfg!(target_os = "macos") { "This Mac" } else { "This computer" };
         f.write_str(match self {
             Self::Key(NoKey::Refused) => "Nothing was approved.",
-            Self::Key(NoKey::Unavailable) if cfg!(not(target_os = "macos")) => {
+            Self::Key(NoKey::Unavailable) if cfg!(not(any(target_os = "macos", target_os = "linux"))) => {
                 "This needs your approval, and Powermove can’t ask for that on this computer yet. Do it on a Mac."
             }
-            Self::Key(NoKey::Unavailable) => "This Mac can’t approve things for your account.",
-            Self::Key(NoKey::Gone) => "This Mac has to be approved again.",
-            Self::NotApproved { .. } => "This Mac can’t approve things for your account yet.",
+            Self::Key(NoKey::Unavailable) => return write!(f, "{THIS} can’t approve things for your account."),
+            Self::Key(NoKey::Gone) => return write!(f, "{THIS} has to be approved again."),
+            #[cfg(target_os = "linux")]
+            Self::Key(NoKey::NoKeyring) => return crate::keyring::Closed::Missing.fmt(f),
+            #[cfg(target_os = "linux")]
+            Self::Key(NoKey::Locked) => return crate::keyring::Closed::Locked.fmt(f),
+            #[cfg(not(target_os = "linux"))]
+            Self::Key(NoKey::NoKeyring | NoKey::Locked) => "Nothing was approved.",
+            Self::Key(NoKey::NotInstalled) => {
+                "This needs your password, and this system doesn’t know Powermove’s question for it. Run install-desktop from Powermove’s folder again."
+            }
+            Self::Key(NoKey::NoAgent) => "This needs your password, and nothing on this desktop can ask for it.",
+            Self::Key(NoKey::NobodyAsked) => {
+                "This needs your password, and this system is set up to approve without asking. Nothing was approved."
+            }
+            Self::NotApproved { .. } => return write!(f, "{THIS} can’t approve things for your account yet."),
             Self::Different => "The cloud asked for something else than what you saw. Nothing was approved.",
             Self::Cloud(error) => return error.fmt(f),
         })
@@ -547,22 +575,22 @@ mod tests {
         assert!(include_str!("person/pretend.rs").contains("#[cfg(not(debug_assertions))]\ncompile_error!"));
     }
 
-    /// Nothing is agreed to without a key, and the person reads why.
-    #[cfg(not(target_os = "macos"))]
+    /// Linux asks by the name of an action its system knows, always for the
+    /// password, and never where the person isn't at the computer.
     #[test]
-    fn off_the_mac_a_yes_is_refused_in_plain_words() {
-        let keys = Keys { person: Arc::new(Absent), sync: Arc::new(Absent) };
-        let server = Server { public: [[0; 65]; 2], lie: None };
-        let cloud = Cloud::new(Arc::new(server));
-        let person = Person { cloud: &cloud, account: "me", keys: &keys };
-        let action = Action::AcceptInvite { invite: Uuid::new(MAC).unwrap() };
-        // No Mac of the account is this computer, so the app adds it first.
-        assert!(matches!(person.yes(&action, "join"), Err(NoYes::NotApproved { mac: None, .. })));
-        let why = person.add("Computer").unwrap_err();
-        assert_eq!(
-            why.to_string(),
-            "This needs your approval, and Powermove can’t ask for that on this computer yet. Do it on a Mac."
-        );
+    fn every_action_has_its_question_on_linux() {
+        let source = include_str!("person.rs");
+        let names = source.split("fn name(&self)").nth(1).unwrap().split("fn subject(").next().unwrap();
+        let mut names: Vec<_> = names.split('"').skip(1).step_by(2).map(|x| x.replace('_', "-")).collect();
+        let policy = include_str!("../../../packaging/linux/com.zellzoi.powermove.policy");
+        let id = "<action id=\"com.zellzoi.powermove.";
+        let mut asked: Vec<_> = policy.split(id).skip(1).map(|x| x.split('"').next().unwrap().to_owned()).collect();
+        (names.sort(), asked.sort());
+        assert_eq!(names, asked);
+        for (tag, answer) in [("any", "no"), ("inactive", "no"), ("active", "auth_self")] {
+            let said = policy.matches(&format!("<allow_{tag}>{answer}</allow_{tag}>")).count();
+            assert_eq!((said, policy.matches(&format!("<allow_{tag}>")).count()), (names.len(), names.len()));
+        }
     }
 
     #[test]

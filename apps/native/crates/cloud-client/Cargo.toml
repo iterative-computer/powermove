@@ -21,6 +21,12 @@ serde_json = "1"
 sha2 = "0.10"
 base64 = "0.22"
 libc = "0.2"
-# The pretend key of debug builds.
+# The pretend key of debug builds, and Linux's.
 ring = "0.17"
 tempfile = "3"
+
+# The desktop's keyring and the system's question for a person's yes; both are
+# what GPUI brings already.
+[target.'cfg(target_os = "linux")'.dependencies]
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+zbus = { version = "5", default-features = false, features = ["async-io"] }

@@ -7,6 +7,7 @@ use pm_cloud_client::wire::{
     reviews::{Answer, Round},
     sync::OpenExtension,
 };
+use pm_kernel::error::local;
 
 /// Where a notice's button goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,23 +57,24 @@ pub fn text(kind: &str, detail: &Detail) -> Option<String> {
     let mac = plain(&detail.mac, "A Mac");
     let extension = detail.extension.as_ref().and_then(|e| called_in_cloud(e.id.as_str()));
     let extension = extension.unwrap_or_else(|| "an extension".into());
+    let (stays, copies) = (local("What’s on this Mac stays here."), local("Copies on people’s Macs stay."));
     Some(match kind {
         "guest_joined" => format!("{person} joined {project} as a guest."),
         "member_joined" => format!("{person} joined {workspace} as {}.", role(detail.role)),
         "guest_left" => format!("{person} left {project}."),
         "member_left" => format!("{person} left {workspace}."),
         "removed_from_workspace" => {
-            format!("You’re not in {workspace} any more. What’s on this Mac stays here.")
+            format!("You’re not in {workspace} any more. {}", stays)
         }
         "removed_from_project" => {
             let project = detail.project.as_ref().map_or("A project".into(), |_| project);
-            format!("{project} isn’t shared with you any more. What’s on this Mac stays here.")
+            format!("{project} isn’t shared with you any more. {}", stays)
         }
         "role_changed" => format!("{person} is now {} of {workspace}.", role(detail.role)),
-        "project_deleted" => format!("{person} deleted {project}. Copies on people’s Macs stay."),
+        "project_deleted" => format!("{person} deleted {project}. {}", copies),
         "project_restored" => format!("{person} restored {project}."),
-        "project_moved" => format!("{person} moved {project} to another workspace. Copies on people’s Macs stay."),
-        "workspace_deleted" => format!("{person} deleted {workspace}. Copies on people’s Macs stay."),
+        "project_moved" => format!("{person} moved {project} to another workspace. {}", copies),
+        "workspace_deleted" => format!("{person} deleted {workspace}. {}", copies),
         "workspace_restored" => format!("{person} restored {workspace}."),
         "owner_closed_account" => {
             format!("{person} closed their account, so {project} isn’t in the cloud any more.")

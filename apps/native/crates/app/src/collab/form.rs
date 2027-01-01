@@ -14,6 +14,14 @@ pub fn blank(title: &str, tokens: &Tokens) -> Sheet {
     Sheet::new(title, tokens, false)
 }
 
+/// As `blank`, for two sides next to each other.
+pub fn blank_wide(title: &str, tokens: &Tokens) -> Sheet {
+    #[cfg(target_os = "macos")]
+    return Sheet::new(title, tokens, true, objc2::MainThreadMarker::new().expect("sheets are made on the main thread"));
+    #[cfg(not(target_os = "macos"))]
+    Sheet::new(title, tokens, true)
+}
+
 pub struct Form {
     pub open: OpenSheet,
     pub tokens: Tokens,

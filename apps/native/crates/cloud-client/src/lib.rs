@@ -9,6 +9,8 @@
 //! them read as something else.
 mod api;
 mod http;
+#[cfg(target_os = "linux")]
+pub mod keyring;
 pub mod library;
 pub mod person;
 pub mod review;
