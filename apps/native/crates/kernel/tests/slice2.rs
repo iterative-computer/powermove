@@ -1710,6 +1710,12 @@ fn a_file_whose_fate_cannot_be_recorded_stays_where_the_record_finds_it() {
     );
     k.shell(ShellCall::Close(session)).unwrap();
     drop(k);
+    // Out of the way again: an open in the same second needs one of their names.
+    for path in visible_siblings(&file) {
+        if fs::read(&path).unwrap() == b"in the way" {
+            fs::remove_file(path).unwrap();
+        }
+    }
     let mut k = kernel(&native);
     k.set_publish_hooks(child_disk("no-exclusive"));
     let (session, _) = open_file(&mut k, &file);
