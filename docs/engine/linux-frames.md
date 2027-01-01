@@ -75,8 +75,8 @@ A project draws its 3D in one of two ways, as on a Mac:
 
 Open Image Denoise takes the place of the Mac's own denoiser
 (`pm-studio/src/denoise/portable.rs`), with the same networks and weights. It
-runs on the card, in the memory the renderer drew into, or on the processor
-where the renderer does too; `PM_STUDIO_OIDN_DEVICE=cpu` asks for that. Nothing
+runs on an NVIDIA card, in the memory the renderer drew into, and on the
+processor beside any other; `PM_STUDIO_OIDN_DEVICE=cpu` asks for that. Nothing
 takes its place: without it 3D stops by name. Its licence and notices are in
 `oidn/share/doc/oidn` and go wherever its libraries go.
 
