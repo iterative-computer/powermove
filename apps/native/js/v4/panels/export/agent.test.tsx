@@ -45,26 +45,13 @@ for (const options of [
   });
   const f = fixture(seed);
   f.model.open = true;
+  f.model.more = true;
   const root = createRoot(async (commit: Commit) => ({
     accepted: true,
     revision: commit.baseRevision + 1,
   }));
   await root.render(<ExportSheet model={f.model} anchor={0} />);
-  const primary = root.inspect().nodes;
-  const more = primary.find((n) => n.props.id === "export.rendering")!;
-  const id = more.id;
-  await root.dispatch(
-    {
-      revision: root.inspect().revision,
-      target: id,
-      preventDefault: true,
-      deliveries: [{ id, capture: false }],
-    },
-    "click",
-    {},
-  );
-  await root.flush();
-  for (const { props } of [...primary, ...root.inspect().nodes]) {
+  for (const { props } of root.inspect().nodes) {
     const key = String(props.id ?? "").match(/^export\.(\w+)$/)?.[1];
     if (!key || !CONTROLS.includes(props["data-pm-component"] as string))
       continue;
@@ -77,6 +64,9 @@ for (const options of [
   await root.dispose();
 }
 for (const key of presets) sheet.delete(key);
+/** The Format row says an MP4's codec too, which is an agent's `codec`. */
+sheet.set("format", [...new Set(sheet.get("format"))].filter((v) => v !== "hevc"));
+sheet.set("codec", ["h264", "hevc"]);
 
 test("every option a person has in the sheet for a video is an export_video field", () => {
   expect(

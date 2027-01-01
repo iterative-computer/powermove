@@ -816,41 +816,31 @@ fn content_height(scroll: &ScrollHandle) -> f32 {
     f32::from(bottom - top)
 }
 
-/// Fades over a scroller's viewport where content runs past an edge it
-/// scrolls to, into `ground` (the colour under it), a row deep: a region
-/// that draws no scroller still shows there is more. Drawn over the content
-/// in the viewport's own place, whatever the scroll.
-fn scroll_edges(
-    scroll: ScrollHandle,
-    axis: gpui::Axis,
-    ground: u32,
-    t: &pm_design::Tokens,
-) -> AnyElement {
-    use gpui::{Along, Axis};
+/// Fades over a sideways scroller's viewport where content runs past an edge,
+/// into `ground` (the colour under it): a region that draws no scroller still
+/// shows there is more. Drawn over the content in the viewport's own place,
+/// whatever the scroll. One that scrolls down fades by its own clip
+/// (`scroll_edge_fade_y`), and AppKit's controls in it along.
+fn side_edges(scroll: ScrollHandle, ground: u32, t: &pm_design::Tokens) -> AnyElement {
     let depth = px(t.metrics.form_row);
     canvas(
         |_, _, _| {},
         move |_, _, window, _| {
             let view = scroll.bounds();
-            let (offset, max) = (-scroll.offset().along(axis), scroll.max_offset().along(axis));
-            if max <= px(0.) || view.size.along(axis) <= depth * 2. {
+            let (offset, max) = (-scroll.offset().x, scroll.max_offset().x);
+            if max <= px(0.) || view.size.width <= depth * 2. {
                 return;
             }
-            let band = view.size.apply_along(axis, |_| depth);
-            let fade = |first: bool| {
-                let (from, to) = if first { (1., 0.) } else { (0., 1.) };
-                gpui::linear_gradient(
-                    if axis == Axis::Vertical { 180. } else { 90. },
-                    gpui::linear_color_stop(pm_shell::kit::ink(ground, from), 0.),
-                    gpui::linear_color_stop(pm_shell::kit::ink(ground, to), 1.),
-                )
+            let mut fade = |x: Pixels, from: f32, to: f32| {
+                let ink = |alpha, at| gpui::linear_color_stop(pm_shell::kit::ink(ground, alpha), at);
+                let band = Bounds::new(point(x, view.origin.y), size(depth, view.size.height));
+                window.paint_quad(gpui::fill(band, gpui::linear_gradient(90., ink(from, 0.), ink(to, 1.))));
             };
             if offset > px(1.) {
-                window.paint_quad(gpui::fill(Bounds::new(view.origin, band), fade(true)));
+                fade(view.left(), 1., 0.);
             }
             if offset < max - px(1.) {
-                let end = view.origin.apply_along(axis, |at| at + view.size.along(axis) - depth);
-                window.paint_quad(gpui::fill(Bounds::new(end, band), fade(false)));
+                fade(view.right() - depth, 0., 1.);
             }
         },
     )
@@ -2224,7 +2214,10 @@ impl SurfaceView {
             });
             if matches!(kind, crate::v4_control::Kind::Push) {
                 let label = pm_surface::kit::accessible_label(&self.publication.surface, node);
-                control.update(cx, |v, cx| v.retitle(&label, cx));
+                control.update(cx, |v, cx| {
+                    v.retitle(&label, cx);
+                    v.default_button(default_button(node));
+                });
             }
             let options = match &segmented {
                 Some((options, _, _)) => options.clone(),
@@ -2274,21 +2267,8 @@ impl SurfaceView {
             Some((options, _, _)) => options,
             None => control_options(kind, node),
         };
-        let button_role = node
-            .props
-            .get("metadata")
-            .and_then(|m| m.get("pmKit"))
-            .and_then(|m| m.get("buttonRole"))
-            .and_then(Value::as_str);
-        let primary = button_role == Some("default")
-            || node.props.get("attr").and_then(|a| a.get("default-button"))
-                == Some(&Value::Bool(true))
-            || node
-                .props
-                .get("metadata")
-                .and_then(|m| m.get("export"))
-                .and_then(|e| e.get("default"))
-                == Some(&Value::Bool(true));
+        let button_role = button_role(node);
+        let primary = default_button(node);
         let tokens = self.table.tokens.clone();
         let resolved = self.resolve_native_control_style_for_node(
             id,
@@ -6110,6 +6090,9 @@ impl SurfaceView {
             }
             if node.scroll_y {
                 element = element.overflow_y_scroll();
+                if node.scroll_edge.is_some() {
+                    element = element.scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE));
+                }
             }
             // Project replays wheel steps within a viewport of its layout.
             let fits = scroll.max_offset().y <= px(0.);
@@ -6793,36 +6776,41 @@ impl SurfaceView {
                 self.table.tokens.radius.smoothing,
             ));
         }
+        let mut tall = None;
         if let Some(surface) = &node.native
             && (!self.prepared.holds_picture
                 || !surface.starts_with("viewer.")
                 || self.natives.picture.get() == Some(cx.entity_id()))
             && let Some(view) = self.natives.views.borrow().get(surface.as_ref())
         {
-            children.push(
-                view.clone()
-                    .cached(StyleRefinement::default().size_full())
-                    .into_any_element(),
-            );
+            if let Ok(form) = view.clone().downcast::<crate::export_form::Place>() {
+                // As tall as its rows, up to what its panel gives it and
+                // what the screen has beside the sheet's other parts.
+                let m = &self.table.tokens.metrics;
+                let screen = window.display(cx).map_or(f32::MAX, |on| f32::from(on.bounds().size.height));
+                tall = Some(form.read(cx).tall(node.id).min((screen - m.sheet_body_max / 2. - m.toolbar).max(m.form_row)));
+                children.push(form.into_any_element());
+            } else {
+                children.push(
+                    view.clone()
+                        .cached(StyleRefinement::default().size_full())
+                        .into_any_element(),
+                );
+            }
         }
         if let Some(slot) = self.slots.get(&id) {
             children.push(slot.clone().into_any_element());
         }
         let mut element = (*element).children(children).children(self.probe(node.id));
+        if let Some(tall) = tall {
+            element = element.h(px(tall));
+        }
         // Over the content, last: where it runs past the scroller's edges.
         if let Some(ground) = node.scroll_edge
+            && node.scroll_x
             && let Some(scroll) = self.scrolls.get(&id)
         {
-            for (axis, on) in [(Axis::Vertical, node.scroll_y), (Axis::Horizontal, node.scroll_x)] {
-                if on {
-                    element = element.child(scroll_edges(
-                        scroll.clone(),
-                        axis,
-                        ground,
-                        &self.table.tokens,
-                    ));
-                }
-            }
+            element = element.child(side_edges(scroll.clone(), ground, &self.table.tokens));
         }
         if self.fitted_sheet(node, window) {
             // The sheet is its window's height: its actions stay on the bottom
@@ -6905,7 +6893,7 @@ impl SurfaceView {
     fn own_sheet(&self, node: &NodeView, window: &Window) -> bool {
         node.component == Some(Component::SheetAnchor)
             && self.prepared.panel.export_surface
-            && window.viewport_size().width <= px(self.table.tokens.metrics.export_width + 1.)
+            && window.viewport_size().width <= px(self.table.tokens.metrics.sheet_width_wide + 1.)
     }
     /// An own-window sheet that names its body: the window follows the body's
     /// height on a spring instead of jumping to it.
@@ -7074,11 +7062,10 @@ impl SurfaceView {
                 canvas(
                     |bounds, window, cx| {
                         let height = f32::from(bounds.size.height);
-                        if height > 1. && bounds.size.width > px(1.)
-                            && ((window.viewport_size().height - bounds.size.height).abs() > px(0.5)
-                                || (window.viewport_size().width - bounds.size.width).abs() > px(0.5))
+                        if height > 1.
+                            && (window.viewport_size().height - bounds.size.height).abs() > px(0.5)
                         {
-                            pm_shell::resize_export_sheet(window, f32::from(bounds.size.width), height, cx);
+                            pm_shell::resize_from_top(window, height, height, cx);
                         }
                     },
                     |_, _, _, _| {},
@@ -7988,51 +7975,35 @@ impl SurfaceView {
                         .into_any_element()
                 });
             }
-            Kit::QueueProgress { value, ring } => {
-                if *ring {
-                    let value = *value;
-                    let accent = t.look_ink(Slot::ProgressFill, Host::V4).rgb;
-                    let track = t.look_ink(Slot::ProgressTrack, Host::V4).rgb;
-                    let stroke = t.metrics.export_job_progress_height;
-                    let side = t.metrics.symbol_panel;
-                    element = element.child(canvas(|_,_,_|(), move |bounds,_,window,_| {
-                        let center = bounds.center();
-                        let radius = side / 2. - stroke;
-                        for (fraction, color) in [(1., track), (value, accent)] {
-                            let mut path = PathBuilder::stroke(px(stroke));
-                            for step in 0..=48 {
-                                let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * fraction * step as f32 / 48.;
-                                let p = center + point(px(radius * angle.cos()), px(radius * angle.sin()));
-                                if step == 0 { path.move_to(p); } else { path.line_to(p); }
-                            }
-                            if let Ok(path) = path.build() { window.paint_path(path, rgb(color)); }
+            Kit::ProgressRing(value) => {
+                let value = *value;
+                let accent = t.look_ink(Slot::ProgressFill, Host::V4).rgb;
+                let track = t.look_ink(Slot::ProgressTrack, Host::V4).rgb;
+                let stroke = t.metrics.progress_ring_stroke;
+                let side = t.metrics.symbol_panel;
+                element = element.child(canvas(|_,_,_|(), move |bounds,_,window,_| {
+                    let center = bounds.center();
+                    let radius = side / 2. - stroke;
+                    for (fraction, color) in [(1., track), (value, accent)] {
+                        let mut path = PathBuilder::stroke(px(stroke));
+                        for step in 0..=48 {
+                            let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * fraction * step as f32 / 48.;
+                            let p = center + point(px(radius * angle.cos()), px(radius * angle.sin()));
+                            if step == 0 { path.move_to(p); } else { path.line_to(p); }
                         }
-                    }).size(px(side)).flex_none());
-                } else {
-                    let (track, fill) = (t.look_ink(Slot::ProgressTrack, Host::V4).rgb, t.look_ink(Slot::ProgressFill, Host::V4).rgb);
-                    element = element.child(div().h(px(t.metrics.export_job_progress_height)).w_full()
-                        .rounded(px(t.metrics.border)).overflow_hidden().bg(rgb(track))
-                        .child(div().h_full().w(relative(*value)).bg(rgb(fill))));
-                }
+                        if let Ok(path) = path.build() { window.paint_path(path, rgb(color)); }
+                    }
+                }).size(px(side)).flex_none());
             }
             // Track and fill are the look's progress family.
             Kit::Progress(Some(value)) => {
-                let mut fill = t.look_ink(Slot::ProgressFill, Host::V4).rgb;
-                let mut height = t.metrics.inner_radius;
-                if self.prepared.panel.export_surface && node.semantic.as_deref() == Some("export.progress") {
-                    let done = self.publication.surface.node(node.id)
-                        .and_then(|n| n.props.get("metadata"))
-                        .is_some_and(|m| m["export"]["complete"] == true);
-                    fill = if done { t.colors.export_success } else { t.colors.export_action };
-                    height = 5.;
-                }
                 let track = div()
-                    .h(px(height))
+                    .h(px(t.metrics.inner_radius))
                     .w_full()
                     .rounded(px(t.metrics.inner_radius / 2.))
                     .overflow_hidden()
                     .bg(rgb(t.look_ink(Slot::ProgressTrack, Host::V4).rgb))
-                    .child(div().h_full().w(relative(*value)).bg(rgb(fill)));
+                    .child(div().h_full().w(relative(*value)).bg(rgb(t.look_ink(Slot::ProgressFill, Host::V4).rgb)));
                 element = element.child(track);
             }
             Kit::Gizmo {
@@ -9005,6 +8976,24 @@ fn rich_text(
         })
         .flatten();
     StyledText::new(rich.text.clone()).with_highlights(highlights.collect::<Vec<_>>())
+}
+fn button_role(node: &pm_surface::Node) -> Option<&str> {
+    node.props
+        .get("metadata")
+        .and_then(|m| m.get("pmKit"))
+        .and_then(|m| m.get("buttonRole"))
+        .and_then(Value::as_str)
+}
+/// The one button of its window Return presses.
+fn default_button(node: &pm_surface::Node) -> bool {
+    button_role(node) == Some("default")
+        || node.props.get("attr").and_then(|a| a.get("default-button")) == Some(&Value::Bool(true))
+        || node
+            .props
+            .get("metadata")
+            .and_then(|m| m.get("export"))
+            .and_then(|e| e.get("default"))
+            == Some(&Value::Bool(true))
 }
 /// A segmented control's segments as the native control takes them (a label,
 /// and a symbol where the segment is a glyph), the selected one's index (-1

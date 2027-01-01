@@ -763,7 +763,10 @@ fn fades(state: &Rc<RefCell<State>>) {
     let Some(scroll) = state.borrow().scroll.clone() else {
         return;
     };
-    let fade_h = Shape::new(&state.borrow().tokens).fade;
+    soft_ends(&scroll, Shape::new(&state.borrow().tokens).fade);
+}
+/// Fades `scroll` out over `fade_h` at either end that has more past it.
+pub fn soft_ends(scroll: &NSScrollView, fade_h: f64) {
     let shown = scroll.contentSize().height;
     let (top, bottom) = scroll.documentView().map_or((false, false), |doc| {
         let y = scroll.contentView().bounds().origin.y;
@@ -801,9 +804,10 @@ fn fades(state: &Rc<RefCell<State>>) {
         NSNumber::new_f64(1. - edge),
         NSNumber::new_f64(1.),
     ])));
-    // The scroll view's layer is flipped: its top edge is 1.
-    fade.setStartPoint(NSPoint::new(0.5, 1.));
-    fade.setEndPoint(NSPoint::new(0.5, 0.));
+    // Its top edge is 0 only among layers that are flipped.
+    let first = if layer.contentsAreFlipped() { 0. } else { 1. };
+    fade.setStartPoint(NSPoint::new(0.5, first));
+    fade.setEndPoint(NSPoint::new(0.5, 1. - first));
     fade.setFrame(NSRect::new(NSPoint::ZERO, scroll.frame().size));
     unsafe { layer.setMask(Some(&fade)) };
 }

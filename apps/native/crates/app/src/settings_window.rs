@@ -153,7 +153,7 @@ pub(crate) fn install(
     let runtime = owner.update(cx, |v, cx| {
         v.builtins.settings_chrome = Some(chrome.clone());
         v.builtins.settings_history = History::default();
-        let mut form = form::Form::new(chrome.page());
+        let mut form = form::Form::new(form::Page::Settings, chrome.page());
         if let Some(section) = v.builtins.settings_reveal.take() {
             form.reveal(&section);
         }

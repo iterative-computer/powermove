@@ -10,6 +10,8 @@ pub struct SheetLayout {
     pub inset: f64,
     /// A row's inset inside its card.
     pub pad: f64,
+    /// What stands beside the cards, and the gap after it (`Sheet::beside`).
+    pub beside: f64,
     /// The widest a trailing control stands.
     pub value_column: f64,
     /// The least height of a row that carries a control.
@@ -27,16 +29,21 @@ impl SheetLayout {
             }),
             inset: t.metrics.sheet_inset.into(),
             pad: t.metrics.inset.into(),
+            beside: 0.,
             value_column: t.metrics.sheet_value_column.into(),
             row: t.metrics.form_row.into(),
             field: t.metrics.field.into(),
             gap: t.metrics.gap.into(),
         }
     }
-    /// The one x every line of text starts on: the sheet's title, section
-    /// headings, row titles and notes.
+    /// Where the cards start.
+    pub fn card_x(self) -> f64 {
+        self.inset + self.beside
+    }
+    /// The one x every line of text starts on: section headings, row titles
+    /// and notes, and the sheet's title with nothing beside the cards.
     pub fn text_x(self) -> f64 {
-        self.inset + self.pad
+        self.card_x() + self.pad
     }
     /// Where a label's frame starts so that its first glyph stands on
     /// `text_x`: AppKit sets a label's text this far inside its frame.
@@ -48,7 +55,7 @@ impl SheetLayout {
         self.width - self.inset - self.pad
     }
     pub fn card_width(self) -> f64 {
-        self.width - 2. * self.inset
+        self.width - self.card_x() - self.inset
     }
     /// A text field: the value column, never more than half its card.
     pub fn text_width(self) -> f64 {
@@ -131,7 +138,13 @@ pub mod native {
         pub controls: BTreeMap<String, Retained<NSControl>>,
         pub layout: SheetLayout,
         items: Vec<Item>,
+        /// At the trailing end of the title's line (`title_control`).
+        title_control: Option<Retained<NSControl>>,
+        /// On a card of its own before the others, and its width (`beside`).
+        beside: Option<(Retained<NSView>, f64)>,
         footer_message: OnceCell<Retained<NSTextField>>,
+        /// The height the message adds to the sheet.
+        footer_grown: Cell<f64>,
         /// The footer's button order and leading button, once laid out.
         buttons_order: RefCell<Option<(Vec<String>, Option<String>)>>,
         /// The cards and hairlines of the last layout, replaced by the next.
@@ -165,14 +178,19 @@ pub mod native {
                 )
             };
             window.setTitle(&NSString::from_str(title));
+            // The title is in the sheet. A development copy in the background
+            // shows the window by itself, where it would be there twice.
+            window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
+            window.setTitlebarAppearsTransparent(true);
             // Settings' page ground, painted by the sheet itself: AppKit
             // draws a sheet's own material over the window's background
             // colour, and the cards then barely showed on it in dark.
-            window.setBackgroundColor(Some(&colour(tokens.colors.panel_secondary)));
+            let page = colour(pm_shell::settings_window::page_colour(tokens.scheme));
+            window.setBackgroundColor(Some(&page));
             let content = NSView::initWithFrame(NSView::alloc(mtm), rect);
             content.setWantsLayer(true);
             if let Some(layer) = content.layer() {
-                layer.setBackgroundColor(Some(&colour(tokens.colors.panel_secondary).CGColor()));
+                layer.setBackgroundColor(Some(&page.CGColor()));
             }
             window.setContentView(Some(&content));
             let mut sheet = Self {
@@ -184,7 +202,10 @@ pub mod native {
                 controls: BTreeMap::new(),
                 layout,
                 items: Vec::new(),
+                title_control: None,
+                beside: None,
                 footer_message: OnceCell::new(),
+                footer_grown: Cell::new(0.),
                 buttons_order: RefCell::new(None),
                 placed: RefCell::new(Vec::new()),
                 mtm,
@@ -222,6 +243,23 @@ pub mod native {
                 reserve: reserve.into(),
             }));
             label
+        }
+        /// A switch at the trailing end of the title's line, where the sheet's
+        /// whole form turns on it.
+        pub fn title_control(&mut self, id: &str, label: &str, control: Retained<NSControl>) {
+            control.setControlSize(NSControlSize::Large);
+            control.sizeToFit();
+            control.setFocusRingType(NSFocusRingType::None);
+            control.setAccessibilityLabel(Some(&NSString::from_str(label)));
+            control.setIdentifier(Some(&NSString::from_str(id)));
+            self.controls.insert(id.into(), control.clone());
+            self.title_control = Some(control);
+        }
+        /// A view on a card of its own, this wide, before the cards of rows
+        /// and as tall as they stand.
+        pub fn beside(&mut self, view: &NSView, width: f64) {
+            self.layout.beside = width + self.layout.pad;
+            self.beside = Some((view.into(), width));
         }
         /// A quiet heading over the card of rows that follows it.
         pub fn heading(&mut self, text: &str) {
@@ -619,7 +657,7 @@ pub mod native {
                         frames.push((
                             scroll.clone().into_super(),
                             NSRect::new(
-                                NSPoint::new(l.inset, y),
+                                NSPoint::new(l.card_x(), y),
                                 NSSize::new(l.card_width(), *height),
                             ),
                         ));
@@ -636,13 +674,25 @@ pub mod native {
                         } else if after_line {
                             y += space.0;
                         }
-                        let width = l.width - 2. * l.label_x();
+                        // The title stands over whatever is beside the cards.
+                        let x = l.label_x() - if index == 0 { l.beside } else { 0. };
+                        let control = self.title_control.as_ref().filter(|_| index == 0);
+                        let control = control.map(|view| (view, view.frame().size));
+                        let width = l.width - l.label_x() + l.beside - x
+                            - control.map_or(0., |(_, size)| size.width);
                         let height = measure(note, width);
+                        let line = control.map_or(height, |(_, size)| size.height.max(height));
+                        let middle = |height: f64| y + ((line - height) / 2.).round();
                         frames.push((
                             note.label.clone().into_super().into_super(),
-                            NSRect::new(NSPoint::new(l.label_x(), y), NSSize::new(width, height)),
+                            NSRect::new(NSPoint::new(x, middle(height)), NSSize::new(width, height)),
                         ));
-                        y += height;
+                        if let Some((view, size)) = control {
+                            let x = l.width - l.inset - size.width;
+                            let at = NSPoint::new(x, middle(size.height));
+                            frames.push((view.clone().into_super(), NSRect::new(at, size)));
+                        }
+                        y += line;
                         after_line = true;
                     }
                     Item::Row(row) if row.hidden.get() => {}
@@ -727,6 +777,12 @@ pub mod native {
             if let Some(top) = card {
                 cards.push((top, y));
             }
+            let beside = self.beside.as_ref().zip(cards.first().zip(cards.last()));
+            let beside = beside.map(|((view, width), (first, last))| {
+                let size = NSSize::new(*width, last.1 - first.0);
+                (view.clone(), NSRect::new(NSPoint::new(l.inset, first.0), size))
+            });
+            frames.extend(beside.clone());
             // The buttons: a Mac sheet's, at the trailing edge under the form.
             let tallest = self
                 .buttons
@@ -778,17 +834,18 @@ pub mod native {
                 stale.removeFromSuperview();
             }
             let mut boxes = Vec::new();
-            for (top, bottom) in cards {
+            let cards = cards.into_iter().map(|(top, bottom)| {
+                let size = NSSize::new(l.card_width(), bottom - top);
+                NSRect::new(NSPoint::new(l.card_x(), top), size)
+            });
+            for frame in cards.chain(beside.map(|(_, frame)| frame)) {
                 let card = NSBox::new(self.mtm);
                 card.setBoxType(NSBoxType::Custom);
                 card.setTitlePosition(NSTitlePosition::NoTitle);
                 card.setBorderWidth(0.);
                 card.setCornerRadius(t.metrics.group_radius.into());
-                card.setFillColor(&colour(t.colors.fill));
-                card.setFrame(flipped(NSRect::new(
-                    NSPoint::new(l.inset, top),
-                    NSSize::new(l.card_width(), bottom - top),
-                )));
+                card.setFillColor(&pm_shell::settings_window::form_background(true));
+                card.setFrame(flipped(frame));
                 boxes.push(card);
             }
             let hairline = 1. / self.window.backingScaleFactor().max(1.);
@@ -797,7 +854,7 @@ pub mod native {
                 rule.setBoxType(NSBoxType::Custom);
                 rule.setTitlePosition(NSTitlePosition::NoTitle);
                 rule.setBorderWidth(0.);
-                rule.setFillColor(&colour(t.colors.separator));
+                rule.setFillColor(&NSColor::separatorColor());
                 rule.setFrame(flipped(NSRect::new(
                     NSPoint::new(l.text_x(), top),
                     NSSize::new(l.card_width() - 2. * l.pad, hairline),
@@ -841,62 +898,68 @@ pub mod native {
                 self.window.setFrame_display_animate(frame, true, true);
             }
         }
-        /// Shows a validation message between the rows and buttons, using
-        /// space only while there is a message.
+        /// Shows a message in the buttons' line, before them. One too long for
+        /// that stands between the rows and the buttons, and the sheet is
+        /// taller while it does.
         pub fn set_footer_message(&self, text: &str, rgb: u32) {
             if text.is_empty() && self.footer_message.get().is_none() {
                 return;
             }
             let label = self.footer_message.get_or_init(|| {
                 let label = self.wrapping("", self.tokens.typography.label.into(), rgb);
-                label.setFrame(NSRect::ZERO);
                 self.content.addSubview(&label);
                 label
             });
             label.setStringValue(&NSString::from_str(text));
             label.setTextColor(Some(&colour(rgb)));
             label.setHidden(text.is_empty());
-            let x = self.layout.label_x();
-            let width = self.layout.width - 2. * x;
-            label.setPreferredMaxLayoutWidth(width);
-            let height = if text.is_empty() {
-                0.
-            } else {
-                label.sizeThatFits(NSSize::new(width, f64::MAX)).height.ceil()
-            };
-            let shift = height - label.frame().size.height;
-            if shift == 0. {
+            let order = self.buttons_order.borrow();
+            let Some((order, leading)) = order.as_ref() else {
                 return;
-            }
-            let button_top = self
-                .buttons
-                .values()
-                .map(|button| {
-                    let frame = button.frame();
-                    frame.origin.y + frame.size.height
-                })
-                .fold(0., f64::max);
-            let mut size = self.content.frame().size;
-            size.height += shift;
-            self.window.setContentSize(size);
-            self.content.setFrameSize(size);
-            let message_view: &NSView = label;
-            for view in self.content.subviews().iter() {
-                let is_footer_button = self.buttons.values().any(|button| {
-                    let button_view: &NSView = button;
-                    std::ptr::eq(button_view, &*view)
-                });
-                if std::ptr::eq(message_view, &*view) || is_footer_button {
-                    continue;
+            };
+            let footer: Vec<_> = order.iter().chain(leading).map(|id| &self.buttons[id]).collect();
+            let frames = |ids: &[String]| -> Vec<NSRect> {
+                ids.iter().map(|id| self.buttons[id].frame()).collect()
+            };
+            let (order, leading) = (frames(order), frames(leading.as_slice()));
+            let end = |f: &NSRect| f.origin.x + f.size.width;
+            let left = self.layout.label_x() - self.layout.beside;
+            let x = leading.iter().map(|f| end(f) + self.layout.gap).fold(left, f64::max);
+            let right = order.iter().map(|f| f.origin.x).fold(self.layout.width - left, f64::min);
+            let fits = |width: f64| {
+                label.setPreferredMaxLayoutWidth(width);
+                let size = label.sizeThatFits(NSSize::new(width, f64::MAX));
+                NSSize::new(size.width.ceil(), size.height.ceil())
+            };
+            let line = fits(f64::MAX);
+            let beside = line.width <= right - self.layout.pad - x;
+            let wide = self.layout.width - 2. * left;
+            let size = if beside { line } else { NSSize::new(wide, fits(wide).height) };
+            // What the message adds to the sheet, under everything else.
+            let grown = if beside || text.is_empty() { 0. } else { size.height };
+            let shift = grown - self.footer_grown.replace(grown);
+            if shift != 0. {
+                let mut content = self.content.frame().size;
+                content.height += shift;
+                self.window.setContentSize(content);
+                self.content.setFrameSize(content);
+                for view in self.content.subviews().iter() {
+                    if !footer.iter().any(|b| std::ptr::eq(&***b as &NSView, &*view)) {
+                        let mut origin = view.frame().origin;
+                        origin.y += shift;
+                        view.setFrameOrigin(origin);
+                    }
                 }
-                let mut origin = view.frame().origin;
-                origin.y += shift;
-                view.setFrameOrigin(origin);
             }
-            label.setFrame(NSRect::new(
-                NSPoint::new(x, button_top + f64::from(self.tokens.space.md)),
-                NSSize::new(width, height),
-            ));
+            let buttons = order.iter().chain(&leading);
+            let top = buttons.map(|f| f.origin.y + f.size.height).fold(0., f64::max);
+            let middle = order.first().map_or(0., |f| f.origin.y + f.size.height / 2.);
+            let origin = if beside {
+                NSPoint::new(x, (middle - size.height / 2.).round())
+            } else {
+                NSPoint::new(left, top + f64::from(self.tokens.space.md))
+            };
+            label.setFrame(NSRect::new(origin, size));
         }
         /// Main-thread shell binds native targets that only enqueue typed IDs.
         /// # Safety
@@ -974,6 +1037,12 @@ mod tests {
                     assert_eq!(g.text_x(), g.inset + f64::from(t.metrics.inset));
                     assert_eq!(g.text_x() + g.control_right(), g.width);
                     assert_eq!(g.card_width() + 2. * g.inset, g.width);
+                    // Something beside the cards narrows them from the leading
+                    // edge alone: controls still end where they did.
+                    let beside = SheetLayout { beside: 100., ..g };
+                    assert_eq!(beside.card_x(), g.card_x() + 100.);
+                    assert_eq!(beside.card_x() + beside.card_width(), g.width - g.inset);
+                    assert_eq!(beside.control_right(), g.control_right());
                     // A size's two fields and their cross fit the value column.
                     assert!(2. * g.number_width() + g.cross_width() + 2. * g.gap <= g.value_column);
                     assert!(g.text_width() <= g.card_width() / 2.);

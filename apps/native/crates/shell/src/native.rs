@@ -964,25 +964,14 @@ fn sidebar_rect(width: f32, height: f64) -> [f64; 4] {
 /// frame is set on a later turn of the run loop, because a view asks for
 /// this while its window is being drawn and resizing calls back into it.
 pub fn resize_from_top(w: &gpui::Window, height: f32, tallest: f32, cx: &mut gpui::App) {
-    resize_sheet(w, None, height, tallest, cx);
-}
-
-/// The two-column settings and the single-column progress view share a window.
-pub fn resize_export_sheet(w: &gpui::Window, width: f32, height: f32, cx: &mut gpui::App) {
-    resize_sheet(w, Some(width), height, height, cx);
-}
-
-fn resize_sheet(w: &gpui::Window, width: Option<f32>, height: f32, tallest: f32, cx: &mut gpui::App) {
     // A window with no AppKit view (a headless test's) has no frame to set.
     let Some(window) = ns_window(w) else {
         return;
     };
     cx.spawn(async move |_| {
         let frame = window.frame();
-        let content = window.contentRectForFrameRect(frame).size;
-        let grow = f64::from(height) - content.height;
-        let widen = width.map_or(0., |new| f64::from(new) - content.width);
-        if grow.abs() < 0.25 && widen.abs() < 0.25 {
+        let grow = f64::from(height) - window.contentRectForFrameRect(frame).size.height;
+        if grow.abs() < 0.25 {
             return;
         }
         let tall = frame.size.height + grow;
@@ -992,8 +981,8 @@ fn resize_sheet(w: &gpui::Window, width: Option<f32>, height: f32, tallest: f32,
         }
         window.setFrame_display(
             NSRect::new(
-                NSPoint::new(frame.origin.x - widen / 2., frame.origin.y - grow),
-                NSSize::new(frame.size.width + widen, tall),
+                NSPoint::new(frame.origin.x, frame.origin.y - grow),
+                NSSize::new(frame.size.width, tall),
             ),
             true,
         );

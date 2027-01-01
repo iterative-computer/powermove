@@ -230,7 +230,7 @@ pub enum Kit {
         keyline: u32,
     },
     Progress(Option<f32>),
-    QueueProgress { value: f32, ring: bool },
+    ProgressRing(f32),
     Anchored {
         anchor: Option<Id>,
         point: Option<(f32, f32)>,
@@ -332,8 +332,8 @@ pub struct NodeView {
     pub agent_folder: Option<(bool, u8)>,
     pub scroll_y: bool,
     /// `metadata.scrollEdge` (a colour token, the ground under the
-    /// scroller): content past an edge fades into that ground there, so a
-    /// region with no scroller still says there is more (a sheet body).
+    /// scroller): content past an edge fades out there, so a region with no
+    /// scroller still says there is more (a sheet body).
     pub scroll_edge: Option<u32>,
     pub scroll_x: bool,
     pub semantic: Option<SharedString>,
@@ -672,6 +672,16 @@ impl NumberFacts {
         text
     }
 }
+/// Whether AppKit's own form shows what is in `node`.
+pub(crate) fn is_form(node: &Node) -> bool {
+    node.props.get("metadata").is_some_and(|m| m["settingsLayout"] == "page")
+}
+fn in_form(surface: &Surface, node: &Node) -> bool {
+    std::iter::successors(node.parent.and_then(|id| surface.node(id)), |on| {
+        on.parent.and_then(|id| surface.node(id))
+    })
+    .any(is_form)
+}
 impl Prepared {
     pub fn new_for_panel(surface: Arc<Surface>, panel_name: &str, table: &TokenTable) -> Self {
         let spec = PanelSpec::of(panel_name);
@@ -714,6 +724,10 @@ impl Prepared {
         let clip_styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
         let timecode_style = pm_panel_timeline::render::TimecodeStyle::read(&meta["timecodeStyle"]);
         for node in surface.nodes().values() {
+            // AppKit's own form shows these (`export_form`).
+            if in_form(&surface, node) {
+                continue;
+            }
             let mut view = compile(&surface, panel_name, spec, node, &panel, table, axes.remove(&node.id));
             if spec.timeline_outline {
                 if let Some(meta) = node.props.get("metadata") {
@@ -2173,7 +2187,7 @@ fn compile(
             .and_then(|w| Some((w.first()?.as_u64()? as usize, w.get(1)?.as_u64()? as usize))),
         id: node.id,
         parent: node.parent,
-        children: if run.is_some() {
+        children: if run.is_some() || is_form(node) {
             Vec::new()
         } else {
             node.children.clone()
@@ -2247,6 +2261,7 @@ fn compile(
         native: matches!(node.r#type.as_str(), "canvas" | "frame")
             .then(|| node.props.get("surface").and_then(Value::as_str))
             .flatten()
+            .or_else(|| is_form(node).then_some(crate::export_form::PAGE))
             .map(|s| s.to_owned().into()),
         picture: (node.r#type == "canvas"
             && node.props.get("surface").and_then(Value::as_str) == Some(crate::picture_slot::SURFACE))
@@ -2373,10 +2388,9 @@ fn kit(node: &Node, component: Option<Component>, panel: &Panel, table: &TokenTa
             color: value.and_then(Value::as_str).and_then(parse_hex),
             keyline: t.colors.separator,
         },
-        Some(Component::ProgressRow) if node.props.get("metadata").and_then(|m|m.get("pmKit")).and_then(|m|m.get("queueProgress")).is_some() => Kit::QueueProgress {
-            value: node.props.get("aria-valuenow").and_then(Value::as_f64).unwrap_or(0.).clamp(0.,1.) as f32,
-            ring: node.props["metadata"]["pmKit"]["queueProgress"] == "ring",
-        },
+        Some(Component::ProgressRow) if node.props.get("metadata").and_then(|m|m.get("pmKit")).and_then(|m|m.get("progressRing")).is_some() => Kit::ProgressRing(
+            node.props.get("aria-valuenow").and_then(Value::as_f64).unwrap_or(0.).clamp(0.,1.) as f32,
+        ),
         Some(Component::ProgressRow) => Kit::Progress(
             node.props
                 .get("aria-valuenow")

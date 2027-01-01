@@ -554,6 +554,8 @@ pub struct Host {
     pub settings_chrome: Option<std::rc::Rc<pm_shell::settings_window::SettingsChrome>>,
     pub(crate) settings_history: crate::settings_window::History,
     pub(crate) settings_form: Option<crate::settings_window::form::Form>,
+    /// The Export sheet's settings, in the same form.
+    pub(crate) export_form: Option<crate::export_form::ExportForm>,
     /// This editor's entity while it hosts Settings (its picker lists the
     /// other editors' projects without reading this one, being updated).
     pub(crate) settings_me: Option<gpui::EntityId>,
@@ -1068,6 +1070,21 @@ impl Controller {
     }
 }
 impl Host {
+    /// The AppKit form showing `page`.
+    pub(crate) fn form(&self, page: crate::settings_window::form::Page) -> Option<&crate::settings_window::form::Form> {
+        use crate::settings_window::form::Page;
+        match page {
+            Page::Settings => self.settings_form.as_ref(),
+            Page::Export => self.export_form.as_ref().map(|on| &on.form),
+        }
+    }
+    pub(crate) fn form_mut(&mut self, page: crate::settings_window::form::Page) -> Option<&mut crate::settings_window::form::Form> {
+        use crate::settings_window::form::Page;
+        match page {
+            Page::Settings => self.settings_form.as_mut(),
+            Page::Export => self.export_form.as_mut().map(|on| &mut on.form),
+        }
+    }
     pub(crate) fn live_panel_header_plans(&self) -> pm_builtins::HeaderPlans {
         self.runtime.as_ref().zip(self.generations.get("panel-header"))
             .map(|(runtime, generation)| runtime.panel_header_plans(*generation)).unwrap_or_default()
@@ -2484,6 +2501,9 @@ impl Controller {
         if id == "settings" && self.builtins.settings_form.is_some() {
             self.mount_settings_form(cx);
         }
+        if id == "export" {
+            self.leave_export_form(cx);
+        }
     }
 
     pub(crate) fn reload_builtin(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2506,11 +2526,14 @@ impl Controller {
     /// editor's.
     fn surface_tokens(&self, id: &str) -> pm_design::Tokens {
         let host = self.host.borrow();
-        if id == "export" {
-            return export_tokens(host.tokens.accessibility);
-        }
         let windowed = id != "agent"
             && (self.builtins.windows.contains_key(id) || self.builtins.opening_windows.contains(id));
+        if id == "export" {
+            // One ground with the form its settings are in, as Settings has.
+            let mut t = crate::settings_window::base_tokens(&host.tokens);
+            t.colors.panel = pm_shell::settings_window::page_colour(t.scheme);
+            return t;
+        }
         if windowed { pm_shell::theme::window_tokens(&host.tokens) } else { host.tokens.clone() }
     }
 
@@ -2666,7 +2689,12 @@ impl Controller {
                 && !self.builtins.recovery_in_progress_or_failed("settings")
             {
                 self.publish_settings_form(p, cx);
-            } else if let Some(view) = self.builtins.views.get(&p.panel) {
+                continue;
+            }
+            if p.panel == "export" {
+                self.publish_export_form(&p, cx);
+            }
+            if let Some(view) = self.builtins.views.get(&p.panel) {
                 view.update(cx, |v, cx| v.publish(p, cx));
             } else {
                 self.builtins.pending.insert(p.panel.clone(), p);
@@ -4088,7 +4116,6 @@ impl Controller {
                 pm_shell::settings_window::default_size().1 as f32,
                 WindowKind::Normal,
             ),
-            "export" => (m.export_width, m.export_height, WindowKind::Dialog),
             _ => (m.sheet_width_wide, m.settings_height, WindowKind::Dialog),
         };
         self.builtins
@@ -4266,12 +4293,6 @@ impl Controller {
                         // A sheet's Return and Escape reach it before
                         // anything inside is clicked.
                         if panel == "export" {
-                            if let Some(native) = pm_shell::appkit::ns_window(window) {
-                                use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua};
-                                native.setAppearance(NSAppearance::appearanceNamed(unsafe {
-                                    NSAppearanceNameDarkAqua
-                                }).as_deref());
-                            }
                             keys.claim(window, cx);
                         }
                         if panel == "agent" {
@@ -7336,21 +7357,6 @@ impl crate::gizmo::Host for ControllerDelegate {
         crate::gizmo::text::native_input(initial, window)
     }
 }
-pub(crate) fn export_tokens(accessibility: pm_design::Accessibility) -> pm_design::Tokens {
-    // Export and New Project use the same dark menu palette.
-    let mut t = pm_shell::theme::tokens(pm_design::Scheme::Dark, accessibility);
-    t.colors.panel = 0x211f1e;
-    t.colors.field = 0x322f2e;
-    t.colors.separator = 0x393534;
-    t.colors.accent = t.colors.export_action;
-    if !t.accessibility.increase_contrast {
-        t.colors.text = 0xf6f4f2;
-        t.colors.secondary = 0xbbb6b2;
-        t.colors.muted = 0xa59f9a;
-    }
-    t
-}
-
 struct SurfaceWindow {
     owner: Entity<Controller>,
     panel: String,

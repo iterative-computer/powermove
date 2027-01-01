@@ -54,9 +54,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `colors.channel_red` | Red channel ink on panels (curves, channel values) | `#BA3630` | `#F47B74` | `#BA3630` | `#F47B74` |
 | `colors.composer_send_idle` | Agent composer Send circle with nothing to send (derived) | `#FAFAFA` | `#272422` | `#F6F6F6` | `#2C2927` |
 | `colors.danger` | Destructive and error text, offline media | `#C22A1F` | `#F36357` | `#C22A1F` | `#F36357` |
-| `colors.export_action` | Export: primary action and progress | `#FF701F` | `#FF701F` | `#FF701F` | `#FF701F` |
-| `colors.export_ink` | Export: label on the primary action | `#25150B` | `#25150B` | `#25150B` | `#25150B` |
-| `colors.export_success` | Export: completed progress and Done | `#59C993` | `#59C993` | `#59C993` | `#59C993` |
 | `colors.faint` | Placeholders, shortcut hints, disabled labels (derived) | `#9FA0A3` | `#656362` | `#9FA0A3` | `#656362` |
 | `colors.field` | Value wells, text fields, segmented control track | `#F3F3F4` | `#211E1D` | `#F3F3F4` | `#211E1D` |
 | `colors.fill` | Soft neutral fill: segmented tracks, search fields (derived) | `#F3F3F4` | `#22201F` | `#EBEBED` | `#2B2928` |
@@ -152,27 +149,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.easing_preset_columns` | Equal-width columns in each Easing preset family | 3 | 3 | 3 | 3 |
 | `metrics.edge_strip` | Width of a side drop strip where no dock stands | 96 | 96 | 96 | 96 |
 | `metrics.edge_strip_bottom` | Height of the bottom drop strip where no dock stands | 56 | 56 | 56 | 56 |
-| `metrics.export_action` | Export: action button height | 36 | 36 | 36 | 36 |
-| `metrics.export_body` | Export: settings columns height | 396 | 396 | 396 | 396 |
-| `metrics.export_delivery` | Export: destination column width | 368 | 368 | 368 | 368 |
-| `metrics.export_expanded` | Export: progress with queue expanded | 748 | 748 | 748 | 748 |
-| `metrics.export_footer` | Export: settings footer | 76 | 76 | 76 | 76 |
-| `metrics.export_header` | Export: settings header | 64 | 64 | 64 | 64 |
-| `metrics.export_height` | Export: settings sheet height | 536 | 536 | 536 | 536 |
-| `metrics.export_job_progress_height` | Inline export job progress stroke | 2 | 2 | 2 | 2 |
-| `metrics.export_job_progress_width` | Inline export job progress width | 80 | 80 | 80 | 80 |
-| `metrics.export_job_row` | Two-line export job row height | 44 | 44 | 44 | 44 |
-| `metrics.export_options` | Export: settings column width | 360 | 360 | 360 | 360 |
-| `metrics.export_options_height` | Export: options before scrolling | 338 | 338 | 338 | 338 |
-| `metrics.export_preview` | Export progress sheet's picture of the frame last encoded | 252 | 252 | 252 | 252 |
-| `metrics.export_progress_footer` | Export: progress footer | 72 | 72 | 72 | 72 |
-| `metrics.export_progress_width` | Export: progress sheet width | 496 | 496 | 496 | 496 |
-| `metrics.export_queue` | Export: expanded queue list height | 214 | 214 | 214 | 214 |
-| `metrics.export_radius` | Export: preview and action corners | 10 | 10 | 10 | 10 |
-| `metrics.export_range` | Export: range band | 22 | 22 | 22 | 22 |
-| `metrics.export_row` | Export: field row | 34 | 34 | 34 | 34 |
-| `metrics.export_title` | Export: progress header and destination row | 60 | 60 | 60 | 60 |
-| `metrics.export_width` | Export: settings sheet width | 808 | 808 | 808 | 808 |
+| `metrics.export_preview` | Export progress sheet's picture of the frame last encoded | 315 | 315 | 315 | 315 |
 | `metrics.fader_knob` | Mixer fader knob height | 14 | 14 | 14 | 14 |
 | `metrics.field` | Value well height inside a row | 24 | 24 | 24 | 24 |
 | `metrics.field_menu_height` | Field menu maximum height | 280 | 280 | 280 | 280 |
@@ -238,6 +215,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.playhead` | Playhead line width | 1 | 1 | 1 | 1 |
 | `metrics.popover_radius` | Corner of popovers Powermove frames itself (agent popover) | 16 | 16 | 16 | 16 |
 | `metrics.popover_width` | Default popover width | 260 | 260 | 260 | 260 |
+| `metrics.progress_ring_stroke` | Progress ring stroke | 2 | 2 | 2 | 2 |
 | `metrics.property_row` | Timeline property sub-row | 28 | 28 | 28 | 28 |
 | `metrics.rotate_reach` | Turn zone past a transform box corner | 14 | 14 | 14 | 14 |
 | `metrics.rotation_stem` | Rotation handle stem length | 18 | 18 | 18 | 18 |
@@ -253,7 +231,7 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `metrics.settings_sidebar` | Settings sidebar width | 200 | 200 | 200 | 200 |
 | `metrics.settings_text_field` | Settings row text field width | 220 | 220 | 220 | 220 |
 | `metrics.settings_width` | Settings window width | 760 | 760 | 760 | 760 |
-| `metrics.sheet_body_max` | Tallest sheet option body before it scrolls | 440 | 440 | 440 | 440 |
+| `metrics.sheet_body_max` | Tallest sheet option body before it scrolls | 520 | 520 | 520 | 520 |
 | `metrics.sheet_inset` | Content inset inside sheets and Settings panes | 20 | 20 | 20 | 20 |
 | `metrics.sheet_value_column` | Shared value column in sheets | 240 | 240 | 240 | 240 |
 | `metrics.sheet_width` | Default sheet width | 480 | 480 | 480 | 480 |
@@ -325,9 +303,6 @@ Every token needs a role sentence in `crates/design/tests/spec.rs`.
 | `typography.display_optical_size` | Optical size for display | 24 | 24 | 24 | 24 |
 | `typography.display_tracking` | Tracking of screen titles (pt) | -0.2 | -0.2 | -0.2 | -0.2 |
 | `typography.display_weight` | Weight of Heading and Display, the only semibold text | 600 | 600 | 600 | 600 |
-| `typography.export_label` | Export: labels and values | 14 | 14 | 14 | 14 |
-| `typography.export_name` | Export: file name and progress heading | 18 | 18 | 18 | 18 |
-| `typography.export_title` | Export: settings heading | 21 | 21 | 21 | 21 |
 | `typography.heading` | Sheet and Settings pane headings (semibold) | 15 | 15 | 15 | 15 |
 | `typography.heading_tracking` | Tracking of headings (pt) | -0.1 | -0.1 | -0.1 | -0.1 |
 | `typography.label` | Inspector row labels | 12 | 12 | 12 | 12 |

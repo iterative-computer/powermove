@@ -1051,6 +1051,17 @@ define_class!(
     }
 );
 
+/// The kit's segmented control for a sheet's row, with nothing chosen yet.
+pub fn segments(mtm: MainThreadMarker, options: &[&str]) -> Retained<NSControl> {
+    let control = SegmentedControl::new(mtm, NSControlSize::Regular, options.len());
+    for (index, title) in options.iter().enumerate() {
+        control.setLabel_forSegment(&NSString::from_str(title), index as isize);
+    }
+    control.setSelectedSegment(-1);
+    control.sizeToFit();
+    Retained::into_super(Retained::into_super(control))
+}
+
 impl SegmentedControl {
     /// AppKit supplies the bezel, selection and tracking in every context.
     pub(crate) fn new(mtm: MainThreadMarker, size: NSControlSize, count: usize) -> Retained<Self> {
@@ -2304,6 +2315,8 @@ impl FormControl {
         match &self.control {
             Control::Popup(popup) if !popup.pullsDown() => {
                 set_rows(&self.target, popup, options, value);
+                let shown = self.target.ivars().options.borrow().clone();
+                self.control.value(value, &shown);
             }
             Control::Search(field) if field.currentEditor().is_some() => {}
             Control::Text(field) if field.currentEditor().is_some() => {}
@@ -3273,6 +3286,19 @@ impl NativeControl {
             v.ivars().live.set(true);
         }
     }
+    /// Whether Return presses this button, which its window then draws in the
+    /// accent: a panel that turns one button into another (Add to Queue into
+    /// Create Link) keeps the control.
+    pub fn default_button(&mut self, on: bool) {
+        if let Control::Button(v) = &self.control
+            && matches!(self._target.ivars().kind, Kind::Push)
+        {
+            let key = NSString::from_str(if on { "\r" } else { "" });
+            if v.keyEquivalent() != key {
+                v.setKeyEquivalent(&key);
+            }
+        }
+    }
     pub fn retitle(&mut self, title: &str, cx: &mut Context<Self>) {
         let Control::Button(button) = &self.control else {
             return;
@@ -3787,6 +3813,10 @@ fn row_title(option: &Value) -> Retained<NSString> {
             .unwrap_or(""),
     )
 }
+/// A line between groups of rows: an item of its own that can't be chosen.
+fn is_line(option: &Value) -> bool {
+    option.get("separator") == Some(&Value::Bool(true))
+}
 /// One menu item a row, in order. (`addItemWithTitle:` would drop an
 /// earlier row of the same title, and an action's index would then name
 /// another row.)
@@ -3806,6 +3836,10 @@ fn add_items(popup: &NSPopUpButton, options: &[Value]) {
         menu.addItem(&title);
     }
     for option in options {
+        if is_line(option) {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        }
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -3822,10 +3856,9 @@ fn add_items(popup: &NSPopUpButton, options: &[Value]) {
 /// A row's second line (a quality's promise, a sky's look): the menu item's
 /// own subtitle, under its title, as in System Settings.
 fn subtitle(item: &NSMenuItem, option: &Value) {
-    let Some(detail) = option.get("detail").and_then(Value::as_str) else {
-        return;
-    };
-    let _: () = unsafe { msg_send![item, setSubtitle: &*NSString::from_str(detail)] };
+    // A row that has lost its line (a check that is done) loses it here too.
+    let detail = option.get("detail").and_then(Value::as_str).map(NSString::from_str);
+    let _: () = unsafe { msg_send![item, setSubtitle: detail.as_deref()] };
 }
 /// Rows marked `checked` show a checkmark: a pull-down that reports several
 /// settings at once (the viewer's collapsed 3D menu).
@@ -3865,7 +3898,7 @@ fn set_rows(target: &Target, popup: &NSPopUpButton, next: &[Value], value: &Valu
         state.pending.take();
         if shown.as_slice() != next {
             let first = isize::from(popup.pullsDown());
-            for (index, option) in next.iter().enumerate() {
+            for (index, option) in next.iter().enumerate().filter(|(_, o)| !is_line(o)) {
                 let title = row_title(option);
                 if let Some(item) = popup.itemAtIndex(index as isize + first) {
                     if item.title() != title {
