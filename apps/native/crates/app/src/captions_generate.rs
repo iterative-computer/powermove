@@ -450,12 +450,6 @@ impl Controller {
         };
         let cancel = task.cancel.clone();
         self.captions.generating = Some(cancel.clone());
-        // The first run can spend several seconds preparing Vulkan before
-        // the recognizer reports any progress. Keep the status visible.
-        const STARTING: &str = "Preparing the speech model and generating captions…";
-        if cfg!(target_os = "linux") {
-            self.message = STARTING.into();
-        }
         cx.notify();
         let profile = self.profile.clone();
         let doc = published.snapshot.doc_id;
@@ -477,9 +471,6 @@ impl Controller {
             let task = Arc::try_unwrap(task).ok();
             let _ = this.update(cx, |v, cx| {
                 v.captions.generating = None;
-                if cfg!(target_os = "linux") && v.message == STARTING {
-                    v.message.clear();
-                }
                 let finish = |result: Result<(), String>| {
                     if let Some(task) = task {
                         task.finish(result);

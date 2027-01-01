@@ -315,6 +315,7 @@ pub fn read_with(path: &Path, pool: &FramePool, rendition: Rendition) -> Result<
     let format = sniff(&head[..n]);
     let hdr = rendition == Rendition::Hdr;
     let mapped = !matches!(format, ImageFormat::Heif) && gain_map(path, format, &head[..n])?;
+    #[cfg(target_os = "macos")]
     if mapped && hdr {
         return imageio::read_still(path, pool, format, true);
     }
@@ -567,8 +568,17 @@ pub fn ffmpeg_still(path: &Path, pool: &FramePool) -> Result<StillImage> {
 
 fn ffmpeg_picture(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<StillImage> {
     let input = crate::ff::Input::open(path)?;
-    let v = input
-        .best_video()
+    #[cfg(target_os = "linux")]
+    let properties = if format == ImageFormat::Heif {
+        avif::heif_properties(&std::fs::read(path)?)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let properties: Option<(u32, u8, bool)> = None;
+    let v = properties
+        .and_then(|(id, _, _)| (0..input.streams()).find(|&i| input.stream_id(i) == u64::from(id)))
+        .or_else(|| input.best_video())
         .ok_or_else(|| MediaError::invalid("no image stream"))?;
     let info = input.codec_info(v);
     let mut dec = crate::ff::decoder::FfDecoder::new(&input, v, None, pool.clone(), 1)?;
@@ -587,23 +597,32 @@ fn ffmpeg_picture(path: &Path, pool: &FramePool, format: ImageFormat) -> Result<
         0 | 2 => default,
         v => u8::try_from(v).unwrap_or(255),
     };
+    let planar = format == ImageFormat::Heif && frame.format.layout == Layout::Planar;
     let cicp = [
         tagged(info.color_primaries, 1),
         tagged(info.color_trc, 13),
-        0,
-        1,
+        if planar { tagged(info.color_space, 6) } else { 0 },
+        u8::from(!planar || frame.format.range == Range::Full),
     ];
     let transfer = crate::interpret::still_cicp(cicp).map_or(Transfer::DisplayE, |c| c.1);
     let mut color = ImageColor::plain(transfer, AlphaMode::Straight);
     color.cicp = Some(cicp);
+    let (_, orientation, mapped) = properties.unwrap_or((0, 1, false));
+    if format == ImageFormat::Heif {
+        color.gain_map = mapped;
+        if !frame.format.has_alpha() {
+            color.alpha = AlphaMode::Opaque;
+        }
+        color.chroma_location = u8::try_from(info.chroma_location).ok().and_then(|n| n.checked_sub(1));
+    }
     Ok(StillImage {
         format,
         backend: ImageBackend::Ffmpeg,
         bit_depth: bits,
         float: false,
         color,
-        orientation: 1,
-        oriented: true,
+        orientation,
+        oriented: orientation == 1,
         frame,
     })
 }

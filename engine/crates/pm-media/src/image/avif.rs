@@ -373,6 +373,23 @@ fn property(ty: [u8; 4], body: &[u8]) -> Result<Property> {
     })
 }
 
+/// HEIC uses the same HEIF container as AVIF. Only the primary item's
+/// properties describe the base. The alternate may, for instance, be PQ.
+#[cfg(target_os = "linux")]
+pub(super) fn heif_properties(file: &[u8]) -> Option<(u32, u8, bool)> {
+    let meta = Meta::parse(file).ok()?;
+    let (mut angle, mut axis) = (None, None);
+    for property in meta.properties_of(meta.primary) {
+        match property {
+            Property::Irot(a) => angle = Some(*a),
+            Property::Imir(a) => axis = Some(*a),
+            _ => {}
+        }
+    }
+    let mapped = meta.types.values().any(|kind| kind == b"tmap");
+    Some((meta.primary, orientation(angle, axis), mapped))
+}
+
 /// Blink's orientation for `irot`/`imir` (`kAxisAngleToOrientation`) as an
 /// EXIF orientation: rows no mirror, top-bottom mirror (axis 0), left-right
 /// mirror (axis 1); columns anticlockwise quarter turns.

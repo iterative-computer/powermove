@@ -26,6 +26,9 @@ pub fn read_still(
     format: ImageFormat,
     _: bool,
 ) -> Result<StillImage> {
+    if format == ImageFormat::Heif {
+        return super::ffmpeg_picture(path, pool, format);
+    }
     if format == ImageFormat::Tga {
         return super::raster::read(path, pool, format);
     }
@@ -99,8 +102,16 @@ fn pack<T: Copy>(frame: &DecodedFrame, opaque: T, read: impl Fn(&[u8]) -> T) -> 
     })?
 }
 
-pub fn has_gain_map(_: &Path) -> Result<bool> {
-    needs_mac("a picture that may carry a gain map")
+pub fn has_gain_map(path: &Path) -> Result<bool> {
+    // A JPEG with MPF is not necessarily a gain map. The parser below
+    // only handles the item table in HEIF containers.
+    let mut header = [0; 12];
+    let n = File::open(path)?.read(&mut header)?;
+    if header[..n].get(4..8) != Some(b"ftyp") {
+        return Ok(false);
+    }
+    let file = std::fs::read(path)?;
+    Ok(super::avif::heif_properties(&file).is_some_and(|(_, _, mapped)| mapped))
 }
 
 pub fn convert_to_linear_srgb(_: &StillImage, _: &FramePool, _: AlphaMode) -> Result<StillImage> {
@@ -180,7 +191,7 @@ pub fn pixel_size(path: &Path) -> Result<(u32, u32)> {
         reader.set_format(image::ImageFormat::Tga);
         return reader.into_dimensions().map_err(|e| MediaError::Image(e.to_string()));
     }
-    if format == ImageFormat::Psd {
+    if matches!(format, ImageFormat::Heif | ImageFormat::Psd) {
         let input = crate::ff::Input::open(path)?;
         let stream = input.best_video().ok_or_else(|| MediaError::invalid("no image stream"))?;
         let info = input.codec_info(stream);

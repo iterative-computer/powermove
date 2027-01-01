@@ -560,6 +560,10 @@ fn main() -> Result<()> {
             && let Some(profile) = std::path::Path::new(&ledger).parent()
         {
             telemetry::install_crash_log(profile);
+            let profile = profile.to_owned();
+            return pm_engine_service::jobs::run_child_with_encoder(Some(Box::new(move |cancel, progress| {
+                pm_builtins::delivery::openh264::prepare(&profile, cancel, progress)
+            })));
         }
         return pm_engine_service::jobs::run_child();
     }

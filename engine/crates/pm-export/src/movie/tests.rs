@@ -452,98 +452,159 @@ fn a_webm_passes_the_check() {
     assert_eq!(dir.names().len(), 2);
 }
 
-/// Whether this machine's card encodes. The tests of one say so and end
-/// where there is none, the test of a machine without one where there is.
-#[cfg(not(feature = "lossless"))]
-fn has_a_card() -> bool {
-    pm_media::ff::init();
-    let has = Encoder::new(&card::h264()).is_ok();
-    println!("a card that encodes: {has}");
-    has
-}
-
-/// The card's own streams: what it is asked for, made, opened and checked.
+/// A machine with only a processor still has H.264. Test every encoder that
+/// opens here, including the ones behind the preferred one.
 #[cfg(not(feature = "lossless"))]
 #[test]
-fn a_cards_movies_pass_the_check() {
-    if !has_a_card() {
-        return;
-    }
+fn every_movie_encoder_passes_the_same_check() {
+    use encoder::Backend::*;
+    pm_media::ff::init();
     let dir = Scratch::new("made");
-    let web = Codec::H264 {
-        bitrate_bps: 200_000,
-        web: true,
-    };
-    let eight = Codec::Hevc {
-        bitrate_bps: 200_000,
-        ten_bit: false,
-    };
-    let specs = [
+    let web = Codec::H264 { bitrate_bps: 200_000, web: true };
+    let eight = Codec::Hevc { bitrate_bps: 200_000, ten_bit: false };
+    for (name, spec) in [
         ("h264.mp4", h264()),
         ("page.mp4", ExportSpec { codec: web, ..h264() }),
         ("hevc8.mp4", ExportSpec { codec: eight, ..h264() }),
         ("hevc.mov", hevc()),
-    ];
-    for (name, spec) in specs {
-        let spec = ExportSpec {
-            destination: dir.0.join(name),
-            ..spec
-        };
-        let mut to = export(spec.clone()).unwrap();
-        for input in &frames(&spec) {
-            to.push_encoder_input(input).unwrap();
+    ] {
+        let spec = ExportSpec { destination: dir.0.join(name), ..spec };
+        let inputs = frames(&spec);
+        let h264 = matches!(spec.codec, Codec::H264 { .. });
+        let mut first = None;
+        for backend in [Nvenc, Vulkan(0), OpenH264] {
+            if backend == OpenH264 && !h264 {
+                continue;
+            }
+            let encoder = match Encoder::open(&spec, backend) {
+                Ok(encoder) => encoder,
+                Err(e) => {
+                    println!("{backend:?} {name}: {e}");
+                    continue;
+                }
+            };
+            let hardware = encoder.hardware();
+            first.get_or_insert(hardware);
+            let sink = MovieSink::with_encoder(&spec, encoder).unwrap();
+            let mut to = Pipeline::new(spec.clone(), sink).unwrap();
+            for input in &inputs {
+                to.push_encoder_input(input).unwrap();
+            }
+            to.push_audio(&mix(&spec)).unwrap();
+            let made = to.finish().unwrap_or_else(|e| panic!("{backend:?} {name}: {e}"));
+            assert_eq!((made.report.frames, made.report.hardware_encoder), (75, Some(hardware)));
+            println!("{backend:?} {name}: {} bytes, {}", made.report.bytes, made.report.codec);
+            keep(&spec.destination);
         }
-        to.push_audio(&mix(&spec)).unwrap();
-        let made = to.finish().unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!((made.report.frames, made.report.hardware_encoder), (75, Some(true)), "{name}");
-        println!("{name}: {} bytes, {}", made.report.bytes, made.report.codec);
-        keep(&dir.0.join(name));
+        match (first, Encoder::new(&spec, None)) {
+            (Some(hardware), Ok(encoder)) => assert_eq!(encoder.hardware(), hardware),
+            (None, Err(Error::NeedsOpenH264)) if h264 => (),
+            (None, Err(Error::Card(_))) if !h264 => (),
+            _ => panic!("unexpected automatic encoder for {name}"),
+        }
     }
-    assert_eq!(dir.names().len(), 4);
 }
 
-/// H.264 ends at 4096 on a side, and more is refused as the size it is, not as
-/// a card that encodes nothing. Narrow pictures: an encoder pins main memory by
-/// its area, and no limit on the process holds that back.
 #[cfg(not(feature = "lossless"))]
 #[test]
-fn a_card_says_which_size_is_too_much() {
-    if !has_a_card() {
-        return;
-    }
-    let of = |spec: ExportSpec, width, height| ExportSpec {
-        width,
-        height,
-        ..spec
+#[ignore = "needs Cisco’s OpenH264 library loaded in the test process"]
+fn software_movie_at_sixty_frames_per_second() {
+    use encoder::Backend::OpenH264;
+    pm_media::ff::init();
+    let dir = Scratch::new("size");
+    let spec = ExportSpec {
+        rate: Rate::FPS_60,
+        destination: dir.0.join("film.mp4"),
+        ..card::h264()
     };
-    for (width, height) in [(4096, 256), (256, 4096)] {
-        assert!(Encoder::new(&of(card::h264(), width, height)).is_ok(), "{width}x{height}");
+    let input = frames(&spec).remove(0);
+    let spec = ExportSpec { frames: 3600, ..spec };
+    let sink = MovieSink::with_encoder(&spec, Encoder::open(&spec, OpenH264).unwrap()).unwrap();
+    let mut to = Pipeline::new(spec.clone(), sink).unwrap();
+    for _ in 0..spec.frames {
+        to.push_encoder_input(&input).unwrap();
     }
-    for (width, height) in [(4098, 256), (256, 4098)] {
-        let refused = Encoder::new(&of(card::h264(), width, height)).err();
-        assert!(matches!(refused, Some(Error::Card(CardLacks::Size))), "{width}x{height}: {refused:?}");
-    }
+    let made = to.finish().unwrap();
+    assert_eq!((made.report.frames, made.report.hardware_encoder), (3600, Some(false)));
 }
 
 #[cfg(not(feature = "lossless"))]
 #[test]
-fn a_machine_without_a_card_says_so() {
-    if has_a_card() {
+fn a_recording_asks_only_its_own_provider_and_only_on_the_processor() {
+    let dir = Scratch::new("recording");
+    let spec = ExportSpec { destination: dir.0.join("film.mp4"), ..card::h264() };
+    for name in ["first", "second"] {
+        let result = MovieSink::with_openh264(&spec, move || Err(Error::OpenH264(name.into())));
+        match result {
+            Ok(sink) => assert!(sink.hardware_encoder()),
+            Err(Error::OpenH264(message)) => assert_eq!(message, name),
+            Err(other) => panic!("{other}"),
+        }
+    }
+    assert!(dir.names().is_empty());
+}
+
+#[cfg(not(feature = "lossless"))]
+#[test]
+fn odd_and_oversize_pictures_are_refused_before_download() {
+    use encoder::Backend::OpenH264;
+    let spec = card::h264();
+    let odd = ExportSpec { width: 1919, ..spec.clone() };
+    assert!(matches!(MovieSink::new(&odd), Err(Error::InvalidSpec(_))));
+    // OpenH264 accepts at most 36,864 macroblocks. No GPU is opened here.
+    let large = ExportSpec { width: 4096, height: 2306, ..spec.clone() };
+    assert!(Encoder::open(&large, OpenH264).is_err());
+}
+
+/// An opened driver can still fail on its first picture. Preserve audio
+/// supplied before it, and write the new encoder's header and frame zero.
+#[cfg(not(feature = "lossless"))]
+#[test]
+#[ignore = "needs Cisco’s OpenH264 library loaded in the test process"]
+fn the_first_picture_can_change_encoders() {
+    pm_media::ff::init();
+    let dir = Scratch::new("retry");
+    let spec = ExportSpec { destination: dir.0.join("film.mp4"), ..h264() };
+    let mut sink = MovieSink::new(&spec).unwrap();
+    if !sink.encoder.hardware() {
         return;
     }
-    let dir = Scratch::new("card");
-    for (spec, name) in [(card::h264(), "a.mp4"), (card::hevc(), "a.mov")] {
-        let spec = ExportSpec {
-            destination: dir.0.join(name),
-            ..spec
-        };
-        let opened = Encoder::new(&spec).err().expect("no card here");
-        if !matches!(opened, Error::Card(CardLacks::Encoder)) {
-            panic!("{opened}");
-        }
-        assert!(MovieSink::new(&spec).is_err());
+    sink.encoder.finish(|_, _| Ok(())).unwrap();
+    let mut to = Pipeline::new(spec.clone(), sink).unwrap();
+    to.push_audio(&mix(&spec)).unwrap();
+    for input in &frames(&spec) {
+        to.push_encoder_input(input).unwrap();
     }
-    assert_eq!(dir.names(), Vec::<String>::new());
+    let made = to.finish().unwrap();
+    assert_eq!(made.report.frames, spec.frames);
+    assert_eq!(dir.names(), ["film.mp4"]);
+}
+
+#[cfg(not(feature = "lossless"))]
+#[test]
+#[ignore = "needs Cisco’s OpenH264 library loaded in the test process"]
+fn a_cancel_or_a_stopped_encoder_leaves_the_previous_movie_alone() {
+    use crate::pipeline::Sink;
+    pm_media::ff::init();
+    let dir = Scratch::new("stop");
+    let spec = ExportSpec { destination: dir.0.join("film.mp4"), ..card::h264() };
+    std::fs::write(&spec.destination, b"previous").unwrap();
+    let input = frames(&spec).remove(0);
+    for cancel in [true, false] {
+        let encoder = Encoder::open(&spec, encoder::Backend::OpenH264).unwrap();
+        let mut sink = MovieSink::with_encoder(&spec, encoder).unwrap();
+        sink.video(0, &input).unwrap();
+        if cancel {
+            Pipeline::new(spec.clone(), sink).unwrap().cancel();
+        } else {
+            // Sending a frame after draining a real codec returns EOF.
+            sink.encoder.finish(|_, _| Ok(())).unwrap();
+            assert!(matches!(sink.video(1, &input), Err(Error::VideoStopped)));
+            drop(sink);
+        }
+        assert_eq!(dir.names(), ["film.mp4"]);
+        assert_eq!(std::fs::read(&spec.destination).unwrap(), b"previous");
+    }
 }
 
 #[cfg(feature = "lossless")]
@@ -555,7 +616,7 @@ fn a_lossless_movie_holds_the_very_frames() {
             destination: dir.0.join(name),
             ..spec
         };
-        let _ = Encoder::new(&spec).unwrap();
+        let _ = Encoder::new(&spec, None).unwrap();
         let mut export = export(spec.clone()).unwrap();
         let given = frames(&spec);
         for input in &given {

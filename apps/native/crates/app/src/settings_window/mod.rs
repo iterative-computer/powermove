@@ -499,6 +499,10 @@ impl Controller {
         #[cfg(not(target_os = "macos"))]
         self.refresh_settings_window(cx);
         if !active.is_empty() {
+            #[cfg(target_os = "linux")]
+            if active == "transcription" {
+                crate::transcription::prepare::likely();
+            }
             self.builtins.settings_history.visit(active);
             // Come to from another page: who is in a workspace and what it
             // has, as they are now.
