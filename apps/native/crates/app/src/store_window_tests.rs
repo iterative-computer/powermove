@@ -1805,8 +1805,10 @@ fn a_library_card_turns_its_extension_off_and_on_and_has_a_menu() {
         !rows.iter().any(|r| r.starts_with("Turn")),
         "the switch is the corner: {rows:?}"
     );
-    assert!(
+    // A drawn menu stays open until the person closes it.
+    assert_eq!(
         view.read_with(cx, |v, _| v.card_menu.is_none()),
+        cfg!(target_os = "macos"),
         "closed unchosen"
     );
     assert!(running(&f));
