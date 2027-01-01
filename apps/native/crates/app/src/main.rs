@@ -795,6 +795,8 @@ fn main() -> Result<()> {
     let electron = plan.electron();
     let gate = first_run::gate(plan, handle.clone(), tools, server.clone());
     #[cfg(not(target_os = "macos"))]
+    let settings = handle.clone();
+    #[cfg(not(target_os = "macos"))]
     let gate: pm_shell::Gate = Box::new(move |finish, cx| {
         // The interface's own faces, before a window draws a word.
         #[cfg(target_os = "linux")]
@@ -806,6 +808,12 @@ fn main() -> Result<()> {
             platform::receive_launches(cx);
         }
         sheets::install(cx);
+        // The settings are there once the library is open.
+        let settings = settings.clone();
+        let finish: pm_shell::Finish = Rc::new(move |cx| {
+            pm_shell::set_tabs_mode(tabs::setting(&settings));
+            finish(cx)
+        });
         gate(finish, cx)
     });
     // Projects open as tabs or in windows of their own, by the setting,
