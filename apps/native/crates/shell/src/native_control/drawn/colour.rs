@@ -13,13 +13,13 @@ pub(super) struct Picker {
     hex: Entity<TextField>,
     /// The keyboard, once a press took it from the number: for Escape and Tab.
     focus: FocusHandle,
-    hand: Option<Part>,
+    pub(super) hand: Option<Part>,
     plane: Rc<Cell<Bounds<Pixels>>>,
     bar: Rc<Cell<Bounds<Pixels>>>,
     _typed: Subscription,
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Part {
+pub(super) enum Part {
     Plane,
     Bar,
 }
@@ -245,8 +245,8 @@ impl NativeControl {
                                 let held = event.pressed_button == Some(MouseButton::Left);
                                 if held {
                                     c.pick(event.position, cx);
-                                } else if let Some(picker) = &mut c.picker {
-                                    picker.hand = None;
+                                } else if let Some(picker) = &mut c.picker && picker.hand.take().is_some() {
+                                    cx.notify();
                                 }
                             });
                         }
@@ -254,9 +254,9 @@ impl NativeControl {
                 });
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                     if phase.capture() {
-                        let _ = moves.update(cx, |c, _| {
-                            if let Some(picker) = &mut c.picker {
-                                picker.hand = None;
+                        let _ = moves.update(cx, |c, cx| {
+                            if let Some(picker) = &mut c.picker && picker.hand.take().is_some() {
+                                cx.notify();
                             }
                         });
                     }
