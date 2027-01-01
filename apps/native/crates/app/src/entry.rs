@@ -44,7 +44,8 @@ struct Entries {
     editors: Vec<(WeakEntity<Controller>, AnyWindowHandle)>,
     /// The editor the person was in last.
     last: Option<AnyWindowHandle>,
-    /// A file waits for the project that is opening or closing.
+    /// The first file in the queue waits for another project, opening or
+    /// closing.
     waiting: bool,
 }
 impl Global for Entries {}
@@ -389,7 +390,7 @@ pub fn register(controller: &Entity<Controller>, window: AnyWindowHandle, cx: &m
         cx.defer(|cx| {
             let packaged = crate::platform::bundle_id().as_deref()
                 == Some(pm_environment::BUNDLE_ID);
-            let _ = EntryQueue::register(packaged, false, &mut Hook { cx, opened: false });
+            let _ = EntryQueue::register(packaged, false, &mut Hook { cx, opened: false, waited: false });
             drain(cx);
         });
     }
@@ -455,19 +456,20 @@ fn drain(cx: &mut App) {
         return;
     }
     let mut queue = std::mem::take(&mut cx.global_mut::<Entries>().queue);
-    // The hook fails only for a file that has to wait: an open reports its own failure (S004 alert and
-    // Error Log row) in the window it was given.
-    let _ = queue.drain(&mut Hook { cx, opened: false });
-    let (_, files) = queue.pending();
+    // The hook fails only for a file that has to wait: an open reports its
+    // own failure (S004 alert and Error Log row) in the window it was given.
+    let waited = cx.global::<Entries>().waiting;
+    let _ = queue.drain(&mut Hook { cx, opened: false, waited });
+    let waiting = queue.pending().1 > 0;
     let entries = cx.global_mut::<Entries>();
     entries.queue = queue;
-    if files > 0 && !std::mem::replace(&mut entries.waiting, true) {
+    entries.waiting = waiting;
+    if waiting && !waited {
         cx.spawn(async move |cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
-            cx.update(|cx| {
-                cx.global_mut::<Entries>().waiting = false;
-                drain(cx);
-            });
+            while cx.update(|cx| cx.global::<Entries>().waiting) {
+                cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+                cx.update(drain);
+            }
         })
         .detach();
     }
@@ -487,6 +489,8 @@ struct Hook<'a> {
     cx: &'a mut App,
     /// It has opened its file: the next one is for another turn.
     opened: bool,
+    /// Its file came while another project was opening or closing.
+    waited: bool,
 }
 impl EntryHook for Hook<'_> {
     /// The Powermove Cloud sign-in waiting in its browser step takes it; a
@@ -554,10 +558,11 @@ impl EntryHook for Hook<'_> {
             }
         }
         // One project per window: with no empty window the front one's
-        // project gives way (asking about unsaved work first).
+        // project gives way (asking about unsaved work first), but not one
+        // that this file was opened together with.
         let target = live
             .iter()
-            .find(|(e, w)| Some(*w) == active && !e.read(cx).opening && !e.read(cx).close_pending)
+            .find(|(_, w)| Some(*w) == active && !self.waited)
             .map(|(e, _)| e.clone());
         match target {
             Some(editor) => editor.update(cx, |v, cx| v.replace_project(file, cx)),
