@@ -89,11 +89,12 @@ impl Drop for OfJob {
 
 /// One file for a card, its driver and a build of the engine.
 fn name(info: &wgpu::AdapterInfo, build: &str) -> String {
-    let key = format!(
-        "{:?} {:x} {:x} {} {} {build}",
+    let card = format!(
+        "{:?} {:x} {:x} {} {}",
         info.backend, info.vendor, info.device, info.driver, info.driver_info
     );
-    blake3::hash(key.as_bytes()).to_hex()[..32].to_owned()
+    let [build, card] = [build, &card].map(|key| blake3::hash(key.as_bytes()).to_hex());
+    format!("{}-{}", &build[..16], &card[..16])
 }
 /// This build: its version, and its program's size and time, which tell two
 /// builds of one version apart.
@@ -113,7 +114,8 @@ fn read(file: &Path) -> Option<Vec<u8>> {
         && bytes[MAGIC.len()..HEAD] == *blake3::hash(&bytes[HEAD..]).as_bytes();
     sound.then(|| bytes.split_off(HEAD))
 }
-/// Whole or not at all, and alone: the files of other drivers and builds go.
+/// Whole or not at all. The files of other builds go; those of this one stay,
+/// as the window may be on another card than an export.
 fn write(file: &Path, data: &[u8]) -> std::io::Result<()> {
     let dir = file.parent().expect("a file in a folder");
     std::fs::create_dir_all(dir)?;
@@ -127,8 +129,11 @@ fn write(file: &Path, data: &[u8]) -> std::io::Result<()> {
     bytes.extend_from_slice(data);
     std::fs::write(&part, bytes)?;
     std::fs::rename(&part, file)?;
+    let build = file.file_name().and_then(|name| name.to_str()?.split('-').next());
     for other in std::fs::read_dir(dir)?.flatten() {
-        if other.path() != file {
+        let name = other.file_name();
+        let same = name.to_str().is_some_and(|name| name.split('-').next() == build && !name.ends_with(".part"));
+        if !same {
             let _ = std::fs::remove_file(other.path());
         }
     }
@@ -160,10 +165,14 @@ mod tests {
             assert_eq!(read(&file), None, "cut to {length}");
         }
 
-        // Another build's file goes when this one's is written.
-        std::fs::write(file.with_file_name("older"), &whole).unwrap();
+        // Another build's file goes when this one's is written, but not what
+        // the same build kept for another card.
+        let older = file.with_file_name("older-card");
+        let beside = file.with_file_name("mine-other");
+        std::fs::write(&older, &whole).unwrap();
+        std::fs::write(&beside, &whole).unwrap();
         write(&file, &data).unwrap();
-        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        assert!(file.exists() && beside.exists() && !older.exists());
     }
 
     #[test]

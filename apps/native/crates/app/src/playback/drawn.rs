@@ -131,6 +131,31 @@ fn over_picture(clock: i64, picture: Option<(i64, Duration)>, rate: pm_time::Rat
     clock.clamp(start, (next - 1).max(start))
 }
 
+/// A sentence in the middle of `slot`, where its picture would be.
+fn say_in(
+    slot: Bounds<Pixels>,
+    why: &str,
+    tokens: &pm_design::Tokens,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let ty = &tokens.typography;
+    let run = gpui::TextRun {
+        len: why.len(),
+        font: gpui::font(pm_design::TEXT_FONT),
+        color: gpui::rgb_to_hsla(rgb(tokens.colors.secondary)),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+        letter_spacing: None,
+    };
+    let (tall, wide) = (px((ty.minimum * ty.dense_leading).ceil()), slot.size.width.min(px(360.)) - px(32.));
+    let text = window.text_system().shape_text(why.to_owned(), px(ty.minimum), &[run], Some(wide), None);
+    let Ok(text) = text else { return };
+    let room = Bounds::centered_at(slot.center(), gpui::size(wide, text.size(tall).height));
+    let _ = text.paint(room.origin, tall, gpui::TextAlign::Center, Some(room), window, cx);
+}
+
 impl Stage {
     /// Before a frame of the window (`frame`), or when the engine or the app
     /// has news: whether the next frame is wanted too.
@@ -317,8 +342,14 @@ impl Stage {
     /// Takes the engine's newest picture, with the outline that belongs to
     /// it; whether one waits for what the panels draw with it.
     fn pick(&mut self, viewer: &Viewer, v: &Controller, window: &Window) -> bool {
-        let context = gpui_wgpu::WgpuContextHandle::from_window(window);
-        let Some(new) = context.and_then(|context| viewer.screen_picture(context.device())) else {
+        let Some(context) = gpui_wgpu::WgpuContextHandle::from_window(window) else {
+            return false;
+        };
+        // A window on a new device can't paint the one it had.
+        if self.picture.as_ref().is_some_and(|(old, _)| old.device != *context.device()) {
+            self.picture = None;
+        }
+        let Some(new) = viewer.screen_picture(context.device()) else {
             return false;
         };
         if self
@@ -457,6 +488,11 @@ impl Stage {
                 v.gizmo_lock.paint(canvas, window);
             },
         );
+        if let Some(why) = viewer.no_picture() {
+            let tokens = host.tokens.clone();
+            drop(host);
+            say_in(slot, why, &tokens, window, cx);
+        }
     }
 
     /// The playhead, the times, the skimmer and the meter, where the panels

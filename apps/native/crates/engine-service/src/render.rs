@@ -657,6 +657,7 @@ pub struct Engine {
     /// Those that hold its device, and those of the engines before it
     /// ([`Engine::rebuild`]).
     pub(crate) threads: crate::threads::Threads,
+    pub(crate) window: crate::window_card::WindowCard,
     renderer: Renderer,
     /// Puts what was drawn on screen.
     pub(crate) display: Display,
@@ -1354,12 +1355,18 @@ impl Engine {
             });
         u
     }
-    /// A fresh engine on a new device after `lost` reported a loss. Fonts
-    /// carry over; every surface, cache and program is made again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.gpu.device
+    }
+    /// A fresh engine on a new device, after `lost` reported a loss or the
+    /// window moved to another card. Fonts carry over; every surface, cache
+    /// and program is made again.
     pub fn rebuild(&self) -> Result<Self> {
-        let gpu = Gpu::new("pm-engine-service").map_err(|e| anyhow!("{e}"))?;
+        let gpu = self.window.gpu("pm-engine-service").map_err(|e| anyhow!("{e}"))?;
         let mut next =
             Self::with_threads(gpu, self.shader_cache.clone(), self.threads.clone())?;
+        next.window = self.window.clone();
         next.set_waker(self.waker.lock().unwrap().clone());
         next.resources = self.resources.clone();
         next.mastering = self.mastering;
@@ -1516,6 +1523,7 @@ impl Engine {
             font_generation: None,
             gpu,
             threads,
+            window: Default::default(),
             renderer,
             display,
             pool: Vec::with_capacity(4),
