@@ -365,6 +365,7 @@ mod system {
         }
     }
 }
+/// Web sockets aren't on Linux yet: no line, and the app asks again itself.
 #[cfg(not(target_os = "macos"))]
 mod system {
     pub struct Socket;

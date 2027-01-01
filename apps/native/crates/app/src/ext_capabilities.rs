@@ -811,7 +811,6 @@ mod tests {
     /// The web's `fetch()`: a local extension reaches this Mac; a Store one
     /// (`confined`) does not.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "an extension loads nothing from the network here yet")]
     fn store_and_local_web_fetch_take_their_own_reach() {
         let request = |url: String| pm_runtime_v8::FetchRequest {
             url,
