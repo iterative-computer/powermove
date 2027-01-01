@@ -370,7 +370,11 @@ pub fn panel(
     window: &mut Window,
     cx: &mut Context<Controller>,
 ) -> Option<AnyElement> {
-    (id == "captions").then(|| render(v, bounds, window, cx))
+    (id == "captions").then(|| {
+        #[cfg(target_os = "linux")]
+        crate::transcription::prepare::likely();
+        render(v, bounds, window, cx)
+    })
 }
 
 impl Controller {

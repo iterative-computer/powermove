@@ -71,6 +71,7 @@ pm-agents = { path = "../agents" }
 pm-media = { path = "../../../../engine/crates/pm-media" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }
 png = "0.18"
+gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
 pm-compat-runner = { path = "../compat-runner" }
 pm-compat-host = { path = "../compat-host" }
 pm-recorder = { path = "../recorder" }
@@ -155,6 +156,7 @@ features = ["fault-injection", "field-audit"]
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "trash", "inhibit"] }
 futures-lite = "2"
 pollster = "0.4"
+md-5 = "0.10"
 gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
@@ -171,7 +173,6 @@ objc2-user-notifications = "0.3"
 block2 = "0.6"
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
 gpui_apple = { package = "gpui_ce_apple", path = "../../vendor/gpui-ce/crates/gpui_apple", features = ["headless-support"] }
-gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
 
 # The exact pure composer-focus test also runs from the app workspace.
 [[test]]

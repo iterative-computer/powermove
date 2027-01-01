@@ -268,6 +268,12 @@ impl Runtime {
         // AUTO tries each GPU (Vulkan on Linux), then the CPU.
         self.load_model(file, threads, BACKEND_AUTO)
     }
+    /// Skip GPU initialization for a job that arrived before the Linux
+    /// driver finished preparing this model.
+    #[cfg(target_os = "linux")]
+    pub fn cpu_model(&self, file: &Path, threads: usize) -> Result<Model<'_>> {
+        self.load_model(file, threads, BACKEND_CPU)
+    }
     fn load_model(&self, file: &Path, threads: usize, backend: c_int) -> Result<Model<'_>> {
         let path = CString::new(file.to_string_lossy().as_bytes())
             .map_err(|_| Error::Call("The model path has a NUL byte.".into()))?;

@@ -21,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) mod prepare;
+
 /// Opens the profile's model store once per process and hands it to Settings.
 pub fn install(profile: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -29,6 +32,8 @@ pub fn install(profile: &Path) {
         match Store::open(&root, catalog_with_aligner(), Arc::new(pm_builtins::speech::changed)) {
             // Models Handy or Hex already downloaded are offered too.
             Ok(store) => {
+                #[cfg(target_os = "linux")]
+                let store = store.on_install(|file| { prepare::request(file); });
                 pm_builtins::speech::install(store.finding(speech_places()));
                 // Settings shows whether a cloud key is saved; the Keychain is read on a worker.
                 std::thread::spawn(refresh_cloud_key);
@@ -194,21 +199,25 @@ enum Ask {
     Job(Box<Job>),
     Release(mpsc::Sender<()>),
 }
+struct Loaded {
+    file: PathBuf,
+    cpu_only: bool,
+    model: Model<'static>,
+}
 /// The worker: the runtime once per process, the last model kept loaded.
+static WORKER: OnceLock<Mutex<mpsc::Sender<Ask>>> = OnceLock::new();
 fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
-    static WORKER: OnceLock<Mutex<mpsc::Sender<Ask>>> = OnceLock::new();
     WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Ask>();
         std::thread::Builder::new()
             .name("pm-transcription".into())
             .spawn(move || {
-                let mut runtime: Option<&'static Runtime> = None;
-                let mut loaded: Option<(PathBuf, Model<'static>)> = None;
+                let mut loaded: Option<Loaded> = None;
                 while let Ok(ask) = rx.recv() {
                     match ask {
                         Ask::Job(mut job) => {
                             job.begun.store(true, Ordering::Release);
-                            let result = run(&mut runtime, &mut loaded, &mut job);
+                            let result = run(&mut loaded, &mut job);
                             let _ = job.reply.send(result);
                         }
                         Ask::Release(done) => {
@@ -229,8 +238,11 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
 /// loaded model on the worker, waiting at most two seconds for a job that
 /// is still running.
 extern "C" fn release_at_exit() {
+    #[cfg(target_os = "linux")]
+    prepare::stop();
+    let Some(worker) = WORKER.get() else { return };
     let (done, freed) = mpsc::channel();
-    let asked = worker()
+    let asked = worker
         .try_lock()
         .is_ok_and(|w| w.send(Ask::Release(done)).is_ok());
     if asked {
@@ -245,14 +257,11 @@ fn threads() -> usize {
     }
     std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 6)
 }
-fn run(
-    runtime: &mut Option<&'static Runtime>,
-    loaded: &mut Option<(PathBuf, Model<'static>)>,
-    job: &mut Job,
-) -> Result<pipeline::Heard, Failure> {
-    if job.cancel.load(Ordering::Relaxed) {
-        return Err(Failure::Cancelled);
-    }
+/// Backend discovery must finish once before any thread loads a model.
+/// The idle probe and a real request never share a model or session.
+fn runtime() -> Result<&'static Runtime, Failure> {
+    static INSTANCE: Mutex<Option<&'static Runtime>> = Mutex::new(None);
+    let mut runtime = INSTANCE.lock().unwrap();
     if runtime.is_none() {
         let dir = runtime_dir().ok_or_else(|| {
             Failure::Failed(
@@ -264,15 +273,32 @@ fn run(
         // SAFETY: registers a plain function with no captured state.
         unsafe { libc::atexit(release_at_exit) };
     }
-    let runtime = runtime.expect("loaded above");
-    if loaded.as_ref().is_none_or(|(file, _)| *file != job.file) {
+    Ok(runtime.expect("loaded above"))
+}
+fn run(
+    loaded: &mut Option<Loaded>,
+    job: &mut Job,
+) -> Result<pipeline::Heard, Failure> {
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err(Failure::Cancelled);
+    }
+    let runtime = runtime()?;
+    #[cfg(target_os = "linux")]
+    let cpu_only = !prepare::request(&job.file);
+    #[cfg(not(target_os = "linux"))]
+    let cpu_only = false;
+    if loaded.as_ref().is_none_or(|m| m.file != job.file || m.cpu_only != cpu_only) {
         *loaded = None;
-        let model = runtime.model(&job.file, threads()).map_err(|_| {
+        let model = match cpu_only {
+            #[cfg(target_os = "linux")]
+            true => runtime.cpu_model(&job.file, threads()),
+            _ => runtime.model(&job.file, threads()),
+        }.map_err(|_| {
             Failure::Failed("The speech model could not be loaded. Delete it in Settings › Transcription and download it again.".into())
         })?;
-        *loaded = Some((job.file.clone(), model));
+        *loaded = Some(Loaded { file: job.file.clone(), cpu_only, model });
     }
-    let model = &mut loaded.as_mut().expect("loaded above").1;
+    let model = &mut loaded.as_mut().expect("loaded above").model;
     let tag = model.language(job.language.as_deref());
     if let Some(samples) = job.pcm.take() {
         let seconds = samples.len() as f64 / pm_transcribe::runtime::SAMPLE_RATE as f64;

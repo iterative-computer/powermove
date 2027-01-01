@@ -40,6 +40,26 @@ pub(crate) fn open(
             .titlebar(None);
         options = crate::gpui_system::see_through(options);
         options.parent = Some(parent);
+        // Wayland places a popup by an anchor on its parent surface.
+        // A plain popup would be a second top-level window behind the editor.
+        #[cfg(target_os = "linux")]
+        if let Ok(Some(anchor)) = parent.update(cx, |_, window, _| {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let handle = HasWindowHandle::window_handle(window).ok()?;
+            if !matches!(handle.as_raw(), RawWindowHandle::Wayland(_)) {
+                return None;
+            }
+            let margin = window.outer_margin();
+            let local = viewer.origin - window.bounds().origin + point(margin.left, margin.top);
+            Some(Bounds::new(local, viewer.size))
+        }) {
+            use gpui::popup::{PopupAnchor, PopupGravity, PopupOptions};
+            let popup = PopupOptions::new(parent, anchor)
+                .anchor(PopupAnchor::Bottom)
+                .gravity(PopupGravity::Top)
+                .offset(point(px(0.), px(-FOOT)));
+            options = options.kind(WindowKind::AnchoredPopup(popup));
+        }
         // Space, the arrows and the rest stay the editor's.
         options.focus = false;
         let _ = cx.open_window(options, move |window, cx| {
@@ -111,6 +131,12 @@ impl Render for Controls {
         });
         div()
             .id("comment-recording")
+            .when(cfg!(target_os = "linux"), |d| {
+                d.bg(rgb(t.colors.floating))
+                    .rounded(px(t.radius.md + t.space.sm))
+                    .border_1()
+                    .border_color(rgb(t.colors.separator))
+            })
             .debug_selector(|| "comment.recording".into())
             .role(Role::Dialog)
             .aria_label("Recording")

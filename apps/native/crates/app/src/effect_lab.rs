@@ -590,20 +590,22 @@ impl Sheet {
     }
 }
 
-/// The label is said beside the picture; its place in it stays empty.
-#[cfg(not(target_os = "macos"))]
-fn paint_label(
-    width: u32,
-    height: u32,
-    title: &str,
-    score: Option<&str>,
-) -> Result<(Vec<u8>, String)> {
-    let title = match score {
-        Some(score) => format!("{title} · {score}"),
-        None => title.to_owned(),
-    };
-    Ok(([26, 26, 26, 255].repeat((width * height) as usize), title))
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::paint_label;
+
+/// Keep the cell number and as much of the title as fits beside the score.
+fn fit_title(title: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(title) {
+        return title.to_owned();
+    }
+    let ends: Vec<_> = title.char_indices().map(|(offset, _)| offset).collect();
+    let keep = ends.partition_point(|end| fits(&format!("{}…", &title[..*end])));
+    let end = ends.get(keep.saturating_sub(1)).copied().unwrap_or(0);
+    format!("{}…", &title[..end])
 }
+
 #[cfg(target_os = "macos")]
 /// AppKit paints the system font into a memory-only bitmap on the MCP worker.
 fn paint_label(
@@ -649,18 +651,8 @@ fn paint_label(
         if !stacked && score_line.is_some() {
             max_width -= score_width + 8.;
         }
-        let mut title = title.to_owned();
-        let mut title_line = text(&title);
-        if title_line.size().width > max_width {
-            let ends: Vec<_> = title.char_indices().map(|(offset, _)| offset).collect();
-            let keep = ends.partition_point(|end| {
-                text(&format!("{}…", &title[..*end])).size().width <= max_width
-            });
-            let end = ends.get(keep.saturating_sub(1)).copied().unwrap_or(0);
-            title.truncate(end);
-            title.push('…');
-            title_line = text(&title);
-        }
+        let title = fit_title(title, |s| text(s).size().width <= max_width);
+        let title_line = text(&title);
 
         let previous = NSGraphicsContext::currentContext();
         NSGraphicsContext::setCurrentContext(Some(&graphics));
@@ -777,7 +769,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "a cell's label isn't painted here yet")]
     fn effect_lab_long_labels_keep_the_number_score_and_ellipsis() {
         let (pixels, label) =
             paint_label(48, 44, "12 · veryLongParameterName 0.84", Some("0.84")).unwrap();

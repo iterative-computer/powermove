@@ -2687,6 +2687,24 @@ impl Backend {
         }
         self.native.export["capabilities"]["json"] =
             crate::delivery::portable_capability(&p.snapshot, &self.native.originals);
+        #[cfg(target_os = "linux")]
+        if let Some(env) = self.native.agent_link.environment()
+            && !env.profile.as_os_str().is_empty()
+        {
+            let enabled = crate::delivery::openh264::enabled(&env.profile);
+            self.native.export["openH264"] = json!(enabled);
+            let mp4 = &mut self.native.export["capabilities"]["mp4"];
+            if !enabled && mp4["needsOpenH264"] == true
+                && options.codec == pm_promedia::export_panel::Codec::H264
+                && options.dynamic_range == pm_promedia::export_panel::DynamicRange::Sdr
+            {
+                mp4["available"] = json!(false);
+                mp4["reason"] = json!("Turn on OpenH264 to export H.264 on the processor.");
+                if mp4["noHevc"] != true {
+                    mp4["codec"] = json!("hevc");
+                }
+            }
+        }
         Ok(self.native.export.clone())
     }
     pub(crate) fn command_reply(&mut self, command: &str) -> Result<Value, String> {
@@ -3789,6 +3807,15 @@ impl Backend {
                 let options: pm_promedia::export_panel::Options =
                     crate::delivery::options(&args["options"])?;
                 options.validate()?;
+                #[cfg(target_os = "linux")]
+                if let Some(allow) = args["openH264"].as_bool() {
+                    let profile = self.native.agent_link.environment()
+                        .map(|env| env.profile)
+                        .filter(|dir| !dir.as_os_str().is_empty())
+                        .ok_or("The export profile is unavailable.")?;
+                    crate::delivery::openh264::set_enabled(&profile, allow)
+                        .map_err(|_| "Couldn’t save the OpenH264 preference.")?;
+                }
                 // The sheet plans as it opens and as its settings change.
                 self.native.export_open = true;
                 self.native.export["options"] = args["options"].clone();

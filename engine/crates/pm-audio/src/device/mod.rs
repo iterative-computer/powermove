@@ -13,7 +13,7 @@ pub use mac::{coreaudio, default_output_info, default_output_state};
 #[cfg(all(target_os = "linux", feature = "output"))]
 pub(crate) mod linux;
 #[cfg(all(target_os = "linux", feature = "output"))]
-pub use linux::{default_output_info, default_output_state};
+pub use linux::{default_output_info, default_output_state, input};
 
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "output")))]
 fn device() -> Result<cpal::Device> {

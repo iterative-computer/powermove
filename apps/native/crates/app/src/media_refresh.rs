@@ -368,11 +368,15 @@ impl Controller {
         else {
             return;
         };
-        let assets = self
-            .published
-            .as_ref()
-            .and_then(|p| p.snapshot.root())
-            .and_then(|r| r.get("assets"));
+        let root = self.published.as_ref().and_then(|p| p.snapshot.root());
+        #[cfg(target_os = "linux")]
+        if root.is_some_and(|root| {
+            pm_kernel::model::layers_of(root)
+                .any(|layer| layer.get("type").and_then(crate::node_string) == Some("captions"))
+        }) {
+            crate::transcription::prepare::likely();
+        }
+        let assets = root.and_then(|r| r.get("assets"));
         let media = self
             .media_base
             .originals
