@@ -240,6 +240,7 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
 extern "C" fn release_at_exit() {
     #[cfg(target_os = "linux")]
     prepare::stop();
+    if let Ok(mut cached) = ALIGNER.try_lock() { *cached = None; }
     let Some(worker) = WORKER.get() else { return };
     let (done, freed) = mpsc::channel();
     let asked = worker
@@ -373,21 +374,31 @@ impl Audio for Samples {
         Ok(false)
     }
 }
-/// The aligner, loaded once per process (about 380 MB) and kept; `None`
+struct Alignment {
+    file: PathBuf,
+    cpu_only: bool,
+    model: Arc<pm_transcribe::align::Aligner>,
+}
+static ALIGNER: Mutex<Option<Alignment>> = Mutex::new(None);
+/// The aligner, loaded once for the selected device. Returns `None`
 /// when its file can't be read, so words keep the model's own times.
 fn aligner(file: &Path) -> Option<Arc<pm_transcribe::align::Aligner>> {
-    static LOADED: Mutex<Option<(PathBuf, Arc<pm_transcribe::align::Aligner>)>> = Mutex::new(None);
-    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((path, aligner)) = loaded.as_ref()
-        && path == file
+    #[cfg(target_os = "linux")]
+    let cpu_only = !prepare::request(file);
+    #[cfg(not(target_os = "linux"))]
+    let cpu_only = false;
+    let mut cached = ALIGNER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cached.as_ref()
+        && existing.file == file && existing.cpu_only == cpu_only
     {
-        return Some(aligner.clone());
+        return Some(existing.model.clone());
     }
-    match pm_transcribe::align::Aligner::load(file) {
+    *cached = None;
+    match pm_transcribe::align::Aligner::load(runtime().ok()?, file, cpu_only) {
         Ok(a) => {
-            let a = Arc::new(a);
-            *loaded = Some((file.to_owned(), a.clone()));
-            Some(a)
+            let model = Arc::new(a);
+            *cached = Some(Alignment { file: file.to_owned(), cpu_only, model: model.clone() });
+            Some(model)
         }
         Err(e) => {
             eprintln!("[transcription] aligner unavailable: {e}");

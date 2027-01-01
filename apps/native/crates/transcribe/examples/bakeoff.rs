@@ -47,6 +47,12 @@ fn peak_rss_mb() -> f64 {
     // Linux reports KiB, macOS bytes.
     usage.ru_maxrss as f64 / if cfg!(target_os = "linux") { 1024. } else { 1024. * 1024. }
 }
+fn processor_seconds() -> f64 {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a writable timespec for a clock shared by the process's threads.
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    time.tv_sec as f64 + time.tv_nsec as f64 * 1e-9
+}
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let runtime = Runtime::load(&PathBuf::from(&args[1])).expect("runtime");
@@ -60,15 +66,18 @@ fn main() {
         let v: Vec<f64> = s.split(',').map(|x| x.parse().unwrap()).collect();
         [v[0], v[1], v[2]]
     });
+    let cpu = std::env::var("TRANSCRIBE_BACKENDS").as_deref() == Ok("cpu");
     let aligner = std::env::var_os("PM_ALIGNER")
-        .map(|p| pm_transcribe::align::Aligner::load(p.as_ref()).expect("aligner"));
+        .map(|p| pm_transcribe::align::Aligner::load(&runtime, p.as_ref(), cpu).expect("aligner"));
     let language = std::env::var("PM_LANGUAGE").ok();
     let mut engine = Engine(&mut model, language, AtomicBool::new(false));
     let repeat: usize = std::env::var("PM_REPEAT").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
     let mut runs = vec![];
+    let mut cpu_seconds = vec![];
     let mut heard = None;
     for _ in 0..repeat.max(1) {
         let mut audio = Wav { samples: samples.clone(), at: 0 };
+        let before = processor_seconds();
         let started = Instant::now();
         heard = Some(
             pipeline::transcribe_aligned(
@@ -85,6 +94,7 @@ fn main() {
             .unwrap_or_else(|_| panic!("transcription failed")),
         );
         runs.push(started.elapsed().as_secs_f64());
+        cpu_seconds.push(processor_seconds() - before);
     }
     let heard = heard.expect("one run");
     let run_s = runs[0];
@@ -94,9 +104,12 @@ fn main() {
         "{}",
         serde_json::json!({
             "backend": engine.0.backend().expect("model backend"),
+            "align_backend": aligner.as_ref().map(|a| a.backend()),
             "seconds": seconds,
             "load_s": load_s,
             "run_s": run_s,
+            "run_seconds": runs,
+            "cpu_seconds": cpu_seconds,
             "x_realtime": seconds / run_s,
             "warm_run_s": warm_run_s,
             "warm_x_realtime": warm_run_s.map(|w| seconds / w),

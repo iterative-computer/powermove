@@ -157,9 +157,10 @@ impl std::error::Error for Error {}
 type Result<T> = std::result::Result<T, Error>;
 
 /// The loaded runtime. Keep one per process; models borrow it.
+#[derive(Clone)]
 pub struct Runtime {
-    lib: Library,
-    dir: PathBuf,
+    lib: std::sync::Arc<Library>,
+    pub(crate) dir: PathBuf,
 }
 fn reinstall(problem: impl std::fmt::Display) -> Error {
     Error::Runtime(format!(
@@ -210,7 +211,7 @@ impl Runtime {
         let lib = unsafe { Library::new(dir.join(LIBRARY)) }
             .map_err(|e| reinstall(format!("its library didn’t load ({e})")))?;
         let runtime = Self {
-            lib,
+            lib: std::sync::Arc::new(lib),
             dir: dir.to_owned(),
         };
         let size: Symbol<unsafe extern "C" fn(c_int) -> u64> =
