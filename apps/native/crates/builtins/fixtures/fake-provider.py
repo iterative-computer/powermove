@@ -252,14 +252,14 @@ def codex():
             # A thread this server kept: the same id answers.
             if os.environ.get('PM_FAKE_REQUESTS'):
                 with open(os.environ['PM_FAKE_REQUESTS'], 'a') as record:
-                    record.write(json.dumps({'cwd': os.getcwd(), 'request': request}) + '\n')
+                    record.write(json.dumps({'cwd': os.getcwd(), 'pid': os.getpid(), 'request': request}) + '\n')
             emit({'id': request['id'], 'result': {'thread': {'id': request['params']['threadId']}}})
         elif method == 'turn/start':
             emit({'id': request['id'], 'result': {'turn': {'id': 'turn', 'status': 'inProgress'}}})
             emit({'method': 'turn/started', 'params': {'threadId': 'thread', 'turn': {'id': 'turn'}}})
             if os.environ.get('PM_FAKE_REQUESTS'):
                 with open(os.environ['PM_FAKE_REQUESTS'], 'a') as record:
-                    record.write(json.dumps({'cwd': os.getcwd(), 'request': request}) + '\n')
+                    record.write(json.dumps({'cwd': os.getcwd(), 'pid': os.getpid(), 'request': request}) + '\n')
             prompt = request['params']['input'][0]['text']
             # Attachment metadata follows the brief; it is not a fixture command.
             last = prompt.rsplit('\n\nATTACHED FILES\n', 1)[0].split('\n')[-1]
