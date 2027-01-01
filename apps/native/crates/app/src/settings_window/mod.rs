@@ -187,9 +187,9 @@ pub(crate) fn install(
         v.mount_settings_form(cx);
         v.builtins.runtime.clone()
     });
-    // The panel showed before its window was here: it says again what the
-    // sidebar lists.
-    if let Some(runtime) = runtime {
+    // AppKit opens hidden and asks here. A drawn window has already
+    // asked for the sidebar before opening.
+    if cfg!(target_os = "macos") && let Some(runtime) = runtime {
         let tell_owner = owner.downgrade();
         cx.spawn(async move |cx| {
             cx.background_executor()
