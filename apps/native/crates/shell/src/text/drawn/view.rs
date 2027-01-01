@@ -105,7 +105,9 @@ impl TextField {
         if self.kind.number() {
             run.font.features = figures();
         }
-        run.color = rgb_to_hsla(rgb(if hint {
+        run.color = rgb_to_hsla(rgb(if hint && self.kind == TextKind::Composer {
+            t.colors.faint
+        } else if hint {
             t.colors.muted
         } else if self.editing {
             t.colors.text
@@ -438,6 +440,17 @@ impl TextField {
                         .text
                         .paint(origin, line, TextAlign::Left, None, window, cx);
                 }
+                // An inspector's unit belongs beside the digits at rest.
+                // It never participates in selection or scrolling.
+                if self.kind.dense()
+                    && !self.editing
+                    && !layout.text.text.is_empty()
+                    && let Some(unit) = self.unit.as_ref()
+                {
+                    let x = origin.x + layout.text.width() + px(unit_gap(unit, t.space.hair));
+                    let unit = self.shape(unit.to_string(), viewport.size.width, true, window);
+                    let _ = unit.paint(point(x, origin.y), line, TextAlign::Left, None, window, cx);
+                }
                 if let Some(mark) = self.editor.marked.clone() {
                     let range = layout
                         .mask
@@ -506,8 +519,12 @@ impl Render for TextField {
         } else {
             gap
         };
-        let right = if self.slim || self.segment {
+        let right = if self.bare {
+            0.
+        } else if self.slim || self.segment {
             t.space.hair
+        } else if self.unit.is_some() {
+            t.space.xs
         } else {
             gap
         };
@@ -600,12 +617,17 @@ impl Render for TextField {
                 .min_w_0()
                 .h_full(),
             )
-            .children(self.unit.as_ref().map(|unit| {
-                div()
-                    .flex_none()
-                    .ml(px(unit_gap(unit, t.space.hair)))
-                    .child(unit.clone())
-            }));
+            .children(
+                self.unit
+                    .as_ref()
+                    .filter(|_| !self.kind.dense())
+                    .map(|unit| {
+                        div()
+                            .flex_none()
+                            .ml(px(unit_gap(unit, t.space.hair)))
+                            .child(unit.clone())
+                    }),
+            );
         if self.stepper && self.kind.number() {
             let mut stepper = div()
                 .flex_none()
