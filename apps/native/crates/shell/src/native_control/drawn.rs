@@ -417,6 +417,13 @@ impl NativeControl {
     pub fn wide(&mut self, width: f32) {
         self.shaped(Shape::Large { square: true }, LARGE, Some(width));
     }
+    /// As high, as wide as its title needs but no narrower than `least`; that
+    /// width.
+    pub fn large(&mut self, least: f32) -> f32 {
+        self.asked.1 = Some(least);
+        self.shaped(Shape::Large { square: true }, LARGE, None);
+        self.width
+    }
     /// Onboarding's way on, or beside it: a capsule `height` high, as wide as
     /// given or as its title; a page's one action (`strong`) has a heavier one.
     pub fn glass_capsule(&mut self, width: Option<f32>, height: f32, strong: bool) {
