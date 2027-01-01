@@ -150,8 +150,8 @@ fn take_film(
     }
     r.centred = false;
     r.export_temporal = false;
-    r.takes = 1;
     if let Some(error) = failed {
+        r.takes = 1;
         return Err(error);
     }
     let middle = film.len() / 2;
@@ -162,6 +162,7 @@ fn take_film(
         let laid = around.split_first().zip(picture(middle)).and_then(|((beside, further), now)| r.lay_over(now, *beside, further, bottom_up));
         LayerTexture { layer: own.layer.clone(), texture: laid.unwrap_or_else(|| own.texture.clone()) }
     }).collect();
+    r.takes = 1;
     Ok(layers)
 }
 
