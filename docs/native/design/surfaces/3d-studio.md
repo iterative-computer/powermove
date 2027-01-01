@@ -101,7 +101,7 @@ step. The first gesture leaves the shot for the editor view (§2).
 |---|---|
 | Two-finger trackpad scroll | Orbit |
 | ⇧ two-finger scroll | Pan |
-| Pinch, mouse wheel, ⌥ or ⌘ scroll | Zoom (dolly) |
+| Pinch, mouse wheel (also one its driver smooths), ⌥ or ⌘ scroll | Zoom (dolly) |
 | ⌥-drag or middle-drag | Orbit; ⇧⌥-drag pans |
 | The window's Hand tool | Drag orbits, ⇧-drag pans |
 | The window's Zoom tool | Drag dollies |
