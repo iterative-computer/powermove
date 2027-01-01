@@ -5849,7 +5849,7 @@ impl SurfaceView {
             let child = if node.well && control.read(cx).is_popup() {
                 div()
                     .w_full()
-                    .ml(px(-t.space.hair))
+                    .when(cfg!(target_os = "macos"), |d| d.ml(px(-t.space.hair)))
                     .child(control.clone())
                     .into_any_element()
             } else if overhang > 0. {
