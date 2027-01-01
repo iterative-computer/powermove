@@ -127,6 +127,9 @@ build_ffmpeg() {
     [[ "$expect" == present ]] || continue
     case "$kind" in demuxer | decoder) kinds+=("--enable-$kind=${name//-/_}") ;; esac
   done < <(sed 's/libvpx\t/libvpx_vp8\t/; s/msmpeg4\t/msmpeg4v3\t/' "$COMPONENTS")
+  # Single film scans, Photoshop composites, Targa images and Core Audio
+  # recordings. Targa has no signature and uses the image2 demuxer.
+  kinds+=(--enable-decoder=dpx,psd,targa --enable-demuxer=image_dpx_pipe,image_psd_pipe,caf)
   # Every kind of picture and sound above, by the name of its parser.
   local parsers=aac,ac3,av1,bmp,dnxhd,dvaudio,flac,gif,h263,h264,hevc,mjpeg,mpeg4video,mpegaudio,mpegvideo,opus,png,vc1,vorbis,vp8,vp9,webp
   # configure, make (twice for a library) and its shell each read the $ of
@@ -140,11 +143,14 @@ build_ffmpeg() {
     --enable-zlib --enable-libvpx --enable-libopus --enable-libdav1d \
     --pkg-config-flags=--static --extra-ldsoflags='-Wl,-rpath,\\\$\$\$\$ORIGIN' \
     --extra-ldexeflags='-Wl,--disable-new-dtags,-rpath,\\\$\$ORIGIN/../lib'
-  local forbidden
+  local forbidden component
   for forbidden in CONFIG_GPL CONFIG_NONFREE CONFIG_LIBX264 CONFIG_LIBX265 CONFIG_PRORES_KS_ENCODER CONFIG_PRORES_RAW_DECODER; do
     grep -qE "^#define $forbidden 0$" config.h config_components.h || { echo "$forbidden is not 0" >&2; exit 1; }
   done
   grep -qE '^#define CONFIG_HEVC_NVENC_ENCODER 1$' config_components.h || { echo "no NVENC" >&2; exit 1; }
+  for component in DPX_DECODER PSD_DECODER TARGA_DECODER IMAGE_DPX_PIPE_DEMUXER IMAGE_PSD_PIPE_DEMUXER CAF_DEMUXER; do
+    grep -qE "^#define CONFIG_${component} 1$" config_components.h || { echo "missing $component" >&2; exit 1; }
+  done
   make -j"$JOBS"
   make install
   readelf -d "$OUT/ffmpeg/lib/libavformat.so" | grep -qF '[$ORIGIN]' || { echo "the libraries don't look beside them" >&2; exit 1; }
