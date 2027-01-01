@@ -518,10 +518,13 @@ impl EntryHook for Hook<'_> {
             return Err(ServiceError::message(ServiceErrorCode::Unavailable, "another project is opening"));
         }
         // Already open: that window comes forward (only if the app is active).
-        if let Some((editor, _)) = live
-            .iter()
-            .find(|(e, _)| e.read(cx).session.as_ref().is_some_and(|s| s.project == id))
-        {
+        // So does the one that asks whether to recover it: opened a second
+        // time, the answer to the first question would count for nothing.
+        let shows = |v: &Controller| {
+            v.session.as_ref().is_some_and(|s| s.project == id)
+                || v.mcp.window_recovering(&id) == Some(v.window_key)
+        };
+        if let Some((editor, _)) = live.iter().find(|(e, _)| shows(e.read(cx))) {
             come_forward(editor, cx);
             return Ok(());
         }
