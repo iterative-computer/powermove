@@ -3,7 +3,8 @@
 use crate::{Automation, CaptureRequest, Error, Result};
 pub use pm_exports::{
     AUDIO_FORMATS, ExportChild, FrozenProject, NativeExportChild, SHEET_OPTIONS, VideoDelivered,
-    VideoExportRequest, VideoOptions, captions, captions::delivered, export_file_name, run_video,
+    VideoExportRequest, VideoOptions, captions, captions::delivered, export_file_name, overwrite,
+    run_video,
 };
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};

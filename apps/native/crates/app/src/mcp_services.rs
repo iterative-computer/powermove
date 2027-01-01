@@ -4,6 +4,7 @@ use crate::mcp::Tools;
 use crate::raster_overrides::OverrideWindows;
 use anyhow::{Context, Result as AnyResult};
 use pm_engine_service::jobs::{ExportHandle, ExportRequest, JobSession};
+use pm_export::atomic::AtomicOutput;
 use pm_kernel::media_archive::Archive;
 use pm_kernel::{KernelHandle, Published};
 use pm_mcp::{
@@ -1386,6 +1387,13 @@ fn failed(error: impl std::fmt::Display) -> Error {
         backing: Some("pm-engine-service".into()),
     }
 }
+fn export_cancelled() -> Error {
+    Error {
+        code: "export_cancelled".into(),
+        message: "Export cancelled.".into(),
+        backing: None,
+    }
+}
 /// A finished export's file and what the person is told with it.
 fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
     let status = handle.wait().map_err(failed)?;
@@ -1450,13 +1458,21 @@ impl EngineJobs {
         );
         let cache = pm_audio::SourceCache::new(64 << 20, 0);
         let document = published.snapshot.document.clone();
-        // One file from one graph: a wav, or a wav made into AAC.
-        let write = |graph: pm_audio::MixGraph, out: &std::path::Path| -> Result<u64> {
-            let wav = if m4a {
-                out.with_file_name(format!(".{}.wav", out.file_stem().unwrap_or_default().to_string_lossy()))
-            } else {
-                out.to_path_buf()
-            };
+        let overwrite = pm_mcp::services::overwrite(options.replace);
+        // The sound AAC is made from is written out of sight.
+        let scratch = m4a
+            .then(|| {
+                std::fs::create_dir_all(self.cache.as_path())?;
+                tempfile::tempdir_in(self.cache.as_path())
+            })
+            .transpose()?;
+        // One file from one graph, a wav or a wav made into AAC, beside its
+        // place until every file is ready.
+        let write = |graph: pm_audio::MixGraph, out: &std::path::Path| -> Result<(AtomicOutput, u64)> {
+            let output = AtomicOutput::new(out, overwrite, None).map_err(failed)?;
+            let wav = scratch
+                .as_ref()
+                .map_or_else(|| output.temp_path().to_path_buf(), |folder| folder.path().join("sound.wav"));
             let mut mixer = pm_audio::Mixer::new(
                 pm_audio::MixFormat::stereo(RATE),
                 document.clone(),
@@ -1478,16 +1494,15 @@ impl EngineJobs {
                 let made = std::process::Command::new("/usr/bin/afconvert")
                     .args(["-f", "m4af", "-d", "aac", "-b", &(kbps * 1000).to_string()])
                     .arg(&wav)
-                    .arg(out)
+                    .arg(output.temp_path())
                     .output();
-                let _ = std::fs::remove_file(&wav);
                 match made {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => return Err(failed(format!("AAC encoding failed: {}", String::from_utf8_lossy(&o.stderr).trim()))),
                     Err(e) => return Err(failed(format!("AAC encoding failed: {e}"))),
                 }
             }
-            Ok(clipped)
+            Ok((output, clipped))
         };
         let result = (|| -> Result<pm_mcp::services::VideoDelivered> {
             let graph = pm_audio::MixGraph::build(&document, &comp_id, &mut pm_eval::Evaluator::new(), &cache, &resolver)
@@ -1498,12 +1513,16 @@ impl EngineJobs {
                 .map(|(layer, _, why)| format!("{layer} is silent in the file: {why}"))
                 .collect();
             let mix = request.directory.join(pm_mcp::services::export_file_name(&request.directory, &name, ext, options.replace));
-            let clipped = write(graph.clone(), &mix)?;
+            let (output, clipped) = write(graph.clone(), &mix)?;
+            let mut outputs = vec![output];
             if clipped > 0 {
                 notes.push(format!("{clipped} samples clipped: lower the mix or turn on the limiter (pm.audio.mixLoudness)."));
             }
             if options.stems {
-                let mut stems = vec![];
+                let mut stems: Vec<PathBuf> = vec![];
+                // Two tracks may share a name, and a disk may not tell
+                // "Voice" from "voice": each stem is a file of its own.
+                let mut taken = std::collections::HashSet::from([mix.to_string_lossy().to_lowercase()]);
                 for strip in &graph.strips {
                     let voices: Vec<_> = graph.voices.iter().filter(|v| &v.strip == strip).cloned().collect();
                     if voices.is_empty() {
@@ -1526,16 +1545,31 @@ impl EngineJobs {
                         _ => track,
                     };
                     let alone = pm_audio::MixGraph { voices, master: 1., limit: None, ..graph.clone() };
-                    let path = request.directory.join(pm_mcp::services::export_file_name(
-                        &request.directory,
-                        &format!("{name} - {track}"),
-                        ext,
-                        options.replace,
-                    ));
-                    write(alone, &path)?;
-                    stems.push(path.display().to_string());
+                    let mut nth = 1;
+                    let path = loop {
+                        let stem = if nth == 1 { format!("{name} - {track}") } else { format!("{name} - {track} {nth}") };
+                        let path = request.directory.join(pm_mcp::services::export_file_name(
+                            &request.directory,
+                            &stem,
+                            ext,
+                            options.replace,
+                        ));
+                        if taken.insert(path.to_string_lossy().to_lowercase()) {
+                            break path;
+                        }
+                        nth += 1;
+                    };
+                    outputs.push(write(alone, &path)?.0);
+                    stems.push(path);
                 }
+                let stems: Vec<_> = stems.iter().map(|path| path.display().to_string()).collect();
                 notes.push(format!("Stems: {}", stems.join(" | ")));
+            }
+            if request.cancel.load(Ordering::Acquire) {
+                return Err(export_cancelled());
+            }
+            for output in outputs {
+                output.commit().map_err(failed)?;
             }
             Ok(pm_mcp::services::VideoDelivered {
                 path: mix,
@@ -1555,11 +1589,7 @@ impl EngineJobs {
 impl ExportChild for EngineJobs {
     fn video(&self, request: &VideoExportRequest) -> Result<pm_mcp::services::VideoDelivered> {
         let frozen = &request.snapshot;
-        let cancelled = || Error {
-            code: "export_cancelled".into(),
-            message: "Export cancelled.".into(),
-            backing: None,
-        };
+        let cancelled = export_cancelled;
         if request.cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(cancelled());
         }
@@ -1677,7 +1707,7 @@ impl ExportChild for EngineJobs {
             .or_else(|| project["name"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "Untitled".into());
         let replace = request.options.replace;
-        // A jpeg still is written as png beside it, then converted.
+        // A jpeg still is drawn as png, then converted.
         let jpeg = request.options.format == "jpeg";
         let animation = request.options.format == "gif";
         let sequence = request.options.format == "png-sequence";
@@ -1698,17 +1728,17 @@ impl ExportChild for EngineJobs {
                 "“{shown}” is already there, and a folder is never replaced: give the image sequence another name."
             )));
         }
-        // A gif's frames are drawn out of sight first.
-        let frames_of_gif = animation
+        let out = request.directory.join(&shown);
+        // What a gif or a jpeg is made from is drawn out of sight first.
+        let scratch = (animation || jpeg)
             .then(|| {
                 std::fs::create_dir_all(self.cache.as_path())?;
                 tempfile::tempdir_in(self.cache.as_path())
             })
             .transpose()?;
-        let destination = match &frames_of_gif {
-            Some(folder) => folder.path().join("frame"),
-            None if jpeg => request.directory.join(format!(".{}.png", shown.trim_end_matches(".jpg"))),
-            None => request.directory.join(&shown),
+        let destination = match &scratch {
+            Some(folder) => folder.path().join(if jpeg { "still.png" } else { "frame" }),
+            None => out.clone(),
         };
         // Caption files beside the video, as a person's export writes them.
         let sidecar = match options.captions_sidecar.as_str() {
@@ -1723,13 +1753,13 @@ impl ExportChild for EngineJobs {
                     &published,
                     &options.range,
                     format,
-                    &destination,
+                    &out,
                 )
             })
             .unwrap_or_default();
         // Told before the encode: nothing already there is replaced unless
         // the agent asked to.
-        let existing = crate::export_coordinator::existing_outputs(&destination, &sidecars);
+        let existing = crate::export_coordinator::existing_outputs(&out, &sidecars);
         if !replace && let Some(first) = existing.first() {
             return Err(Error::invalid(format!(
                 "“{}” is already in the export folder, and nothing there is replaced without replace true.",
@@ -1808,28 +1838,25 @@ impl ExportChild for EngineJobs {
         let fps = settings_rate.num as f64 / settings_rate.den as f64;
         let seconds = plan.frames as f64 / fps.max(1e-6);
         let result = finished(handle).and_then(|(path, notes)| {
-            if animation {
-                // Beside its place first: a gif cut off is never left there,
-                // and one it replaces goes to the export archive.
-                let out = request.directory.join(&shown);
-                let overwrite = if replace { pm_export::Overwrite::Replace } else { pm_export::Overwrite::Fail };
-                let output = pm_export::atomic::AtomicOutput::new(&out, overwrite, None).map_err(failed)?;
-                write_gif(&path, output.temp_path(), fps, &|| task.cancelled())
-                    .map_err(|error| if task.cancelled() { cancelled() } else { error })?;
-                output.commit().map_err(failed)?;
-                return Ok((out, notes));
-            }
-            if !jpeg {
+            if scratch.is_none() {
                 return Ok((path, notes));
             }
-            let picture = image::open(&path).map_err(failed)?.to_rgb8();
-            let out = request.directory.join(&shown);
-            let file = std::fs::File::create(&out)?;
-            image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 92)
-                .encode_image(&picture)
-                .map_err(failed)?;
-            let _ = std::fs::remove_file(&path);
-            Ok((out, notes))
+            // Beside its place first: one cut off is never left there, and
+            // one it replaces goes to the export archive.
+            let output = AtomicOutput::new(&out, pm_mcp::services::overwrite(replace), None).map_err(failed)?;
+            if animation {
+                write_gif(&path, output.temp_path(), fps, &|| task.cancelled())
+                    .map_err(|error| if task.cancelled() { cancelled() } else { error })?;
+            } else {
+                let picture = image::open(&path).map_err(failed)?.to_rgb8();
+                let mut file = std::io::BufWriter::new(std::fs::File::create(output.temp_path())?);
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 92)
+                    .encode_image(&picture)
+                    .map_err(failed)?;
+                std::io::Write::flush(&mut file)?;
+            }
+            output.commit().map_err(failed)?;
+            Ok((out.clone(), notes))
         }).and_then(|(path, mut notes)| {
             crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
             // The file read back: its words heard against the edit's, every
