@@ -10160,6 +10160,19 @@ fn models_a_project_opens_with_are_not_new_imports() {
     panels.close();
     actor.shutdown();
 }
+
+/// Without the Store sandbox a confined graph must fail before it gets a
+/// realm, even with grants. Never substitute a local run for that graph.
+fn assert_store_refused(panels: &Builtins, id: &str, graph: &Value) {
+    assert!(matches!(
+        panels.mount_extension(id, graph, None),
+        Err(Error::Invalid("Store confinement isn't available on this system"))
+    ));
+    assert!(matches!(panels.realm_of(id), Err(Error::Closed)));
+    assert!(!panels.broker.extensions.shared().contains(id));
+    assert!(!panels.broker.confined.shared().contains(id));
+}
+
 /// The same source draws the same surface tree whether it runs here or in a
 /// confined helper: only where the JavaScript runs differs.
 #[test]
@@ -10216,13 +10229,16 @@ fn a_confined_store_extension_commits_the_same_surface_tree_as_a_local_one() {
         publication.surface.nodes().clone()
     };
     let local = drawn(&mut panels, false);
-    let confined = drawn(&mut panels, true);
     assert!(
         local
             .values()
             .any(|n| n.props.get("control") == Some(&json!("section")))
     );
-    assert_eq!(local, confined);
+    if cfg!(target_os = "macos") {
+        assert_eq!(local, drawn(&mut panels, true));
+    } else {
+        assert_store_refused(&panels, "tally", &graph(true));
+    }
     panels.close();
     actor.shutdown();
 }
@@ -10282,6 +10298,13 @@ fn a_confined_store_extension_draws_natively_and_calls_only_what_it_was_granted(
             })
         })
     });
+    if !cfg!(target_os = "macos") {
+        assert_store_refused(&panels, "tally", &graph);
+        assert!(asked.lock().unwrap().is_empty());
+        panels.close();
+        actor.shutdown();
+        return;
+    }
     finish(panels.mount_extension("tally", &graph, None).unwrap());
     let text = |publication: &Publication| -> Vec<String> {
         let surface = &publication.surface;
@@ -10723,6 +10746,12 @@ fn a_confined_extension_without_grants_reaches_only_allowlisted_routes() {
             "index.tsx": {"powermove/jsx-runtime":"runtime:powermove/jsx-runtime"}
         }
     });
+    if !cfg!(target_os = "macos") {
+        assert_store_refused(&panels, "probe", &graph);
+        panels.close();
+        actor.shutdown();
+        return;
+    }
     finish(panels.mount_extension("probe", &graph, None).unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);
     let reached: Vec<String> = loop {
@@ -10840,6 +10869,15 @@ fn web_fetch_works_locally_and_confined_under_network() {
         note
     };
     assert_eq!(note(&mut panels, false), "fetched pong");
+    if !cfg!(target_os = "macos") {
+        assert_store_refused(&panels, "pinger", &graph(true));
+        *network.lock().unwrap() = false;
+        assert_store_refused(&panels, "pinger", &graph(true));
+        assert_eq!(*asked.lock().unwrap(), [("https://example.com/ping".to_owned(), false)]);
+        panels.close();
+        actor.shutdown();
+        return;
+    }
     assert_eq!(note(&mut panels, true), "fetched pong");
     *network.lock().unwrap() = false;
     let refused = note(&mut panels, true);

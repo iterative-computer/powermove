@@ -1983,7 +1983,8 @@ mod tests {
             .query(&identity, &Query::Project, Some(&["tool".into()]), None)
             .unwrap();
         assert_eq!(snap.value["tool"], "select");
-        assert_eq!(snap.value["defaults"]["text"]["font"], "SF Pro Display");
+        let default_font = if cfg!(target_os = "linux") { "Inter" } else { "SF Pro Display" };
+        assert_eq!(snap.value["defaults"]["text"]["font"], default_font);
 
         // The comments channel: every thread, as the sidebar lists it.
         let comments = |data: &mut super::Data| {

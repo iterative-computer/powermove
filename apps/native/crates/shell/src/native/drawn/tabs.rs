@@ -942,7 +942,10 @@ impl Chrome {
                 MenuEntry::item(&name[from..], tab.window.to_string()).checked(tab.selected)
             })
             .collect();
-        self.menu("shell.toolbar.tabs.all", rows, window, cx, |number, _, cx| {
+        // Window ▸ Show All Tabs works even when every tab fits on the strip.
+        let more = "shell.toolbar.tabs.all";
+        let anchor = if self.place(more).is_some() { more } else { "shell.toolbar.menu" };
+        self.menu(anchor, rows, window, cx, |number, _, cx| {
             if let Ok(number) = number.parse() {
                 choose(number, cx);
             }
