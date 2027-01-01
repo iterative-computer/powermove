@@ -7,7 +7,7 @@
 # The script runs in the desktop, with these at hand:
 #   shot <file.png>          a picture of the whole screen
 #   move <x> <y>             the pointer, in the screen's pixels
-#   click [left|right|middle]
+#   click [left|right|middle], and press, release: what is moved between is a pull
 #   wheel <notches>          down, or up when negative
 #   type <text>, key <name>  wtype: `key Return`, `key -M ctrl z -m ctrl`
 #   resize <w> <h>           the focused window, which floats
@@ -34,14 +34,16 @@ CONF
 fi
 
 shot() { grim "$1"; }
-move() { swaymsg -q "seat - cursor set $1 $2"; }
-click() {
+move() { "$(dirname "$0")/pointer.py" move "$1" "$2"; }
+button() {
   local button=button1
-  [[ "${1:-left}" != right ]] || button=button3
-  [[ "${1:-left}" != middle ]] || button=button2
-  swaymsg -q "seat - cursor press $button"
-  swaymsg -q "seat - cursor release $button"
+  [[ "${2:-left}" != right ]] || button=button3
+  [[ "${2:-left}" != middle ]] || button=button2
+  swaymsg -q "seat - cursor $1 $button"
 }
+press() { button press "$@"; }
+release() { button release "$@"; }
+click() { press "$@"; release "$@"; }
 wheel() { "$(dirname "$0")/pointer.py" wheel "$1"; }
 type() { wtype -- "$1"; }
 key() { if (($# == 1)); then wtype -k "$1"; else wtype "$@"; fi; }
