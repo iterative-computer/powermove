@@ -720,7 +720,11 @@ impl WaylandWindowState {
 
     pub fn primary_output_scale(&mut self) -> i32 {
         let mut scale = 1;
-        let mut current_output = self.display.take();
+        // The screen it was on counts only while the window is still there.
+        let mut current_output = self
+            .display
+            .take()
+            .filter(|(id, _)| self.outputs.is_empty() || self.outputs.contains_key(id));
         for (id, output) in self.outputs.iter() {
             if let Some((_, output_data)) = &current_output {
                 if output.scale > output_data.scale {
@@ -1466,34 +1470,14 @@ impl WaylandWindowStatePtr {
 
                 state.outputs.insert(id, output.clone());
 
-                let scale = state.primary_output_scale();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                self.request_redraw();
+                drop(state);
+                self.follow_outputs();
             }
             wl_surface::Event::Leave { output } => {
                 state.outputs.remove(&output.id());
 
-                let scale = state.primary_output_scale();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                self.request_redraw();
+                drop(state);
+                self.follow_outputs();
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
                 // We use `WpFractionalScale` instead to set the scale if it's available
@@ -1506,6 +1490,26 @@ impl WaylandWindowStatePtr {
             }
             _ => {}
         }
+    }
+
+    /// The surface came onto a screen or left one.
+    fn follow_outputs(&self) {
+        let mut state = self.state.borrow_mut();
+        let scale = state.primary_output_scale();
+        state.update_subpixel_layout();
+        // The screens' whole numbers count only where nobody tells the window
+        // its scale: `WpFractionalScale` or `PreferredBufferScale` do. Taken
+        // beside a fractional scale, a window at 1.25 was drawn at 2.
+        let told = state.globals.fractional_scale_manager.is_some()
+            || state.surface.version() >= wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE;
+        if !told {
+            state.surface.set_buffer_scale(scale);
+        }
+        drop(state);
+        if !told {
+            self.rescale(scale as f32);
+        }
+        self.request_redraw();
     }
 
     pub fn handle_ime(&self, ime: ImeInput) {

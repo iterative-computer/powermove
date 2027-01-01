@@ -89,9 +89,9 @@ use super::{
 };
 
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, LinuxClient, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
+    Clicks, LinuxClient, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
     SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
+    keystroke_from_xkb, keystroke_underlying_dead_key,
     modifiers_from_xkb, new_xkb_context, open_uri_internal, paths_from_uri_list,
     read_fd_with_timeout, reveal_path_internal, uri_list_from_paths,
     wayland::{
@@ -351,7 +351,7 @@ pub(crate) struct WaylandClientState {
     compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
-    click: ClickState,
+    clicks: Clicks,
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
@@ -402,13 +402,6 @@ pub(crate) struct ExternalDrag {
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
     uri_list_from_paths(paths.entries().iter().map(|(path, _)| path))
-}
-
-pub struct ClickState {
-    last_mouse_button: Option<MouseButton>,
-    last_click: u32,
-    last_location: Point<Pixels>,
-    current_count: usize,
 }
 
 pub(crate) struct KeyRepeat {
@@ -954,12 +947,7 @@ impl WaylandClient {
                 position: Point::default(),
             },
             external_drag: None,
-            click: ClickState {
-                last_click: 0,
-                last_mouse_button: None,
-                last_location: Point::default(),
-                current_count: 0,
-            },
+            clicks: Clicks::default(),
             repeat: KeyRepeat {
                 characters_per_second: 16,
                 delay: Duration::from_millis(500),
@@ -2289,35 +2277,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 state = client.borrow_mut();
                             }
                         }
-                        let click_elapsed = time.wrapping_sub(state.click.last_click);
-
-                        if click_elapsed < DOUBLE_CLICK_INTERVAL
-                            && state
-                                .click
-                                .last_mouse_button
-                                .is_some_and(|prev_button| prev_button == button)
-                            && is_within_click_distance(
-                                state.click.last_location,
-                                state.mouse_location.unwrap(),
-                            )
-                        {
-                            state.click.current_count += 1;
-                        } else {
-                            state.click.current_count = 1;
-                        }
-
-                        state.click.last_click = time;
-                        state.click.last_mouse_button = Some(button);
-                        state.click.last_location = state.mouse_location.unwrap();
+                        let position = state.mouse_location.unwrap();
+                        let click_count = state.clicks.press(button, position, time);
 
                         state.button_pressed = Some(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseDown(MouseDownEvent {
                                 button,
-                                position: state.mouse_location.unwrap(),
+                                position,
                                 modifiers: state.modifiers,
-                                click_count: state.click.current_count,
+                                click_count,
                                 first_mouse: state.enter_token.take().is_some(),
                             });
                             drop(state);
@@ -2332,7 +2302,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 button,
                                 position: state.mouse_location.unwrap(),
                                 modifiers: state.modifiers,
-                                click_count: state.click.current_count,
+                                click_count: state.clicks.count,
                             });
                             drop(state);
                             window.handle_input(input);
