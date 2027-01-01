@@ -6,6 +6,7 @@ import { sizeOf } from "./link";
 import { LinkRows } from "./link-page";
 import type { ExportModel, Options } from "./model";
 import {
+  type Codec,
   audioCodings,
   builtIns,
   colorNote,
@@ -141,7 +142,7 @@ function presetRows(model: ExportModel, busy: boolean, watch: Watch) {
       options: p.set as Partial<Options>,
     }));
   const offered = ({ v, label, options }: (typeof saved)[number]) => {
-    const why = !s.capabilities[options.format!].available
+    const why = !model.makes(options as Options)
       ? s.capabilities[options.format!].reason
       : model.linking && !model.plays(options)
         ? NOT_IN_A_PAGE
@@ -300,16 +301,19 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
         (f.v === o.format || !s.capabilities[f.v].never),
     )
     .flatMap((f) => {
-      const { available, reason } = s.capabilities[f.v];
-      const row = (option: UI.Option) =>
-        available
+      const row = (option: UI.Option, codec?: Codec) =>
+        model.makes({ format: f.v, codec })
           ? option
-          : { ...option, disabled: true, detail: reason ?? "" };
+          : {
+              ...option,
+              disabled: true,
+              detail: s.capabilities[f.v].reason ?? "",
+            };
       // H.264 carries no HDR: in HDR an MP4 is HEVC.
       return f.v === "mp4"
         ? [
-            ...(hdr ? [] : [row(f)]),
-            forPage(row(hevc), false),
+            ...(hdr ? [] : [row(f, "h264")]),
+            forPage(row(hevc, "hevc"), false),
           ]
         : [forPage(row(f), false)];
     });
