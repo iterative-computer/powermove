@@ -11,6 +11,8 @@ pub(super) struct Picker {
     /// Hue in turns, then strength and brightness: a grey keeps its hue.
     hsv: [f32; 3],
     hex: Entity<TextField>,
+    /// The keyboard, once a press took it from the number: for Escape and Tab.
+    focus: FocusHandle,
     hand: Option<Part>,
     plane: Rc<Cell<Bounds<Pixels>>>,
     bar: Rc<Cell<Bounds<Pixels>>>,
@@ -65,6 +67,7 @@ fn grab(
         cx.stop_propagation();
         if let Some(picker) = &mut c.picker {
             picker.hand = Some(part);
+            picker.focus.focus(window, cx);
         }
         c.pick(event.position, cx);
     }
@@ -124,6 +127,7 @@ impl NativeControl {
         self.picker = Some(Picker {
             hsv: to_hsv(self.colour()),
             hex: field,
+            focus: cx.focus_handle(),
             hand: None,
             plane: Rc::default(),
             bar: Rc::default(),
@@ -263,6 +267,7 @@ impl NativeControl {
         .size_0();
         let card = div()
             .id("colour-picker")
+            .track_focus(&picker.focus)
             .occlude()
             .flex()
             .flex_col()
@@ -297,9 +302,13 @@ impl NativeControl {
                 }
             }))
             // A press on the card is its own, not the well's under it.
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
+            .on_mouse_down(MouseButton::Left, {
+                let focus = picker.focus.clone();
+                move |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    focus.focus(window, cx);
+                }
             })
             .on_mouse_down_out(cx.listener(move |c, event: &MouseDownEvent, window, cx| {
                 // A press on the well itself closes it there.
