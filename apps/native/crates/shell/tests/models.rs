@@ -191,7 +191,16 @@ fn menu_matches_every_w1_equivalent_and_installs_every_command() {
     let rows: Vec<_> = doc.lines().filter(|s| s.starts_with("| M0")).collect();
     let equivalents = menu::equivalents();
     assert_eq!(rows.len(), 35);
+    #[cfg(target_os = "macos")]
     assert_eq!(equivalents.len(), 35);
+    // Hide and Hide Others are AppKit roles. Neither has a Linux equivalent.
+    #[cfg(not(target_os = "macos"))]
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| !matches!(row.split('|').nth(3).map(str::trim), Some("hide" | "hideOthers")))
+        .collect();
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!((rows.len(), equivalents.len()), (33, 33));
     let installed: Vec<_> = menu::menus().into_iter().flat_map(|(_, i)| i).collect();
     for (row, e) in rows.iter().zip(equivalents) {
         let c: Vec<_> = row.split('|').map(str::trim).collect();
