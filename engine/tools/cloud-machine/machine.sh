@@ -23,7 +23,8 @@ with_libraries() {
   local to="$1" file
   shift
   mkdir -p "$to"
-  { ldd "$@" | grep -o '/[^ ]*\.so[^ ]*' || true; } | sort -u | while read -r file; do
+  # One at a time: of several, ldd says each one's own name too.
+  for file; do ldd "$file" | grep -o '/[^ ]*\.so[^ ]*' || true; done | sort -u | while read -r file; do
     cp -Ln "$file" "$to/$(basename "$file")"
   done
 }

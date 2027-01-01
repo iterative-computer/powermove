@@ -124,10 +124,11 @@ def set_up():
 def ask_tests():
     """Whether the card's own compiler gets our shaders right: a driver has given wrong colours without an error."""
     engine, = glob.glob(f"{HERE}/engines/*")
-    env = {"HOME": "/tmp", "LD_LIBRARY_PATH": f"{engine}/lib", "PATH": os.environ["PATH"]}
+    env = {"HOME": "/tmp", "LD_LIBRARY_PATH": f"{engine}/lib", "PATH": os.environ["PATH"], "POWERMOVE_GLSL_COMPILER": f"{engine}/bin/pm-glsl-compiler"}
     for path in sorted(glob.glob(f"{KIT}/tests/*")):
         began = time.time()
-        code, out, why = run(path, "--test-threads", "1", limit=min(150, left() / 4), env=env)
+        # Those of the tests' own helpers want the source beside them.
+        code, out, why = run(path, "--test-threads", "1", "--skip", "support::", limit=min(150, left() / 4), env=env)
         said["tests"][os.path.basename(path)] = {
             "code": code, "passed": len(re.findall(r"\.\.\. ok$", out, re.M)), "failed": re.findall(r"^    (\w[\w:]*)$", out.rpartition("failures:")[2], re.M)[:60],
             "why": "" if code == 0 else (out[-1500:] + why[-500:]), "seconds": time.time() - began}
