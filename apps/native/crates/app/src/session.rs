@@ -1474,8 +1474,14 @@ fn saved_where(path: &std::path::Path) -> String {
     let folder = path
         .parent()
         .and_then(std::path::Path::file_name)
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "your Mac".into());
+        .map(|n| n.to_string_lossy().into_owned());
+    if cfg!(target_os = "linux") {
+        return match folder {
+            Some(folder) => format!("Saved “{file}” in {folder}."),
+            None => format!("Saved “{file}”."),
+        };
+    }
+    let folder = folder.unwrap_or_else(|| "your Mac".into());
     format!("Saved “{file}” in {folder}. File ▸ Show in Finder shows it.")
 }
 #[cfg(test)]
@@ -1497,6 +1503,9 @@ mod first_save_tests {
     #[test]
     fn a_save_to_a_chosen_place_says_where() {
         let note = super::saved_where(std::path::Path::new("/Users/someone/Movies/Paper.pmv"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(note, "Saved “Paper.pmv” in Movies.");
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(note, "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it.");
     }
 }
