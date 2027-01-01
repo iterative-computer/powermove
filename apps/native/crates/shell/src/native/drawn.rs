@@ -25,7 +25,7 @@ mod title_bar;
 mod toolbar;
 mod viewer_slot;
 pub(crate) use popup::show_choices;
-pub use popup::{PopupAt, menu_overlay, popup, show_popup, show_popup_with_icons};
+pub use popup::{PopupAt, is_open as menu_open, menu_overlay, popup, show_popup, show_popup_with_icons};
 pub use preferences::{set_viewer_preference, viewer_preference};
 pub use viewer_slot::ViewerPlace;
 

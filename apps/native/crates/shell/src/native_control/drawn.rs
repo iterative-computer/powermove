@@ -980,6 +980,13 @@ impl NativeControl {
         }
         cx.notify();
     }
+    /// A pull is on, or a press that has slid off: the pointer is this
+    /// control's, wherever it is.
+    fn pulling(&self) -> bool {
+        self.pulled.is_some()
+            || self.hold == Some(None)
+            || self.picker.as_ref().is_some_and(|p| p.hand.is_some())
+    }
     /// The pointer moved, anywhere in the window.
     fn mouse_moved(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let held = event.pressed_button == Some(MouseButton::Left);
@@ -1476,6 +1483,7 @@ impl Render for NativeControl {
             .child(self.followed(cx))
             .child(face)
             .children(self.draw_picker(&kit, cx))
+            .children(self.pulling().then(|| sheet(window)))
             .when(on && !typed, |d| {
                 d.on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             })
@@ -1484,6 +1492,19 @@ impl Render for NativeControl {
             })
             .child(kit.settle())
     }
+}
+
+/// A clear sheet over the whole window: nothing under it lights up, says its
+/// name or scrolls while a pull passes over it.
+fn sheet(window: &Window) -> AnyElement {
+    let room = window.viewport_size();
+    deferred(
+        anchored()
+            .position(Point::default())
+            .child(div().w(room.width).h(room.height).occlude()),
+    )
+    .priority(1000usize)
+    .into_any_element()
 }
 
 /// What is drawn later lies over what is drawn before: nothing to hide.

@@ -47,6 +47,22 @@ pub fn optional_features() -> wgpu::Features {
         | wgpu::Features::PIPELINE_CACHE
 }
 
+/// Where adapters come from. Off the Mac the process keeps its first one:
+/// NVIDIA's Vulkan driver is unloaded with the last instance, and crashes
+/// when another thread makes a new one meanwhile.
+fn instance() -> wgpu::Instance {
+    let new = || {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
+        wgpu::Instance::new(desc)
+    };
+    if cfg!(target_os = "macos") {
+        return new();
+    }
+    static KEPT: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+    KEPT.get_or_init(new).clone()
+}
+
 impl Gpu {
     /// A device on the high-performance adapter: Metal on the Mac, Vulkan on Linux.
     pub fn new(label: &str) -> Result<Gpu, DeviceError> {
@@ -61,10 +77,7 @@ impl Gpu {
     }
 
     fn adapter() -> Result<wgpu::Adapter, DeviceError> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(desc);
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        pollster::block_on(instance().request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))
