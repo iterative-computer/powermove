@@ -63,6 +63,10 @@ impl LinuxClient for HeadlessClient {
         Box::new(LinuxKeyboardLayout::new("unknown".into()))
     }
 
+    fn screens(&self) -> (u32, f32) {
+        (0, 1.)
+    }
+
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         vec![self.0.borrow().display.clone()]
     }

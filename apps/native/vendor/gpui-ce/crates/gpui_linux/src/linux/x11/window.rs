@@ -1225,12 +1225,14 @@ impl X11WindowStatePtr {
     pub fn refresh(&self, request_frame_options: RequestFrameOptions) {
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
+            gpui_wgpu::feel::set_frame_start();
             fun(request_frame_options);
             self.callbacks.borrow_mut().request_frame = Some(fun);
         }
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
+        gpui_wgpu::feel::observed_input(&input);
         if self.is_blocked() {
             return;
         }

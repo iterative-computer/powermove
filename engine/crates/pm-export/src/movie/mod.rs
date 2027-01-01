@@ -13,6 +13,7 @@ mod encoder;
 pub use encoder::prepare_openh264;
 mod mux;
 mod reader;
+pub mod recording;
 #[cfg(test)]
 mod tests;
 

@@ -74,13 +74,6 @@ fn append_bounded_panic_log(path: &Path, entry: &str) {
     }
 }
 
-/// Where the program lies in memory: its headers are in its first page.
-#[cfg(target_os = "linux")]
-fn program_start() -> u64 {
-    // SAFETY: reads a number the kernel gave this process.
-    (unsafe { libc::getauxval(libc::AT_PHDR) }) & !0xfff
-}
-
 /// A crash that is no panic, in our code or a library's, leaves its own file
 /// in a folder of its own: the Error Log takes `diagnostics` only as it made it.
 #[cfg(target_os = "linux")]
@@ -128,7 +121,7 @@ fn install_local_panic_log(profile: &Path, app_version: &str, build: &str) {
             // The packed program holds no names: its addresses are read with
             // the debug file of the same build (tools/linux/trace.py).
             #[cfg(target_os = "linux")]
-            let bt = format!("program at {:#x}\n{bt:#}", program_start());
+            let bt = format!("program at {:#x}\n{bt:#}", pm_telemetry::process::program().map_or(0, |p| p.start));
             #[cfg(not(target_os = "linux"))]
             let bt = bt.to_string();
             let entry = format_local_panic_entry(
@@ -151,12 +144,25 @@ fn install_local_panic_log(profile: &Path, app_version: &str, build: &str) {
 /// The bytes the app holds on the graphics card, where they can be asked for.
 pub type CardBytes = Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>;
 
-/// The mode telemetry runs in this session.
+/// Which Powermove this is, as its package says: only the one that is given
+/// out has the file (`package.py --release`), as on the Mac only that bundle
+/// has the shipped identity. Anything built or packed otherwise has none, and
+/// sends nothing.
+#[cfg(target_os = "linux")]
+fn packaged() -> Option<String> {
+    let program = std::env::current_exe().ok()?;
+    let id = std::fs::read_to_string(program.parent()?.parent()?.join("share/powermove/id")).ok()?;
+    Some(id.trim().to_owned())
+}
+
+/// The mode telemetry runs in this session. `graphics`: the card and its
+/// driver, where the chip's name doesn't say them.
 pub fn init(
     profile: &Path,
     info_plist: Option<&str>,
     development: bool,
     metal_bytes: CardBytes,
+    graphics: Option<(String, String)>,
 ) -> pm_telemetry::Mode {
     let marked = info_plist.is_some_and(|plist| {
         plist.contains("<key>PMRequireProfile</key>") || plist.contains("<key>PMLaneProfile</key>")
@@ -168,8 +174,12 @@ pub fn init(
         let end = after[start..].find("</string>")?;
         Some(after[start..start + end].trim().to_owned())
     };
+    let bundle_id = plist_string("CFBundleIdentifier");
+    #[cfg(target_os = "linux")]
+    let bundle_id = bundle_id.or_else(packaged);
+    // Known once there is a window (`install`).
     #[cfg(not(target_os = "macos"))]
-    let displays = (1, 1.);
+    let displays = None;
     #[cfg(target_os = "macos")]
     let displays = objc2::MainThreadMarker::new()
         .map(|mtm| {
@@ -180,7 +190,7 @@ pub fn init(
                 .fold(1f32, f32::max);
             (screens.len() as u32, scale)
         })
-        .unwrap_or((1, 1.));
+        .or(Some((1, 1.)));
     let app_version = plist_string("CFBundleShortVersionString")
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
     let build = env!("PM_BUILD_COMMIT").to_owned();
@@ -189,11 +199,12 @@ pub fn init(
         profile: profile.to_owned(),
         app_version,
         build,
-        bundle_id: plist_string("CFBundleIdentifier"),
+        bundle_id,
         headless: false,
         development: development || marked,
         debug_build: cfg!(debug_assertions),
         displays,
+        graphics,
         metal_bytes,
     })
 }
@@ -245,11 +256,19 @@ pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
         }
     })
     .detach();
+    #[cfg(target_os = "linux")]
+    beat_the_queue(cx);
     follow_activity(cx);
     let first_window_ms = pm_telemetry::since_process_start_ms();
     window.on_next_frame(move |window, _| {
         // The frame after the first one: the first has been presented.
-        window.on_next_frame(move |_, _| {
+        window.on_next_frame(move |_window, _cx| {
+            #[cfg(target_os = "linux")]
+            {
+                let (count, largest) = _cx.screens();
+                let scale = if count == 1 { _window.scale_factor() } else { largest };
+                pm_telemetry::screens(count, scale, _cx.compositor_name());
+            }
             let [shown, finished] = [0, 1].map(|i| WELCOME[i].load(Ordering::Relaxed));
             let (window, interactive) = launch_times(
                 shown,
@@ -290,14 +309,46 @@ fn force(failure: &str) {
     }
 }
 
+/// The main thread's second heartbeat (`main_thread::post_queue_beats`): a
+/// task that only a thread of its own wakes, without the shared timers.
+#[cfg(target_os = "linux")]
+fn beat_the_queue(cx: &mut gpui::App) {
+    let (post, posted) = async_channel::bounded(1);
+    cx.spawn(async move |_| {
+        while posted.recv().await.is_ok() {
+            pm_telemetry::main_thread::queue_answered();
+        }
+    })
+    .detach();
+    let _ = std::thread::Builder::new().name("pm-main-queue-beat".into()).spawn(move || {
+        pm_telemetry::main_thread::post_queue_beats(|| {
+            let _ = post.try_send(());
+        })
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+thread_local! {
+    static SETTINGS: std::cell::Cell<Option<gpui::AnyWindowHandle>> = const { std::cell::Cell::new(None) };
+}
+/// The Settings window, for a `hang`'s surface.
+#[cfg(not(target_os = "macos"))]
+pub fn settings_opened(window: gpui::AnyWindowHandle) {
+    SETTINGS.set(Some(window));
+}
+
 #[cfg(not(target_os = "macos"))]
 fn follow_activity(cx: &mut gpui::App) {
     let timer = cx.background_executor().clone();
     cx.spawn(async move |cx| {
         loop {
-            let front = cx.update(|cx| cx.active_window().is_some());
+            let window = cx.update(|cx| cx.active_window());
+            let front = window.is_some();
             crate::gpui_system::note_front(front);
             pm_telemetry::set_active(front);
+            if front {
+                pm_telemetry::note_settings_key(window == SETTINGS.get());
+            }
             timer.timer(Duration::from_millis(250)).await;
         }
     })

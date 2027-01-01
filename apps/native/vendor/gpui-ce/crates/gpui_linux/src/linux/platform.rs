@@ -56,6 +56,7 @@ pub(crate) trait LinuxClient {
     fn with_common<R>(&self, f: impl FnOnce(&mut LinuxCommon) -> R) -> R;
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout>;
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>>;
+    fn screens(&self) -> (u32, f32);
     #[allow(unused)]
     fn display(&self, id: DisplayId) -> Option<Rc<dyn PlatformDisplay>>;
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>>;
@@ -356,6 +357,10 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
 
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
         self.inner.primary_display()
+    }
+
+    fn screens(&self) -> (u32, f32) {
+        self.inner.screens()
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {

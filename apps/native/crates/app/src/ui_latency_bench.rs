@@ -2021,7 +2021,8 @@ fn telemetry_for_the_bench() {
         headless: false,
         development: true,
         debug_build: cfg!(debug_assertions),
-        displays: (1, 2.),
+        displays: Some((1, 2.)),
+        graphics: None,
         metal_bytes: None,
     });
     assert_eq!(mode, pm_telemetry::Mode::Internal, "build the bench with --features telemetry");

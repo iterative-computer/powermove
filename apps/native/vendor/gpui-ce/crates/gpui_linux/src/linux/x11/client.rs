@@ -1554,6 +1554,18 @@ impl LinuxClient for X11Client {
         Box::new(state.keyboard_layout.clone())
     }
 
+    /// X calls all the monitors together one screen, with one scale.
+    fn screens(&self) -> (u32, f32) {
+        let state = self.0.borrow();
+        let root = state.xcb_connection.setup().roots[state.x_root_index].root;
+        let monitors = state
+            .xcb_connection
+            .randr_get_monitors(root, true)
+            .ok()
+            .and_then(|asked| asked.reply().ok());
+        (monitors.map_or(1, |all| all.monitors.len() as u32), state.scale_factor)
+    }
+
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         let state = self.0.borrow();
         let setup = state.xcb_connection.setup();

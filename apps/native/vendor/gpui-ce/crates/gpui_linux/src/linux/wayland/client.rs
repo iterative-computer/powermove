@@ -1013,6 +1013,12 @@ impl LinuxClient for WaylandClient {
         Box::new(self.0.borrow().keyboard_layout.clone())
     }
 
+    fn screens(&self) -> (u32, f32) {
+        let outputs = &self.0.borrow().outputs;
+        let scale = outputs.values().map(|output| output.scale).max();
+        (outputs.len() as u32, scale.unwrap_or(1) as f32)
+    }
+
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.0
             .borrow()

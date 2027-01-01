@@ -425,6 +425,7 @@ export class SettingsModel {
     if (this.publication.drawn)
       return sections.filter((s) =>
         s === "account" || s === "general" || s === "playback" || s === "agents" || s === "extensions" ||
+        s === "privacy" ||
         ((s === "providers" || s === "workspaces") &&
           (this.publication.rows ?? []).some((r) => r.section === s)) ||
         (s === "shortcuts" && !!this.publication.shortcuts) ||

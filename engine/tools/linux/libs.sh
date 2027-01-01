@@ -17,8 +17,11 @@
 #
 # PM_LOSSLESS=1 adds FFV1, for pm-export's `lossless` tests. Never ship that.
 # PM_PROGRAMS=1 adds what the app has beside it and the cloud has not: ffmpeg
-# and ffprobe over the same libraries, for a video's picture, its filmstrip and
-# what an agent sees and hears of a file. They encode pictures and raw frames.
+# and ffprobe over the same libraries, for a video's picture, its filmstrip,
+# what an agent sees and hears of a file, and proxies (pm-proxy), which zimg
+# scales. They encode pictures, raw frames and PCM. zimg takes autoconf, automake
+# and libtool, which the app's image has. Both together add what the tests make
+# their clips with.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -107,6 +110,14 @@ build_jpeg() {
     -DWITH_TURBOJPEG=ON -DWITH_JAVA=OFF -DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DWITH_SIMD=ON
   cmake --build "$WORK/build/jpeg" --target turbojpeg-static -j "$JOBS"
 }
+build_zimg() {
+  cd "$WORK/src/zimg"
+  ./autogen.sh
+  STL_LIBS="-lstdc++ -lm" CFLAGS="$FLAGS" CXXFLAGS="$FLAGS" ./configure --prefix="$P" --libdir="$P/lib" \
+    --enable-static --disable-shared --with-pic
+  make -j"$JOBS"
+  make install
+}
 build_openh264() {
   local from="$WORK/src/openh264" version
   version="$(awk '$1 == "openh264" { print $2 }' "$LINUX_LOCK")"
@@ -121,7 +132,7 @@ build_ffmpeg() {
   export CPATH="$WORK/src/vulkan-headers/include"
   make -C "$WORK/src/nv-codec-headers" PREFIX="$P" install
   cd "$WORK/src/ffmpeg"
-  local kinds=()
+  local kinds=() needed=()
   [[ -z "${PM_LOSSLESS:-}" ]] || kinds+=(--enable-encoder=ffv1 --enable-decoder=ffv1)
   # The last line of the filters is what ffmpeg puts in by itself: for a turned
   # video, and for where a stretch begins and ends.
@@ -131,6 +142,14 @@ build_ffmpeg() {
       --enable-filter=format,aformat,null,anull,trim,atrim,transpose,rotate,hflip,vflip
       --enable-encoder=png,mjpeg,rawvideo,pcm_s16le,wrapped_avframe
       --enable-muxer=image2,image2pipe,rawvideo,pcm_s16le,null)
+    # Proxies: their scaler, their colours, the card, the source's own PCM and
+    # the sum that compares it.
+    kinds+=(--enable-libzimg --enable-filter=zscale,setparams,hwupload
+      --enable-encoder=pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_s16be,pcm_s24be,pcm_s32be
+      --enable-muxer=hash --enable-demuxer=image2,rawvideo,pcm_f32le)
+    needed+=(ZSCALE_FILTER HWUPLOAD_FILTER HASH_MUXER IMAGE2_DEMUXER)
+    [[ -z "${PM_LOSSLESS:-}" ]] || kinds+=(--enable-avdevice --enable-indev=lavfi --enable-decoder=wrapped_avframe
+      --enable-filter=testsrc2,color,sine,select --enable-encoder=qtrle --enable-muxer=matroska)
   else
     kinds+=(--disable-avfilter)
   fi
@@ -163,7 +182,7 @@ build_ffmpeg() {
     grep -qE "^#define $forbidden 0$" config.h config_components.h || { echo "$forbidden is not 0" >&2; exit 1; }
   done
   for component in H264_NVENC_ENCODER HEVC_NVENC_ENCODER H264_VULKAN_ENCODER HEVC_VULKAN_ENCODER \
-    LIBOPENH264_ENCODER PRORES_DECODER DPX_DECODER PSD_DECODER TARGA_DECODER IMAGE_DPX_PIPE_DEMUXER IMAGE_PSD_PIPE_DEMUXER CAF_DEMUXER; do
+    LIBOPENH264_ENCODER PRORES_DECODER DPX_DECODER PSD_DECODER TARGA_DECODER IMAGE_DPX_PIPE_DEMUXER IMAGE_PSD_PIPE_DEMUXER CAF_DEMUXER "${needed[@]}"; do
     grep -qE "^#define CONFIG_${component} 1$" config_components.h || { echo "missing $component" >&2; exit 1; }
   done
   make -j"$JOBS"
@@ -191,7 +210,7 @@ build_oidn() {
   cp -R "$from/include" "$OUT/oidn/"
 }
 
-for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo nv-codec-headers vulkan-headers openh264 ffmpeg "${OIDN[@]}"; do source_of "$name" & pids+=($!); done
+for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo nv-codec-headers vulkan-headers openh264 ffmpeg ${PM_PROGRAMS:+zimg} "${OIDN[@]}"; do source_of "$name" & pids+=($!); done
 for pid in "${pids[@]}"; do wait "$pid"; done
 
 # Ends at the first command that fails, which `build_x || …` would not.
@@ -201,7 +220,7 @@ build() {
 }
 # The small ones beside each other, then FFmpeg over them.
 pids=()
-for name in zlib libvpx opus dav1d openexr jpeg oidn openh264; do
+for name in zlib libvpx opus dav1d openexr jpeg oidn openh264 ${PM_PROGRAMS:+zimg}; do
   build "$name" &
   pids+=($!)
 done

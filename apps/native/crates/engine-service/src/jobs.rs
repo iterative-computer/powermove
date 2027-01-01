@@ -1174,6 +1174,9 @@ fn end_with_parent() {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 // SAFETY: as above.
                 if unsafe { libc::getppid() } != parent {
+                    // The messages ended with it, which cancels the job: it
+                    // takes its unfinished file away and goes by itself.
+                    std::thread::sleep(std::time::Duration::from_secs(2));
                     leave(0);
                 }
             }

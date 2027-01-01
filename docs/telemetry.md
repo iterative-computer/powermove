@@ -18,14 +18,18 @@ address is discarded by the server.
 
 ## Who you are
 
-A random install id made on your Mac. If you sign in to a Powermove Account,
-that id is joined to the account's anonymous id (never the e-mail), so your
-Macs count as one person.
+A random install id made on your computer. If you sign in to a Powermove
+Account, that id is joined to the account's anonymous id (never the e-mail), so
+your computers count as one person.
 
 ## With every event
 
 App version and build, release channel, macOS version, chip, memory (as a
 range), number of displays and their largest scale, language and region codes.
+
+On Linux, in place of the macOS version: the distribution and its version, the
+desktop (one of a fixed list, else "other"), Wayland or X11, and the graphics
+card's model and driver. Never the computer's name.
 
 ## Events
 
@@ -43,7 +47,7 @@ range), number of displays and their largest scale, language and region codes.
 | `settings_changed` | theme, tabs or windows, and telemetry being turned back on |
 | `star_ask` | the GitHub-star notice after a finished export: whether it was the first or second ask, and whether it was shown, starred or dismissed |
 | `perf_summary` | every 5 minutes: frame-time percentiles and slow-frame counts per activity (paused, playing, scrubbing, dragging, scrolling), playback frame rate achieved and aimed for, peak memory and GPU memory, thermal state, battery |
-| `hang` | the app stopped responding for more than 2 seconds: how long, as a range; the last command's id, whether playback was running, what the front window showed (a project, Home, the Store, Settings), the project's layer count range and whether it has 3D, and whether the main thread itself still answered (no stack) |
+| `hang` | the app stopped responding for more than 2 seconds: how long, as a range; the last command's id, whether playback was running, what the front window showed (a project, Home, the Store, Settings), the project's layer count range and whether it has 3D, whether the main thread itself still answered, and what it was doing: the stack, as function names and offsets in Powermove's own executable; other frames are only the library's name |
 | exceptions | a crash or panic: its type from a fixed list (a panic: where in Powermove's code, never its message), and the stack as offsets and function names in Powermove's own executable; other frames are anonymous |
 
 ## How it works
@@ -54,8 +58,11 @@ read your Settings choice. The app hands events to a background thread without
 waiting; it sends them in batches to PostHog (US) and keeps them in
 `telemetry-outbox/` in the profile while offline (at most 200 files, 8 MB).
 Turning sharing off deletes that folder and everything waiting. Frame times are
-counted on the Mac and sent as one summary every 5 minutes. A crash is read
-from the macOS crash report at the next launch, and only if it is from a
-Powermove session that was sharing. `PM_NO_TELEMETRY=1` turns it off for a
+counted on the computer and sent as one summary every 5 minutes. A crash is read
+at the next launch, from the macOS crash report or on Linux from the log
+Powermove wrote in `crashes/` in the profile, and only if it is from a
+Powermove session that was sharing. On Linux only the package given out reports
+anything: a copy you build yourself sends nothing. `PM_NO_TELEMETRY=1` turns it off for a
 process; `PM_TELEMETRY_DEV=1` turns it on in a development build, where only
-events marked internal can leave.
+events marked internal can leave. With `PM_TELEMETRY_HOST=http://127.0.0.1:<port>`
+beside it they go to a receiver on this computer instead.

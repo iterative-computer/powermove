@@ -725,6 +725,32 @@ fn heic_uses_the_primary_sdr_picture_and_its_own_colour_description() {
     }
 }
 
+/// A phone's HEIC (`engine/fixtures/heic-tiles.py`): its tiles are one
+/// picture, in the colours of its profile, turned as it says.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_heic_in_tiles_is_one_picture_in_its_own_colours() {
+    let path = fixtures_dir().join("still-tiles.heic");
+    let still = image::read(&path, &FramePool::new(0)).unwrap();
+    let (color, size) = (&still.color, (still.frame.format.width, still.frame.format.height));
+    assert_eq!((size, still.orientation, still.oriented), ((100, 70), 6, false));
+    assert_eq!((color.icc_class, color.gain_map), (Some(IccClass::DisplayP3), true));
+    assert_eq!(color.cicp, Some([1, 13, 6, 1]));
+    let (ya, chroma) = still.frame.reference().unwrap();
+    for (x, y, want) in [
+        (32, 32, [0xC0, 0x30, 0x30]),
+        (80, 32, [0x30, 0xA0, 0x40]),
+        (32, 68, [0x30, 0x40, 0xC0]),
+        (80, 68, [0xD0; 3]),
+    ] {
+        let [luma, _] = ya[y * 100 + x];
+        let [cb, cr] = chroma[y / 2 * 50 + x / 2];
+        let rgb = [luma + 1.402 * cr, luma - 0.344_136 * cb - 0.714_136 * cr, luma + 1.772 * cb];
+        let near = rgb.iter().zip(want).all(|(v, w)| (v * 255. - w as f32).abs() < 3.);
+        assert!(near, "({x}, {y}): {rgb:?}, {want:?} expected");
+    }
+}
+
 /// Stills with a gain map (ISO 21496-1, written by Core Image into HEIC,
 /// JPEG and AVIF) are read as HDR: ImageIO applies the map at the headroom
 /// it describes and gives BT.709 PQ codes, SDR white at 203 cd/m², the

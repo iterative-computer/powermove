@@ -5,7 +5,7 @@
 //! - frames in our own executable only: instruction address, the image's load
 //!   address and, when our binary names it, the function. Every other frame
 //!   is an anonymous placeholder (no address, no name, no binary);
-//! - one debug image, ours, by its validated Mach-O UUID, labelled
+//! - one debug image, ours, by its validated debug id, labelled
 //!   "powermove". No paths, file names, thread names or other binaries.
 use serde_json::{Map, Value, json};
 
@@ -22,7 +22,9 @@ pub struct Frame {
 pub struct Image {
     pub base: u64,
     pub size: u64,
-    /// Mach-O UUID, uppercase with dashes (validated).
+    /// What its uploaded symbols are found by: the Mach-O UUID, uppercase with
+    /// dashes (validated), or what a Linux program's build id makes
+    /// ([`debug_id`]).
     pub uuid: String,
 }
 
@@ -175,19 +177,29 @@ pub fn properties(kind: Kind<'_>, frames: &[Frame], main: Option<&Image>) -> Map
         props.insert(
             "$debug_images".into(),
             json!([{
-                "type": "macho",
+                "type": if cfg!(target_os = "macos") { "macho" } else { "elf" },
                 "debug_id": image.uuid,
                 "image_addr": format!("{:#x}", image.base),
                 "image_size": image.size,
                 "code_file": "powermove",
-                "arch": "arm64",
+                "arch": if cfg!(target_os = "macos") { "arm64" } else { std::env::consts::ARCH },
             }]),
         );
     }
     props
 }
 
-/// A Mach-O UUID as `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`.
+/// The debug id symbols of a Linux program are uploaded under: its build id's
+/// first sixteen bytes, read as a little-endian GUID.
+#[cfg(not(target_os = "macos"))]
+pub fn debug_id(build_id: &[u8]) -> String {
+    let mut bytes = [0; 16];
+    let length = build_id.len().min(16);
+    bytes[..length].copy_from_slice(&build_id[..length]);
+    if length == 0 { String::new() } else { uuid::Uuid::from_bytes_le(bytes).to_string() }
+}
+
+/// A Mach-O UUID or a debug id as `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`.
 pub fn valid_uuid(uuid: &str) -> bool {
     uuid.len() == 36
         && uuid.char_indices().all(|(i, c)| match i {
@@ -212,6 +224,16 @@ fn symbol(name: &str) -> Option<String> {
 }
 
 /// Our executable in this process.
+#[cfg(not(target_os = "macos"))]
+pub fn main_image() -> Option<Image> {
+    let program = crate::process::program()?;
+    Some(Image {
+        base: program.start,
+        size: program.size,
+        uuid: debug_id(&program.build_id),
+    })
+}
+#[cfg(target_os = "macos")]
 pub fn main_image() -> Option<Image> {
     use findshlibs::{
         Avma, IterationControl, Segment, SharedLibrary, SharedLibraryId, TargetSharedLibrary,

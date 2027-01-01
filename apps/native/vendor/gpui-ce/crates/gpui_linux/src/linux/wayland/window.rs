@@ -1092,6 +1092,7 @@ impl WaylandWindowStatePtr {
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
+        gpui_wgpu::feel::set_frame_start();
         request_frame_callback(RequestFrameOptions {
             force_render,
             require_presentation,
@@ -1694,6 +1695,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
+        gpui_wgpu::feel::observed_input(&input);
         if self.is_blocked() {
             return;
         }

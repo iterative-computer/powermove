@@ -329,6 +329,11 @@ pub trait Platform: 'static {
     fn compositor_name(&self) -> &'static str {
         ""
     }
+    /// Powermove P-LINUX-SCREENS: how many screens there are, and the largest
+    /// scale among them.
+    fn screens(&self) -> (u32, f32) {
+        (self.displays().len() as u32, 1.)
+    }
     fn app_path(&self) -> Result<PathBuf>;
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
 

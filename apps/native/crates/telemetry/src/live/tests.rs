@@ -90,9 +90,12 @@ fn consent_offline_panic_and_opt_out_end_to_end() {
     let seen: Seen = Default::default();
     let up = Arc::new(AtomicBool::new(true));
     serve(listener, seen.clone(), up.clone());
-    TEST_HOST.set(format!("http://127.0.0.1:{port}")).unwrap();
-    // SAFETY: read only by `decide`, on this thread.
-    unsafe { std::env::set_var("PM_TELEMETRY_DEV", "1") };
+    // SAFETY: read only as telemetry starts and by its one worker.
+    unsafe {
+        std::env::set_var("PM_TELEMETRY_DEV", "1");
+        std::env::set_var("PM_TELEMETRY_HOST", format!("http://127.0.0.1:{port}"));
+    }
+    assert_eq!(host(false), crate::HOST, "a shipped app has no other place to send to");
     let profile = tempfile::tempdir().unwrap();
     let p = profile.path();
     // A stale file from an earlier build saying "sharing on" means nothing.
@@ -105,7 +108,8 @@ fn consent_offline_panic_and_opt_out_end_to_end() {
         headless: false,
         development: true,
         debug_build: true,
-        displays: (2, 2.),
+        displays: Some((2, 2.)),
+        graphics: None,
         metal_bytes: Some(Arc::new(|| 64 << 20)),
     };
     assert_eq!(crate::init(config), Mode::Internal);
