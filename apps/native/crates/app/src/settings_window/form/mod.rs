@@ -37,6 +37,22 @@ fn reload_settings() -> pm_shell::native_control::ControlSpec<'static> {
     }
 }
 
+/// The lit tile standing for a kind of extension, by the symbol the page
+/// names it with.
+fn kind_tile(symbol: &str) -> &'static str {
+    match symbol {
+        "rectangle.split.2x1" => "window",
+        "wand.and.stars" => "effects",
+        "paintpalette" => "appearance",
+        "square.3.layers.3d" => "layers",
+        "film" => "media",
+        "hammer" => "tools",
+        "arrow.triangle.branch" => "forks",
+        "slider.horizontal.3" => "mods",
+        _ => "extensions",
+    }
+}
+
 /// Whose page a form shows.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum Page {
