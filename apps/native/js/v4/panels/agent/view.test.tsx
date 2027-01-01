@@ -428,6 +428,45 @@ test("the thread picker lists threads with their state, switches, and offers New
   assertWire(commits);
   root.dispose();
 });
+test("a docked thread selection updates the conversation after the menu closes", async () => {
+  const { root } = mount();
+  let p = states.docked();
+  p.snapshot.threads = [
+    { id: "thread", title: "Current", busy: false, updatedAt: 1 },
+    { id: "older", title: "Earlier", busy: false, updatedAt: 0 },
+  ];
+  let update = () => {};
+  const model: AgentModel = {
+    inspect: () => p,
+    subscribe: (callback) => {
+      update = callback;
+      return () => {};
+    },
+    dispatch: async (action) => {
+      if (action.type !== "switchThread") return;
+      p = state(
+        { threadId: action.id, threadTitle: "Earlier", threads: p.snapshot.threads },
+        { presentation: "docked" },
+      );
+      update();
+    },
+  };
+  let choose!: (choice: string) => void;
+  const menu: Menu = () => new Promise((resolve) => { choose = resolve; });
+  await root.render(
+    <AgentPanel model={model} menu={menu} onError={(e) => { throw e; }} />,
+  );
+  expect(byId(root, "agent-welcome")).toBeUndefined();
+  await root.drive(byId(root, "agent-threads").id, "click");
+  choose("thread:older");
+  await Bun.sleep(0);
+  expect(byId(root, "agent-threads").props.label).toBe("Switch thread, Earlier");
+  expect(byId(root, "agent-welcome")).toBeDefined();
+  expect(byId(root, "agent-composer-text").props.metadata).toMatchObject({
+    attachmentThread: "older",
+  });
+  await root.dispose();
+});
 test("provider and model share one menu; effort and approvals each have their own; picks reach the model", async () => {
   const { root } = mount();
   const actions: Action[] = [];
