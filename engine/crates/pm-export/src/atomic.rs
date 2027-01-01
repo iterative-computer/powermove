@@ -512,14 +512,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
         if result == 0 {
             return Ok(());
         }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            _ if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(Error::Exists(to.to_path_buf()))
-            }
-            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS) => copy_no_replace(source, to),
-            _ => Err(Error::Io(format!("atomic no-replace move: {error}"))),
-        }
+        no_replace_refused(io::Error::last_os_error(), source, to)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -528,6 +521,16 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
             "atomic no-replace move unavailable for {}",
             to.display()
         )))
+    }
+}
+
+/// What follows when the system's no-replace rename answers `error`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn no_replace_refused(error: io::Error, from: &Path, to: &Path) -> Result<(), Error> {
+    match error.raw_os_error() {
+        _ if error.kind() == io::ErrorKind::AlreadyExists => Err(Error::Exists(to.to_path_buf())),
+        Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS) => copy_no_replace(from, to),
+        _ => Err(Error::Io(format!("atomic no-replace move: {error}"))),
     }
 }
 
@@ -1023,6 +1026,29 @@ mod tests {
         copy_no_replace(&from, &to).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"new");
         assert!(!from.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn only_a_volume_without_the_rename_gets_a_copy_instead() {
+        let dir = scratch("refused");
+        let (from, to) = (dir.join("temp"), dir.join("destination"));
+        let answer = |code| no_replace_refused(io::Error::from_raw_os_error(code), &from, &to);
+        fs::write(&from, b"new").unwrap();
+        // A full disk, a read-only one or a taken name is no missing rename.
+        for code in [libc::ENOSPC, libc::EROFS, libc::EACCES] {
+            assert!(matches!(answer(code), Err(Error::Io(_))));
+        }
+        assert!(matches!(answer(libc::EEXIST), Err(Error::Exists(_))));
+        assert!(from.exists() && !to.exists());
+        // What exFAT and FAT32 answer: the export lands, never over a file.
+        fs::write(&to, b"user file").unwrap();
+        assert!(matches!(answer(libc::ENOTSUP), Err(Error::Exists(_))));
+        assert_eq!(fs::read(&to).unwrap(), b"user file");
+        fs::remove_file(&to).unwrap();
+        answer(libc::ENOTSUP).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
         fs::remove_dir_all(dir).unwrap();
     }
 
