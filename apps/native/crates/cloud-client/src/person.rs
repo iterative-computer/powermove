@@ -371,8 +371,12 @@ impl ExtensionTree {
 
 /// A person's signed yes to one action, good for one request in the next
 /// five minutes. Only [`Person::yes`] makes one.
-#[derive(Debug)]
 pub struct Proof(String);
+impl std::fmt::Debug for Proof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Proof")
+    }
+}
 impl Proof {
     pub(crate) fn header(self) -> (&'static str, String) {
         ("X-Powermove-Person", self.0)

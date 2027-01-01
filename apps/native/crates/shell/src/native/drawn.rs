@@ -16,12 +16,16 @@ use std::{
     rc::{Rc, Weak},
 };
 
-mod menu_bar;
+mod changes;
 mod chooser;
+mod menu_bar;
+pub mod note_card;
+pub mod note_switch;
 mod palette;
 pub(crate) mod popup;
 pub(crate) mod preferences;
 mod side_window;
+mod strip;
 mod tabs;
 mod title_bar;
 mod toolbar;
@@ -37,9 +41,9 @@ pub mod versions {
     pub use crate::native::version_rows::*;
     /// How wide the stretch both of a clip are shown on is, in points, and one
     /// frame of a video in it; and the longer side of a frame of the
-    /// composition, in pixels. As in the Mac's panel: none is drawn here yet.
+    /// composition, in pixels of a sharp screen.
     pub fn room(_: f64) -> ((f64, f64), u32) {
-        ((312., 31. * 16. / 9.), 680)
+        super::changes::room()
     }
 }
 
@@ -150,6 +154,9 @@ pub struct Host {
     keys: menu_bar::Keys,
     /// The bar, and what its tools were told.
     chrome: Option<Entity<title_bar::Chrome>>,
+    /// What a push sends, a pull brings, the branches and the history.
+    changes: Option<Entity<changes::Panel>>,
+    changes_told: Rc<changes::Told>,
     bar: RefCell<toolbar::Bar>,
     /// A frame of the bar is asked for and not drawn yet.
     stale: Rc<Cell<bool>>,
@@ -222,6 +229,8 @@ impl Host {
             menu_state: RefCell::default(),
             keys: Default::default(),
             chrome: None,
+            changes: None,
+            changes_told: Rc::default(),
             bar: RefCell::default(),
             stale: Rc::default(),
             ink: Cell::new(1.),
@@ -250,6 +259,12 @@ impl Host {
         tabs::opened(tabs::number(handle));
         let weak = Rc::downgrade(&host);
         let chrome = cx.new(|cx| title_bar::Chrome::new(weak, window, cx));
+        let changes = {
+            let host = host.borrow();
+            let (sender, told, bar, tokens) = (host.sender.clone(), host.changes_told.clone(), chrome.downgrade(), host.tokens.clone());
+            cx.new(|cx| changes::Panel::new(sender, told, bar, tokens, window, cx))
+        };
+        host.borrow_mut().changes = Some(changes);
         host.borrow_mut().chrome = Some(chrome);
         (host, receiver)
     }
@@ -373,6 +388,7 @@ impl Host {
             .child(watch_button(host))
             .child(inside)
             .children(edges(tiling, window))
+            .children(host.borrow().changes.clone().map(|changes| deferred(changes).priority(900usize)))
             .child(menu_overlay(window, cx))
             .into_any_element()
     }
@@ -386,6 +402,10 @@ impl Host {
         cx: &mut App,
     ) -> bool {
         if !popup::is_open(window) {
+            let changes = host.borrow().changes.clone();
+            if changes.is_some_and(|changes| changes.update(cx, |changes, cx| changes.key(event, window, cx))) {
+                return true;
+            }
             let chrome = host.borrow().chrome.clone();
             if chrome.is_some_and(|c| c.update(cx, |c, cx| c.key(event, back, window, cx)))
                 || tabs::key_down(host, event, cx)
@@ -829,13 +849,46 @@ impl Host {
     pub fn toggle_flowchart(&mut self, _rows: Vec<FlowchartRow>, _document: u64) -> bool {
         false
     }
-    pub fn show_versions(&mut self, _spec: super::version_rows::Spec) {}
-    pub fn point_at_choice(&self) {}
-    pub fn draw_versions_again(&self) {}
-    pub fn versions_open(&self) -> bool {
-        false
+    /// Opens the panel for `spec`, or has the one that is open show it.
+    pub fn show_versions(&mut self, spec: super::version_rows::Spec) {
+        let told = &self.changes_told;
+        let same = {
+            let asked = told.asked.borrow();
+            if told.open.get() && *asked == spec {
+                return;
+            }
+            told.open.get() && (asked.kind, asked.of_branch) == (spec.kind, spec.of_branch)
+        };
+        if !same {
+            told.close(&self.sender);
+        }
+        told.asked.replace(spec);
+        told.open.set(true);
+        let tokens = self.tokens.clone();
+        self.change_panel(move |panel, window, cx| panel.show(!same, tokens, window, cx));
     }
-    pub fn close_versions(&mut self) {}
+    fn change_panel(&self, act: impl FnOnce(&mut changes::Panel, &mut Window, &mut Context<changes::Panel>) + 'static) {
+        if let Some(panel) = self.changes.clone() {
+            self.later(move |window, cx| panel.update(cx, |panel, cx| act(panel, window, cx)));
+        }
+    }
+    /// Shows that one of the two is to be chosen: both are ringed for a moment.
+    pub fn point_at_choice(&self) {
+        self.change_panel(|panel, _, cx| panel.point_at_choice(cx));
+    }
+    /// Draws what is open again: somebody's photo came.
+    pub fn draw_versions_again(&self) {
+        self.change_panel(|_, _, cx| cx.notify());
+    }
+    /// It is open. What it offers is the person's to answer, as a menu is.
+    pub fn versions_open(&self) -> bool {
+        self.changes_told.open.get()
+    }
+    pub fn close_versions(&mut self) {
+        if self.changes_told.close(&self.sender) {
+            self.change_panel(|panel, window, cx| panel.go(window, cx));
+        }
+    }
     /// The Comment tool is in hand or not, and whether a comment is open.
     pub fn set_commenting(&self, on: bool, _writing: bool, list: Option<Rect>) {
         self.commenting.set(on);

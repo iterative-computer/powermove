@@ -333,4 +333,34 @@ mod tests {
         card.read_with(cx, |card, _| assert_eq!(card.heard, ["escape", "escape", "x"]));
         cx.update(|window, _| assert!(!gone.is_focused(window)));
     }
+    /// The pictures had no keyboard when they were given it before the sheet
+    /// stood: the arrows did nothing until somebody pressed Tab.
+    #[gpui::test]
+    fn arrows_choose_a_picture_as_soon_as_the_sheet_stands(cx: &mut TestAppContext) {
+        use crate::dialogs::sheet_layout::native::{Control, Sheet};
+        use pm_shell::avatar::{Avatar, faces};
+        let mut sheet = Sheet::new("Your Picture", pm_shell::scale(), false);
+        sheet.pictures([("face", "Face", 5), ("colour", "Color", 3)], [48., 20.]);
+        sheet.model.change(|m| {
+            let Some(Control::Pictures { all, chosen, .. }) = m.parts.get_mut("face").map(|part| &mut part.control) else { panic!() };
+            *all = faces().map(|face| (face.to_owned(), Avatar::Face { face: face.into(), colour: String::new() })).collect();
+            *chosen = Some(0);
+        });
+        sheet.model.change(|m| m.enter = Some("face".into()));
+        let (layer, cx) = cx.add_window_view(|window, cx| Layer::new(window.window_handle(), cx));
+        let said = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let (model, heard) = (sheet.model.clone(), said.clone());
+        layer.update_in(cx, |layer, window, cx| {
+            let send = std::rc::Rc::new(move |id| heard.borrow_mut().push(id));
+            let card = cx.new(|cx| crate::sheets::view::SheetView::new(model, None, send, window, cx));
+            layer.push(1, card, window, cx);
+        });
+        cx.run_until_parked();
+        for key in ["right", "down"] {
+            let key = Keystroke::parse(key).unwrap();
+            assert!(layer.update_in(cx, |layer, window, cx| layer.key(&key, window, cx)));
+        }
+        let name = |at| format!("face:{}", faces().nth(at).unwrap());
+        assert_eq!(*said.borrow(), [name(1), name(5)]);
+    }
 }

@@ -769,6 +769,11 @@ impl NativeControl {
             }
         }
     }
+    /// Where it stands in the window.
+    #[cfg(test)]
+    pub(crate) fn place(&self) -> Bounds<Pixels> {
+        self.place.get()
+    }
     fn chosen(&self) -> Option<usize> {
         self.value.as_u64().map(|i| i as usize).filter(|i| *i < self.options.len())
     }

@@ -4,7 +4,6 @@
 //! project. It is drawn as the timeline draws, under a shade, and only its
 //! time is anybody's to move.
 use super::{Controller, Frames, On, commands::told, film::seconds, go, is_on, play, wake};
-#[cfg(target_os = "macos")]
 use crate::review::pins::Pins;
 use crate::{timeline_surface::{Choose, Delegate, TimelineSurface}, v4_view::Outline, versions::{State, Versions}};
 use gpui::{
@@ -34,7 +33,6 @@ pub(super) struct Edit {
     pub length: f64,
     kernel: KernelActor,
     /// What the watcher wrote, over it.
-    #[cfg(target_os = "macos")]
     pins: Option<Entity<Pins>>,
 }
 impl Edit {
@@ -160,7 +158,6 @@ fn put(v: &mut Controller, video: Uuid, read: Read, cx: &mut Context<Controller>
         whole: read.whole,
         length: read.length,
         kernel: read.kernel,
-        #[cfg(target_os = "macos")]
         pins: None,
     }
 }
@@ -194,20 +191,15 @@ pub(crate) fn panel(v: &mut Controller, bounds: pm_shell::layout::Rect, window: 
     let tokens = v.timeline_panel_tokens();
     let body = (bounds.h - tokens.metrics.header).max(0.);
     let own = v.own_builtin_panel("timeline", bounds, window, cx);
-    #[cfg(target_os = "macos")]
     let notes = v.builtins.link_notes.clone();
     let Some(edit) = &mut v.flip.edit else {
         return Some(div().relative().w_full().h(px(body)).children(own).child(shade(&tokens, cx).inset_0().occlude()).into_any_element());
     };
     let timeline = edit.timeline.clone();
-    #[cfg(target_os = "macos")]
     if edit.pins.as_ref().map(|pins| pins.read(cx).notes.entity_id()) != notes.as_ref().map(Entity::entity_id) {
         edit.pins = notes.map(|notes| cx.new(|cx| Pins::new(notes, timeline.clone(), cx)));
     }
-    #[cfg(target_os = "macos")]
     let pins = edit.pins.clone();
-    #[cfg(not(target_os = "macos"))]
-    let pins = None::<AnyElement>;
     let controls = v.builtins.controls.clone();
     let foot = timeline.update(cx, |timeline, cx| {
         timeline.set_tokens(tokens.clone(), cx);
