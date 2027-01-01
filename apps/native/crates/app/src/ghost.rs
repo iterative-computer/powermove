@@ -50,17 +50,22 @@ pub struct Open {
     pub settling: bool,
     /// This panel has drawn it.
     pub ready: bool,
+    /// The panel is shown but its script isn't up yet: it has nothing to say
+    /// about the project, so its empty state would be a guess.
+    pub starting: bool,
     /// The viewer waits for effects an extension is still loading.
     pub waiting: bool,
     /// The panel's body is an extension's own page (drawn below GPUI).
     pub native: bool,
 }
 /// Whether a panel shows its ghost: from the moment a project is chosen
-/// until that panel is ready (or the whole open has settled).
+/// until that panel is ready (or the whole open has settled), and whenever
+/// it is still starting.
 pub fn shows(open: Open) -> bool {
-    open.chosen
-        && !open.native
-        && (!open.landed || (open.settling && !open.ready) || open.waiting)
+    !open.native
+        && (open.starting
+            || open.chosen
+                && (!open.landed || (open.settling && !open.ready) || open.waiting))
 }
 /// The ghost's box: the panel's rect under its header, exactly the box its
 /// real body takes, so nothing moves when the content arrives.
@@ -297,6 +302,11 @@ mod tests {
         );
         assert!(!shows(Open { native: true, ..chosen }), "an extension's own page");
         assert!(!shows(Open::default()), "failed or cancelled: nothing chosen");
+        // A panel starts when it is first shown, which the open doesn't wait
+        // for: the Project panel said "No Media" until its script was up.
+        let late = Open { landed: true, starting: true, ..Default::default() };
+        assert!(shows(late), "the open settled before this panel was up");
+        assert!(!shows(Open { native: true, ..late }), "an extension's own page");
     }
 
     /// The ghost takes exactly the box the panel's body takes (within 1 pt).
