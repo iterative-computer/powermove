@@ -542,11 +542,6 @@ fn main() -> Result<()> {
         || mcp_mode
         || eval_host
         || drawing;
-    // Before any other thread: only those that come from this one may run V8.
-    #[cfg(target_os = "linux")]
-    if args.first().is_none_or(|a| a != "--engine-job") {
-        pm_runtime_v8::start();
-    }
     if !headless {
         platform::route_sigterm();
     } else if mcp_mode || eval_host {

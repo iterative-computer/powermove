@@ -316,7 +316,18 @@ pub fn command_action(command: &str) -> Option<Action> {
         "viewer.keepRendered" => Action::KeepRendered,
         "viewer.deleteRendered" => Action::DeleteRendered,
         "viewer.applyLut" => Action::ApplyLut,
-        _ => return None,
+        "viewer.media.automatic" => Action::Media(MediaMode::Automatic),
+        "viewer.media.originals" => Action::Media(MediaMode::Originals),
+        "viewer.media.preferred" => Action::Media(MediaMode::ProxyPreferred),
+        "viewer.media.proxy" => Action::Media(MediaMode::ProxyOnly),
+        "viewer.interpretFootage" => Action::InterpretFootage,
+        "viewer.interpret" => Action::Interpret(None),
+        _ => {
+            // `viewer.interpret.0` and on, in the order of `colour::CAMERA_LOGS`.
+            let log = command.strip_prefix("viewer.interpret.")?.parse().ok()?;
+            crate::colour::CAMERA_LOGS.get(log)?;
+            Action::Interpret(Some(log))
+        }
     })
 }
 

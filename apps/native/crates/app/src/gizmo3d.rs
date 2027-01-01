@@ -28,17 +28,22 @@ const NOTCH_POINTS: f32 = 40.;
 /// (Logi Options+, many high-resolution wheels). It reports points, as a
 /// trackpad does, but only fingers on a touch surface give a scroll phases.
 /// AppKit keeps its last event: `delta` tells it from a scripted scroll (MCP),
-/// which has none behind it and counts as a trackpad's.
-fn smooth_wheel(delta: Point<Pixels>) -> bool {
+/// which has none behind it and counts as a trackpad's. Linux says itself which
+/// of the two scrolls, and its wheel reports lines.
+fn smooth_wheel(#[cfg_attr(not(target_os = "macos"), allow(unused))] delta: Point<Pixels>) -> bool {
     #[cfg(test)]
     if let Some(wheel) = SMOOTH_WHEEL.with(Cell::get) {
         return wheel;
     }
+    #[cfg(not(target_os = "macos"))]
+    return false;
+    #[cfg(target_os = "macos")]
     objc2::MainThreadMarker::new()
         .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent())
         .is_some_and(|e| from_wheel(&e, delta))
 }
 /// `event` is the scroll of `delta`, and a wheel's rather than a trackpad's.
+#[cfg(target_os = "macos")]
 pub(crate) fn from_wheel(event: &objc2_app_kit::NSEvent, delta: Point<Pixels>) -> bool {
     use objc2_app_kit::{NSEventPhase, NSEventType};
     event.r#type() == NSEventType::ScrollWheel

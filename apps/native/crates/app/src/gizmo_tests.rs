@@ -4592,6 +4592,7 @@ fn the_mouse_wheel_zooms_in_blenders_steps_and_pans_with_ctrl_or_shift(cx: &mut 
 }
 /// The real AppKit events behind it: a smoothed wheel has no scroll phases, a
 /// trackpad has, and a scripted scroll isn't the event AppKit handled last.
+#[cfg(target_os = "macos")]
 #[test]
 fn appkit_tells_a_smoothed_wheel_from_a_trackpad() {
     use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
