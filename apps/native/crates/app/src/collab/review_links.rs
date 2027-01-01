@@ -49,8 +49,7 @@ pub(super) fn rows(all: &[ReviewRow], stop: Option<Time>, more: bool, day: &dyn 
     rows
 }
 fn line(link: &ReviewRow, stop: Option<Time>, day: &dyn Fn(Time) -> String) -> Value {
-    let mut parts = vec![link.title.clone()];
-    parts.extend(link.project_name.clone().filter(|name| *name != link.title));
+    let mut parts: Vec<_> = link.project_name.clone().filter(|name| *name != link.title).into_iter().collect();
     let by = link.by.as_ref().filter(|_| !link.mine).map(|who| format!(" by {}", who.name)).unwrap_or_default();
     match link.sent_at {
         Some(at) => {
@@ -61,7 +60,7 @@ fn line(link: &ReviewRow, stop: Option<Time>, day: &dyn Fn(Time) -> String) -> V
         }
         None => parts.push(format!("Made {}{by}, nothing sent yet", day(link.created_at))),
     }
-    let mut one = said(row(&format!("link.{}", link.id), GROUP, &link.client, "status"), parts.join(" · "));
+    let mut one = said(row(&format!("link.{}", link.id), GROUP, &link.title, "status"), parts.join(" · "));
     one["wraps"] = json!(true);
     let state = match (link.state, stop) {
         (ReviewState::On, _) => None,
@@ -157,7 +156,7 @@ impl Set {
 fn sheet(link: &Review, ends: &[End], tokens: &Tokens) -> Sheet {
     let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (set, muted) = (Set::of(link), tokens.colors.muted);
-    let mut sheet = Sheet::new(&format!("Review Link for {}", link.client), tokens, false, mtm);
+    let mut sheet = Sheet::new("Review Link", tokens, false, mtm);
     sheet.line(&link.title, tokens.typography.body.into(), tokens.colors.secondary);
     if link.url.is_some() {
         sheet.control("copy", "Link", small("Copy", mtm).into_super());
@@ -236,7 +235,7 @@ fn show(who: For, link: Review, at: At, cx: &mut App) {
         }
         "end" => {
             form.close();
-            end(who.clone(), link.id.clone(), &link.client, &at.window, cx);
+            end(who.clone(), link.id.clone(), &link.title, &at.window, cx);
         }
         _ => {}
     });
@@ -244,10 +243,10 @@ fn show(who: For, link: Review, at: At, cx: &mut App) {
 #[cfg(not(target_os = "macos"))]
 fn show(_: For, _: Review, _: At, _: &mut App) {}
 /// End Link…, which there is no way back from.
-pub(super) fn end(who: For, link: Uuid, client: &str, window: &pm_shell::OsWindowRef, cx: &mut App) {
+pub(super) fn end(who: For, link: Uuid, title: &str, window: &pm_shell::OsWindowRef, cx: &mut App) {
     confirm(
         window,
-        format!("End the review link for {client}?"),
+        format!("End the review link of “{title}”?"),
         "Its address stops working for good, and its videos and comments are deleted.",
         "End Link",
         cx,
@@ -301,7 +300,7 @@ mod tests {
     }
     fn link(change: impl FnOnce(&mut Value)) -> Review {
         let mut one = json!({
-            "id": id(1), "workspaceId": id(OWN), "documentId": "P1", "projectId": null, "comp": "main", "client": "Alder",
+            "id": id(1), "workspaceId": id(OWN), "documentId": "P1", "projectId": null, "comp": "main",
             "title": "In the Garden", "state": "on", "url": "https://review.example/a", "password": false, "endsAt": null,
             "download": false, "comments": true, "by": null, "createdAt": "2026-12-20T09:00:00.000Z", "may": "send",
             "videos": [], "notes": {"open": 0, "all": 0},
@@ -314,11 +313,11 @@ mod tests {
         assert!(shown("none", None, false).is_empty());
     }
     #[test]
-    fn a_link_says_who_it_is_for_and_what_was_sent() {
+    fn a_link_says_what_it_shows_and_what_was_sent() {
         let one = &shown("one", None, false)[0];
-        assert_eq!((&one["label"], &one["actionLabel"]), (&json!("Alder"), &json!("Manage…")));
+        assert_eq!((&one["label"], &one["actionLabel"]), (&json!("In the Garden"), &json!("Manage…")));
         let detail = one["detail"].as_str().unwrap();
-        assert!(detail.starts_with("In the Garden · Spring Campaign · 2 videos, 96 MB · Sent day "), "{detail}");
+        assert!(detail.starts_with("Spring Campaign · 2 videos, 96 MB · Sent day "), "{detail}");
         assert!(one["value"].is_null(), "that it is on goes without saying");
     }
     #[test]
@@ -348,7 +347,7 @@ mod tests {
     fn a_link_whose_only_video_was_cancelled_is_one_like_any_other() {
         let all = shown("states", None, false);
         let one = all.iter().find(|one| one["detail"].as_str().unwrap().contains("nothing sent yet")).unwrap();
-        assert!(one["detail"].as_str().unwrap().starts_with("In the Garden · Made day "));
+        assert!(one["detail"].as_str().unwrap().starts_with("Made day "));
         assert!(one["value"].is_null() && one["error"].is_null());
         assert_eq!(one["actionLabel"], json!("Manage…"));
     }

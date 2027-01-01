@@ -22,10 +22,10 @@ pub enum Turned {
     /// To another video, by its place in the rows.
     To(usize),
 }
-/// One line of the menu: a client's name over their videos, or a video.
+/// One line of the menu: a link's name over its videos, or a video.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
-    Client(String),
+    Link(String),
     Video { title: String, open: u32, looked_at: bool },
 }
 
@@ -67,7 +67,7 @@ impl Holder {
         let menu = NSMenu::new(mtm);
         for (n, row) in self.ivars().rows.borrow().iter().enumerate() {
             match row {
-                Row::Client(name) => menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(name), mtm)),
+                Row::Link(name) => menu.addItem(&NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(name), mtm)),
                 Row::Video { title, open, looked_at } => {
                     let item = NSMenuItem::new(mtm);
                     item.setTitle(&NSString::from_str(title));

@@ -30,7 +30,7 @@ export const Detail = z.object({
   render: z.object({ id: Uuid, /** Where the request is now, in a notice; without it, nobody knows any more. */ state: RenderState.optional() }).optional(), branch: Named.optional(),
   /** Footage that goes, or went: how much, and from when. `sent`: whether videos at review links are all of it, or go too. */
   footage: z.object({ bytes: z.number().int().nonnegative().optional(), at: IsoDate, sent: z.enum(['only', 'too']).optional() }).optional(),
-  /** A client's round of notes, in a notice of kind `review_round`. */ review: ReviewRound.optional(),
+  /** A round of notes at a review link, in a notice of kind `review_round`. */ review: ReviewRound.optional(),
   /** One of the reader's own renders in Powermove Cloud. */ cloudRender: z.object({ id: Uuid }).optional(),
 });
 export type Detail = z.infer<typeof Detail>;

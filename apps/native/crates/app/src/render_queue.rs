@@ -85,9 +85,9 @@ enum Status {
     Done,
     Failed,
     Cancelled,
-    /// Drawn, and on its way to a client.
+    /// Drawn, and on its way to a review link.
     Sending,
-    /// Was going to a client; the cloud hasn't heard yet that it isn't.
+    /// Was going to a review link; the cloud hasn't heard yet that it isn't.
     Withdrawing,
 }
 
@@ -97,10 +97,10 @@ impl Status {
     }
 }
 
-/// A row whose video goes to a client's review link. It goes on by itself
+/// A row whose video goes to a review link. It goes on by itself
 /// after a quit, for whoever sent it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToClient {
+pub struct ToLink {
     pub account: String,
     /// The project's own id.
     pub document: String,
@@ -108,21 +108,23 @@ pub struct ToClient {
     pub video: Uuid,
     /// 0 until the cloud gave it its number.
     pub number: u32,
-    pub client: String,
+    /// What the link's video is called.
+    #[serde(alias = "client")]
+    pub title: String,
     /// Why it stopped, until it is tried again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
 }
-impl ToClient {
-    /// “Alder · V3”.
+impl ToLink {
+    /// “Launch Film · V3”.
     pub fn called(&self) -> String {
         match self.number {
-            0 => self.client.clone(),
-            number => format!("{} · V{number}", self.client),
+            0 => self.title.clone(),
+            number => format!("{} · V{number}", self.title),
         }
     }
 }
-/// What is left to do for a [`ToClient`].
+/// What is left to do for a [`ToLink`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Left {
     Draw,
@@ -164,7 +166,7 @@ struct Row {
     #[serde(default, skip_serializing_if = "is_zero")]
     finished_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    send: Option<ToClient>,
+    send: Option<ToLink>,
     #[serde(skip)]
     details: Details,
 }
@@ -231,7 +233,7 @@ pub struct Queue {
     path: PathBuf,
     index: Index,
     load_error: Option<String>,
-    /// Waiting exports were to render while a client's video was drawn.
+    /// Waiting exports were to render while a review link's video was drawn.
     asked: bool,
 }
 
@@ -368,11 +370,11 @@ impl Queue {
         self.insert(input, Status::Rendering, None)
     }
 
-    pub fn add_send(&mut self, input: Value, send: ToClient) -> Result<u64, String> {
+    pub fn add_send(&mut self, input: Value, send: ToLink) -> Result<u64, String> {
         self.insert(input, Status::Pending, Some(send))
     }
 
-    fn insert(&mut self, input: Value, status: Status, send: Option<ToClient>) -> Result<u64, String> {
+    fn insert(&mut self, input: Value, status: Status, send: Option<ToLink>) -> Result<u64, String> {
         if let Some(error) = &self.load_error {
             return Err(error.clone());
         }
@@ -401,8 +403,8 @@ impl Queue {
             .map_err(|error| format!("Could not read export snapshot: {error}"))
     }
 
-    /// The videos for clients that aren't there yet, oldest first.
-    pub fn sends(&self) -> Vec<(u64, ToClient, Left)> {
+    /// The videos for review links that aren't there yet, oldest first.
+    pub fn sends(&self) -> Vec<(u64, ToLink, Left)> {
         let left = |status| Some(match status {
             Status::Pending | Status::Rendering => Left::Draw,
             Status::Sending => Left::Bring,
@@ -417,7 +419,7 @@ impl Queue {
     /// The cloud took it, as V`number`.
     pub fn send_numbered(&mut self, id: u64, number: u32) -> Result<(), String> {
         self.change(|index| {
-            find_row(&mut index.rows, id)?.send.as_mut().ok_or("Not a client’s video")?.number = number;
+            find_row(&mut index.rows, id)?.send.as_mut().ok_or("Not a video for a review link")?.number = number;
             Ok(())
         })
     }
@@ -463,7 +465,7 @@ impl Queue {
             let row = find_row(&mut index.rows, id)?;
             row.status = status;
             row.details.cancel = false;
-            row.send.as_mut().ok_or("Not a client’s video")?.stopped = why;
+            row.send.as_mut().ok_or("Not a video for a review link")?.stopped = why;
             Ok(())
         })
     }
@@ -617,7 +619,7 @@ impl Queue {
             if let Some(send) = &row.send {
                 return json!({
                     "id": row.id, "name": row.name, "status": row.status, "finishedAt": row.finished_at,
-                    "format": "link", "client": send.called(), "path": "", "error": send.stopped,
+                    "format": "link", "link": send.called(), "path": "", "error": send.stopped,
                     "progress": if row.status == Status::Done { 1. } else { row.details.progress },
                 });
             }
@@ -719,13 +721,13 @@ mod tests {
     }
 
     #[test]
-    fn a_clients_video_goes_on_after_a_quit_and_holds_no_export_up() {
+    fn a_sent_video_goes_on_after_a_quit_and_holds_no_export_up() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let id = |n: u8| Uuid::new(&format!("7a37bb09-0bbb-404a-ae16-8883a046ebb{n}")).unwrap();
-        let alder = |video| ToClient {
+        let alder = |video| ToLink {
             account: "me".into(), document: "film".into(), review: id(0), video: id(video),
-            number: 0, client: "Alder".into(), stopped: None,
+            number: 0, title: "Launch Film".into(), stopped: None,
         };
         let mut queue = Queue::load(path.clone());
         let first = queue.add_send(json!({"name":"Film"}), alder(1)).unwrap();
@@ -738,13 +740,13 @@ mod tests {
         let mut queue = Queue::load(path.clone());
         let left = |queue: &Queue| queue.sends().into_iter().map(|(id, _, left)| (id, left)).collect::<Vec<_>>();
         assert_eq!(left(&queue), [(first, Left::Draw)]);
-        assert_eq!(queue.projection()[0]["client"], "Alder · V3");
+        assert_eq!(queue.projection()[0]["link"], "Launch Film · V3");
         assert_eq!(queue.projection()[1]["status"], "Interrupted", "an export waits for the person");
         queue.action(export, "retry").unwrap();
         assert!(queue.draw_send(first).unwrap());
         fs::write(queue.send_file(first), "video").unwrap();
         queue.send_drawn(first).unwrap();
-        // While it goes up, an export draws, and a second one for a client waits.
+        // While it goes up, an export draws, and a second one for a link waits.
         let second = queue.add_send(json!({"name":"Film"}), alder(2)).unwrap();
         assert_eq!(queue.take_pending().unwrap().unwrap().0, export);
         assert!(!queue.draw_send(second).unwrap());

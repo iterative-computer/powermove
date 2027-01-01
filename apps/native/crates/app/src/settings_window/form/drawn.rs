@@ -153,7 +153,7 @@ impl Form {
                 .surface
                 .nodes()
                 .values()
-                .find(|n| semantic(n) == Some("settings.detail"))
+                .find(|n| semantic(n) == Some(Page::Settings.root()))
         {
             let previous = self.recorder.take();
             let narrow = pm_shell::settings_window::compact(window, &s);
@@ -351,7 +351,7 @@ impl Draw<'_, '_> {
             self.cx
                 .subscribe(&field, move |owner, _, event, cx| {
                     if let TextEvent::Changed(value) = event {
-                        owner.settings_control(generation, id, Kind::Search, json!(value), cx);
+                        owner.form_control(Page::Settings, generation, id, Kind::Search, json!(value), cx);
                     }
                 })
                 .detach();
@@ -424,7 +424,7 @@ impl Draw<'_, '_> {
             });
             self.cx
                 .subscribe(&control, move |owner, _, value, cx| {
-                    owner.settings_control(generation, id, kind, value.clone(), cx);
+                    owner.form_control(Page::Settings, generation, id, kind, value.clone(), cx);
                 })
                 .detach();
             control
