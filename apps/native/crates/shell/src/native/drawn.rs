@@ -1156,9 +1156,9 @@ fn in_window(window: &OsWindowRef, act: impl FnOnce(&mut Window, &mut App) + 'st
         later(app, window.handle(), act);
     }
 }
-/// Brings `window` forward to be answered.
+/// Brings `window` forward to be answered: a tab behind another shows.
 pub fn bring_forward(window: &OsWindowRef) {
-    in_window(window, |window, _| window.activate());
+    show_in_tab_group(window);
 }
 pub fn show_in_tab_group(window: &OsWindowRef) {
     let number = tabs::number(window.handle());

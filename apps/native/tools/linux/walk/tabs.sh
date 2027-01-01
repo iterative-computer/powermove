@@ -96,6 +96,11 @@ for close in button desktop; do
   step "$close: Save and Don't Save, and the window goes"
   close
   answer save "$first"
+  want 'PMV files' '' # it was never saved: where to
+  key -M ctrl a -m ctrl
+  type "$close"
+  sleep 0.3
+  choose
   answer dont "$second"
   has 1
   runs || broken "the program went with it"

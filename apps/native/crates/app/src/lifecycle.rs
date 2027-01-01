@@ -1158,6 +1158,21 @@ fn close_next_tab(cx: &mut App) {
         }
     }
 }
+/// The next one may ask in the window the `closed` tab showed in, which goes to
+/// the tab beside it only once the closed one is dropped.
+#[cfg(target_os = "linux")]
+fn close_next_tab_after(closed: std::rc::Weak<std::cell::RefCell<pm_shell::Host>>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        for _ in 0..100 {
+            if closed.strong_count() == 0 {
+                break;
+            }
+            cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+        }
+        cx.update(close_next_tab);
+    })
+    .detach();
+}
 /// The kernel archives rejected work and releases the session atomically.
 pub async fn discard_close(kernel: &KernelHandle, session: SessionHandle) -> Result<(), String> {
     expect_closed(kernel.shell(ShellCall::DiscardClose(session)).await)
@@ -1889,7 +1904,10 @@ impl Controller {
                             let _ = handle.update(cx, |_, w, _| w.remove_window());
                         });
                         #[cfg(target_os = "linux")]
-                        cx.defer(close_next_tab);
+                        {
+                            let closed = std::rc::Rc::downgrade(&v.host);
+                            cx.defer(move |cx| close_next_tab_after(closed, cx));
+                        }
                     }
                 }
                 Err(e) => {
