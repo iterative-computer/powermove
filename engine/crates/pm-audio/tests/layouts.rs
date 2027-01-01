@@ -94,6 +94,26 @@ fn web_audio_fold(n: usize) -> [Vec<f32>; 2] {
     m
 }
 
+fn channel_mask(name: &str) -> u64 {
+    use pm_media::sys::ffmpeg as ff;
+    let layout = std::ffi::CString::new(name).unwrap();
+    // SAFETY: the name is NUL-terminated, and the output layout is
+    // initialized by FFmpeg and released after reading its speaker mask.
+    unsafe {
+        let mut out = std::mem::zeroed();
+        assert_eq!(
+            ff::av_channel_layout_from_string(&mut out, layout.as_ptr()),
+            0,
+            "{name}"
+        );
+        let mask = ff::av_channel_layout_subset(&out, u64::MAX);
+        let count = out.nb_channels;
+        ff::av_channel_layout_uninit(&mut out);
+        assert_eq!(mask.count_ones() as i32, count, "{name}");
+        mask
+    }
+}
+
 #[test]
 fn every_named_layout_folds_into_stereo() {
     let dir = temp_dir("layouts-all");
@@ -102,23 +122,16 @@ fn every_named_layout_folds_into_stereo() {
         let file = dir.join(format!("layout-{li}.wav"));
         // Channel c carries a tone at 300 + 100·c Hz (whole cycles in the
         // measured window), at 0.3.
-        let probe = std::process::Command::new(common::media::ffmpeg())
-            .args(["-hide_banner", "-layouts"])
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&probe.stdout);
-        let decomposition = text
-            .lines()
-            .find(|l| l.split_whitespace().next() == Some(name))
-            .and_then(|l| l.split_whitespace().nth(1))
-            .unwrap_or_else(|| panic!("{name} is not a layout of our FFmpeg"));
-        let channels = decomposition.split('+').count();
+        // Ask the engine's FFmpeg. An older CLI may lack the name,
+        // or use it for different speakers (FFmpeg 7 and 9 differ on 5.1.2).
+        let mask = channel_mask(name);
+        let channels = mask.count_ones() as usize;
         let exprs: Vec<String> = (0..channels)
             .map(|c| format!("0.3*sin(2*PI*{}*t)", 300 + 100 * c))
             .collect();
         generate(
             &file,
-            &format!("aevalsrc={}:c={name}:s=48000:d=1", exprs.join("|")),
+            &format!("aevalsrc={}:c={mask:#x}:s=48000:d=1", exprs.join("|")),
             &["-c:a", "pcm_f32le"],
         );
         let rig = Rig::new(&[("s", &file)]);
