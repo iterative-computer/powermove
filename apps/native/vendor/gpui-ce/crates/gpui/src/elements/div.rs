@@ -5580,9 +5580,9 @@ mod tests {
                 let scale = window.scale_factor();
                 let quad = window.rendered_frame.scene.quads.last().expect("its background");
                 let mask = quad.content_mask;
-                assert_eq!(f32::from(mask.fade_out.right) > 0., fades, "{width}");
+                assert_eq!(mask.fade_out.right.0 > 0., fades, "{width}");
                 if fades {
-                    assert_eq!(f32::from(mask.bounds.right()), width * scale);
+                    assert_eq!(mask.bounds.right().0, width * scale);
                 }
             });
         }

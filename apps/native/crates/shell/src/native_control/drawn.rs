@@ -1027,12 +1027,13 @@ impl NativeControl {
         self.follows.set(self.hold.is_some() || self.pulled.is_some() || self.aimed);
     }
     fn wheel(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
-        const NOTCH: f32 = 20.;
+        // A notch, three lines, is one step, as an arrow key is.
+        const NOTCH: f32 = 18.;
         if !self.enabled() || !(self.aimed || self.focus.is_focused(window)) {
             return;
         }
         cx.stop_propagation();
-        self.wheel += f32::from(event.delta.pixel_delta(px(NOTCH)).y);
+        self.wheel += f32::from(event.delta.pixel_delta(px(NOTCH / 3.)).y);
         let steps = (self.wheel / NOTCH).trunc();
         self.wheel -= steps * NOTCH;
         let range = Range::of(&self.options);

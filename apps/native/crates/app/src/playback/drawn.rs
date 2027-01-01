@@ -91,8 +91,8 @@ struct Stage {
     clock: Option<ClockSample>,
     playing: bool,
     wants_display: bool,
-    /// The picture on screen, and since when a newer one waits.
-    picture: Option<ScreenPicture>,
+    /// The picture on screen and since when, and since when a newer one waits.
+    picture: Option<(ScreenPicture, Instant)>,
     waits: Option<(pm_protocol::common::Ticks, Instant)>,
     placeholder: Option<Placeholder>,
     placeholder_shows: bool,
@@ -122,12 +122,15 @@ struct Told {
     activity_gen: Arc<AtomicU64>,
 }
 
+/// A playing picture this old is no longer what the time goes by.
+const STALLED: Duration = Duration::from_millis(500);
 /// The time to show over the picture of the frame that starts at `picture`:
 /// the clock's as long as it is in that frame, else the end of the frame it
-/// is nearest to. A picture far behind (a stall) no longer holds it.
-fn over_picture(clock: i64, picture: Option<i64>, rate: pm_time::Rate) -> i64 {
-    let near = |start: &i64| (clock - start).abs() < TICKS_PER_SECOND / 2;
-    let Some(start) = picture.filter(near) else {
+/// is nearest to. That also holds where a loop begins again, or a jump lands:
+/// the picture says what is seen. One that has stood for `age` (a stall) no
+/// longer holds the time.
+fn over_picture(clock: i64, picture: Option<(i64, Duration)>, rate: pm_time::Rate) -> i64 {
+    let Some((start, _)) = picture.filter(|(_, age)| *age < STALLED) else {
         return clock;
     };
     let next = rate
@@ -398,7 +401,7 @@ impl Stage {
         if self
             .picture
             .as_ref()
-            .is_some_and(|old| Arc::ptr_eq(&old.texture, &new.texture))
+            .is_some_and(|(old, _)| Arc::ptr_eq(&old.texture, &new.texture))
         {
             return false;
         }
@@ -419,7 +422,7 @@ impl Stage {
         {
             self.placeholder = None;
         }
-        (self.picture, self.waits) = (Some(new), None);
+        (self.picture, self.waits) = (Some((new, Instant::now())), None);
         false
     }
 
@@ -443,7 +446,7 @@ impl Stage {
             .picture
             .as_ref()
             .filter(|_| playing)
-            .map(|p| p.time.get());
+            .map(|(p, since)| (p.time.get(), since.elapsed()));
         let ticks = over_picture(ticks, picture, v.rate);
         let seconds = ticks as f64 / TICKS_PER_SECOND as f64;
         let format = pm_time::timecode::TimecodeFormat::for_rate(v.rate);
@@ -512,7 +515,7 @@ impl Stage {
                     let frame = canvas.dilate(px(width));
                     window.paint_quad(PaintQuad::new(frame).background(rgb(colour)));
                 }
-                if let Some(picture) = &self.picture {
+                if let Some((picture, _)) = &self.picture {
                     let o = &picture.output;
                     let pixels = size(DevicePixels(o.width as i32), DevicePixels(o.height as i32));
                     window.paint_texture(part_of(canvas, o), picture.texture.clone(), pixels);
@@ -907,17 +910,23 @@ mod tests {
     /// The time over a playing picture is always one of that picture's frame.
     #[test]
     fn the_time_shown_is_of_the_picture_shown() {
+        let young = Duration::from_millis(40);
         for rate in [pm_time::Rate::FPS_24, pm_time::Rate::FPS_23_976] {
             let start = |n| rate.frame_start(n).unwrap();
             for ahead in [-TICKS_PER_SECOND / 5, -1, 0, 1, TICKS_PER_SECOND / 5] {
-                let shown = over_picture(start(40) + ahead, Some(start(40)), rate);
+                let shown = over_picture(start(40) + ahead, Some((start(40), young)), rate);
                 assert_eq!(rate.frame_of(shown), 40, "{ahead}");
+            }
+            // A loop: the first picture is seen before the clock is back, or after.
+            for (clock, picture) in [(143, 0), (0, 143)] {
+                let shown = over_picture(start(clock), Some((start(picture), young)), rate);
+                assert_eq!(rate.frame_of(shown), picture);
             }
         }
         let rate = pm_time::Rate::FPS_24;
         let stalled = 9 * TICKS_PER_SECOND;
         assert_eq!(
-            over_picture(stalled, Some(0), rate),
+            over_picture(stalled, Some((0, STALLED)), rate),
             stalled,
             "a stall runs on"
         );

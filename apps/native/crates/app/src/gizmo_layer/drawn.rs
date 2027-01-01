@@ -43,27 +43,42 @@ impl NSRect {
 pub struct GizmoLayer {
     lines: Vec<OverlayLine>,
     marks: Vec<Mark>,
+    /// Asks for a frame when they change without a new picture: also off the
+    /// main thread, with the kernel's answer to a drag step.
+    wake: Option<async_channel::Sender<()>>,
 }
 impl GizmoLayer {
     /// Where they stand and how fine the pixels are is asked when they are
     /// painted: the picture under them is placed then too.
     pub fn set(&mut self, lines: &[OverlayLine], marks: &[Mark], _: Placement, _: f64) {
         (self.lines, self.marks) = (lines.to_vec(), marks.to_vec());
+        self.changed();
     }
     pub fn clear(&mut self) {
         self.lines.clear();
         self.marks.clear();
+        self.changed();
+    }
+    fn changed(&self) {
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
     }
 }
+/// The longest a picture waits for the kernel to say which drag step it shows:
+/// the engine may have drawn it before that answer is here.
+const ANSWER_AT_MOST: std::time::Duration = std::time::Duration::from_millis(100);
 impl Lock {
-    /// Main thread: from now on drawings are kept for the viewer's picture.
-    pub fn attach(&self) {
-        self.0.0.lock().unwrap().layer.get_or_insert_default();
+    /// Main thread: from now on drawings are kept for the viewer's picture,
+    /// and `wake` hears when they change.
+    pub fn attach(&self, wake: Option<&async_channel::Sender<()>>) {
+        let mut l = self.0.0.lock().unwrap();
+        l.layer.get_or_insert_default().wake = wake.cloned();
     }
     /// Main thread, before a frame: whether the picture of `stamp` at `time`
     /// goes on screen with that frame, and with it the newest drawing of its
-    /// revision or an earlier one. Not yet while the picture is held, unless
-    /// it has `waited` too long.
+    /// revision or an earlier one. Not yet while the picture is held or may
+    /// be of a drag step not answered yet, unless it has `waited` too long.
     pub fn takes(
         &self,
         stamp: pm_engine_service::Stamp,
@@ -75,9 +90,21 @@ impl Lock {
         if waited < HELD_AT_MOST && l.held.is_some_and(|held| same(held, time)) {
             return false;
         }
+        let news = l.finished.is_none_or(|f| stamp.revision > f);
+        let known = |w: &Waiting| w.revision == Some(stamp.revision);
+        let asked = |w: &Waiting| w.revision.is_none() && w.step == l.sent;
+        let unanswered = l.waiting.iter().any(asked);
+        if waited < ANSWER_AT_MOST && news && unanswered && !l.waiting.iter().any(known) {
+            return false;
+        }
         l.finished = l.finished.max(Some(stamp.revision));
+        // The frame that shows them is this one.
+        let wake = l.layer.as_mut().and_then(|layer| layer.wake.take());
         l.picture(stamp, time);
         l.show_through(Some(stamp.revision), "present");
+        if let Some(layer) = l.layer.as_mut() {
+            layer.wake = wake;
+        }
         true
     }
     /// Paints them over the composition, which stands in `canvas` (window
@@ -286,5 +313,72 @@ fn paint(look: &Look, draws: &[Draw], scale: f64, window: &mut Window) {
                 _ => stroke_of(draw, width + wider, ink, window),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A picture of a drag step the kernel has not answered yet waits for the
+    /// answer, so that the box of that step goes on screen with it; an answer
+    /// that comes too late still asks for a frame.
+    #[test]
+    fn a_step_and_its_picture_are_seen_together() {
+        let (wake, woken) = async_channel::bounded(1);
+        let lock = Lock::default();
+        lock.attach(Some(&wake));
+        let at = Placement {
+            origin: [0.; 2],
+            size: [100.; 2],
+            view: [100.; 2],
+        };
+        let draw = |depicts, x| {
+            lock.draw(Drawing {
+                depicts,
+                time: None,
+                lines: vec![OverlayLine {
+                    ends: [x, 0., x, 1.],
+                    color: [1.; 4],
+                }],
+                marks: vec![],
+                at: Some(at),
+                scale: 1.,
+                since: Instant::now(),
+            })
+        };
+        let takes = |revision, waited| {
+            let stamp = pm_engine_service::Stamp {
+                generation: 1,
+                doc_id: 1,
+                revision,
+                sequence: revision,
+            };
+            lock.takes(stamp, 0, Duration::from_millis(waited))
+        };
+        let x = || lock.0.0.lock().unwrap().layer.as_ref().unwrap().lines[0].ends[0];
+        draw(Depicts::Now, 0.);
+        assert!(takes(1, 0));
+        let _ = woken.try_recv();
+
+        draw(Depicts::Step(1), 0.1);
+        lock.sent(1);
+        // The pointer runs far ahead of a slow answer.
+        (2..40).for_each(|step| draw(Depicts::Step(step), 0.9));
+        assert!(!takes(2, 0), "which step is it?");
+        assert_eq!(x(), 0.);
+        lock.resolve(1, 2);
+        assert!(takes(2, 5));
+        assert_eq!(x(), 0.1);
+        assert!(woken.is_empty(), "the frame is under way");
+
+        draw(Depicts::Step(40), 0.2);
+        lock.sent(40);
+        assert!(takes(3, 110), "it waits no longer");
+        assert_eq!(x(), 0.1);
+        lock.resolve(40, 3);
+        assert_eq!(x(), 0.2);
+        assert!(woken.try_recv().is_ok(), "a frame for the late box");
     }
 }
