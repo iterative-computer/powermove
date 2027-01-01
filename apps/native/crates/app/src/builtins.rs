@@ -643,7 +643,7 @@ impl Controller {
             job.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         // Its clips are in the project that was open.
-        self.cutting = None;
+        self.stop_cutting();
         let mut carry = self.builtins.agent_carry.take();
         if let Some(runtime) = self.builtins.runtime.take() {
             carry = carry.or_else(|| runtime.carry_agent());

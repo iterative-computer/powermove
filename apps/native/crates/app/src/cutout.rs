@@ -33,6 +33,10 @@ impl Running {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
+    /// Its work is over: letting go of it cancels nothing.
+    fn finished(mut self) {
+        self.0 = Arc::default();
+    }
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -294,8 +298,8 @@ impl Controller {
             let task = Arc::try_unwrap(task).ok();
             let _ = this.update(cx, |v, cx| {
                 // Another project's cutout may be running by now.
-                if v.cutting.as_ref().is_some_and(|r| Arc::ptr_eq(&r.0, &cancel)) {
-                    v.cutting = None;
+                if let Some(running) = v.cutting.take_if(|r| Arc::ptr_eq(&r.0, &cancel)) {
+                    running.finished();
                     v.host.borrow_mut().set_task(None);
                 }
                 let gone = v.published.as_ref().is_none_or(|p| p.snapshot.doc_id != doc);
@@ -345,6 +349,13 @@ impl Controller {
             });
         })
         .detach();
+    }
+
+    /// Stops the cutout being made, if one is: its project is closing.
+    pub(crate) fn stop_cutting(&mut self) {
+        if self.cutting.take().is_some() {
+            self.host.borrow_mut().set_task(None);
+        }
     }
 
     /// The cutouts to add, each with its clip, and why the rest aren't. A clip
@@ -397,11 +408,17 @@ fn keep(
     let (mut kept, mut failed) = (vec![], vec![]);
     for (clip, made) in cut.iter().zip(made) {
         match made {
-            Ok(_) if !now.iter().any(|n| n.layer == clip.layer && covered(clip, n)) => failed.push(format!(
-                "“{}” was changed while its subject was being cut out. Cut it out again.",
-                clip.name
-            )),
-            Ok(made) => kept.push((clip.clone(), made)),
+            Ok(made) => match now.iter().find(|n| n.layer == clip.layer) {
+                Some(now) if covered(clip, now) => kept.push((clip.clone(), made)),
+                Some(_) => failed.push(format!(
+                    "“{}” was changed while its subject was being cut out. Cut it out again.",
+                    clip.name
+                )),
+                None => failed.push(format!(
+                    "“{}” is locked or no longer in the open composition, so its cutout wasn’t added.",
+                    clip.name
+                )),
+            },
             Err(why) => failed.push(why),
         }
     }
@@ -414,6 +431,15 @@ mod tests {
 
     fn clip(asset: &str, shown: Option<(f64, f64)>) -> Clip {
         Clip { layer: "a".into(), name: "Talk".into(), asset: asset.into(), record: json!({"dur": 20}), shown }
+    }
+
+    #[test]
+    fn a_cutout_is_cancelled_when_dropped_but_not_when_it_is_done() {
+        let cancel = Arc::new(AtomicBool::default());
+        Running(cancel.clone()).finished();
+        assert!(!cancel.load(Ordering::Acquire));
+        drop(Running(cancel.clone()));
+        assert!(cancel.load(Ordering::Acquire));
     }
 
     #[test]
@@ -446,7 +472,7 @@ mod tests {
         let said = summary(&["a"], &failed);
         assert!(said.starts_with("Cut out the subject of “a”. “b” was changed") && said.ends_with("No “c”."), "{said}");
         let Err(Failure::Said(why)) = keep(&cut[1..2], &[], vec![made()]) else { panic!("nothing is left") };
-        assert!(why.contains("“b” was changed"), "{why}");
+        assert!(why.contains("“b” is locked or no longer"), "{why}");
     }
 
     #[test]
