@@ -124,6 +124,7 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
             if not SHARED.match(name) and source.resolve().parent != lib.resolve():
                 raise SystemExit(f"{binary.name} still loads {name} outside the package")
     copy(HERE / "install-desktop", root / "install-desktop")
+    copy(HERE / "control", root / "control")
     copy(HERE / f"{APP}.desktop", root / f"share/applications/{APP}.desktop")
     copy(HERE / f"{APP}.xml", root / f"share/mime/packages/{APP}.xml")
     copy(HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg",

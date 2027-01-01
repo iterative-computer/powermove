@@ -1,0 +1,11 @@
+Package: powermove
+Architecture: amd64
+Depends: libc6 (>= 2.39), curl, ca-certificates, file, xdg-desktop-portal
+Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal-gnome | xdg-desktop-portal-kde, shared-mime-info, desktop-file-utils
+Description: Powermove
+ What the app calls or reads outside its own folder, by Debian's names.
+ curl fetches agents and speech models. ca-certificates is the list of
+ authorities every secure connection is checked against. file tells what
+ a linked file holds before it opens. xdg-desktop-portal shows the file
+ chooser, opens links and moves files to the trash. The graphics driver
+ and the sound system are the system's own too.

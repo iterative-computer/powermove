@@ -60,6 +60,11 @@ icon and project type under the user's XDG data directory and leaves
 existing default applications alone. It is a plain `sh` script; the desktop's
 own `update-mime-database` and `update-desktop-database` read the new files.
 
+`Powermove/control` names what the app calls or reads outside its folder, in
+the form of a Debian package's control file: curl, the system's certificates,
+`file` and the desktop portal. `install-desktop` says which of the first three
+are missing. Keep it true when the app starts to use another program.
+
 `Powermove/install-desktop --remove` takes all of that out again, and
 Powermove out of the agent apps it was added to. It deletes what Powermove
 can make again, such as its caches. Projects and settings stay. Then the
