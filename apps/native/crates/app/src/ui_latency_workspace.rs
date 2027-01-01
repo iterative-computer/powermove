@@ -542,6 +542,7 @@ impl Playback {
                     headroom: 1.,
                     crop: None,
                 },
+                #[cfg(target_os = "macos")]
                 layer: None,
                 rate,
                 end: None,

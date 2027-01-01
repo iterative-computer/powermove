@@ -285,6 +285,7 @@ pub(super) mod tests {
                 composition: COMPOSITION.into(),
                 media: reel.media,
                 output: Output { width: W as u32, height: H as u32, display: 0, headroom: 1., crop: None },
+                #[cfg(target_os = "macos")]
                 layer: None,
                 rate: frames.rate,
                 end: Some(frames.end().get()),

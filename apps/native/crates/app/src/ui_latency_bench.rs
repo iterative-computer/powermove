@@ -208,6 +208,7 @@ fn thread_cpu() -> Duration {
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     /// xnu: this thread's fixed counters (type 1: instructions, cycles).
     fn thread_selfcounts(kind: i32, buf: *mut u64, nbytes: usize) -> i32;
@@ -215,11 +216,16 @@ unsafe extern "C" {
 
 /// Instructions this thread has retired; `None` where the counters are
 /// off (a reading of zero is no reading either).
+#[cfg(target_os = "macos")]
 fn thread_instructions() -> Option<u64> {
     let mut counts = [0u64; 2];
     // SAFETY: `counts` is two u64s, the size passed.
     let ok = unsafe { thread_selfcounts(1, counts.as_mut_ptr(), std::mem::size_of_val(&counts)) };
     (ok == 0 && counts[0] > 0).then_some(counts[0])
+}
+#[cfg(not(target_os = "macos"))]
+fn thread_instructions() -> Option<u64> {
+    None
 }
 
 /// Lets GPUI tasks and the kernel/V8 threads run until `done` holds.
@@ -1973,6 +1979,7 @@ fn telemetry_for_the_bench() {
     assert_eq!(mode, pm_telemetry::Mode::Internal, "build the bench with --features telemetry");
     assert!(pm_telemetry::enabled() && !pm_telemetry::sharing());
     pm_telemetry::main_thread::install();
+    #[cfg(target_os = "macos")]
     gpui_macos::feel::observe(pm_telemetry::frame, pm_telemetry::note_input);
     eprintln!("ui-latency: telemetry on (capturing, nothing leaves)");
 }
@@ -1984,6 +1991,7 @@ fn ui_latency_catalogue(cx: &mut TestAppContext) {
     // cores); a test thread at the default QoS lands on efficiency cores
     // when the machine is busy, and every timing doubles.
     // SAFETY: sets this thread's own QoS class.
+    #[cfg(target_os = "macos")]
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }

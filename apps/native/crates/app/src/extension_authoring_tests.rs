@@ -406,6 +406,7 @@ fn drawn_surface(live: &Path, id: &str) -> (String, std::sync::Arc<pm_surface::S
     let surface = publication.surface.clone();
     if panel == "status-bar" && surface.nodes().values().any(|n| n.text == "Custom status strip") {
         let panels = std::sync::Arc::new(panels);
+        #[cfg(target_os = "macos")]
         capture_status_bar(panels.clone(), publication);
         panels.close();
     } else {
@@ -418,6 +419,7 @@ fn drawn_surface(live: &Path, id: &str) -> (String, std::sync::Arc<pm_surface::S
 /// Full shell rendering with real prepared V8 surfaces and the untouched native
 /// fallback, without taking focus from the desktop. The shell has no project
 /// attached; the same synthetic facts and workspace are used in each frame.
+#[cfg(target_os = "macos")]
 fn capture_status_bar(runtime: std::sync::Arc<Builtins>, fork: pm_builtins::Publication) {
     use crate::v4_view::{Natives, SurfaceView};
     use gpui::{AnyElement, App, AppContext, Context, Entity, HeadlessAppContext, IntoElement, Window, px, size};
@@ -1128,6 +1130,7 @@ fn live_workspace_columns(forked: bool) {
 
 /// The real v4 fork publishes independent chrome roots. The native shell
 /// renders the authored semantic tab primitives, including their hit bounds.
+#[cfg(target_os = "macos")]
 #[test]
 fn panel_header_fork_pixels_order_and_failure() {
     use gpui::{AnyElement, App, AppContext, Context, HeadlessAppContext, Window, px, size};

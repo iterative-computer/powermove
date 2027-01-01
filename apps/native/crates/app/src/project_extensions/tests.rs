@@ -439,6 +439,7 @@ fn finish(ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>) {
         .unwrap();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "writes six synthetic review captures"]
 fn capture_project_extensions_sheets() {
