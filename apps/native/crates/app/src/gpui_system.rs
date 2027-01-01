@@ -21,8 +21,89 @@ pub(crate) fn raise_if_active(window: &pm_shell::OsWindowRef, cx: &mut gpui::App
     if cx.active_window().is_some() {
         let window = window.handle();
         cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, _| window.activate_window());
+            let _ = window.update(cx, |_, window, _| window.activate());
         });
+    }
+}
+
+/// `options` for a window with nothing of its own behind what it draws.
+pub(crate) fn see_through(options: gpui::WindowOptions) -> gpui::WindowOptions {
+    #[cfg(target_os = "macos")]
+    return options.macos_window_background(gpui::MacosWindowBackground::Transparent);
+    #[cfg(not(target_os = "macos"))]
+    options.linux_window_background(gpui::LinuxWindowBackground::Transparent)
+}
+
+/// Whether the person works in `window`.
+pub(crate) fn is_key(window: &pm_shell::OsWindowRef, cx: &gpui::App) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        window.isKeyWindow()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cx.active_window() == Some(window.handle())
+    }
+}
+
+/// Brings `window` to the front, with the keys.
+pub(crate) fn bring_front(window: &pm_shell::OsWindowRef, cx: &mut gpui::App) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        window.makeKeyAndOrderFront(None);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let window = window.handle();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| window.activate());
+        });
+    }
+}
+
+/// Whether a window of this app is the one in front, asked on any thread.
+pub(crate) fn in_front() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSRunningApplication::currentApplication().isActive()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        IN_FRONT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+#[cfg(not(target_os = "macos"))]
+static IN_FRONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Tells [`in_front`] what it answers.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn note_front(front: bool) {
+    IN_FRONT.store(front, std::sync::atomic::Ordering::Relaxed);
+    pm_engine_service::screen::set_app_in_front(front);
+}
+
+/// Whether any button of the pointer is down.
+pub(crate) fn button_held() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSEvent::pressedMouseButtons() != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        pm_shell::left_button_held()
+    }
+}
+
+/// Runs `work` and lets go at once of what the system kept for it.
+pub(crate) fn pool<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| work())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        work()
     }
 }
 

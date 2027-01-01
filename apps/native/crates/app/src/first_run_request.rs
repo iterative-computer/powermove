@@ -449,6 +449,7 @@ pub(crate) fn with_editor(
         .unwrap_or(false)
 }
 /// That editor's window as the window server knows it, and its scale.
+#[cfg(target_os = "macos")]
 pub(crate) fn editor_window(cx: &mut App) -> Option<(u32, f32)> {
     let editor = EDITOR.with(|e| e.borrow().clone())?;
     editor

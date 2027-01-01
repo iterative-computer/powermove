@@ -15,6 +15,15 @@ fn output_json(o: pm_engine_service::Output) -> Value {
     json!({"width":o.width,"height":o.height,"display":o.display,"headroom":o.headroom})
 }
 
+#[cfg(target_os = "macos")]
+fn allocated(v: &Controller) -> u64 {
+    v.engine.metal_device().current_allocated_size()
+}
+#[cfg(not(target_os = "macos"))]
+fn allocated(_: &Controller) -> u64 {
+    0
+}
+
 fn temporary(path: &std::path::Path) -> bool {
     [std::env::temp_dir(), std::path::PathBuf::from("/tmp")]
         .iter()
@@ -92,8 +101,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         },
 
                         "focus" => {
-                            v.host.borrow().window.makeKeyAndOrderFront(None);
+                            crate::gpui_system::bring_front(&v.host.borrow().window, cx);
+                            #[cfg(target_os = "macos")]
                             let app=objc2_app_kit::NSApplication::sharedApplication(objc2::MainThreadMarker::new().unwrap());
+                            #[cfg(target_os = "macos")]
                             #[allow(deprecated)]
                             app.activateIgnoringOtherApps(true);
                         },
@@ -142,6 +153,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 v.toggle_popout(cx);
                             }
                         },
+                        #[cfg(target_os = "macos")]
                         "move" => {
                             let screen = r["screen"].as_u64().ok_or_else(|| anyhow::anyhow!("missing screen"))? as usize;
                             if r["window"].as_str() == Some("popout") {
@@ -155,6 +167,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         // Paint one frame now, even while the window is occluded
                         // (locked screen): GPUI's displayLayer: renders synchronously.
                         // Deferred so the frame callback never runs inside this update.
+                        #[cfg(target_os = "macos")]
                         "redraw" => {
                             let view = v.host.borrow().gpui.clone();
                             // AppKit chrome (toolbar, tab bar) too: occluded windows skip display.
@@ -186,6 +199,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             v.save(path, cx)
                         },
                         // Diagnostics: the window's AppKit view tree (class, frame, hidden).
+                        #[cfg(target_os = "macos")]
                         "views" => {
                             let w = v.host.borrow().window.clone();
                             let mut out = vec![];
@@ -225,7 +239,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     let status = v.viewer.as_ref().map(|v| v.status());
                     let frame = status.as_ref().and_then(|s| s.frame.as_ref());
                     let mut out = json!({
-                        "accepted_host_s":now, "window_key":v.host.borrow().window.isKeyWindow(), "window_visible":v.host.borrow().window.isVisible(), "opening":v.opening,
+                        "accepted_host_s":now, "window_key":crate::gpui_system::is_key(&v.host.borrow().window, cx), "window_visible":pm_shell::window_shown(&v.host.borrow().window), "opening":v.opening,
                         "opened":v.session.is_some(), "message":v.message,
                         "revision":v.published.as_ref().map(|p| p.revision()),
                         "viewer_id":v.viewer.as_ref().map(|v| v.identity()),
@@ -237,7 +251,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         "skipped_targets":status.as_ref().map(|s| s.skipped_targets),
                         "no_drawable":status.as_ref().map(|s| s.no_drawable),
                         "held_frames":status.as_ref().map(|s| s.held_frames),
-                        "metal_allocated_bytes":v.engine.metal_device().current_allocated_size(),
+                        "metal_allocated_bytes":allocated(v),
                         "duration":v.duration(),
                     });
                     // Viewer-2 / lifecycle fields (a second object keeps json! shallow).

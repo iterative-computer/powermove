@@ -167,10 +167,23 @@ fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
     std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::other("a path holds a NUL"))
 }
+/// The names trade places, or the target must not be there.
+#[cfg(target_os = "macos")]
+const RENAMES: (libc::c_uint, libc::c_uint) = (libc::RENAME_SWAP, libc::RENAME_EXCL);
+#[cfg(target_os = "linux")]
+const RENAMES: (libc::c_uint, libc::c_uint) = (libc::RENAME_EXCHANGE, libc::RENAME_NOREPLACE);
+const SWAP: libc::c_uint = RENAMES.0;
+const EXCLUSIVE: libc::c_uint = RENAMES.1;
 fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
     let (from, to) = (c_path(from)?, c_path(to)?);
     // SAFETY: both are NUL-terminated paths that outlive the call.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+    #[cfg(target_os = "macos")]
+    let done = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) };
+    #[cfg(target_os = "linux")]
+    let done = unsafe {
+        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), flags)
+    };
+    if done == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
@@ -178,7 +191,7 @@ fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<(
 }
 /// `a` and `b` trade names in one step: nobody sees either name missing.
 pub(crate) fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
-    rename_with(a, b, libc::RENAME_SWAP)
+    rename_with(a, b, SWAP)
 }
 
 /// Where a test stops a write as a crash would: nothing after it runs, not
@@ -670,7 +683,7 @@ impl Place {
                 fs::rename(staged, &self.displaced)?;
             }
             // Never over a folder that arrived since.
-            (Some(staged), None) => rename_with(staged, &target, libc::RENAME_EXCL)?,
+            (Some(staged), None) => rename_with(staged, &target, EXCLUSIVE)?,
             (None, Some(_)) => fs::rename(&target, &self.displaced)?,
             (None, None) => {}
         }
