@@ -45,7 +45,8 @@ impl Drop for Encoder {
 impl Encoder {
     pub fn new(spec: &ExportSpec) -> Result<Self, Error> {
         if ON_A_CARD {
-            room(spec, available())?;
+            let told = std::env::var("PM_MEMORY_FREE").ok();
+            room(spec, available(told.as_deref()))?;
         }
         match Self::open(spec) {
             Err(_) if ON_A_CARD => Err(Error::Card(lacks(spec))),
@@ -239,10 +240,11 @@ pub fn room(spec: &ExportSpec, available: Option<u64>) -> Result<(), Error> {
 }
 
 /// The memory a program can still take without anything being swapped out. A
-/// box of the cloud's can't see it, and is told (`pm-machine`).
-fn available() -> Option<u64> {
-    if let Ok(told) = std::env::var("PM_MEMORY_FREE") {
-        return told.parse().ok();
+/// box of the cloud's can't see it, and is `told` (`pm-machine`); what isn't a
+/// number counts as not told.
+pub fn available(told: Option<&str>) -> Option<u64> {
+    if let Some(told) = told.and_then(|told| told.parse().ok()) {
+        return Some(told);
     }
     let all = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = all.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
