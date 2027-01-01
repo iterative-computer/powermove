@@ -1,4 +1,5 @@
 //! Small shell surface. Drive it through KernelHandle::shell (async).
+use crate::error::HERE;
 use crate::{
     Kernel, KernelFailure, OpenInfo, OpenSource,
     journal::{Recovered, Recovery},
@@ -2220,11 +2221,16 @@ impl Kernel {
                         let since = project_io::local_time(l.at / 1000);
                         match l.why {
                             project_io::Undecided::Active => Some(format!(
-                                "This project is being saved right now by another copy of                                  Powermove on this Mac (user {}, since {since}). Nothing was                                  moved. Open it again when that save has finished.",
+                                "This project is being saved right now by another copy of \
+                                 Powermove on {HERE} (user {}, since {since}). Nothing was \
+                                 moved. Open it again when that save has finished.",
                                 owner.user
                             )),
                             project_io::Undecided::Elsewhere => Some(format!(
-                                "A save of this project from the computer “{}” (user {}),                                  begun {since}, has not finished: that computer may still be                                  saving, or it stopped part way. Nothing was moved or removed.                                  Its files are next to where the project was: {}",
+                                "A save of this project from the computer “{}” (user {}), \
+                                 begun {since}, has not finished: that computer may still be \
+                                 saving, or it stopped part way. Nothing was moved or removed. \
+                                 Its files are next to where the project was: {}",
                                 owner.computer,
                                 owner.user,
                                 names.join(", ")
@@ -2236,7 +2242,9 @@ impl Kernel {
                         return Err(failure(held));
                     }
                     return Err(failure(format!(
-                        "The last save of this project did not finish, and which of the files                          it left is the project cannot be told. Nothing was moved or removed.                          They are next to where the project was: {}",
+                        "The last save of this project did not finish, and which of the files \
+                         it left is the project cannot be told. Nothing was moved or removed. \
+                         They are next to where the project was: {}",
                         names.join(", ")
                     )));
                 }

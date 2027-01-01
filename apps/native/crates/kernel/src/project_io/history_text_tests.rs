@@ -963,7 +963,8 @@ fn saved_and_opened(path: &Path) -> DocumentStore {
     let receipt = run(plan);
     store.finish_save(receipt).unwrap();
     drop(store);
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    let tick = std::time::Duration::from_nanos(durable::FINE_TICK_NS as u64);
+    std::thread::sleep(tick * 2 + std::time::Duration::from_millis(5));
     open(path)
 }
 
@@ -1029,7 +1030,7 @@ fn a_coarse_volume_reads_the_bytes_on_every_clean_cmd_s() {
     let path = dir.path("project.pmv");
     let mut store = saved_and_opened(&path);
     let version = store.file().version.clone().unwrap();
-    durable::test_hooks::treat_as_coarse(&version.stat);
+    let _coarse = durable::test_hooks::treat_as_coarse(&version.stat);
     assert!(!version.stat_proves_content());
     let bytes = fs::read(&path).unwrap();
     assert_eq!(clean_cmd_s(&mut store, None), Some(SaveLayout::Unchanged));
@@ -1053,7 +1054,7 @@ fn a_coarse_rewrite_under_the_same_stat_is_never_skipped() {
         let path = dir.path("project.pmv");
         let mut store = saved_and_opened(&path);
         let opened = store.file().version.clone().unwrap();
-        durable::test_hooks::treat_as_coarse(&opened.stat);
+        let _coarse = durable::test_hooks::treat_as_coarse(&opened.stat);
         if case == "clock set back" {
             // The bytes were proven by an earlier clean Cmd-S.
             assert_eq!(clean_cmd_s(&mut store, None), Some(SaveLayout::Unchanged));
@@ -1069,7 +1070,7 @@ fn a_coarse_rewrite_under_the_same_stat_is_never_skipped() {
             stat_taken: newest + 3 * second,
             ..(*opened).clone()
         });
-        durable::test_hooks::treat_as_coarse(&baseline.stat);
+        let _coarse = durable::test_hooks::treat_as_coarse(&baseline.stat);
         assert!(!baseline.stat_proves_content(), "{case}");
         assert_ne!(
             clean_cmd_s(&mut store, Some(baseline)),

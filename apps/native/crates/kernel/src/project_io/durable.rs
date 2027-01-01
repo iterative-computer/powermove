@@ -12,9 +12,9 @@
 //!   owner, and timestamps. Changed timestamps on the same inode are excused
 //!   only by proof of identical bytes (a full re-hash); a timestamp tolerance
 //!   or an equal hash on a *different* inode never excuses anything.
-//! * Replacing a file uses the macOS atomic exchange (`renamex_np` with
-//!   `RENAME_SWAP`) and then judges the *displaced* file: the version we
-//!   expected is dropped, anything else is kept beside the project. Where
+//! * Replacing a file uses the system's atomic exchange
+//!   ([`system::exchange`]) and then judges the *displaced* file: the version
+//!   we expected is dropped, anything else is kept beside the project. Where
 //!   the volume has no exchange the file is moved aside under a private name
 //!   and the new one installed at the empty path ([`replace_aside`]). No
 //!   route removes a file before it was read and found to be that version.
@@ -22,8 +22,9 @@
 //!   ([`super::transaction`]); a save that was cut short is settled from it.
 //! * No file is ever renamed onto a public name (the project's, or the name
 //!   a kept file gets): a name is taken by the exclusive rename
-//!   (`RENAME_EXCL`), by a hard link, or by exclusive creation and a verified
-//!   copy, all of which fail if anything appeared there ([`place_new`]).
+//!   ([`system::rename_exclusive`]), by a hard link, or by exclusive creation
+//!   and a verified copy, all of which fail if anything appeared there
+//!   ([`place_new`]).
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -35,6 +36,7 @@ use sha2::{Digest, Sha256};
 
 use super::transaction::{self, Route, Transaction};
 use crate::error::{ProjectIoError, io_err};
+use crate::system;
 
 /// What identifies a file on disk (`fs.Stats` identity in the old app).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,9 +131,14 @@ pub(crate) fn wall_ns() -> i64 {
         .map_or(0, |d| d.as_nanos() as i64)
 }
 
-/// The tick of a volume whose timestamps carry nanoseconds (APFS: distinct
-/// stamps for writes ~4 µs apart, measured 2026-11-14), with margin.
-const FINE_TICK_NS: i128 = 10_000;
+/// The tick of a volume whose timestamps carry nanoseconds, with margin.
+/// APFS: distinct stamps for writes ~4 µs apart, measured 2026-11-14. Linux
+/// stamps a file with the time of its last timer interrupt, up to 10 ms old.
+pub(crate) const FINE_TICK_NS: i128 = if cfg!(target_os = "macos") {
+    10_000
+} else {
+    20_000_000
+};
 
 /// Whether a file's timestamps have fine resolution: at least one of them
 /// is not a whole number of microseconds. Stamps that are whole seconds,
@@ -159,12 +166,22 @@ pub(crate) mod test_hooks {
     use std::sync::Mutex;
     static COARSE: Mutex<Option<HashSet<(u64, u64)>>> = Mutex::new(None);
     static READS: Mutex<Option<HashMap<std::path::PathBuf, usize>>> = Mutex::new(None);
-    pub(crate) fn treat_as_coarse(stat: &super::FileStat) {
-        COARSE
-            .lock()
-            .unwrap()
-            .get_or_insert_with(Default::default)
-            .insert(super::stat_key(stat));
+    /// Until the answer is dropped: once the file is gone, its number may be
+    /// another's.
+    #[must_use]
+    pub(crate) fn treat_as_coarse(stat: &super::FileStat) -> Coarse {
+        let key = super::stat_key(stat);
+        let mut coarse = COARSE.lock().unwrap();
+        coarse.get_or_insert_with(Default::default).insert(key);
+        Coarse(key)
+    }
+    pub(crate) struct Coarse((u64, u64));
+    impl Drop for Coarse {
+        fn drop(&mut self) {
+            if let Some(coarse) = COARSE.lock().unwrap().as_mut() {
+                coarse.remove(&self.0);
+            }
+        }
     }
     pub(crate) fn coarse(key: &(u64, u64)) -> bool {
         COARSE
@@ -248,25 +265,8 @@ impl HeldFile {
     }
     /// Where the system says this file is now (it follows a rename or a
     /// move on its volume). `None` when it has no name any more.
-    #[cfg(target_os = "macos")]
     pub(crate) fn current_path(&self) -> Option<PathBuf> {
-        use std::os::{fd::AsRawFd, unix::ffi::OsStringExt};
-        let mut buf = vec![0u8; libc::PATH_MAX as usize];
-        // SAFETY: a live descriptor and a PATH_MAX buffer, as F_GETPATH asks.
-        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        let len = buf.iter().position(|b| *b == 0)?;
-        buf.truncate(len);
-        let linked = self.file.metadata().ok().is_some_and(|m| {
-            use std::os::unix::fs::MetadataExt;
-            m.nlink() > 0
-        });
-        linked.then(|| PathBuf::from(std::ffi::OsString::from_vec(buf)))
-    }
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn current_path(&self) -> Option<PathBuf> {
-        None
+        system::path_of(&self.file)
     }
 }
 
@@ -852,7 +852,7 @@ fn folder_sync_as(dir: &Path, probed: Folder, hooks: &PublishHooks) -> Result<()
 
 /// ENOTSUP, or EINVAL from a descriptor that cannot be synced.
 fn folder_sync_unsupported(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(45) | Some(22))
+    system::unsupported(e)
 }
 
 #[cfg(test)]
@@ -861,7 +861,7 @@ mod sync_tests {
     fn a_folder_that_cannot_be_synced_is_not_an_error_and_a_real_failure_is() {
         use std::io::Error;
         assert!(super::folder_sync_unsupported(&Error::from_raw_os_error(
-            45
+            libc::ENOTSUP
         )));
         assert!(!super::folder_sync_unsupported(&Error::from_raw_os_error(
             5
@@ -869,36 +869,6 @@ mod sync_tests {
         assert!(!super::folder_sync_unsupported(&Error::from_raw_os_error(
             28
         )));
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod sys {
-    //! `renamex_np` (macOS 10.12+): `RENAME_SWAP` exchanges two names
-    //! atomically, `RENAME_EXCL` renames only when the target does not exist.
-    use std::ffi::CString;
-    use std::os::raw::{c_char, c_int, c_uint};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    pub const RENAME_SWAP: c_uint = 0x0000_0002;
-    pub const RENAME_EXCL: c_uint = 0x0000_0004;
-
-    unsafe extern "C" {
-        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
-    }
-
-    pub fn renamex(from: &Path, to: &Path, flags: c_uint) -> std::io::Result<()> {
-        let from = CString::new(from.as_os_str().as_bytes())?;
-        let to = CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: both pointers are valid NUL-terminated strings for the
-        // duration of the call; the function does not retain them.
-        let rc = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), flags) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
     }
 }
 
@@ -1066,25 +1036,10 @@ fn swap_files(a: &Path, b: &Path, hooks: &PublishHooks) -> Result<bool, ProjectI
         fs::rename(a, b).map_err(|e| io_err(b, e))?;
         return Ok(true);
     }
-    #[cfg(target_os = "macos")]
-    {
-        match sys::renamex(a, b, sys::RENAME_SWAP) {
-            Ok(()) => Ok(true),
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(45 /* ENOTSUP */) | Some(22 /* EINVAL */)
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(e) => Err(io_err(b, e)),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (a, b);
-        Ok(false)
+    match system::exchange(a, b) {
+        Ok(()) => Ok(true),
+        Err(e) if system::unsupported(&e) => Ok(false),
+        Err(e) => Err(io_err(b, e)),
     }
 }
 
@@ -1189,21 +1144,13 @@ fn excludes(destination: &Path, hooks: &PublishHooks) -> Result<bool, ProjectIoE
     if hooks.no_exclusive || hooks.links_only {
         return Ok(false);
     }
-    #[cfg(target_os = "macos")]
-    {
-        proven("exclusive rename", destination, |a, b| {
-            Ok(exclusive_rename_probe(
-                &a.path,
-                &b.path,
-                temporary_sibling(destination),
-            ))
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = destination;
-        Ok(false)
-    }
+    proven("exclusive rename", destination, |a, b| {
+        Ok(exclusive_rename_probe(
+            &a.path,
+            &b.path,
+            temporary_sibling(destination),
+        ))
+    })
 }
 
 /// Why [`place_new`] did not place a file, and what it left.
@@ -1228,13 +1175,12 @@ impl From<ProjectIoError> for Box<Unplaced> {
 
 /// [`excludes`]' probe on the two staging files `a` (holding "a") and `b`
 /// (holding "b") and the name `free`, which should hold nothing.
-#[cfg(target_os = "macos")]
 fn exclusive_rename_probe(a: &Path, b: &Path, free: PathBuf) -> bool {
-    let refused = sys::renamex(a, b, sys::RENAME_EXCL)
+    let refused = system::rename_exclusive(a, b)
         .is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
         && holds(a, b"a")
         && holds(b, b"b");
-    if !refused || sys::renamex(a, &free, sys::RENAME_EXCL).is_err() {
+    if !refused || system::rename_exclusive(a, &free).is_err() {
         return false;
     }
     // Only now does the name hold the probe's own file: it is the probe's
@@ -1246,7 +1192,7 @@ fn exclusive_rename_probe(a: &Path, b: &Path, free: PathBuf) -> bool {
     holds(&free.path, b"a")
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod probe_tests {
     use super::*;
 
@@ -1308,20 +1254,19 @@ pub(super) fn place_new(
             hook(to);
         }
     };
-    #[cfg(target_os = "macos")]
     if excludes(to, hooks)? {
         about_to();
-        match sys::renamex(from, to, sys::RENAME_EXCL) {
+        match system::rename_exclusive(from, to) {
             Ok(()) => return Ok(Placed::Moved),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(taken()),
             // Proven a moment ago and refused now: not relied on again.
-            Err(e) if matches!(e.raw_os_error(), Some(45) | Some(22)) => forget_probes(),
+            Err(e) if system::unsupported(&e) => forget_probes(),
             Err(e) => return Err(io_err(from, e).into()),
         }
     }
     about_to();
     let linked = if hooks.no_exclusive {
-        Err(io::Error::from_raw_os_error(45))
+        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
     } else {
         fs::hard_link(from, to)
     };
@@ -1356,15 +1301,12 @@ pub(super) fn rename_private(from: &Path, to: &Path, hooks: &PublishHooks) -> io
         to.file_name()
             .is_some_and(|n| n.to_string_lossy().starts_with('.'))
     );
-    #[cfg(target_os = "macos")]
     if excludes(to, hooks).unwrap_or(false) {
-        match sys::renamex(from, to, sys::RENAME_EXCL) {
-            Err(e) if matches!(e.raw_os_error(), Some(45) | Some(22)) => {}
+        match system::rename_exclusive(from, to) {
+            Err(e) if system::unsupported(&e) => {}
             other => return other,
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = hooks;
     fs::rename(from, to)
 }
 
@@ -1414,7 +1356,9 @@ fn create_exclusive(
     // Marked as this save's copy before it holds a byte (a volume without
     // extended attributes leaves it unmarked: recovery then never takes it
     // back on its own, and offers the versions instead).
-    mark_copy(&out, source);
+    if let Some(name) = source.file_name().and_then(OsStr::to_str) {
+        let _ = system::mark_file(&out, COPY_OF, name);
+    }
     let copied = (|| -> Result<(), ProjectIoError> {
         use std::io::Write;
         let mut hasher = Sha256::new();
@@ -1494,7 +1438,7 @@ fn create_exclusive(
             .is_ok_and(|now| stat_of(&now).same_identity(&ours));
         let holds = hex(&hash_reader(&back, destination)?.finalize());
         if same && holds == read && hash.is_none_or(|hash| hash == read) {
-            unmark_copy(&out);
+            let _ = system::unmark_file(&out, COPY_OF);
             sync_file(&out).map_err(|e| io_err(destination, e))?;
             Ok(())
         } else {
@@ -2124,52 +2068,10 @@ impl Host<'_> {
 /// hash it was read with when it was replaced.
 const RETAINED_HASH: &str = "com.powermove.version-sha256";
 
-#[cfg(target_os = "macos")]
-fn set_retained_hash(path: &Path, hash: &str) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let name = std::ffi::CString::new(RETAINED_HASH)?;
-    // SAFETY: valid C strings and a buffer of the stated length.
-    let rc = unsafe {
-        libc::setxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            hash.as_ptr().cast(),
-            hash.len(),
-            0,
-            libc::XATTR_NOFOLLOW,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 /// The hash a retained version in the backups was read with, if it is one.
-#[cfg(target_os = "macos")]
 fn retained_hash(path: &Path) -> Option<String> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let name = std::ffi::CString::new(RETAINED_HASH).ok()?;
-    let mut buf = [0u8; 64];
-    // SAFETY: valid C strings and a buffer of the stated length.
-    let n = unsafe {
-        libc::getxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            0,
-            libc::XATTR_NOFOLLOW,
-        )
-    };
-    (n == 64).then(|| String::from_utf8_lossy(&buf).into_owned())
-}
-#[cfg(not(target_os = "macos"))]
-fn retained_hash(_: &Path) -> Option<String> {
-    None
+    let hash = String::from_utf8(system::mark_of(path, RETAINED_HASH)?).ok()?;
+    (hash.len() == 64).then_some(hash)
 }
 
 /// The extended attribute a file a save is copying into a name carries
@@ -2178,79 +2080,18 @@ fn retained_hash(_: &Path) -> Option<String> {
 /// incomplete file at that name this save's own, not equal first bytes.
 const COPY_OF: &str = "com.powermove.copy-of";
 
-#[cfg(target_os = "macos")]
-fn mark_copy(file: &File, source: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let (Some(value), Ok(name)) = (
-        source.file_name().and_then(OsStr::to_str),
-        std::ffi::CString::new(COPY_OF),
-    ) else {
-        return false;
-    };
-    // SAFETY: a live descriptor, a C string and a buffer of the stated length.
-    unsafe {
-        libc::fsetxattr(
-            file.as_raw_fd(),
-            name.as_ptr(),
-            value.as_ptr().cast(),
-            value.len(),
-            0,
-            0,
-        ) == 0
-    }
-}
-#[cfg(not(target_os = "macos"))]
-fn mark_copy(_: &File, _: &Path) -> bool {
-    false
-}
-
-#[cfg(target_os = "macos")]
-fn unmark_copy(file: &File) {
-    use std::os::fd::AsRawFd;
-    if let Ok(name) = std::ffi::CString::new(COPY_OF) {
-        // SAFETY: a live descriptor and a C string.
-        unsafe { libc::fremovexattr(file.as_raw_fd(), name.as_ptr(), 0) };
-    }
-}
-#[cfg(not(target_os = "macos"))]
-fn unmark_copy(_: &File) {}
-
 /// Whether `path` is an incomplete copy of the file named `source` that a
 /// save was making ([`COPY_OF`]).
-#[cfg(target_os = "macos")]
 pub(super) fn copy_of(path: &Path, source: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let (Ok(c_path), Ok(name), Some(expected)) = (
-        std::ffi::CString::new(path.as_os_str().as_bytes()),
-        std::ffi::CString::new(COPY_OF),
-        source.file_name().and_then(OsStr::to_str),
-    ) else {
-        return false;
-    };
-    let mut buf = [0u8; 256];
-    // SAFETY: valid C strings and a buffer of the stated length.
-    let n = unsafe {
-        libc::getxattr(
-            c_path.as_ptr(),
-            name.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            0,
-            libc::XATTR_NOFOLLOW,
-        )
-    };
-    n > 0 && &buf[..n as usize] == expected.as_bytes()
-}
-#[cfg(not(target_os = "macos"))]
-pub(super) fn copy_of(_: &Path, _: &Path) -> bool {
-    false
+    system::mark_of(path, COPY_OF)
+        .zip(source.file_name())
+        .is_some_and(|(made_from, name)| made_from == name.as_encoded_bytes())
 }
 
 /// Moves `displaced`, the version a save replaced, into the backups in
 /// place of `copy` (the copy of it that save made there before it began),
 /// if both are on one volume: an exclusive rename, the file itself, marked
 /// with the hash it was read with. `None` when it stays where it is.
-#[cfg(target_os = "macos")]
 fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let folder = copy.parent()?;
@@ -2259,11 +2100,11 @@ fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
     if fs::metadata(displaced).ok()?.dev() != fs::metadata(folder).ok()?.dev() {
         return None;
     }
-    set_retained_hash(displaced, hash).ok()?;
+    system::mark_path(displaced, RETAINED_HASH, hash).ok()?;
     let stamp = name.split_once(".pmv")?.0;
     for collision in key.collision + 1..key.collision + 100 {
         let to = folder.join(format!("{stamp}.pmv-{collision}"));
-        match sys::renamex(displaced, &to, sys::RENAME_EXCL) {
+        match system::rename_exclusive(displaced, &to) {
             Ok(()) => {
                 // The copy made before the save is the app's own, and the
                 // file it was a copy of is here now.
@@ -2277,11 +2118,6 @@ fn into_backups(displaced: &Path, copy: &Path, hash: &str) -> Option<PathBuf> {
     }
     None
 }
-#[cfg(not(target_os = "macos"))]
-fn into_backups(_: &Path, _: &Path, _: &str) -> Option<PathBuf> {
-    None
-}
-
 /// What becomes of `displaced`, the version a save replaced, once it was
 /// read and found to hold exactly the bytes the session read (`hash`). It
 /// is not removed: something may still write into it (a program that had
@@ -3374,14 +3210,7 @@ fn captured_backup(path: &Path) -> PathBuf {
 /// Moves a captured version back under its own name in the backups, never
 /// over a file that is there.
 fn rename_back(captured: &Path, own: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        sys::renamex(captured, own, sys::RENAME_EXCL).is_ok()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        fs::hard_link(captured, own).is_ok() && fs::remove_file(captured).is_ok()
-    }
+    system::rename_exclusive(captured, own).is_ok()
 }
 
 /// The backup a name made by [`captured_backup`] belongs to.
@@ -3664,13 +3493,14 @@ fn a_stat_proves_content_only_with_fine_stamps_after_their_tick() {
     for coarse in [t, t + 125_000_000, t + 123_456_000] {
         assert!(!version(coarse, coarse, coarse + 3600 * s).stat_proves_content());
     }
-    // Nanosecond stamps (APFS): after a 10 µs tick.
+    // Nanosecond stamps: after a tick.
     let f = t + 123_456_789;
-    assert!(!version(f, f, f + 5_000).stat_proves_content());
-    assert!(version(f, f, f + 20_000).stat_proves_content());
+    let (within, after) = (FINE_TICK_NS / 2, FINE_TICK_NS * 2);
+    assert!(!version(f, f, f + within).stat_proves_content());
+    assert!(version(f, f, f + after).stat_proves_content());
     // The newer stamp counts; one fine stamp makes the volume fine.
-    assert!(!version(f - s, f, f + 5_000).stat_proves_content());
-    assert!(version(t, f, f + 20_000).stat_proves_content());
+    assert!(!version(f - s, f, f + within).stat_proves_content());
+    assert!(version(t, f, f + after).stat_proves_content());
     // Sampled before the stamps (a clock set back) or unknown: never.
     assert!(!version(f, f, f - s).stat_proves_content());
     assert!(!version(f, f, 0).stat_proves_content());
