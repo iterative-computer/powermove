@@ -229,7 +229,17 @@ impl TextField {
         self.editing || self.request_focus == Some(true)
     }
 
+    /// Takes the keyboard. As on the Mac, a one-line field selects its whole
+    /// value, so typing replaces it; asked again while it has the keyboard, it
+    /// leaves the selection alone.
     pub fn begin_editing(&mut self, cx: &mut Context<Self>) {
+        if !self.is_editing() && !self.multiline() {
+            self.editor.select(selection(0..self.editor.text.len()));
+        }
+        self.take_keyboard(cx);
+    }
+
+    fn take_keyboard(&mut self, cx: &mut Context<Self>) {
         if self.enabled() {
             self.request_focus = Some(true);
             self.reveal = true;
@@ -244,7 +254,7 @@ impl TextField {
     pub fn begin_editing_selecting_to(&mut self, end: usize, cx: &mut Context<Self>) {
         self.editor
             .select(selection(bytes(&self.editor.text, 0..end)));
-        self.begin_editing(cx);
+        self.take_keyboard(cx);
     }
 
     pub fn blur(&mut self, cx: &mut Context<Self>) {
@@ -404,5 +414,37 @@ impl TextField {
     }
     pub(super) fn set_editor_value(&mut self, value: &str) {
         self.editor = Editor::new(value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TextField, TextKind};
+    use gpui::TestAppContext;
+
+    /// What typing leaves in a field of `kind` that took the keyboard.
+    fn typed(kind: TextKind, asked_again: bool, cx: &mut TestAppContext) -> String {
+        let (field, cx) = cx.add_window_view(|window, cx| {
+            let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+            TextField::new(kind, "Position", "-2", tokens, window, cx)
+        });
+        field.update(cx, |field, cx| field.begin_editing(cx));
+        cx.run_until_parked();
+        cx.simulate_input("1");
+        if asked_again {
+            field.update(cx, |field, cx| field.begin_editing(cx));
+            cx.run_until_parked();
+        }
+        cx.simulate_input("5");
+        field.read_with(cx, |field, _| field.editing_text())
+    }
+
+    #[gpui::test]
+    fn typing_replaces_the_value_of_a_field_that_takes_the_keyboard(cx: &mut TestAppContext) {
+        for kind in [TextKind::DenseNumber, TextKind::DenseText] {
+            assert_eq!(typed(kind, false, cx), "15");
+            assert_eq!(typed(kind, true, cx), "15");
+        }
+        assert_eq!(typed(TextKind::Multiline, false, cx), "-215");
     }
 }
