@@ -1,7 +1,6 @@
-//! The Comment tool over the interface: while it is in hand a press anywhere
-//! in the editor window but on the picture (whose comments the viewer takes),
-//! the tools and the window's own buttons marks a place for a comment instead
-//! of reaching what is under it. With ⌘ held the interface works as ever.
+//! The Comment tool marks the interface. The viewer handles its own comments,
+//! and the window buttons, tools and Agent keep their gestures. Hold ⌥ to
+//! mark the docked Agent panel or ⌘ to use any control normally.
 use super::*;
 
 /// A press that moved less than this (points) is a click.
@@ -27,6 +26,9 @@ pub(super) struct Press {
 #[derive(Default)]
 pub(super) struct CommentPress {
     pub on: Cell<bool>,
+    agent: Cell<Option<crate::layout::Rect>>,
+    list: Cell<Option<crate::layout::Rect>>,
+    pins: RefCell<Vec<crate::layout::Rect>>,
     press: RefCell<Option<Press>>,
     /// The last click's events, in case it was for the control under it.
     click: RefCell<Option<[Retained<NSEvent>; 2]>>,
@@ -115,16 +117,44 @@ fn area(a: [f64; 2], b: [f64; 2]) -> [f64; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), (a[0] - b[0]).abs(), (a[1] - b[1]).abs()]
 }
 
+impl CommentPress {
+    /// The crosshair and its Escape hint go together. The Comments list and
+    /// the docked Agent have their own pointers and help tags.
+    fn crosshair(&self, x: f32, y: f32, flags: NSEventModifierFlags) -> bool {
+        !self.list.get().is_some_and(|r| r.contains(x, y)) && !self.agent_takes(x, y, flags)
+    }
+
+    /// Route the whole gesture at mouse-down. A pin above the Agent panel
+    /// still opens its thread without pressing the control underneath.
+    fn agent_takes(&self, x: f32, y: f32, flags: NSEventModifierFlags) -> bool {
+        self.agent.get().is_some_and(|r| r.contains(x, y))
+            && !flags.contains(NSEventModifierFlags::Option)
+            && !self.pins.borrow().iter().any(|pin| pin.contains(x, y))
+    }
+}
+
 impl Host {
+    pub(crate) fn set_comment_agent(&self, bounds: Option<crate::layout::Rect>) {
+        self.comment_press.agent.set(bounds);
+    }
+    pub fn set_comment_pins(&self, pins: Vec<crate::layout::Rect>) {
+        *self.comment_press.pins.borrow_mut() = pins;
+    }
+    pub(crate) fn comment_crosshair(&self, x: f32, y: f32) -> bool {
+        self.comment_press.crosshair(x, y, NSEvent::modifierFlags_class())
+    }
     /// The Comment tool is in hand or not, and whether a comment is open.
     /// Told again as long as it is, which puts the tip away when the pointer
     /// left the window without a word.
-    pub fn set_commenting(&self, on: bool, writing: bool) {
+    pub fn set_commenting(&self, on: bool, writing: bool, list: Option<crate::layout::Rect>) {
         let own = &self.comment_press;
         own.on.set(on);
         own.writing.set(writing);
+        own.list.set(list);
         if !on {
             *own.press.borrow_mut() = None;
+            own.agent.set(None);
+            own.pins.borrow_mut().clear();
             *own.tip.borrow_mut() = None;
             return;
         }
@@ -135,7 +165,13 @@ impl Host {
     }
     fn show_comment_tip(&self, here: bool) {
         let own = &self.comment_press;
-        let shown = here && !own.writing.get() && NSApplication::sharedApplication(self.window.mtm()).isActive();
+        let shown = here
+            && !own.writing.get()
+            && NSApplication::sharedApplication(self.window.mtm()).isActive()
+            && {
+                let (x, y) = self.pointer();
+                self.comment_crosshair(x, y)
+            };
         let mut tip = own.tip.borrow_mut();
         if shown || tip.is_some() {
             tip.get_or_insert_with(|| Tip::over(&self.window, &self.tokens)).show(&self.window, shown);
@@ -173,7 +209,7 @@ impl Host {
         [p.x, if self.gpui.isFlipped() { p.y } else { self.gpui.bounds().size.height - p.y }]
     }
     /// The control of AppKit's own under the pointer, or `Err` for the ones
-    /// that keep their clicks: the tools and the window's buttons.
+    /// that keep their clicks: the tools, Agent launcher and window buttons.
     fn appkit_control(&self, e: &NSEvent) -> Result<Option<Control>, ()> {
         let frame = self.window.contentView().and_then(|v| unsafe { v.superview() });
         let mut next = frame.and_then(|v| v.hitTest(e.locationInWindow()));
@@ -189,7 +225,7 @@ impl Host {
                 return Err(());
             }
             let id = objc2_app_kit::NSAccessibility::accessibilityIdentifier(&*view);
-            if id.is_some_and(|id| id.to_string() == "shell.toolbar.tools") {
+            if id.is_some_and(|id| matches!(id.to_string().as_str(), "shell.toolbar.tools" | "shell.toolbar.agent")) {
                 return Err(());
             }
             if control.is_none()
@@ -235,6 +271,9 @@ impl Host {
                     return false;
                 }
                 let at = self.window_point(e);
+                if own.agent_takes(at[0] as f32, at[1] as f32, e.modifierFlags()) {
+                    return false;
+                }
                 let on = |r: &crate::layout::Rect| {
                     (r.x..r.x + r.w).contains(&(at[0] as f32)) && (r.y..r.y + r.h).contains(&(at[1] as f32))
                 };
@@ -286,6 +325,38 @@ pub fn click_through(window: &NSWindow, click: &[Retained<NSEvent>; 2]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_list_owns_hover_only_inside_its_visible_bounds() {
+        use crate::layout::Rect;
+        let tool = CommentPress::default();
+        let list = Rect { x: 200., y: 110., w: 300., h: 340. };
+        let inspector = Rect { x: 200., y: 80., w: 300., h: 220. };
+        let plain = NSEventModifierFlags::empty();
+        tool.list.set(Some(inspector.intersection(list)));
+        assert!(tool.crosshair(230., 90., plain));
+        assert!(!tool.crosshair(200., 110., plain));
+        assert!(!tool.crosshair(499., 299., plain));
+        assert!(tool.crosshair(230., 300., plain));
+        assert!(tool.crosshair(500., 140., plain));
+        tool.list.set(None);
+        assert!(tool.crosshair(230., 140., plain));
+    }
+
+    #[test]
+    fn the_docked_agent_keeps_presses_unless_option_marks_it() {
+        let tool = CommentPress::default();
+        tool.agent.set(Some(crate::layout::Rect { x: 200., y: 80., w: 300., h: 500. }));
+        let plain = NSEventModifierFlags::empty();
+        assert!(tool.agent_takes(200., 80., plain));
+        assert!(tool.agent_takes(490., 570., plain));
+        assert!(!tool.agent_takes(490., 570., NSEventModifierFlags::Option));
+        assert!(!tool.agent_takes(500., 570., plain));
+        tool.pins.borrow_mut().push(crate::layout::Rect { x: 480., y: 560., w: 24., h: 24. });
+        assert!(!tool.agent_takes(490., 570., plain));
+        tool.agent.set(None);
+        assert!(!tool.agent_takes(200., 80., plain));
+    }
 
     #[test]
     fn the_tip_stands_beside_the_pointer_inside_the_window() {

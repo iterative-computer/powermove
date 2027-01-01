@@ -4,7 +4,7 @@ import * as UI from "../../src/components";
 import { LinkLine } from "./link-page";
 import { besideCurrent, RenderQueue } from "./queue";
 import { ExportModel, progress } from "./model";
-import { Settings } from "./settings";
+import { Settings, sizeLabel } from "./settings";
 import { kinds } from "./spec";
 const { token } = UI;
 const text = {
@@ -169,7 +169,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
   const running = active || !!rendering || !!sending;
   const fraction =
     s.run.phase === "rendering" || s.run.phase === "checking"
-      ? s.run.frame / s.run.total
+      ? progress(s.run).value
       : (rendering ?? sending)?.progress;
   const currentName = rendering?.name ?? p.name;
   const currentProgress =
@@ -410,7 +410,11 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               role="status"
               style={{ ...line, gap: token("space.md"), flexShrink: 0 }}
             >
-              <text style={{ ...text, paddingLeft: token("space.lg") }}>Export complete</text>
+              <text style={{ ...text, paddingLeft: token("space.lg") }}>
+                {s.run.bytes
+                  ? `Export complete · ${sizeLabel(s.run.bytes)}`
+                  : "Export complete"}
+              </text>
               <div style={cluster}>
                 <Action
                   id="export.showInFinder"

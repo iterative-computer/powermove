@@ -196,6 +196,7 @@ impl McpSession {
             // Panel tools stay on the parent session and use its trusted lease.
             panel_lease: None,
             aero_project: None,
+            opened: None,
             aero_revision: None,
             aero_captions: false,
             rolled_back: false,

@@ -35,6 +35,11 @@ impl Layer {
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(comments) = self.comments.upgrade() else { return };
         let Some(own) = ns_window(window) else { return };
+        // A child that hides as its app stops being active takes the editor
+        // window with it. This one only ever stands over the editor: it stays.
+        if own.hidesOnDeactivate() {
+            own.setHidesOnDeactivate(false);
+        }
         let taking = !comments.read(cx).lets_through();
         own.setIgnoresMouseEvents(!taking);
         let Some(parent) = own.parentWindow() else { return };
@@ -53,6 +58,18 @@ impl Layer {
     }
 }
 
+/// Only the visible part of the Comments list owns the pointer's help.
+fn comment_list(c: &Controller, cx: &App) -> Option<pm_shell::layout::Rect> {
+    let bounds = c.builtins.views.get("inspector")?.read(cx).semantic_bounds("inspector:comments")?;
+    let panel = c.shell.as_ref()?.upgrade()?.read(cx).panel_rect("inspector")?;
+    Some(panel.intersection(pm_shell::layout::Rect {
+        x: bounds.origin.x.into(),
+        y: bounds.origin.y.into(),
+        w: bounds.size.width.into(),
+        h: bounds.size.height.into(),
+    }))
+}
+
 /// Opens, moves or closes the layer of `controller`'s window, as its tool and
 /// its comments want.
 fn sync(controller: &WeakEntity<Controller>, cx: &mut App) {
@@ -61,10 +78,11 @@ fn sync(controller: &WeakEntity<Controller>, cx: &mut App) {
     let commenting = c.tool == "toolComment" && !c.home_shown() && c.session.is_some();
     let writing = [&c.builtins.interface_comments, &c.builtins.comments].into_iter().flatten()
         .any(|comments| comments.read(cx).engaged());
+    let list = if commenting { comment_list(c, cx) } else { None };
     let (was, tokens) = {
         let host = c.host.borrow();
         let was = host.commenting();
-        host.set_commenting(commenting, writing);
+        host.set_commenting(commenting, writing, list);
         (was, host.tokens.clone())
     };
     let (parent, layer, shell) = (c.builtins.comment_parent, c.builtins.comment_layer, c.shell.clone());
@@ -103,6 +121,9 @@ fn sync(controller: &WeakEntity<Controller>, cx: &mut App) {
     if let (true, Some(parent)) = (wanted, parent) {
         comments.update(cx, |c, cx| c.set_tokens(tokens, cx));
         let opened = open(&controller, &comments, parent, cx);
+        if let Some(layer) = opened {
+            let _ = layer.update(cx, |layer, window, cx| layer.follow(window, cx));
+        }
         controller.update(cx, |c, _| c.builtins.comment_layer = opened);
     }
 }
@@ -183,16 +204,18 @@ impl Controller {
         };
         let this = cx.entity();
         cx.defer(move |cx| {
+            if w == 0. && h == 0.
+                && let Some(id) = comments.read(cx).pin_at([x, y], cx)
+            {
+                comments.update(cx, |c, cx| c.show(id, cx));
+                return;
+            }
             // The list of comments and the button that turns the tool off
             // keep their clicks.
             if let Some(click) = click
                 && control_at(&this, area, cx).is_some_and(|(id, ..)| id.is_some_and(|id| own_control(&id)))
             {
                 cx.spawn(async move |_| pm_shell::click_through(&window, &click)).detach();
-                return;
-            }
-            if let Some(id) = comments.read(cx).pin_at([x, y], cx).filter(|_| w == 0. && h == 0.) {
-                comments.update(cx, |c, cx| c.show(id, cx));
                 return;
             }
             // One comment is written at a time.

@@ -54,6 +54,8 @@ pub struct Run {
     pub handle: Mutex<Option<pm_engine_service::jobs::ExportHandle>>,
     pub cancel: AtomicBool,
     progress: AtomicU8,
+    last_preview: Mutex<Preview>,
+    output: OnceLock<Value>,
     task_id: OnceLock<TaskId>,
     #[cfg(test)]
     child_started: OnceLock<std::time::Instant>,
@@ -396,6 +398,7 @@ impl Controller {
         if !enqueue {
             job.progress.store(1, Ordering::Release);
         }
+        self.builtins.export_preview = None;
         self.builtins.export_job = Some(job.clone());
         self.follow_exports(cx);
         self.sync_export_toolbar();
@@ -512,7 +515,9 @@ impl Controller {
                         cx.notify();
                     }
                 });
-                let _ = runtime.observe_export(json!({"phase":"preparing"}));
+                let _ = runtime.observe_export(json!({
+                    "phase":"preparing", "path":destination, "format": typed.format
+                }));
                 let owner = this.clone();
                 let watched = job.clone();
                 cx.spawn(async move |cx| {
@@ -725,6 +730,14 @@ impl Controller {
                     if result.is_ok() || job.cancel.load(Ordering::Acquire) {
                         v.builtins.export_retry = None;
                     }
+                    // Keep a failed run's frame even when hidden: reopening shows
+                    // the same failure. A hidden success reopens as fresh settings.
+                    let failed = result.is_err() && !job.cancel.load(Ordering::Acquire);
+                    if failed || v.builtins.windows.contains_key("export") {
+                        v.builtins.export_preview = Some(std::mem::take(
+                            &mut *job.last_preview.lock().unwrap(),
+                        ));
+                    }
                     match &result {
                         Err(error)
                             if !(job.cancel.load(Ordering::Acquire) && error == "cancelled") =>
@@ -839,6 +852,12 @@ async fn execute(
     let mut result: Result<Finished, Failure> = match planned {
         Err(error) => Err(error.into()),
         Ok(planned) => {
+            if let Some(settings) = &planned.settings {
+                let _ = job.output.set(json!({
+                    "width":settings.size.width, "height":settings.size.height,
+                    "fps": f64::from(settings.frame_rate.num) / f64::from(settings.frame_rate.den)
+                }));
+            }
             let title = frozen
                 .publication
                 .snapshot
@@ -930,26 +949,29 @@ async fn execute(
             result = Err(format!("Export task could not settle: {error:?}").into());
         }
     }
-    match &result {
+    let mut terminal = match &result {
         Err(error) if job.cancel.load(Ordering::Acquire) && error.message == "cancelled" => {
-            observe(&runtime, json!({"phase":if frozen.queue.is_some() { "idle" } else { "cancelled" }})).await
+            json!({"phase":if frozen.queue.is_some() { "idle" } else { "cancelled" }})
         }
-        Err(error) => {
-            let offline = !error.offline.is_empty();
-            observe(
-                &runtime,
-                json!({"phase":"failed","message":plain_failure(&error.message),"offline":offline}),
-            )
-            .await
-        }
+        Err(error) => json!({
+            "phase":"failed","message":plain_failure(&error.message),
+            "offline":!error.offline.is_empty()
+        }),
         Ok(finished) => {
-            observe(
-                &runtime,
-                json!({"phase":"done","path":finished.path,"notes":finished.notes}),
-            )
-            .await
+            let mut run = json!({"phase":"done","path":finished.path,"notes":finished.notes});
+            if let Ok(meta) = std::fs::metadata(&finished.path) && meta.is_file() {
+                run["bytes"] = json!(meta.len());
+            }
+            run
+        }
+    };
+    if terminal["phase"] == "done" || terminal["phase"] == "failed" {
+        frozen.describe_run(&mut terminal, &job);
+        if let Some(key) = job.last_preview.lock().unwrap().show(None) {
+            terminal["preview"] = json!(key);
         }
     }
+    observe(&runtime, terminal).await;
     if let Some(telemetry) = telemetry {
         let (outcome, kind) = match &result {
             Err(error) if job.cancel.load(Ordering::Acquire) && error.message == "cancelled" => {
@@ -1170,7 +1192,9 @@ async fn execute_inner(
     };
     // Progress publication may rebuild the Export panel for a large project.
     // The delivery worker can start while that update is in flight.
-    let _ = runtime.observe_export(json!({"phase":"preparing"}));
+    let mut preparing = json!({"phase":"preparing"});
+    frozen.describe_run(&mut preparing, job);
+    let _ = runtime.observe_export(preparing);
     if frozen.options.format == Format::Json {
         let path = pm_builtins::delivery::portable_with_extensions(
             &frozen.publication.snapshot,
@@ -1233,7 +1257,6 @@ async fn execute_inner(
     }
     let started = std::time::Instant::now();
     let mut pace = Pace::default();
-    let mut shown = Preview::default();
     let mut cancellation_sent = false;
     let mut queue_foreground = None;
     loop {
@@ -1272,6 +1295,7 @@ async fn execute_inner(
                 .take()
                 .ok_or("Export worker lost")?;
             let final_status = handle.wait().map_err(|e| e.to_string())?;
+            job.last_preview.lock().unwrap().show(final_status.preview.as_ref());
             return match final_status.state {
                 JobState::Done => {
                     let path = final_status
@@ -1303,19 +1327,14 @@ async fn execute_inner(
             .unwrap()
             .progress(ticket, frame, planned.frames)
             .map_err(|e| format!("{e:?}"))?;
-        let run = if job.cancel.load(Ordering::Acquire) {
+        let mut run = if job.cancel.load(Ordering::Acquire) {
             json!({"phase":"cancelling"})
         } else if status.state == JobState::Running
             && let Some(checked) = status.checking
         {
             // Every frame is encoded: the written file is being checked.
             let checked = (checked * planned.frames as f64).round() as u64;
-            let mut run = json!({"phase":"checking","frame":checked,"total":planned.frames,"elapsed":started.elapsed().as_secs_f64()});
-            // The last frame encoded stays in view while the file is checked.
-            if let Some(key) = shown.show(None) {
-                run["preview"] = json!(key);
-            }
-            run
+            json!({"phase":"checking","frame":checked,"total":planned.frames,"elapsed":started.elapsed().as_secs_f64()})
         } else if status.state == JobState::Running {
             let elapsed = started.elapsed().as_secs_f64();
             let mut run =
@@ -1337,14 +1356,14 @@ async fn execute_inner(
             if let Some(eta) = pace.left(frame, planned.frames, std::time::Instant::now()) {
                 run["eta"] = json!(eta);
             }
-            // The frame last encoded, as the sheet shows it.
-            if let Some(key) = shown.show(status.preview.as_ref()) {
-                run["preview"] = json!(key);
-            }
             run
         } else {
             json!({"phase":"preparing"})
         };
+        frozen.describe_run(&mut run, job);
+        if let Some(key) = job.last_preview.lock().unwrap().show(status.preview.as_ref()) {
+            run["preview"] = json!(key);
+        }
         let percent = (status.progress.clamp(0., 1.) * 100.).round() as u8;
         job.progress.store(percent + 2, Ordering::Release);
         if let Some(&id) = queue.id.get() {
@@ -1364,7 +1383,7 @@ async fn execute_inner(
 /// worker sends is written once to its own file (images are cached by path)
 /// under a key the sheet draws; the last one goes with the export.
 #[derive(Default)]
-struct Preview {
+pub(crate) struct Preview {
     file: Option<(u32, String, std::path::PathBuf)>,
 }
 impl Preview {
@@ -1678,6 +1697,17 @@ pub(crate) fn draw(
 }
 
 impl Frozen {
+    // A queued export can belong to a different composition than the sheet.
+    fn describe_run(&self, run: &mut Value, job: &Run) {
+        if run.get("path").is_none() {
+            run["path"] = json!(self.destination);
+        }
+        run["format"] = json!(self.options.format);
+        if let Some(output) = job.output.get() {
+            run["output"] = output.clone();
+        }
+    }
+
     /// The edit as it is open in `v`, to draw later as `options` say.
     pub(crate) fn of(v: &Controller, publication: Arc<pm_kernel::Published>, options: Options) -> Self {
         Self {
@@ -2049,6 +2079,15 @@ mod frozen_queue_tests {
         assert_eq!(restored.destination, frozen.destination);
         assert_eq!(restored.playhead, 1.25);
         assert_eq!(restored.queue, Some(42));
+        let job = Run::default();
+        let mut failure = json!({"phase":"failed"});
+        restored.describe_run(&mut failure, &job);
+        assert_eq!(failure["path"], "/exports/Film.pmv");
+        assert_eq!(failure["format"], "json");
+        assert!(failure.get("output").is_none());
+        let mut done = json!({"phase":"done","path":"/exports/Film 2.pmv"});
+        restored.describe_run(&mut done, &job);
+        assert_eq!(done["path"], "/exports/Film 2.pmv");
         assert_eq!(restored.extensions.entries, frozen.extensions.entries);
         let mut legacy = record;
         legacy.as_object_mut().unwrap().remove("extensionBundle");

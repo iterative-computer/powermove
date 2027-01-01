@@ -539,7 +539,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
   );
 }
 
-const sizeLabel = (bytes: number) =>
+export const sizeLabel = (bytes: number) =>
   bytes >= 1024 * 1024
     ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
     : `${Math.max(1, Math.ceil(bytes / 1024))} KB`;

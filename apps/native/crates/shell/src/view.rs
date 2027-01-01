@@ -397,7 +397,16 @@ struct WorkspaceView(WeakEntity<Editor>);
 
 impl Render for WorkspaceView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0.update(cx, |editor, cx| editor.render_workspace(w, cx))
+        self.0
+            .update(cx, |editor, cx| {
+                let scene = editor.render_workspace(w, cx);
+                if let Some(host) = &editor.host
+                    && host.borrow().commenting()
+                {
+                    host.borrow().set_comment_agent(editor.panel_rect("agent"));
+                }
+                scene
+            })
             .unwrap_or_else(|_| div().into_any_element())
     }
 }
@@ -5291,10 +5300,23 @@ impl Render for Editor {
             .absolute()
             .size_0()
         });
-        // The Comment tool marks anything in the window.
-        let commenting = self.host.as_ref().is_some_and(|h| h.try_borrow().is_ok_and(|h| h.commenting()));
-        let pointer = commenting.then(|| {
-            canvas(|_, _, _| (), |_, _, w, _| w.set_window_cursor_style(CursorStyle::Crosshair)).absolute().size_0()
+        // Let the Comments list and Agent panel show their own cursors.
+        let pointer = self.host.as_ref().and_then(|host| {
+            if !host.try_borrow().ok()?.commenting() {
+                return None;
+            }
+            let host = Rc::downgrade(host);
+            Some(
+                canvas(|_, _, _| (), move |_, _, w, _| {
+                    w.set_window_cursor_style_with(move |at| {
+                        let host = host.upgrade()?;
+                        let crosshair = host.try_borrow().ok()?.comment_crosshair(at.x.into(), at.y.into());
+                        crosshair.then_some(CursorStyle::Crosshair)
+                    });
+                })
+                .absolute()
+                .size_0(),
+            )
         });
         div()
             .relative()

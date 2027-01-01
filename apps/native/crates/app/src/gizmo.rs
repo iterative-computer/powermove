@@ -390,6 +390,10 @@ pub trait Host: 'static {
     }
     /// The project saved a new comment.
     fn comment_posted(&self, _: &mut App) {}
+    /// Send a request from a comment card through the editor's Agent panel.
+    fn ask_agent(&self, _prompt: String, _: &mut App) {}
+    /// Visible interface pins take priority over controls in the Agent panel.
+    fn comment_pins(&self, _pins: Vec<pm_shell::layout::Rect>, _: &App) {}
     /// Whether the viewer shows the 3D free view rather than the shot.
     fn free_view(&self, _: &App) -> bool {
         false
