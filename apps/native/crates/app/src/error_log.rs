@@ -13,7 +13,7 @@ use pm_services::{
 use pm_shell::{
     kit::{Button, Kit, Recipes},
     motion::Motion,
-    tokens,
+    side_window, tokens,
 };
 use std::{
     cell::RefCell,
@@ -394,17 +394,12 @@ impl Render for ErrorLogWindow {
 }
 
 pub fn open(log: Shared, cx: &mut App) {
-    if let Some(window) = cx
-        .windows()
-        .into_iter()
-        .find(|w| w.downcast::<ErrorLogWindow>().is_some())
-    {
-        let _ = window.update(cx, |_, w, _| w.activate());
+    if side_window::forward::<ErrorLogWindow>(cx) {
         return;
     }
     let t = tokens();
     let _ = cx.open_window(
-        WindowOptions::new()
+        side_window::options(WindowOptions::new(), cx.active_window())
             .titlebar(Some(TitlebarOptions {
                 title: Some(LOG_TITLE.into()),
                 appears_transparent: true,

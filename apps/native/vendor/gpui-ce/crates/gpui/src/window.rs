@@ -1344,6 +1344,7 @@ pub struct Window {
     /// The window that takes this one's place when it closes
     /// ([`Self::set_heir`]).
     pub(crate) heir: Option<AnyWindowHandle>,
+    opened_from: Option<AnyWindowHandle>,
     display_id: Option<DisplayId>,
     is_resizable: bool,
     is_minimizable: bool,
@@ -2035,6 +2036,7 @@ impl Window {
             parent,
             ..
         } = options;
+        let opened_from = parent;
         let parent = parent
             .and_then(|parent| cx.windows.get(parent.window_id())?.as_ref())
             .and_then(|parent| parent.platform_window.window_handle().ok())
@@ -2064,6 +2066,8 @@ impl Window {
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
                 parent,
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                parent_window: opened_from,
             },
         )?;
 
@@ -2273,6 +2277,7 @@ impl Window {
             links,
             a11y_callbacks,
             heir: None,
+            opened_from,
             display_id,
             is_resizable,
             is_minimizable,
@@ -8303,6 +8308,11 @@ impl Window {
                     .unwrap_or(true)
             })
         }));
+    }
+
+    /// The window it was opened from, [`WindowOptions::parent`].
+    pub fn opened_from(&self) -> Option<AnyWindowHandle> {
+        self.opened_from
     }
 
     /// The window that takes this one's place on the screen when it closes:

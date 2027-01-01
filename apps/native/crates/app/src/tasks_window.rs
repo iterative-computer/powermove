@@ -9,7 +9,7 @@ use pm_promedia::tasks::{BackgroundTasks, ProgressUnit, Task, TaskProgress, Task
 use pm_shell::{
     kit::{Kit, Recipes},
     motion::Motion,
-    tokens,
+    side_window, tokens,
 };
 use std::sync::{Arc, Mutex};
 
@@ -262,20 +262,16 @@ impl Render for TasksWindow {
 impl crate::session::Controller {
     /// Window ▸ Background Tasks.
     pub(crate) fn open_tasks_window(&mut self, cx: &mut Context<Self>) {
-        if let Some(window) = cx
-            .windows()
-            .into_iter()
-            .find(|w| w.downcast::<TasksWindow>().is_some())
-        {
-            let _ = window.update(cx, |_, w, _| w.activate());
+        if side_window::forward::<TasksWindow>(cx) {
             return;
         }
+        let asked = cx.active_window();
         let t = tokens();
         let pro = self.pro_media.clone();
         let exports = crate::export_coordinator::tasks();
         let mut entity = None;
         let _ = cx.open_window(
-            WindowOptions::new()
+            side_window::options(WindowOptions::new(), asked)
                 .titlebar(Some(TitlebarOptions {
                     title: Some(TITLE.into()),
                     ..Default::default()
