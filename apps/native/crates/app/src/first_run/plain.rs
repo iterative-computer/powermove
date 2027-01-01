@@ -21,6 +21,10 @@ pub fn gate(
             tools,
             server,
             attached: Default::default(),
+            handing_over: Default::default(),
+            // No window here says that an agent is waited for: the one that
+            // says why, and tries again, comes soon.
+            agent_wait: SETUP_AGENT_WAIT,
             opening: Default::default(),
         };
         enter(library, finish, None, cx);
@@ -59,9 +63,12 @@ fn enter(
             Err(error) => {
                 let details = format!("{error:#}");
                 eprintln!("The library didn’t open: {details}");
-                crate::error_log::shared(cx)
-                    .borrow_mut()
-                    .push("Library", &details);
+                // An agent at work is no failure of the library.
+                if !error.is::<AgentWorking>() {
+                    crate::error_log::shared(cx)
+                        .borrow_mut()
+                        .push("Library", &details);
+                }
                 Failed::show(library, finish, failed, details, cx);
             }
         });

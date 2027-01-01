@@ -18,6 +18,8 @@ pub fn gate(
                 tools,
                 server,
                 attached: Default::default(),
+                handing_over: Default::default(),
+                agent_wait: pm_mcp::transport::HANDOFF_WAIT,
                 opening: Default::default(),
             },
             finish,
@@ -209,7 +211,10 @@ impl Driver {
                 })
                 .unwrap_or(false),
             None if visible => {
-                crate::telemetry::welcome_shown();
+                // Waiting for an agent is no part of a first run.
+                if !self.flow.borrow().agent_busy {
+                    crate::telemetry::welcome_shown();
+                }
                 let on_action: pm_shell::welcome_view::OnAction = Rc::new({
                     let driver = self.clone();
                     move |id, cx| driver.step(|flow| flow.action(id), cx)
@@ -246,12 +251,15 @@ impl Driver {
                 let opened = if staged {
                     Err(anyhow::anyhow!("staged"))
                 } else {
-                    pm_shell::welcome_view::open_welcome(
-                        pm_shell::tokens(),
-                        frame,
-                        on_action.clone(),
-                        cx,
-                    )
+                    let busy = self.flow.borrow().agent_busy;
+                    let (tokens, action) = (pm_shell::tokens(), on_action.clone());
+                    if busy {
+                        pm_shell::welcome_view::open_welcome_window(
+                            tokens, frame, action, "Opening Powermove", true, cx,
+                        )
+                    } else {
+                        pm_shell::welcome_view::open_welcome(tokens, frame, action, cx)
+                    }
                 };
                 match opened {
                     Err(_) if staged => false,
@@ -304,6 +312,15 @@ impl Driver {
     fn apply(&self, effects: Vec<Effect>, cx: &mut gpui::App) {
         for effect in effects {
             match effect {
+                Effect::StopAgent => {
+                    let profile = self.library.plan.profile.clone();
+                    std::thread::spawn(move || {
+                        pm_mcp::transport::stop_headless_host(
+                            &profile,
+                            pm_mcp::transport::STOP_WAIT,
+                        );
+                    });
+                }
                 Effect::Connect(provider) => self.connect(provider),
                 Effect::EnterCode => self.enter_code(cx),
                 Effect::SignInPage(provider) => self.open_sign_in(provider),
@@ -492,7 +509,7 @@ impl Driver {
         if opening {
             return;
         }
-        let library = self.library.clone();
+        let library = self.library.during_setup();
         let work = cx
             .background_executor()
             .spawn(async move { library.open(None) });
@@ -516,9 +533,12 @@ impl Driver {
                     driver.watch_interface(cx);
                 }
                 Err(error) => {
-                    crate::error_log::shared(cx)
-                        .borrow_mut()
-                        .push("Library", &format!("{error:#}"));
+                    // An agent at work is no failure of the library.
+                    if !error.is::<AgentWorking>() {
+                        crate::error_log::shared(cx)
+                            .borrow_mut()
+                            .push("Library", &format!("{error:#}"));
+                    }
                     // Setup goes on; its end tries the library again.
                     if let Some(asked) = request::take_request() {
                         driver.failed_interface(asked.number, cx);
@@ -589,12 +609,47 @@ impl Driver {
         let work = cx
             .background_executor()
             .spawn(async move { library.open(choices) });
+        // Most launches never wait, and show nothing before the editor. The
+        // wait can also begin later, for a helper that starts meanwhile.
+        let done = Rc::new(std::cell::Cell::new(false));
+        cx.spawn({
+            let (driver, done) = (self.clone(), done.clone());
+            async move |cx| {
+                let mut said = false;
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    if done.get() {
+                        return;
+                    }
+                    let waiting = driver.library.handing_over.load(Ordering::Acquire);
+                    if waiting != said {
+                        said = waiting;
+                        let change = if waiting {
+                            Flow::waiting_for_agent
+                        } else {
+                            Flow::agent_let_go
+                        };
+                        cx.update(|cx| driver.step(change, cx));
+                    }
+                }
+            }
+        })
+        .detach();
         let driver = self.clone();
         cx.spawn(async move |cx| {
             let result = work.await;
+            done.set(true);
             cx.update(|cx| match result {
                 Ok(opened) => driver.opened(opened, cx),
                 Err(error) => {
+                    // From here on the person decides how long it takes.
+                    crate::telemetry::welcome_shown();
+                    if error.is::<AgentWorking>() {
+                        driver.step(Flow::agent_still_working, cx);
+                        return;
+                    }
                     let details = format!("{error:#}");
                     crate::error_log::shared(cx)
                         .borrow_mut()

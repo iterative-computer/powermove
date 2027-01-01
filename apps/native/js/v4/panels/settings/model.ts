@@ -286,10 +286,12 @@ export interface SettingsWindow {
   present(section: Section): void;
   closeAndRestoreFocus(): void;
   title(section: Section): void;
-  scrollTo(section: Section, options: { reduceMotion: boolean }): void;
+  scrollTo(section: Section | `settings.row.${string}` | `settings.shortcut.${string}`, options: { reduceMotion: boolean }): void;
   focusSearch(): void;
   announce(message: string): void;
 }
+/** Import and Export share one visible row. */
+export const shareShortcuts = ["shortcuts.import", "shortcuts.export"];
 export interface Matches {
   rows: Set<string>;
   extensions: Set<string>;
@@ -311,6 +313,8 @@ const emptyMatches = (): Matches => ({
 export class SettingsModel {
   publication: Publication;
   active: Section;
+  /** A direct jump to a command must clear any local Search Commands filter. */
+  commandVisit?: number;
   query = "";
   extensionQuery = "";
   extensionType: ExtensionType = "All Types";
@@ -597,6 +601,29 @@ export class SettingsModel {
         }),
     );
     this.changed();
+  }
+  /** Resolve a row through the catalogue, including Playback rows moved
+   * out of General. A long command list may publish the target later. */
+  showRow(target: string): boolean {
+    if (!this.publication.drawn) return false;
+    const row = this.rows.find((r) =>
+      `settings.row.${r.id}` === target ||
+      (target === "settings.row.shortcuts.share" && shareShortcuts.includes(r.id)),
+    );
+    if (row) {
+      this.show(row.section);
+      const id = shareShortcuts.includes(row.id) ? "shortcuts.share" : row.id;
+      this.window.scrollTo(`settings.row.${id}`, { reduceMotion: true });
+      return true;
+    }
+    const command = this.publication.shortcuts?.rows.find(
+      (r) => `settings.shortcut.${r.id}` === target,
+    );
+    if (!command) return false;
+    this.commandVisit = (this.commandVisit ?? 0) + 1;
+    this.show("shortcuts");
+    this.window.scrollTo(`settings.shortcut.${command.id}`, { reduceMotion: true });
+    return true;
   }
   show(target?: Section) {
     if (!this.alive) return;

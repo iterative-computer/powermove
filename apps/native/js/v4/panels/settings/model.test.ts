@@ -683,9 +683,12 @@ test("drawn Settings reuses Playback rows, bindings and profile values across mo
       label: "Hover to Scrub", control: "switch", value: false, binding: "lease",
     }],
   } satisfies Partial<Publication>;
-  const { host, model, actions, window } = fixture(patch);
+  const { host, model, actions, window, effects } = fixture(patch);
   expect(model.availableSections).toEqual(["general", "playback", "shortcuts"]);
-  model.show("playback");
+  expect(model.showRow("settings.row.timeline.skimming")).toBe(true);
+  expect(effects.at(-1)).toEqual(["scroll", {
+    section: "settings.row.timeline.skimming", reduceMotion: true,
+  }]);
   expect(model.active).toBe("playback");
   expect(model.rows.filter(r => r.section === "playback").map(r => r.id))
     .toEqual(["preview-memory", "timeline.skimming"]);
@@ -693,11 +696,15 @@ test("drawn Settings reuses Playback rows, bindings and profile values across mo
   expect(actions).toContainEqual({ type: "write", id: "timeline.skimming", value: true });
   expect(await model.write("preview-memory", 512)).toBe(true);
   expect(await model.write("appearance", "dark")).toBe(true);
+  expect(await model.write("open-projects-in", "tabs")).toBe(true);
+  expect(await model.write("restore-windows", false)).toBe(true);
   model.dispose();
   const reopened = new SettingsModel(host, publication(patch), window, undefined, profileFor(host));
   await reopened.hydrate();
   expect(reopened.rows.find(r => r.id === "preview-memory")?.value).toBe(512);
   expect(reopened.rows.find(r => r.id === "appearance")?.value).toBe("dark");
+  expect(reopened.rows.find(r => r.id === "open-projects-in")?.value).toBe("tabs");
+  expect(reopened.rows.find(r => r.id === "restore-windows")?.value).toBe(false);
   await reopened.search("scrub");
   expect(reopened.visibleSections).toEqual(["playback"]);
   await reopened.search("Fixture effect");

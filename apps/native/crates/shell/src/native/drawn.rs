@@ -19,7 +19,7 @@ use std::{
 mod menu_bar;
 mod palette;
 pub(crate) mod popup;
-mod preferences;
+pub(crate) mod preferences;
 mod viewer_slot;
 pub(crate) use popup::show_choices;
 pub use popup::{PopupAt, menu_overlay, popup, show_popup, show_popup_with_icons};
