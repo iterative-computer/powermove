@@ -597,6 +597,11 @@ fn tga_and_psd_are_recognized_and_read_exactly() {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    for rle in [false, true] {
+        let still = image::read_bytes(&tga(rle), &pool).unwrap();
+        assert_eq!(px8(&still.frame, 3, 1), picture(3, 1));
+    }
     for bits in [8u16, 16] {
         let name = format!("rgb{bits}.psd");
         let bytes = psd(bits);

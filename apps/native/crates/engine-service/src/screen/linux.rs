@@ -41,6 +41,9 @@ pub(crate) const FAILED: Ended = false;
 const EARLY: f64 = 0.004;
 /// Display pictures of one viewer: more than this held is a leak.
 const PICTURES: usize = 12;
+/// A second window that leaves a picture lying this long (seconds) can't be
+/// seen: nothing is drawn for it until it asks again.
+const ASLEEP: f64 = 0.3;
 
 static IN_FRONT: AtomicBool = AtomicBool::new(false);
 pub(crate) fn app_in_front() -> bool {
@@ -426,6 +429,10 @@ struct Slots {
     /// Finished before their turn.
     waiting: VecDeque<Shown>,
     pool: Vec<Arc<Shared>>,
+    /// Since when a picture could have been taken and wasn't.
+    left: Option<f64>,
+    /// Pictures were not made for it meanwhile.
+    missed: bool,
 }
 impl Slots {
     fn turn(&mut self, now: f64) {
@@ -461,6 +468,7 @@ impl Slot {
     fn publish(&self, next: Shown) {
         let mut slots = self.0.lock().unwrap();
         slots.turn(now());
+        slots.left.get_or_insert(next.due.unwrap_or(0.).max(now()));
         if next.due.is_none() {
             slots.waiting.clear();
         }
@@ -471,6 +479,7 @@ impl Slot {
     pub(crate) fn picture(&self, device: &wgpu::Device) -> Option<ScreenPicture> {
         let mut slots = self.0.lock().unwrap();
         slots.turn(now());
+        slots.left = None;
         let shown = slots.shown.as_mut()?;
         if shown.lent.as_ref().is_none_or(|(on, _)| on != device) {
             let opened = shown.picture.on(device);
@@ -491,6 +500,66 @@ impl Slot {
 pub struct Layer {
     pub(crate) slot: Arc<Slot>,
     pub(crate) stamp: Stamp,
+    /// With a second window, what each is shown: the frame is drawn for both.
+    pub(crate) both: Option<(Output, Beside)>,
+}
+
+/// Where a second window finds a viewer's pictures (the popout).
+pub struct Second {
+    slot: Arc<Slot>,
+    told: async_channel::Sender<()>,
+    /// Says when there is a new one.
+    pub news: async_channel::Receiver<()>,
+}
+impl Default for Second {
+    fn default() -> Self {
+        let (told, news) = async_channel::bounded(1);
+        Self { slot: Arc::default(), told, news }
+    }
+}
+impl Second {
+    /// As [`crate::Viewer::screen_picture`].
+    pub fn picture(&self, device: &wgpu::Device) -> Option<ScreenPicture> {
+        self.slot.picture(device)
+    }
+    /// Whether a finished picture waits for its turn.
+    pub fn waits(&self) -> bool {
+        !self.slot.0.lock().unwrap().waiting.is_empty()
+    }
+    /// Whether it slept through a picture: to be shown the viewer's again.
+    pub fn missed(&self) -> bool {
+        self.slot.0.lock().unwrap().missed
+    }
+    /// This window, `output` large, with `overlays` of its own.
+    pub fn sized(&self, output: Output, overlays: crate::OverlayGeometry) -> Beside {
+        Beside { slot: self.slot.clone(), told: self.told.clone(), output, overlays }
+    }
+}
+/// A second window as the engine draws for it ([`crate::Viewer::beside`]).
+#[derive(Clone)]
+pub struct Beside {
+    slot: Arc<Slot>,
+    told: async_channel::Sender<()>,
+    pub(crate) output: Output,
+    overlays: crate::OverlayGeometry,
+}
+impl Beside {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+            && self.output == other.output
+            && self.overlays == other.overlays
+    }
+    /// It is drawn for again.
+    pub(crate) fn wake(&self) {
+        let mut slots = self.slot.0.lock().unwrap();
+        (slots.left, slots.missed) = (None, false);
+    }
+    /// Whether it takes its pictures. One that doesn't misses this one.
+    pub(crate) fn awake(&self) -> bool {
+        let mut slots = self.slot.0.lock().unwrap();
+        slots.missed |= slots.left.is_some_and(|left| now() - left > ASLEEP);
+        !slots.missed
+    }
 }
 /// What tells one layer from another.
 pub(crate) fn id(layer: &Layer) -> usize {
@@ -592,12 +661,17 @@ impl Display {
     pub(crate) fn present(
         &mut self,
         picture: Drawn,
-        params: crate::OverlayParams,
-        output: Output,
+        mut params: crate::OverlayParams,
+        mut output: Output,
         layer: Option<&Layer>,
         read: Readback,
         trace: Arc<Mutex<Trace>>,
     ) -> Present {
+        // Drawn for two windows, it is the whole composition for each.
+        if let Some((own, _)) = layer.and_then(|layer| layer.both.as_ref()) {
+            output = *own;
+            params.whole = 1;
+        }
         Present {
             // One not drawn here (settled or uploaded) follows all work so far.
             at: picture.at.unwrap_or_else(|| self.mark_drawn(&picture.surface, None)),
@@ -741,10 +815,44 @@ impl Show {
         if let Err(error) = &drawn {
             eprintln!("Viewer present: {error:#}");
         }
+        if let Some(Layer { stamp, both: Some((_, beside)), .. }) = &self.layer
+            && let Err(error) = self.draw_beside(beside, *stamp)
+        {
+            eprintln!("Popout present: {error:#}");
+        }
         let Self { surface, done, .. } = self;
         // The engine may draw into it again as soon as this is said.
         drop(surface);
         done.finish(drawn.is_ok());
+    }
+    /// The same picture for the second window, after the viewer has its own.
+    fn draw_beside(&self, beside: &Beside, stamp: Stamp) -> Result<()> {
+        let presenter = Presenter::get()?;
+        let source = self.surface.on(&presenter)?;
+        let output = beside.output;
+        let target = beside.slot.free(&presenter, Size::new(output.width, output.height))?;
+        let mut params = crate::OverlayParams {
+            output: self.params.output,
+            range: self.params.range,
+            whole: 1,
+            ..beside.overlays.params()
+        };
+        params.aim(self.surface.size, output);
+        let mut encoder = presenter.gpu.device.create_command_encoder(&Default::default());
+        let view = &target.picture.view;
+        presenter.draw(&mut encoder, &presenter.window, &source, &params, view);
+        target.picture.ready(&mut encoder);
+        presenter.finish(encoder)?;
+        beside.slot.publish(Shown {
+            picture: target,
+            due: self.done.due,
+            stamp,
+            time: self.time,
+            output,
+            lent: None,
+        });
+        beside.told.try_send(()).ok();
+        Ok(())
     }
     fn draw(&self) -> Result<()> {
         let presenter = Presenter::get()?;

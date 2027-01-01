@@ -1,7 +1,35 @@
 # Linux folder
 
 Powermove requires x86-64 Linux with glibc 2.39 or later (Ubuntu 24.04,
-Debian 13, Fedora 40 or newer).
+Debian 13, Fedora 40 or newer). Downloading speech models requires
+`/usr/bin/curl` and the system CA certificates.
+
+For local captions install Clang, CMake, Ninja, glslc, libvulkan-dev and
+spirv-headers in the build environment. From the repository root run
+
+```sh
+engine/tools/linux/transcribe.sh "$PWD/out" "$PWD/work"
+export PM_TRANSCRIBE_RUNTIME="$PWD/out/transcribe"
+```
+
+The distribution requires this bundle. It includes the CPU modules and
+Vulkan, picked automatically at runtime. Set `TRANSCRIBE_BACKENDS=cpu`
+before starting the app to keep the speech runtime off the graphics driver.
+A local desktop test without the bundle cannot generate captions.
+
+To test speech, word times and cancellation with the real runtime, install
+`espeak-ng` and run the following from `apps/native` with the runtime above.
+The first command downloads the recommended model and word timing aligner.
+The download test fetches the aligner again in a temporary folder.
+
+```sh
+models=$(mktemp -d)
+cargo run --locked --release -p pm-transcribe --example fetch_models -- "$models" cohere-transcribe-2.0-nano
+export PM_TRANSCRIBE_MODEL="$models/cohere-transcribe-2.0-nano/cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+export PM_ALIGNER="$models/wav2vec2-base-960h/model.safetensors"
+export PM_REAL_DOWNLOAD=wav2vec2-base-960h
+cargo test --locked --release -p pm-transcribe --test speech --test aligned -- --ignored --test-threads=1
+```
 
 Use an x86-64 Ubuntu 24.04 build environment with Python 3, binutils and
 patchelf. Install libvulkan1, libwayland-client0, libwayland-server0,

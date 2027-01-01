@@ -474,11 +474,12 @@ fn closing_the_last_view_retires_device_pools_and_reopens_with_identical_exact_p
     let pixels = wait_frame(&first, first.stamp().unwrap()).pixels.unwrap();
     assert!(service.memory_usage().targets_created > 0);
     first.retire();
-    assert_eq!(
-        released(&service).targets_created,
-        0,
-        "old device pools stayed live"
-    );
+    let released = released(&service);
+    assert_eq!(released.target_pool_idle, 0, "idle targets stayed");
+    // Elsewhere the device is kept, and its count with it.
+    if cfg!(target_os = "macos") {
+        assert_eq!(released.targets_created, 0, "old device pools stayed live");
+    }
     let reopened = service.viewer(config(input)).unwrap();
     reopened.capture_next().unwrap();
     assert_eq!(

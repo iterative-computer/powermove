@@ -52,6 +52,20 @@ impl Output {
             ..self
         }
     }
+    /// The whole composition, `size` large, as fine as this output and
+    /// `other` show it. Magnified past its own size it gets no finer.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with(self, other: Output, size: Option<pm_protocol::common::Size>) -> Output {
+        let mut own = (self.width, self.height);
+        if let Some(c) = self.crop {
+            own = (c.canvas_width, c.canvas_height);
+            if let Some(size) = size.filter(|size| self.is_zoomed() && size.width < own.0) {
+                own = (size.width, size.height);
+            }
+        }
+        let (width, height) = if other.width > own.0 { (other.width, other.height) } else { own };
+        Output { width, height, crop: None, ..self }
+    }
     pub fn validate(self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.width > 0 && self.height > 0 && self.width <= 16384 && self.height <= 16384,

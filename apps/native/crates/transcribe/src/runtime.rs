@@ -1,7 +1,7 @@
 //! The transcribe.cpp C API (v0.6.0, header bbf5386cbd965136), loaded from the
-//! library main ships (`@transcribe-cpp/darwin-arm64-metal`). The library's
-//! `contract.json` and every struct size are checked before any call, so a
-//! drifted library refuses with a reason instead of faulting in native code.
+//! packaged native bundle. We check its `contract.json` and every struct
+//! size before any call, so an incompatible library fails before we pass it
+//! any model data.
 use libloading::{Library, Symbol};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -17,6 +17,12 @@ const ERR_OUTPUT_TRUNCATED: c_int = 18;
 const ERR_OUTPUT_REPETITION: c_int = 19;
 const TIMESTAMPS_AUTO: c_int = 1;
 const BACKEND_AUTO: c_int = 0;
+const BACKEND_CPU: c_int = 1;
+const ERR_BACKEND: c_int = 8;
+#[cfg(target_os = "linux")]
+const LIBRARY: &str = "libtranscribe.so";
+#[cfg(not(target_os = "linux"))]
+const LIBRARY: &str = "libtranscribe.dylib";
 const FEATURE_TRANSCRIPT_STYLE: c_int = 11;
 /// Every um, restart and repeat as spoken, for models that can also tidy.
 const TRANSCRIPT_STYLE_VERBATIM: c_int = 1;
@@ -175,7 +181,7 @@ fn base(version: &str) -> &str {
     version[..end].trim_end_matches('.')
 }
 impl Runtime {
-    /// Load `dir/libtranscribe.dylib` after checking `dir/contract.json`
+    /// Load the library after checking `dir/contract.json`
     /// (main's `verifyRuntime`) and initialise its backends from `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
         let contract: serde_json::Value = std::fs::read(dir.join("contract.json"))
@@ -201,7 +207,7 @@ impl Runtime {
         }
         // SAFETY: loading the library runs its initialisers; it is the pinned
         // build whose contract was checked above.
-        let lib = unsafe { Library::new(dir.join("libtranscribe.dylib")) }
+        let lib = unsafe { Library::new(dir.join(LIBRARY)) }
             .map_err(|e| reinstall(format!("its library didn’t load ({e})")))?;
         let runtime = Self {
             lib,
@@ -259,6 +265,10 @@ impl Runtime {
     /// Load one GGUF model (main's `TranscribeModel.load(file, {backend:'auto'})`)
     /// with a session of `threads` threads.
     pub fn model(&self, file: &Path, threads: usize) -> Result<Model<'_>> {
+        // AUTO tries each GPU (Vulkan on Linux), then the CPU.
+        self.load_model(file, threads, BACKEND_AUTO)
+    }
+    fn load_model(&self, file: &Path, threads: usize, backend: c_int) -> Result<Model<'_>> {
         let path = CString::new(file.to_string_lossy().as_bytes())
             .map_err(|_| Error::Call("The model path has a NUL byte.".into()))?;
         let init: Symbol<unsafe extern "C" fn(*mut ModelLoadParams)> =
@@ -277,16 +287,20 @@ impl Runtime {
         // SAFETY: the init fills our checked-size struct; load reads it and the path.
         unsafe {
             init(&mut params);
-            params.backend = BACKEND_AUTO;
-            self.check(
-                load(path.as_ptr(), &params, &mut handle),
-                "loading the model",
-            )?;
+            params.backend = backend;
+            let status = load(path.as_ptr(), &params, &mut handle);
+            if retry_on_cpu(backend, status) {
+                return self.load_model(file, threads, BACKEND_CPU);
+            }
+            self.check(status, "loading the model")?;
         }
         let supports: Symbol<unsafe extern "C" fn(*mut c_void, c_int) -> bool> =
             self.symbol("transcribe_model_supports")?;
         let mut model = Model {
             runtime: self,
+            file: file.to_owned(),
+            threads,
+            backend,
             handle,
             session: std::ptr::null_mut(),
             languages: vec![],
@@ -309,17 +323,25 @@ impl Runtime {
         unsafe {
             init(&mut params);
             params.n_threads = threads.clamp(1, 64) as c_int;
-            self.check(
-                open(handle, &params, &mut model.session),
-                "starting a session",
-            )?;
+            let status = open(handle, &params, &mut model.session);
+            if retry_on_cpu(backend, status) {
+                drop(model);
+                return self.load_model(file, threads, BACKEND_CPU);
+            }
+            self.check(status, "starting a session")?;
         }
         Ok(model)
     }
 }
+fn retry_on_cpu(backend: c_int, status: c_int) -> bool {
+    cfg!(target_os = "linux") && backend == BACKEND_AUTO && status == ERR_BACKEND
+}
 /// A loaded model and its session. Dropping frees both.
 pub struct Model<'a> {
     runtime: &'a Runtime,
+    file: PathBuf,
+    threads: usize,
+    backend: c_int,
     handle: *mut c_void,
     session: *mut c_void,
     /// The model's own language tags (Nemotron says de-DE where we say de).
@@ -343,6 +365,13 @@ extern "C" fn abort_requested(flag: *mut c_void) -> bool {
     unsafe { &*(flag as *const AtomicBool) }.load(Ordering::Relaxed)
 }
 impl Model<'_> {
+    /// The device actually chosen by AUTO, for comparisons.
+    pub fn backend(&self) -> Result<String> {
+        let get: Symbol<unsafe extern "C" fn(*mut c_void) -> *const c_char> =
+            self.runtime.symbol("transcribe_model_backend")?;
+        // SAFETY: the model owns this string for its lifetime.
+        Ok(unsafe { owned(get(self.handle)) })
+    }
     fn capabilities(&self) -> Result<Vec<String>> {
         let rt = self.runtime;
         let init: Symbol<unsafe extern "C" fn(*mut Capabilities)> =
@@ -388,7 +417,7 @@ impl Model<'_> {
         > = rt.symbol("transcribe_run")?;
         let set_abort: Symbol<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void)> =
             rt.symbol("transcribe_set_abort_callback")?;
-        let language = language
+        let tag = language
             .map(|l| CString::new(l).map_err(|_| Error::Call("Invalid language tag.".into())))
             .transpose()?;
         // SAFETY: the params come from the library's init with our checked size;
@@ -401,7 +430,7 @@ impl Model<'_> {
             if self.verbatim {
                 params.transcript_style = TRANSCRIPT_STYLE_VERBATIM;
             }
-            if let Some(language) = &language {
+            if let Some(language) = &tag {
                 params.language = language.as_ptr();
             }
             set_abort(
@@ -420,6 +449,12 @@ impl Model<'_> {
         };
         if cancel.load(Ordering::Relaxed) || status == ERR_ABORTED {
             return Err(Error::Cancelled);
+        }
+        // A driver can fail after registration. Retry this window once,
+        // keeping the CPU session for the remaining windows and later jobs.
+        if retry_on_cpu(self.backend, status) {
+            *self = self.runtime.load_model(&self.file, self.threads, BACKEND_CPU)?;
+            return self.run(samples, language, cancel);
         }
         if status == ERR_OUTPUT_TRUNCATED || status == ERR_OUTPUT_REPETITION {
             return Err(Error::Partial(Box::new(self.result()?)));
@@ -502,6 +537,14 @@ impl Drop for Model<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_a_device_failure_retries_once() {
+        assert!(retry_on_cpu(BACKEND_AUTO, ERR_BACKEND));
+        assert!(!retry_on_cpu(BACKEND_CPU, ERR_BACKEND));
+        assert!(!retry_on_cpu(BACKEND_AUTO, ERR_ABORTED));
+        assert!(!retry_on_cpu(BACKEND_AUTO, ERR_OUTPUT_REPETITION));
+    }
     #[test]
     fn versions_compare_by_their_numeric_base() {
         assert_eq!(base("0.6.0.post2"), "0.6.0");

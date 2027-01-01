@@ -51,14 +51,15 @@ fn speech_places() -> Option<pm_transcribe::found::Places> {
 pub fn store() -> Option<&'static Store> {
     pm_builtins::speech::store()
 }
-/// The runtime folder: the bundle's `Resources/transcribe`, else
+/// The packaged runtime beside the other native libraries, else
 /// `PM_TRANSCRIBE_RUNTIME` (development).
 fn runtime_dir() -> Option<PathBuf> {
+    let base = if cfg!(target_os = "linux") { "lib" } else { "Resources" };
     let bundled = std::env::current_exe()
         .ok()?
         .parent()?
         .parent()
-        .map(|c| c.join("Resources").join("transcribe"))
+        .map(|c| c.join(base).join("transcribe"))
         .filter(|d| d.join("contract.json").is_file());
     bundled.or_else(|| {
         std::env::var_os("PM_TRANSCRIBE_RUNTIME")
