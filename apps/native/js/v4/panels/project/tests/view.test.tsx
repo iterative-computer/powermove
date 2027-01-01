@@ -48,6 +48,9 @@ const HEADER = [
 ];
 const A = "a.mov, video, 1920 by 1080, 12 seconds, 48 megabytes";
 const DETAIL = "MOV · 1920×1080 · 0:12 · 48 MB";
+/** A card's caption: its size and length, the rest in its tip. */
+const CARD = `"1920 × 1080 · 12 s" (${DETAIL})`;
+const LOADING = `"Loading media…" (${DETAIL})`;
 const item = (name: string, ...rest: string[]) => [
   `GenericContainer ${name}`,
   ...rest,
@@ -57,18 +60,17 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
   [
     "a video",
     projection([asset()]),
-    item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
+    item(`"${A}"`, '"a.mov"', CARD),
   ],
   [
     "two selected videos, with what can be done to both",
     projection(multi),
     [
-      ...item(`"${A}, selected" selected`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
+      ...item(`"${A}, selected" selected`, '"a.mov"', CARD),
       ...item(
         `"${A.replace("a.mov", "b.mov")}, selected" selected`,
-        '"0:12"',
         '"b.mov"',
-        `"${DETAIL}"`,
+        CARD,
       ),
       'Group "2 selected"',
       'Button "Delete selected media" (Delete Selected Media…)',
@@ -83,7 +85,7 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
       'Button "Add Layer from Asset"',
       'Button "Delete Media"',
       '"a.mov"',
-      `"${DETAIL}"`,
+      CARD,
     ),
   ],
   [
@@ -95,36 +97,36 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
       'Button "Add Composition to Timeline" disabled',
       'Button "Delete Composition…" disabled',
       '"Launch Film"',
-      '"1920×1080 · 30 fps · 0:20"',
+      '"1920 × 1080 · 20 s" (1920×1080 · 30 fps · 0:20)',
     ),
   ],
   [
     "a video still loading",
     projection([asset("a", "Loading")]),
-    item(`"${A}, loading"`, '"Loading…"', '"a.mov"', '"Loading media…"'),
+    item(`"${A}, loading"`, '"Loading…"', '"a.mov"', LOADING),
   ],
   [
     "an import beside ready media",
     projection([asset(), asset("b", "Loading")]),
     [
-      ...item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
+      ...item(`"${A}"`, '"a.mov"', CARD),
       ...item(
         `"${A.replace("a.mov", "b.mov")}, loading"`,
         '"Loading…"',
         '"b.mov"',
-        '"Loading media…"',
+        LOADING,
       ),
     ],
   ],
   [
     "an original not yet checked reads as ready",
     projection([asset("a", "Unknown")]),
-    item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
+    item(`"${A}"`, '"a.mov"', CARD),
   ],
   [
     "and as loading once checking takes long",
     projection([asset("a", "Unknown")]),
-    item(`"${A}"`, '"Loading…"', '"a.mov"', '"Loading media…"'),
+    item(`"${A}"`, '"Loading…"', '"a.mov"', LOADING),
     { unknownLoading: new Set(["a"]) },
   ],
   [
@@ -152,7 +154,6 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
     projection([asset("a", { Changed: { source: "/synthetic/changed.mov" } })]),
     item(
       `"${A}, changed"`,
-      '"0:12"',
       '"a.mov"',
       '"Changed · /synthetic/changed.mov"',
     ),
@@ -210,7 +211,7 @@ test.each<[string, Projection, string[], Partial<ProjectViewProps>?]>([
     { ...projection([folder(), asset()]), external_drag: true },
     [
       ...item('"Shots, folder, 4 items"', '"Shots"', '"4 items"'),
-      ...item(`"${A}"`, '"0:12"', '"a.mov"', `"${DETAIL}"`),
+      ...item(`"${A}"`, '"a.mov"', CARD),
       'Group "Add to Project Media"',
       '"Drops here don’t touch the timeline."',
     ],
@@ -257,8 +258,13 @@ test("linked folders say how their link stands, in both views", async () => {
       row.data.Folder.sync = sync;
     }
     expect((await show(projection([row]), { viewMode })).lines).toEqual([
-      ...HEADER,
+      'Group "Project"',
+      'TextInput "Search media" = ""',
+      'List "Project media"',
+      ...(viewMode === "list" ? ['Button "Folders" open', '"Folders"', '"1"'] : []),
       ...item(`"Shots, folder, 4 items" ${link}`, '"Shots"', `"${says}"`),
+      'Button "Import Media"',
+      'Button "New Composition"',
     ]);
   }
 });
@@ -274,6 +280,19 @@ test("without a project nothing can be searched or added", async () => {
     '"Open a project to see its media."',
   ]);
   expect(tabStops).toEqual(["Project media"]);
+});
+
+test("the editor disables both footer actions without a connected project", async () => {
+  for (const view of [null, projection()]) {
+    const { lines } = await show(view, {
+      viewMode: "list",
+      transportFailed: !!view,
+    });
+    expect(lines.slice(-2)).toEqual([
+      'Button "Import Media" disabled',
+      'Button "New Composition" disabled',
+    ]);
+  }
 });
 
 test("an empty folder shows the way back", async () => {
@@ -310,7 +329,7 @@ test("when the panel stops hearing from the host, it says so and locks changes",
       'Button "Add Layer from Asset" disabled',
       'Button "Delete Media" disabled',
       '"a.mov"',
-      `"${DETAIL}"`,
+      CARD,
     ),
   ]);
 });
@@ -379,7 +398,7 @@ test("hover actions appear, never become Tab stops and disappear during a drag",
       'Button "Add Layer from Asset"',
       'Button "Delete Media"',
       '"a.mov"',
-      `"${DETAIL}"`,
+      CARD,
     ),
   ]);
   expect(hovered.tabStops).toEqual(["Search Media", "Add", "Project media"]);
@@ -540,6 +559,7 @@ test("exact asset, composition and folder spoken values", () => {
     ", selected",
   );
   expect(meta(asset())).toBe("MOV · 1920×1080 · 0:12 · 48 MB");
+  expect(meta(comp(), true)).toBe("1920×1080 · 30 fps");
   // A still shows no running time, as its tile's badge.
   const still = asset("s");
   if ("Asset" in still.data) {
@@ -842,16 +862,16 @@ test("the search field never shows its placeholder over a filtered list", async 
   expect(find(root, "Search media").props.value).toBe("");
   await root.dispose();
 });
-test("the header chooses list or grid; the grid's rows are a column wide each", async () => {
+test("the editor offers import and new composition below the media and sizes grid rows by column", async () => {
   const { root, commits } = recorder();
-  const chosen: string[] = [];
+  const sent: Input[] = [];
   const widths: number[] = [];
   const view = projection([asset("a"), asset("b"), asset("c")]);
   const render = (mode: "list" | "grid") =>
     root.render(
       <ProjectView
         view={view}
-        input={() => {}}
+        input={(value) => void sent.push(value)}
         menu={() => {}}
         page={() => {}}
         native={native}
@@ -861,21 +881,34 @@ test("the header chooses list or grid; the grid's rows are a column wide each", 
             : { columns: 1, rowHeight: 28 }
         }
         viewMode={mode}
-        onViewMode={(m) => chosen.push(m)}
         onWidth={(w) => widths.push(w)}
       />,
     );
   await render("list");
-  expect(find(root, "List").props["aria-checked"]).toBe(true);
+  expect(replay(commits).at(-1)!.diagnostics).toEqual([]);
+  const labels = () => read(commits).lines;
+  expect(labels()[1]).toBe('TextInput "Search media" = ""');
+  expect(labels().slice(-2)).toEqual([
+    'Button "Import Media"',
+    'Button "New Composition"',
+  ]);
+  for (const gone of ["List", "Grid", "Search Media", "Add"])
+    expect(find(root, gone)).toBeUndefined();
+  const importButton = find(root, "Import Media");
+  expect(importButton.props.attr).toMatchObject({ symbol: "folder" });
+  expect(importButton.children).toEqual([]);
+  await event(root, importButton.id, "click");
+  await event(root, find(root, "New Composition").id, "click");
+  expect(sent).toEqual([
+    { Invoke: "ImportFiles" },
+    { Invoke: "NewComposition" },
+  ]);
   // In a list each row leads with its thumbnail; its name stands beside it.
   const said = (id: number): string => {
     const node = root.inspect().nodes.find((n) => n.id === id)!;
     return node.text + node.children.map(said).join("");
   };
   expect(card(root, "a").children.map(said)).toEqual(["", "a.mov", "0:12"]);
-  expect(find(root, "Grid").props["aria-checked"]).toBe(false);
-  await event(root, find(root, "Grid").id, "click");
-  expect(chosen).toEqual(["grid"]);
   await render("grid");
   const list = root.inspect().nodes.find((n) => n.type === "virtual-list")!;
   expect(list.props.metadata).toEqual({ fixedItems: true });

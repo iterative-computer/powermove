@@ -3,7 +3,7 @@
 //! person: says it saved and retires the recovery journal. An unrecorded
 //! write, or a file changed on disk, makes it write as before. Synthetic
 //! fixtures only.
-mod common;
+use crate::common;
 use common::TempDir;
 use pm_kernel::{journal, persistence::DiskFormat, session::*, *};
 use pm_model::Value;

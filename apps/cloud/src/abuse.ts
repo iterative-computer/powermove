@@ -5,7 +5,7 @@ import type { Db } from './db/client';
 import { abuseCounters } from './db/schema';
 import type { Env } from './env';
 
-export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' | 'email_send_ip_day' | 'email_send_global' | 'email_verify_ip' | 'email_verify_addr_ip' | 'email_verify_addr'
+export type Scope = 'email_send_addr' | 'email_send_addr_day' | 'email_send_ip' | 'email_send_ip_day' | 'email_send_global' | 'email_lift_addr' | 'email_verify_ip' | 'email_verify_addr_ip' | 'email_verify_addr'
   | 'auth_start_ip' | 'exchange_ip' | 'handle_claim_user' | 'profile_patch_user' | 'publish_user_hour' | 'publish_user_day'
   | 'human_verify_ip' | 'human_result_ip' | 'upload_req_user' | 'missing_req_user' | 'report_ip' | 'report_repo_ip' | 'install_user' | 'admin_write_user'
   | 'billing_user' | 'aero_user' | 'transcribe_user' | 'support_ticket_user' | 'support_site_ip' | 'median_connect_ip' | 'objects_ip' | 'listing_patch_user';
@@ -18,9 +18,11 @@ export const RULES: Record<Scope, Omit<Rule, 'scope'>> = {
   email_send_addr_day: { limit: 5, windowSeconds: 86400 },
   email_send_ip: { limit: 20, windowSeconds: 3600 },
   email_send_ip_day: { limit: 50, windowSeconds: 86400 },
-  // Below the mail quota (200 a day); EMAIL_DAILY_LIMIT overrides it. A fifth is kept for addresses that have an
+  // A ceiling on what a flood can make us send; EMAIL_DAILY_LIMIT overrides it. A fifth is kept for addresses that have an
   // account: `newAddressLimit` is what the others may take.
-  email_send_global: { limit: 190, windowSeconds: 86400 },
+  email_send_global: { limit: 5000, windowSeconds: 86400 },
+  // Loops lifts 100 blocks in 30 days for all of us together: an address that is blocked again so soon doesn't get another.
+  email_lift_addr: { limit: 1, windowSeconds: 30 * 86400 },
   // One caller's guesses at one address are few. The address's own ceiling, across callers, is far looser: a code
   // takes three guesses at most, so it only has to stop a flood.
   email_verify_addr_ip: { limit: 5, windowSeconds: 900 },
@@ -93,7 +95,7 @@ export function limitOf(env: CloudflareBindings, scope: Scope): number {
   return RULES[scope].limit;
 }
 
-/** Of `total` messages a day, the most that go to addresses without an account (152 of 190). */
+/** Of `total` messages a day, the most that go to addresses without an account (4,000 of 5,000). */
 export const newAddressLimit = (total: number) => Math.floor(total * 4 / 5);
 
 export async function enforce(c: Context<Env>, scope: Scope, key: string): Promise<void> {

@@ -3,6 +3,7 @@ import {
   cardActions,
   menuEntries,
   projectMenuOptions,
+  viewEntries,
   renditions,
 } from "../presentation";
 import { asset } from "./fixtures";
@@ -64,4 +65,11 @@ test("native Project menu separates the unused media commands from import", () =
     remove,
   ]);
   expect(projectMenuOptions(entries.slice(0, 4))).toEqual(entries.slice(0, 4));
+});
+
+test("a menu ends with the panel's layout, the shown one checked", () => {
+  const [parted, list, grid] = projectMenuOptions(viewEntries("list"));
+  expect(parted).toBeNull();
+  expect(list).toMatchObject({ label: "View as List", checked: true });
+  expect(grid).toMatchObject({ label: "View as Grid", checked: false });
 });

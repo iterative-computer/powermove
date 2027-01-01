@@ -124,6 +124,8 @@ export type Control =
   /** A read-only fact in the value column (`Font  Not installed`). */
   | { kind: "status"; value: string };
 export interface Row {
+  copyable?: boolean;
+  pasteable?: boolean;
   id: string;
   label: string;
   control: Control;
@@ -169,7 +171,8 @@ export type SectionAction =
   | "remove-transition"
   | "fit-frame"
   | "fill-frame"
-  | "centre-frame";
+  | "centre-frame"
+  | "reset-transform";
 export interface AnimatorPreset {
   id: string | null;
   label: string;
@@ -200,6 +203,8 @@ export interface Finish {
   glint: string | null;
 }
 export interface Section {
+  copyable?: boolean;
+  pasteable?: boolean;
   id: string;
   title: string;
   collapsed: boolean;
@@ -260,6 +265,8 @@ export interface InspectorSnapshot {
   sections: Section[];
   sectionSlots?: InspectorSectionSlot[];
   vectorPicker?: AnimatorAddItem[];
+  /** Which parts the view cuts out of a section are folded, by part id. */
+  folds?: Record<string, boolean>;
   playing: boolean;
   time: number;
 }
@@ -270,7 +277,9 @@ export type Alignment =
   | "top"
   | "vcenter"
   | "bottom";
+export type SettingsAction = "copy-settings" | "paste-settings";
 export type RowAction =
+  | SettingsAction
   | "pick-focus"
   | "toggle-smart-control"
   | "add-key"
@@ -284,9 +293,11 @@ export type RowAction =
   | "remove-animator-property"
   | `ease:${string}`;
 export type Intent =
+  | { type: SettingsAction; target: string; section?: string; property?: string }
   | { type: "key"; row: string; removeAnimation: boolean }
   | { type: "row-action"; row: string; action: RowAction }
   | { type: "align"; alignment: Alignment }
+  | { type: "anchor-preset"; row: "anchor"; x: 0 | 1 | 2; y: 0 | 1 | 2 }
   | { type: "distribute"; axis: "horizontal" | "vertical" }
   | { type: "flip"; axis: "horizontal" | "vertical" }
   | { type: "collapse"; section: string; collapsed: boolean }
@@ -325,6 +336,7 @@ export interface MenuItem {
   separatorBefore?: boolean;
 }
 export type NativeRequest =
+  | { type: "section-menu"; anchor: number; section: string; items: MenuItem[] }
   | { type: "add-effect-menu"; anchor: number; target: string }
   | { type: "new-layer-menu"; anchor: number; items: (string | null)[] }
   | { type: "row-menu"; anchor: number; row: string; items: MenuItem[] }
@@ -352,6 +364,7 @@ export type NativeRequest =
  * JS on the UI thread. Implemented by a Linux recorder in tests, AppKit in app.
  */
 export interface NativeServices {
+  anchorPreset?(): [number, number] | null;
   request(request: NativeRequest): Promise<Json | void>;
 }
 export interface ReadoutClock {
@@ -400,6 +413,9 @@ export interface CommentRow {
   text: string;
   /** The layer it is pinned to, or "". */
   layer: string;
+  /** Where in the interface it is ("Timeline · Add Keyframe"), or "" for one
+   * on the picture. */
+  place?: string;
   /** The composition it is in when that is not the open one, or "". */
   composition: string;
   replies: number;

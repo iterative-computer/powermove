@@ -153,6 +153,23 @@ fn main() {
             );
         }));
     }
+    // A theme that arrives while Settings is open changes none of it: its
+    // cards are drawn once and kept, so it would be in two colours.
+    let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).unwrap();
+    let now = |group: bool| {
+        let seen = std::cell::Cell::new([0.; 3]);
+        dark.performAsCurrentDrawingAppearance(&block2::StackBlock::new(|| {
+            let c = form_background(group).colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()).unwrap();
+            seen.set([c.redComponent(), c.greenComponent(), c.blueComponent()]);
+        }));
+        seen.get()
+    };
+    let before = [now(true), now(false)];
+    let patch = vec![("colors.window".into(), 0x3344aa as f64), ("colors.panel".into(), 0x112266 as f64)];
+    let look = pm_shell::theme::Look::new(patch.clone(), patch, Default::default()).unwrap();
+    pm_shell::theme::set_app_look(&look);
+    assert_eq!([now(true), now(false)], before, "Settings keeps Powermove's own colours");
+    pm_shell::theme::set_app_look(&Default::default());
     // The report a release bundle writes (PM_NATIVE_SETTINGS_PROBE) says the same.
     let report = chrome.report();
     assert_eq!(report["opaque"], false, "{report}");

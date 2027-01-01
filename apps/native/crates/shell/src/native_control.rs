@@ -24,10 +24,28 @@ use pm_design::{ControlShape, ResolvedControlStyle, Tokens};
 use serde_json::{Value, json};
 use std::{cell::{Cell, RefCell}, rc::Rc};
 
-/// The slider is normalized to 0..1. Its target translates this position
-/// into the panel's value only when the left button releases it.
+struct SliderState {
+    /// Report every step of a pull, not only its release (`live_slider`).
+    live: Cell<bool>,
+    /// A pull is under way: the pointer owns the value, not the panel.
+    tracking: Cell<bool>,
+    /// What the action being sent stands for, while a live pull sends it.
+    step: Cell<Option<SliderStep>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SliderStep {
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+/// A pull along the track, in the control's own range (`Range::position`):
+/// the target translates it into the panel's value.
 struct SliderDrag {
     start: f64,
+    min: f64,
+    max: f64,
     anchor: f64,
     points_to_value: f64,
     cancelled: bool,
@@ -36,7 +54,7 @@ struct SliderDrag {
 impl SliderDrag {
     fn sample(&self, x: f64) -> Option<f64> {
         (!self.cancelled).then(|| {
-            (self.start + (x - self.anchor) * self.points_to_value).clamp(0., 1.)
+            (self.start + (x - self.anchor) * self.points_to_value).clamp(self.min, self.max)
         })
     }
 
@@ -51,6 +69,8 @@ impl SliderDrag {
 fn slider_right_click_restores_the_start_and_suppresses_release() {
     let mut drag = SliderDrag {
         start: 0.25,
+        min: 0.,
+        max: 1.,
         anchor: 25.,
         points_to_value: 1. / 100.,
         cancelled: false,
@@ -61,11 +81,28 @@ fn slider_right_click_restores_the_start_and_suppresses_release() {
     assert_eq!(drag.sample(50.), None, "a release sends no change");
 }
 
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn a_pull_covers_the_controls_own_range() {
+    let drag = SliderDrag {
+        start: 100.,
+        min: 0.,
+        max: 100.,
+        anchor: 72.,
+        points_to_value: 100. / 65.,
+        cancelled: false,
+    };
+    assert_eq!(drag.sample(72.), Some(100.));
+    assert_eq!(drag.sample(39.5).map(f64::round), Some(50.));
+    assert_eq!(drag.sample(-400.), Some(0.));
+    assert_eq!(drag.sample(400.), Some(100.));
+}
+
 define_class!(
     #[unsafe(super(NSSlider))]
     #[thread_kind = MainThreadOnly]
     #[name = "PMV4Slider"]
-    #[ivars = ()]
+    #[ivars = SliderState]
     struct Slider;
 
     impl Slider {
@@ -81,9 +118,9 @@ define_class!(
                 return;
             };
             let start = self.doubleValue();
-            let track = cell.trackRect();
+            let rtl = self.userInterfaceLayoutDirection() == NSUserInterfaceLayoutDirection::RightToLeft;
             let knob = cell.knobRectFlipped(self.isFlipped());
-            let travel = track.size.width - knob.size.width;
+            let travel = cell.trackRect().size.width - knob.size.width;
             if travel <= 0. {
                 unsafe { let _: () = msg_send![super(self), mouseDown: event]; }
                 return;
@@ -92,15 +129,14 @@ define_class!(
             let center = knob.origin.x + knob.size.width / 2.;
             let grab = start_x - center;
             let anchor = if grab.abs() <= knob.size.width / 2. { start_x } else { center };
-            let direction = if self.userInterfaceLayoutDirection() == NSUserInterfaceLayoutDirection::RightToLeft {
-                -1.
-            } else {
-                1.
-            };
+            let direction = if rtl { -1. } else { 1. };
+            let (min, max) = (self.minValue(), self.maxValue());
             let mut drag = SliderDrag {
                 start,
+                min,
+                max,
                 anchor,
-                points_to_value: direction / travel,
+                points_to_value: direction * (max - min) / travel,
                 cancelled: false,
             };
             let sample = |drag: &SliderDrag, event: &NSEvent| {
@@ -113,7 +149,20 @@ define_class!(
                 true
             };
             cell.setHighlighted(true);
+            self.ivars().tracking.set(true);
+            let mut sent = start;
+            let mut step = |now: SliderStep| {
+                let value = self.doubleValue();
+                let moved = now != SliderStep::Moved || value != sent;
+                if self.ivars().live.get() && moved && (sent != start || value != start) {
+                    sent = if now == SliderStep::Moved { value } else { start };
+                    self.ivars().step.set(Some(now));
+                    unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+                    self.ivars().step.set(None);
+                }
+            };
             sample(&drag, event);
+            step(SliderStep::Moved);
             // AppKit's standard slider consumes left drag/up in a nested
             // tracking loop. Include the secondary button in that same loop
             // so it can stop tracking before the slider sends its action.
@@ -130,13 +179,20 @@ define_class!(
                     NSEventType::RightMouseDown => {
                         cell.setHighlighted(false);
                         self.setDoubleValue(drag.cancel());
+                        step(SliderStep::Cancelled);
                         self.displayIfNeeded();
                     }
                     NSEventType::LeftMouseDragged => {
-                        sample(&drag, &next);
+                        if sample(&drag, &next) {
+                            step(SliderStep::Moved);
+                        }
                     }
                     NSEventType::LeftMouseUp => {
-                        if sample(&drag, &next) {
+                        if !sample(&drag, &next) {
+                        } else if self.ivars().live.get() {
+                            step(SliderStep::Moved);
+                            step(SliderStep::Ended);
+                        } else {
                             unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
                         }
                         break;
@@ -144,6 +200,7 @@ define_class!(
                     _ => {}
                 }
             }
+            self.ivars().tracking.set(false);
             cell.setHighlighted(false);
             NSView::setNeedsDisplay(self, true);
         }
@@ -1407,6 +1464,8 @@ struct TargetState {
     sink: ControlSink,
     /// The rows the pop-up's menu shows now: what an action's index means.
     options: std::cell::RefCell<Vec<Value>>,
+    /// A keyboard press is waiting for the next AppKit turn or tracking its menu.
+    popup_key_pending: Cell<bool>,
     /// The pop-up's menu is open.
     tracking: std::cell::Cell<bool>,
     /// Rows (and the selected value) that came while the menu was open and
@@ -1437,7 +1496,15 @@ define_class!(
                 Kind::Popup=>{let index:isize=unsafe{msg_send![sender,indexOfSelectedItem]};let pulls:bool=unsafe{msg_send![sender,pullsDown]};let index=index-isize::from(pulls);self.ivars().options.borrow().get(index as usize).map(|o|row_value(o).clone()).unwrap_or(Value::Null)},
                 Kind::Checkbox|Kind::Radio|Kind::Switch=>{let state:isize=unsafe{msg_send![sender,state]};json!(state!=0)},
                 Kind::Segmented=>{let index:isize=unsafe{msg_send![sender,selectedSegment]};json!(index)},
-                Kind::Slider=>{let position:f64=unsafe{msg_send![sender,doubleValue]};json!(Range::of(&self.ivars().options.borrow()).value(position))},
+                Kind::Slider=>{let position:f64=unsafe{msg_send![sender,doubleValue]};
+                    let value=json!(Range::of(&self.ivars().options.borrow()).value(position));
+                    match sender.downcast_ref::<Slider>().and_then(|s|s.ivars().step.get()){
+                        None=>value,
+                        Some(SliderStep::Moved)=>json!({"drag":value}),
+                        Some(SliderStep::Ended)=>json!({"drag":value,"end":true}),
+                        Some(SliderStep::Cancelled)=>json!({"drag":null,"end":true}),
+                    }
+                },
                 Kind::Push|Kind::PopupTrigger=>Value::Null,
                 Kind::Well=>sender.downcast_ref::<NSColorWell>().map_or(Value::Null,|w|json!(colour_hex(&w.color()))),
                 Kind::Text=>Value::Null,
@@ -1455,6 +1522,18 @@ define_class!(
             let text=if self.ivars().digits{typed.chars().filter(char::is_ascii_digit).take(6).collect()}else{typed.clone()};
             if text!=typed{field.setStringValue(&NSString::from_str(&text));}
             self.ivars().sink.emit(json!(text));
+        }
+        #[unsafe(method(openPopupFromKey:))]
+        fn open_popup_from_key(&self, popup: &NSPopUpButton) {
+            // The panel may have changed since the key was dispatched.
+            if !self.ivars().tracking.get()
+                && popup.isEnabled()
+                && popup.window().is_some()
+                && !popup.isHiddenOrHasHiddenAncestor()
+            {
+                unsafe { popup.performClick(None) };
+            }
+            self.ivars().popup_key_pending.set(false);
         }
         #[unsafe(method(menuBegan:))]
         fn menu_began(&self,_:&AnyObject){self.ivars().tracking.set(true);}
@@ -1506,6 +1585,33 @@ define_class!(
         }
     }
 );
+impl Target {
+    fn popup_key(&self, popup: &NSPopUpButton, key: &str) -> bool {
+        if !matches!(key, "space" | "enter" | "down" | "up") {
+            return false;
+        }
+        let state = self.ivars();
+        if matches!(state.kind, Kind::PopupTrigger) {
+            // SearchablePopupTrigger only sends its action, with no menu tracking.
+            unsafe { popup.performClick(None) };
+        } else if popup.isEnabled()
+            && !state.tracking.get()
+            && !state.popup_key_pending.replace(true)
+        {
+            // performClick: runs a nested AppKit loop that can dispatch GPUI
+            // updates. Let the key handler release its AppCell borrow first.
+            unsafe {
+                let _: () = msg_send![
+                    self,
+                    performSelector: sel!(openPopupFromKey:),
+                    withObject: popup,
+                    afterDelay: 0.0f64
+                ];
+            }
+        }
+        true
+    }
+}
 define_class!(
     #[unsafe(super(NSPopUpButton, NSButton, NSControl, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -1547,7 +1653,7 @@ enum Control {
     Button(Retained<NSButton>),
     Switch(Retained<NSSwitch>),
     Segmented(Retained<SegmentedControl>),
-    Slider(Retained<NSSlider>),
+    Slider(Retained<Slider>),
     Search(Retained<NSSearchField>),
     Text(Retained<NSTextField>),
     Well(Retained<NSColorWell>),
@@ -1559,7 +1665,7 @@ impl Control {
             Self::Button(v) => v.as_ref(),
             Self::Switch(v) => v.as_ref(),
             Self::Segmented(v) => v,
-            Self::Slider(v) => v.as_ref(),
+            Self::Slider(v) => v,
             Self::Search(v) => v.as_ref(),
             Self::Text(v) => v.as_ref(),
             Self::Well(v) => v.as_ref(),
@@ -1667,7 +1773,9 @@ impl Control {
                 v.setMinValue(range.position(range.min));
                 v.setMaxValue(range.position(range.max));
                 let n = value.as_f64().unwrap_or(range.min);
-                v.setDoubleValue(range.position(n));
+                if !v.ivars().tracking.get() {
+                    v.setDoubleValue(range.position(n));
+                }
                 // VoiceOver reads the value, not a logarithmic position.
                 v.setAccessibilityValueDescription(Some(&NSString::from_str(&readable(n))));
             }
@@ -2265,6 +2373,7 @@ fn make_control_with_sink(
             super(Target::alloc(mtm).set_ivars(TargetState {
                 sink,
                 options: std::cell::RefCell::new(options.clone()),
+                popup_key_pending: Cell::new(false),
                 tracking: std::cell::Cell::new(false),
                 pending: std::cell::RefCell::new(None),
                 popup: std::cell::RefCell::new(None),
@@ -2296,7 +2405,7 @@ fn make_control_with_sink(
                 v.setAction(Some(sel!(act:)));
             }
             watch_menu(&target, &v);
-            let font = if pull && inline {
+            let font = if pull && inline && !quiet {
                 // A header's title (borderless): the name it heads, in
                 // its type. A bezelled pull-down (Publish) is a button.
                 unsafe {
@@ -2309,7 +2418,7 @@ fn make_control_with_sink(
                 NSFont::systemFontOfSize(body_size)
             };
             v.setFont(Some(&font));
-            if pull && inline {
+            if pull && inline && !quiet {
                 // The title is a heading; its menu lists in menu type.
                 if let Some(menu) = v.menu() {
                     unsafe { menu.setFont(Some(&NSFont::menuFontOfSize(0.))) };
@@ -2388,8 +2497,13 @@ fn make_control_with_sink(
             Control::Segmented(v)
         }
         Kind::Slider => {
+            let state = SliderState {
+                live: Cell::new(false),
+                tracking: Cell::new(false),
+                step: Cell::new(None),
+            };
             let v: Retained<Slider> = unsafe {
-                msg_send![super(Slider::alloc(mtm).set_ivars(())), initWithFrame: NSRect::ZERO]
+                msg_send![super(Slider::alloc(mtm).set_ivars(state)), initWithFrame: NSRect::ZERO]
             };
             v.setMinValue(0.);
             v.setMaxValue(1.);
@@ -2398,7 +2512,7 @@ fn make_control_with_sink(
                 v.setTarget(Some(&target));
                 v.setAction(Some(sel!(act:)));
             }
-            Control::Slider(Retained::into_super(v))
+            Control::Slider(v)
         }
         Kind::Checkbox | Kind::Radio | Kind::Push => {
             // Not `buttonWithTitle:target:action:`, which sizes the
@@ -2509,6 +2623,13 @@ fn make_control_with_sink(
                 v.setFont(Some(&NSFont::systemFontOfSize(t.typography.title as f64)));
                 v.sizeToFit();
                 add_search_hint(&v, shortcut, body_size as f32, 12., mtm);
+            } else if t.aqua() && !glass && !form {
+                // The editor draws the well round it (`v4_view`).
+                v.setBezeled(false);
+                v.setBordered(false);
+                v.setDrawsBackground(false);
+                v.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
+                add_search_glyph(&v, mtm);
             }
             Control::Search(v)
         }
@@ -2968,6 +3089,72 @@ impl NativeControl {
         self.height = v.fittingSize().height as f32;
         self.width = width;
     }
+    /// Onboarding's way on, or beside it: a glass capsule `height` high, as
+    /// wide as given or as its title with `PAD` at each end; a page's one
+    /// action (`strong`) has a heavier title.
+    pub fn glass_capsule(&mut self, width: Option<f32>, height: f32, strong: bool) {
+        const PAD: f32 = 17.;
+        let Control::Button(v) = &self.control else {
+            return;
+        };
+        let large = height > 36.;
+        v.setControlSize(if large {
+            NSControlSize::ExtraLarge
+        } else {
+            NSControlSize::Large
+        });
+        v.setBorderShape(NSControlBorderShape::Capsule);
+        let (size, weight) = match (large, strong) {
+            (true, true) => (16., unsafe { objc2_app_kit::NSFontWeightSemibold }),
+            (true, false) => (15., unsafe { objc2_app_kit::NSFontWeightMedium }),
+            _ => (14., unsafe { objc2_app_kit::NSFontWeightMedium }),
+        };
+        v.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
+        self.height = height;
+        self.width = width.unwrap_or_else(|| {
+            let title = v.attributedTitle().size().width as f32;
+            (title + 2. * PAD).ceil()
+        });
+    }
+    /// Back: a glass circle `side` across holding only the button's symbol;
+    /// VoiceOver and its tip have the words.
+    pub fn glass_circle(&mut self, side: f32, label: &str) {
+        let Control::Button(v) = &self.control else {
+            return;
+        };
+        v.setTitle(&NSString::from_str(""));
+        v.setImagePosition(NSCellImagePosition::ImageOnly);
+        v.setControlSize(NSControlSize::Large);
+        v.setBorderShape(NSControlBorderShape::Circle);
+        let label = NSString::from_str(label);
+        v.setAccessibilityLabel(Some(&label));
+        v.setToolTip(Some(&label));
+        self.height = side;
+        self.width = side;
+    }
+    /// Another title on a push button that stays while the page under it
+    /// changes (onboarding's way on).
+    pub fn stand_for(&mut self, label: &str, identifier: &str) {
+        let Control::Button(v) = &self.control else {
+            return;
+        };
+        let title = NSString::from_str(label);
+        let shown = match &mut self.busy {
+            // The spinner stands in it: the title comes back with it gone.
+            Some((kept, _)) => std::mem::replace(kept, title.clone()),
+            None => {
+                let shown = v.title();
+                if *shown != *title {
+                    v.setTitle(&title);
+                }
+                shown
+            }
+        };
+        if *shown != *title {
+            v.setAccessibilityLabel(Some(&title));
+        }
+        v.setAccessibilityIdentifier(Some(&NSString::from_str(identifier)));
+    }
     /// An image before the title (a sign-in provider's mark).
     pub fn set_leading_image(&mut self, image: &objc2_app_kit::NSImage) {
         let Control::Button(v) = &self.control else {
@@ -2981,9 +3168,14 @@ impl NativeControl {
     pub fn stretches(&self) -> bool {
         self.stretch
     }
-    /// A segmented control fills its row with equal segments (a sheet's
-    /// destinations), instead of standing at the width of its titles.
+    /// A slider runs as far as its row goes. A segmented control fills its
+    /// row with equal segments (a sheet's destinations), instead of standing
+    /// at the width of its titles.
     pub fn stretch(&mut self) {
+        if let Control::Slider(_) = &self.control {
+            self.stretch = true;
+            return;
+        }
         let Control::Segmented(v) = &self.control else {
             return;
         };
@@ -3028,10 +3220,7 @@ impl NativeControl {
             let _: () = msg_send![view, performClick: std::ptr::null::<AnyObject>()];
         };
         match &self.control {
-            Control::Popup(v) if matches!(key, "space" | "enter" | "down" | "up") => {
-                press(v.as_ref());
-                true
-            }
+            Control::Popup(v) => self._target.popup_key(v, key),
             Control::Button(v) if matches!(key, "space" | "enter") => {
                 press(v.as_ref());
                 true
@@ -3074,6 +3263,14 @@ impl NativeControl {
                 true
             }
             _ => false,
+        }
+    }
+    /// A slider that reports each step of a pull as `{drag: value}`, then
+    /// `{drag, end: true}` on release (`drag` is null when a right-click took
+    /// it back). Keys and VoiceOver still send the plain value.
+    pub fn live_slider(&self) {
+        if let Control::Slider(v) = &self.control {
+            v.ivars().live.set(true);
         }
     }
     pub fn retitle(&mut self, title: &str, cx: &mut Context<Self>) {
@@ -3375,9 +3572,9 @@ impl NativeControl {
                     v.setTrackFillColor(Some(&native_color(rgb)));
                 }
                 if flat && resolved.border_width > 0.0 {
-                    apply_flat_layer(v.as_ref(), resolved, None);
+                    apply_flat_layer(v, resolved, None);
                 } else {
-                    clear_flat_layer(v.as_ref());
+                    clear_flat_layer(v);
                 }
             }
             Control::Search(v) => {
@@ -3758,6 +3955,12 @@ pub struct PopupRows {
 impl PopupRows {
     pub fn new(options: &[Value]) -> Self {
         let mtm = MainThreadMarker::new().expect("main thread");
+        let popup =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+        Self::with_popup(popup, options)
+    }
+    pub fn with_popup(popup: Retained<NSPopUpButton>, options: &[Value]) -> Self {
+        let mtm = MainThreadMarker::new().expect("main thread");
         let (sender, chosen) = async_channel::unbounded();
         let content = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         let target: Retained<Target> = unsafe {
@@ -3765,6 +3968,7 @@ impl PopupRows {
                 super(Target::alloc(mtm).set_ivars(TargetState {
                     sink: ControlSink::Channel(sender),
                     options: std::cell::RefCell::new(options.to_vec()),
+                    popup_key_pending: Cell::new(false),
                     tracking: std::cell::Cell::new(false),
                     pending: std::cell::RefCell::new(None),
                     popup: std::cell::RefCell::new(None),
@@ -3776,8 +3980,6 @@ impl PopupRows {
                 init
             ]
         };
-        let popup =
-            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
         add_items(&popup, options);
         unsafe {
             popup.setTarget(Some(&target));
@@ -3789,6 +3991,12 @@ impl PopupRows {
             target,
             chosen,
         }
+    }
+    pub fn key(&self, key: &str) -> bool {
+        self.target.popup_key(&self.popup, key)
+    }
+    pub fn key_pending(&self) -> bool {
+        self.target.ivars().popup_key_pending.get()
     }
     pub fn update(&self, options: &[Value], value: &Value) {
         set_rows(&self.target, &self.popup, options, value);

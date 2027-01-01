@@ -1,7 +1,7 @@
 import { useLayoutEffect, useState } from "preact/hooks";
 import * as UI from "../../src/components";
 import type { SurfaceEvent } from "../../src/protocol";
-import { EffectsController, pointBinding } from "./controller";
+import { EffectsController, pointBinding, stopBinding } from "./controller";
 import {
   PANEL_ID,
   PANEL_TITLE,
@@ -10,6 +10,7 @@ import {
   type ParameterRow,
   type SummaryRow,
   type RampRow,
+  type StopsRow,
   type PointRow,
   type MoreRow,
   type Intent,
@@ -386,6 +387,14 @@ export function EffectControls(props: PanelProps) {
                   )
                 ) : row.kind === "ramp" ? (
                   <RampView key={row.id} row={row} locked={p.locked} />
+                ) : row.kind === "stops" ? (
+                  <StopsView
+                    key={row.id}
+                    row={row}
+                    locked={p.locked}
+                    controller={c}
+                    embedded={props.embedded}
+                  />
                 ) : row.kind === "point" ? (
                   <PointView
                     key={row.id}
@@ -700,6 +709,189 @@ function RampView({
     </div>
   );
 }
+const hex = (color: number[]) =>
+  `#${(color[3] < 1 ? color : color.slice(0, 3))
+    .map((v) =>
+      Math.round(v * 255)
+        .toString(16)
+        .padStart(2, "0"),
+    )
+    .join("")
+    .toUpperCase()}`;
+/** A colour ramp: what acts on all of it, the ramp with its stops, and the
+ * picked stop's colour and place. */
+function StopsView({
+  row,
+  locked,
+  controller: c,
+  embedded,
+}: {
+  key?: string;
+  row: StopsRow;
+  locked: boolean;
+  controller: EffectsController;
+  embedded?: boolean;
+}) {
+  const [picked, pick] = useState(0);
+  const [p, blend] = row.parameters;
+  const stops = p.value as unknown as UI.RampStop[];
+  const at = Math.min(picked, stops.length - 1);
+  const disabled = locked || p.readonly;
+  const tint = {
+    flexShrink: 0,
+    color: t(locked || !row.enabled ? "colors.muted" : "colors.secondary"),
+  };
+  // Stops keep the order they were made in; people count along the ramp.
+  const place =
+    1 +
+    stops.filter(
+      (s, i) =>
+        s.position < stops[at].position ||
+        (s.position === stops[at].position && i < at),
+    ).length;
+  const act = (
+    action: "reverse" | "distribute" | "remove",
+    label: string,
+    symbol: string,
+    off = false,
+  ) => (
+    <UI.ToolbarItem
+      label={label}
+      title={label}
+      disabled={disabled || off}
+      attr={{ symbol }}
+      onClick={(e) => {
+        stop(e);
+        c.send({
+          type: "stops",
+          id: p.id,
+          action,
+          ...(action === "remove" ? { index: at } : {}),
+        });
+      }}
+      style={{ ...hit, ...quiet }}
+    />
+  );
+  return (
+    <div
+      role="group"
+      label={`${row.effectLabel}, ${row.label}`}
+      onClick={stop}
+      onKeyDown={stop}
+      onPointerDown={(e) => {
+        if (e.button !== 2) return;
+        stop(e);
+        void c.parameterMenu(row.id).catch((error) => c.platform.report(error));
+      }}
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        flexShrink: 0,
+        // The virtual list keeps two rows free under this one.
+        ...(embedded ? {} : { height: t("metrics.inspector_row") }),
+      }}
+    >
+      <UI.InspectorRow
+        label={row.label}
+        columns
+        metadata={{ parameter: p.id }}
+        style={tint}
+      >
+        <UI.Cell plain metadata={{ hoverGroup: "rest" }}>
+          <UI.ToolbarItem
+            label="Color presets"
+            title="Presets"
+            aria-haspopup="menu"
+            disabled={disabled}
+            attr={{ symbol: "swatchpalette" }}
+            onClick={(e) => {
+              stop(e);
+              void c
+                .rampPresets(row)
+                .catch((error) => c.platform.report(error));
+            }}
+            style={{ ...hit, ...quiet }}
+          />
+          {act("reverse", "Reverse colors", "arrow.left.arrow.right")}
+          {act(
+            "distribute",
+            "Space colors evenly",
+            "distribute.horizontal.center",
+            stops.length < 3,
+          )}
+          <div style={{ flexGrow: 1 }} />
+          <UI.KeyMark
+            label={row.label}
+            state={p.keyAtPlayhead ? "key" : p.animated ? "animated" : "still"}
+            disabled={disabled}
+            onActivate={(e) =>
+              c.send({
+                type: "parameter",
+                id: p.id,
+                action: e.altKey ? "stopwatch" : "diamond",
+              })
+            }
+          />
+        </UI.Cell>
+      </UI.InspectorRow>
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "row",
+          flexShrink: 0,
+          paddingLeft: t("metrics.inset"),
+          paddingRight: t("metrics.inset"),
+          opacity: row.enabled ? 1 : 0.5,
+        }}
+      >
+        <UI.RampEditor
+          id={`${PANEL_ID}:stops:${row.id}`}
+          label={row.label}
+          binding={p.binding}
+          value={stops}
+          blend={typeof blend?.value === "number" ? blend.value : 1}
+          picked={at}
+          disabled={disabled}
+          onInput={(e) => {
+            if (typeof e.value === "number") pick(e.value);
+          }}
+        />
+      </div>
+      <UI.InspectorRow
+        label={`Color ${place} of ${stops.length}`}
+        columns
+        style={tint}
+      >
+        <UI.Cell metadata={{ hoverGroup: "rest" }}>
+          <UI.ColourWell
+            id={`${PANEL_ID}:stop:${row.id}:color`}
+            label={`Color ${place}`}
+            binding={stopBinding(row, at, "color")}
+            value={hex(stops[at].color)}
+            disabled={disabled}
+            onKeyDown={stop}
+            onClick={stop}
+          />
+          <UI.NumberField
+            id={`${PANEL_ID}:stop:${row.id}:position`}
+            label={`Color ${place} position`}
+            binding={stopBinding(row, at, "position")}
+            value={Math.round(stops[at].position * 1000) / 10}
+            min={0}
+            max={100}
+            step={1}
+            precision={1}
+            unit="%"
+            disabled={disabled}
+            onKeyDown={stop}
+            onClick={stop}
+          />
+          {act("remove", `Remove color ${place}`, "minus", stops.length < 3)}
+        </UI.Cell>
+      </UI.InspectorRow>
+    </div>
+  );
+}
 /** v1's point: X and Y side by side in one row, one keyframe mark for both. */
 function PointView({
   row,
@@ -717,40 +909,18 @@ function PointView({
   const disabled = locked || axes.some((p) => p.readonly);
   const key = axes.some((p) => p.keyAtPlayhead);
   const animated = axes.some((p) => p.animated);
-  const state = key
-    ? "keyframe at playhead"
-    : animated
-      ? "animated"
-      : "not animated";
   const mark = (axis: number) => (
-    <UI.ToolbarItem
-      label={`Keyframe, ${row.label}${axis ? " Y" : ""}`}
-      metadata={animated ? {} : { hoverOnly: true }}
-      title={state}
+    <UI.KeyMark
+      label={`${row.label}${axis ? " Y" : ""}`}
+      state={key ? "key" : animated ? "animated" : "still"}
       disabled={disabled}
-      aria-pressed={key}
-      attr={{
-        symbol: key
-          ? "diamond.fill"
-          : animated
-            ? "diamond.lefthalf.filled"
-            : "diamond",
-        value: state,
-      }}
-      onClick={(e) => {
-        stop(e);
-        if (disabled) return;
+      onActivate={(e) => {
         for (const p of axes)
           c.send({
             type: "parameter",
             id: p.id,
             action: e.altKey ? "stopwatch" : "diamond",
           });
-      }}
-      style={{
-        ...hit,
-        color: t(animated ? "colors.accent" : "colors.muted"),
-        symbolSize: t("metrics.symbol_inline"),
       }}
     />
   );
@@ -1125,43 +1295,21 @@ function ParameterView({
         {scalar(p.display ?? p.value) ?? "Custom value"}
       </text>
     );
-  const state = p.keyAtPlayhead
-    ? "keyframe at playhead"
-    : p.animated
-      ? "animated"
-      : "not animated";
   // A menu's well shows the mark only once it is animated, so its chevrons
   // never move; the row's own menu keys it.
   const mark =
     p.control === "choice" && !p.animated ? null : (
-      <UI.ToolbarItem
-        label={`Keyframe, ${p.label}`}
-        metadata={p.animated ? {} : { hoverOnly: true }}
-        title={state}
+      <UI.KeyMark
+        label={p.label}
+        state={p.keyAtPlayhead ? "key" : p.animated ? "animated" : "still"}
         disabled={disabled}
-        aria-pressed={p.keyAtPlayhead}
-        attr={{
-          symbol: p.keyAtPlayhead
-            ? "diamond.fill"
-            : p.animated
-              ? "diamond.lefthalf.filled"
-              : "diamond",
-          value: state,
-        }}
-        onClick={(e) => {
-          stop(e);
-          if (!disabled)
-            c.send({
-              type: "parameter",
-              id: p.id,
-              action: e.altKey ? "stopwatch" : "diamond",
-            });
-        }}
-        style={{
-          ...hit,
-          color: t(p.animated ? "colors.accent" : "colors.muted"),
-          symbolSize: t("metrics.symbol_inline"),
-        }}
+        onActivate={(e) =>
+          c.send({
+            type: "parameter",
+            id: p.id,
+            action: e.altKey ? "stopwatch" : "diamond",
+          })
+        }
       />
     );
   return (

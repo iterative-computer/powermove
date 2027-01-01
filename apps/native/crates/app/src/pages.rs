@@ -167,7 +167,7 @@ impl Controller {
                             self.kernel.clone(),
                             self.profile.clone(),
                         );
-                        let tokens = self.host.borrow().tokens.clone();
+                        let tokens = pm_shell::theme::window_tokens(&self.host.borrow().tokens);
                         let owner = cx.entity();
                         let store = cx.new(|cx| {
                             cx.observe(&owner, |_, _, cx| cx.notify()).detach();
@@ -190,7 +190,7 @@ impl Controller {
                         store
                     }
                 };
-                let tokens = self.host.borrow().tokens.clone();
+                let tokens = pm_shell::theme::window_tokens(&self.host.borrow().tokens);
                 store.update(cx, |store, cx| store.set_tokens(tokens, cx));
                 Some(store.into_any_element())
             }

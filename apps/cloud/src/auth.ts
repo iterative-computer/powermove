@@ -3,9 +3,11 @@ import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { bearer, emailOTP, genericOAuth, oneTimeToken, username } from 'better-auth/plugins';
 import { type Data, tables } from './db/client';
 import { HANDLE_RE, isReserved } from './handles';
-import { otpEmail } from './email';
-export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery?: (delivery: Promise<boolean>) => void) {
+import { deliver, otpEmail } from './email';
+/** `sending` hears of a code on its way; `joined`, of an account just made whose address is proven. */
+export function createAuth(data: Data, env: CloudflareBindings, { sending, joined }: { sending?: (delivery: Promise<boolean>) => void; joined?: (one: { id: string; email: string; name: string }) => void } = {}) {
   return betterAuth({
+    databaseHooks: { user: { create: { after: async (one) => { if (one.emailVerified) joined?.(one); } } } },
     database: drizzleAdapter(data.authDb(), { provider: 'pg', schema: tables }),
     baseURL: env.APP_ORIGIN,
     basePath: '/v1/auth',
@@ -42,18 +44,9 @@ export function createAuth(data: Data, env: CloudflareBindings, trackOtpDelivery
               await env.OTP_SENDER(email, otp);
               return true;
             }
-            if (!env.EMAIL) {
-              throw new Error('email delivery unavailable');
-            }
-            try {
-              await env.EMAIL.send({ to: email, from: env.EMAIL_FROM, ...otpEmail(otp) });
-            } catch (error) {
-              console.error('email send failed', (error as { code?: string }).code ?? 'UNKNOWN');
-              return false;
-            }
-            return true;
+            return deliver(env, email, otpEmail(otp));
           })().catch(() => false);
-          trackOtpDelivery?.(delivery);
+          sending?.(delivery);
           await delivery;
         },
       }),

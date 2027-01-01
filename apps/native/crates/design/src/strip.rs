@@ -8,7 +8,7 @@
 //! of light in its own hue inside the edge instead of an outline, brightest
 //! along the top and its corners, and semibold names (3:1, large-bold text) in a
 //! pale tint of the hue, or a deep shade where a tint cannot hold that and
-//! on yellow, orange, green, cyan and blue, whose slabs are as bright as the
+//! on yellow, orange, green and cyan, whose slabs are as bright as the
 //! reference's amber. As
 //! bright and saturated as the owner's reference: each hue as vivid as sRGB
 //! allows. Hover and selection brighten and whiten the rim.
@@ -25,10 +25,19 @@
 //! the ruler's grid reading through the body. Strips are drawn by the
 //! timeline renderer (hundreds on screen while scrolling), never a system
 //! view.
+use std::{cell::RefCell, collections::HashMap};
+
 use crate::{
     Scheme, Tokens,
     color::{mix, oklch, oklch_fit, to_oklch},
 };
+
+/// Every label in every state for a few looks; a project's own colours start over.
+const STRIPS_KEPT: usize = 512;
+type StripKey = (u32, StripState, [u32; 5]);
+thread_local! {
+    static STRIPS: RefCell<HashMap<StripKey, Strip>> = RefCell::new(HashMap::new());
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StripState {
@@ -202,8 +211,31 @@ impl Tokens {
     pub fn strip_gap(&self) -> f32 {
         self.metrics.border * 2.
     }
+    /// The weight of a strip's name.
+    pub fn strip_name_weight(&self) -> u32 {
+        if self.scheme == Scheme::Dark { 600 } else { 500 }
+    }
     /// The strip material for a layer colour (`colors.labels.*`) in `state`.
+    /// A timeline asks for the same few hundreds of times a frame, so each is
+    /// worked out once per look.
     pub fn strip(&self, fill: u32, state: StripState) -> Strip {
+        let veil = self.work_area_veil();
+        let look = [
+            u32::from(self.scheme == Scheme::Dark) | u32::from(self.accessibility.increase_contrast) << 1,
+            self.colors.panel,
+            self.colors.text,
+            veil.0,
+            veil.1.to_bits(),
+        ];
+        STRIPS.with_borrow_mut(|made| {
+            if made.len() >= STRIPS_KEPT {
+                made.clear();
+            }
+            *made.entry((fill, state, look)).or_insert_with(|| self.make_strip(fill, state))
+        })
+    }
+    /// Reads nothing of the tokens that `strip` does not name in its key.
+    fn make_strip(&self, fill: u32, state: StripState) -> Strip {
         let dark = self.scheme == Scheme::Dark;
         let (_, chroma, hue) = to_oklch(fill);
         // Neutral labels stay neutral; coloured ones are lifted to one chroma.
@@ -250,13 +282,13 @@ impl Tokens {
             return self.strip_light(hue, coloured, state);
         }
         let disabled = state == StripState::Disabled;
-        // Yellow, orange, green, cyan and blue are light hues: as bright as
+        // Yellow, orange, green and cyan are light hues: as bright as
         // the reference's amber slab, under a dark name and over a
         // waveform in a deeper shade of the hue (a pale one cannot read on
         // them), which needs the slab a little less see-through to hold its
-        // contrast. Violet, red and pink stay the deeper slab under a pale
+        // contrast. Blue, violet, red and pink stay the deeper slab under a pale
         // name, as the reference's violet does.
-        let light_hue = coloured && ((35. ..110.).contains(&hue) || (120. ..280.).contains(&hue));
+        let light_hue = coloured && ((35. ..110.).contains(&hue) || (120. ..250.).contains(&hue));
         // Glass: the timeline's grid and the row behind show through the
         // body (a dragged strip a little more, lifted off them).
         let glass = if light_hue { 0.9 } else { 0.86 };
@@ -364,8 +396,10 @@ impl Tokens {
             grid: (tint, if disabled { 0.12 } else { 0.6 }),
             shadow: if state == StripState::Dragging {
                 (0x000000, 0.45, 6., 16.)
-            } else {
+            } else if disabled {
                 (0, 0., 0., 0.)
+            } else {
+                (0x000000, 0.3, 1., 2.)
             },
             foreground,
             // The waveform is the slab's foot pushed toward white (the deep
@@ -467,8 +501,11 @@ impl Tokens {
             grid: (edge, if disabled { 0.1 } else { 0.3 }),
             shadow: if state == StripState::Dragging {
                 (0x000000, 0.22, 6., 16.)
-            } else {
+            } else if disabled {
                 (0, 0., 0., 0.)
+            } else {
+                // It rests on the canvas: a contact shadow, never a float.
+                (0x000000, 0.09, 1., 2.)
             },
             foreground,
             primary: oklch(l.mark, (chroma * 1.4).min(0.15), hue),
@@ -538,7 +575,7 @@ impl Tokens {
             color: look.color.unwrap_or(self.colors.accent),
             halo: (self.colors.panel, 0.6),
             line: look.line.unwrap_or(self.metrics.border),
-            head: look.head.unwrap_or(11.),
+            head: look.head.unwrap_or(if self.aqua() { 13. } else { 11. }),
             head_foot: 1.,
         }
     }

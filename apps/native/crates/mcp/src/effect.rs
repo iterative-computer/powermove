@@ -128,7 +128,14 @@ pub fn validate(def: &Value) -> Result<Value> {
     let passes = passes.unwrap();
     validate_contracts(def, params, passes, &what)?;
     let (source, offset) = shader::wrap(def, params, frag);
-    compile_program(&id, passes as u8, &source, offset).map_err(bad)?;
+    compile_program(&id, passes as u8, &source, offset).map_err(|error| {
+        // Only the built-in effects are handed another layer's picture.
+        if params.iter().any(reference) {
+            bad(format!("{error}\nA written effect can't read another layer, file or path: its picture is u_tex, and with backdrop: true what is below it is bd(v_st). To screen or multiply a layer over another, put it above with that blend."))
+        } else {
+            bad(error)
+        }
+    })?;
     Ok(json!({"valid":true,"id":id,"parameterCount":params.len(),"compiledPasses":passes as u8}))
 }
 
@@ -393,6 +400,14 @@ mod compile_tests {
         );
         let error = validate(&effect("o = vec4(1.0)")).unwrap_err().to_string();
         assert!(error.contains("line 1"), "{error}");
+    }
+
+    #[test]
+    fn a_layer_input_that_cannot_compile_says_how_to_blend_layers() {
+        let mut def = effect("o = texture(u_map, v_st);");
+        def["params"] = json!([{"k": "map", "type": "layer"}]);
+        let error = validate(&def).unwrap_err().to_string();
+        assert!(error.contains("line 1") && error.contains("with that blend"), "{error}");
     }
 
     #[test]

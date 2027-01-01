@@ -490,7 +490,21 @@ enum Reply {
     Installed(String, Option<String>, Option<(String, u64)>),
 }
 
+/// A load the page is still waiting for.
+struct Waiting {
+    kind: Skeleton,
+    /// It has taken longer than [`SLOW_LOAD`], so the page says so.
+    slow: bool,
+    /// Dropped with the wait, which cancels it.
+    _timer: Task<()>,
+}
+/// How long a page loads in silence. A stalled connection fails only at its
+/// 30-second deadline, far too long to show nothing but a placeholder.
+pub(crate) const SLOW_LOAD: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct StoreWindow {
+    waiting: Option<Waiting>,
+    native_content: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) slot_owner: Option<WeakEntity<crate::session::Controller>>,
     motion: Motion<u64>,
     transitions: StoreMotion,
@@ -629,6 +643,7 @@ impl StoreWindow {
         // The storefront last seen draws at once; a fresh one replaces it.
         let shelves = cached_shelves(&services.profile).map_or(Load::Loading, Load::Ready);
         let mut window = Self {
+            waiting: None,
             motion: Motion::default(),
             transitions: StoreMotion::default(),
             scroll: ScrollHandle::new(),
@@ -674,6 +689,7 @@ impl StoreWindow {
             owner_forks: None,
             fork_changes: None,
             owner: None,
+            native_content: std::rc::Rc::new(std::cell::Cell::new(true)),
             slot_owner: None,
             message_history: None,
             setup_after: None,
@@ -855,6 +871,7 @@ impl StoreWindow {
     /// A kind's shelf or search results, through `pm-services`' catalog
     /// (stale replies are dropped; earlier results stay until replaced).
     fn load_catalog(&mut self) {
+        self.waiting = None;
         let category = self.kind_filter.map(|i| KINDS[i].0.to_owned());
         let text = (!self.query.trim().is_empty()).then(|| self.query.trim().to_owned());
         match self
@@ -1032,6 +1049,7 @@ impl StoreWindow {
         cx.notify();
     }
     pub fn open_detail(&mut self, listing: Listing, cx: &mut Context<Self>) {
+        self.waiting = None;
         if self
             .just_published
             .as_deref()
@@ -1952,6 +1970,9 @@ impl StoreWindow {
             .collect()
     }
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.native_content.get() && event.keystroke.key != "escape" {
+            return;
+        }
         if matches!(event.keystroke.key.as_str(), "f" | "k") && event.keystroke.modifiers.platform {
             if let Some(field) = &self.search {
                 field.read(cx).focus();
@@ -2353,10 +2374,32 @@ pub fn yours(profile: &std::path::Path) -> Vec<Yours> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    discovery::scan(&[profile.join("extensions")])
+    let mut made: Vec<_> = discovery::scan(&[profile.join("extensions")])
         .into_iter()
         // Made here, or a Store install the person published as their own.
         .filter(|found| found.store.is_none() || provenance[&found.id]["published"].is_object())
+        .collect();
+    // Edits can replace the whole folder. Its history survives those swaps,
+    // but may have started after the extension was originally created.
+    let history = pm_ext_history::History::new(profile);
+    made.sort_by_cached_key(|found| {
+        let key = match found
+            .store
+            .as_ref()
+            .and_then(|store| store["repoId"].as_str())
+        {
+            Some(repo) => pm_ext_history::store_key(repo, &found.id),
+            None => format!("local~{}", found.id),
+        };
+        let history_dir = history.root().join(key);
+        let created = [&found.directory, &history_dir]
+            .into_iter()
+            .filter_map(|path| std::fs::symlink_metadata(path).ok()?.created().ok())
+            .min();
+        // Stable sort preserves discovery's ID order for ties and missing dates.
+        std::cmp::Reverse(created)
+    });
+    made.into_iter()
         .map(|found| {
             let manifest = found.manifest.as_ref().ok();
             let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
@@ -2471,12 +2514,19 @@ impl StoreWindow {
     /// A placeholder's block, `width` × `height`.
     fn skeleton_block(&self, width: f32, height: f32, corner: f32) -> Div {
         let t = &self.tokens;
+        // Ink reads fainter on the light page, where the blocks all but
+        // vanished and a slow load looked like an empty one.
+        let strength = if t.scheme == pm_design::Scheme::Light {
+            2.5
+        } else {
+            1.5
+        };
         div()
             .flex_none()
             .w(px(width))
             .h(px(height))
             .corner(t, corner)
-            .bg(ink(t.colors.text, t.translucency.hover * 1.5))
+            .bg(ink(t.colors.text, t.translucency.hover * strength))
     }
 
     /// The page's own shape while it loads: the same card, header and rows,
@@ -2570,20 +2620,32 @@ impl StoreWindow {
         kind: Skeleton,
         loading: bool,
         content: impl IntoElement,
+        cx: &mut Context<Self>,
     ) -> Div {
         let placeholder = || self.skeleton(kind);
         if loading {
-            return div().child(
-                div()
-                    .id("store-loading")
-                    .debug_selector(|| "store-skeleton".into())
-                    .role(Role::Status)
-                    .aria_label(match kind {
-                        Skeleton::Profile => "Loading profile",
-                        _ => "Loading extensions",
-                    })
-                    .child(placeholder()),
-            );
+            let what = if kind == Skeleton::Profile { "profile" } else { "extensions" };
+            let slow = self.waiting.as_ref().is_some_and(|wait| wait.slow);
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(self.tokens.space.xl))
+                .children(slow.then(|| {
+                    self.notice_row("clock", "This is taking longer than usual", cx)
+                        .debug_selector(|| "store-slow".into())
+                }))
+                .child(
+                    div()
+                        .id("store-loading")
+                        .debug_selector(|| "store-skeleton".into())
+                        .role(Role::Status)
+                        .aria_label(if slow {
+                            format!("Still loading {what}. This is taking longer than usual.")
+                        } else {
+                            format!("Loading {what}")
+                        })
+                        .child(placeholder()),
+                );
         }
         let fade = self.transitions.fade();
         div()
@@ -2601,13 +2663,31 @@ impl StoreWindow {
                 )
             })
     }
-    /// The Store can't be reached: the page's own empty state, or a row over
-    /// what this Mac already has.
-    fn load_failed(&self, over_rows: bool, cx: &mut Context<Self>) -> Div {
-        let t = &self.tokens;
-        let retry = self
-            .button("store-retry", "Try Again", true, false)
+    /// Starts the clock on a load, once each, and forgets it when it ends.
+    fn watch_load(&mut self, loading: Option<Skeleton>, cx: &mut Context<Self>) {
+        if self.waiting.as_ref().map(|wait| wait.kind) == loading {
+            return;
+        }
+        self.waiting = loading.map(|kind| Waiting {
+            kind,
+            slow: false,
+            _timer: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SLOW_LOAD).await;
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(wait) = &mut v.waiting {
+                        wait.slow = true;
+                        cx.notify();
+                    }
+                });
+            }),
+        });
+    }
+    /// Asks the Store again for the page showing; an earlier answer still on
+    /// its way is dropped.
+    fn retry_button(&self, cx: &mut Context<Self>) -> Push {
+        self.button("store-retry", "Try Again", true, false)
             .on_click(cx.listener(|v, _, _, cx| {
+                v.waiting = None;
                 if v.detail.is_some() {
                     v.load_detail();
                 } else if v.profile.is_some() {
@@ -2619,26 +2699,33 @@ impl StoreWindow {
                     v.load_library();
                 }
                 cx.notify();
-            }));
-        if !over_rows {
-            return self.empty_page(
-                "wifi.exclamationmark",
-                "Can’t Reach the Store",
-                "Check your internet connection and try again.",
-                Some(retry.into_any_element()),
-            );
-        }
+            }))
+    }
+    /// One line about the connection over the page's rows, with Try Again.
+    fn notice_row(&self, symbol: &str, text: &'static str, cx: &mut Context<Self>) -> Div {
+        let t = &self.tokens;
         self.outline_card().child(
             self.table_row()
                 .py(px(t.space.md))
-                .child(self.kit().symbol(
-                    "wifi.exclamationmark",
-                    ROW_SYMBOL,
-                    Weight::Regular,
-                    t.colors.muted,
-                ))
-                .child(div().flex_1().min_w(px(0.)).child("Can’t reach the Store"))
-                .child(retry),
+                .child(
+                    self.kit()
+                        .symbol(symbol, ROW_SYMBOL, Weight::Regular, t.colors.muted),
+                )
+                .child(div().flex_1().min_w(px(0.)).child(text))
+                .child(self.retry_button(cx)),
+        )
+    }
+    /// The Store can't be reached: the page's own empty state, or a row over
+    /// what this Mac already has.
+    fn load_failed(&self, over_rows: bool, cx: &mut Context<Self>) -> Div {
+        if over_rows {
+            return self.notice_row("wifi.exclamationmark", "Can’t reach the Store", cx);
+        }
+        self.empty_page(
+            "wifi.exclamationmark",
+            "Can’t Reach the Store",
+            "Check your internet connection and try again.",
+            Some(self.retry_button(cx).into_any_element()),
         )
     }
     fn status(&self, text: &str) -> Div {
@@ -2669,9 +2756,14 @@ impl StoreWindow {
             .child(self.kit().empty_state(symbol, title, body))
             .children(action.map(|action| div().pt(px(t.space.lg)).child(action)))
     }
-    /// A list in the listing's own table: one row each.
+    /// Made by You and its loading rows sit directly on the page.
     fn rows_card(&self, rows: Vec<AnyElement>) -> Div {
-        self.outline_card().child(self.separated(rows))
+        let list = self.separated(rows);
+        if self.page == Page::MadeByYou {
+            list
+        } else {
+            self.outline_card().child(list)
+        }
     }
     /// A list under its own filled head.
     fn list_card(&self, head: Div, rows: Vec<AnyElement>) -> Div {
@@ -4350,7 +4442,7 @@ impl StoreWindow {
                 return vec![
                     back.into_any_element(),
                     head.into_any_element(),
-                    self.settling(Skeleton::Detail, true, div())
+                    self.settling(Skeleton::Detail, true, div(), cx)
                         .opacity(shown)
                         .into_any_element(),
                 ];
@@ -4359,7 +4451,7 @@ impl StoreWindow {
                 return vec![
                     back.into_any_element(),
                     head.into_any_element(),
-                    self.settling(Skeleton::Detail, false, self.load_failed(false, cx))
+                    self.settling(Skeleton::Detail, false, self.load_failed(false, cx), cx)
                         .opacity(shown)
                         .into_any_element(),
                 ];
@@ -4770,6 +4862,7 @@ impl StoreWindow {
                 Skeleton::Detail,
                 false,
                 div().flex().flex_col().gap(px(t.space.xl)).children(out),
+                cx,
             )
             .opacity(shown)
             .into_any_element(),
@@ -5512,6 +5605,18 @@ impl StoreWindow {
             .child(div().flex_1().min_w(px(0.)).truncate().child(title))
     }
 
+    /// The sheet looks up its parent through GPUI. That window is unavailable
+    /// until the button's window update finishes.
+    pub(super) fn request_publish_sign_in(
+        &mut self,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut App) + 'static,
+    ) {
+        self.message = None;
+        cx.notify();
+        cx.defer(open);
+    }
+
     /// What the last action said, floating over the page's foot as the
     /// app's other toasts do: it never moves the page under it.
     fn message_line(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -5547,20 +5652,162 @@ impl StoreWindow {
             );
         }
         // The same account sheet is available from Settings and the Store.
-        if offer_sign_in {
-            let owner = self.owner.clone();
+        if offer_sign_in && let Some(owner) = self.owner.clone() {
             return Some(
                 hold(toast).child(
                     self.button("store-sign-in", "Sign In…", true, false)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            if let Some(owner) = owner.clone() {
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let owner = owner.clone();
+                            v.request_publish_sign_in(cx, move |cx| {
                                 crate::cloud::open_sign_in(owner, cx)
-                            }
+                            });
                         })),
                 ),
             );
         }
         Some(toast)
+    }
+}
+
+impl StoreWindow {
+    pub(crate) fn screen_page(&self) -> &'static str {
+        if self.publishing.is_some() {
+            return "publish";
+        }
+        if self.detail.is_some() {
+            return "detail";
+        }
+        if self.profile.is_some() {
+            return "profile";
+        }
+        match self.page {
+            Page::Extensions => "extensions",
+            Page::Installed => "installed",
+            Page::Updates => "updates",
+            Page::MadeByYou => "madeByYou",
+        }
+    }
+
+    pub(crate) fn screen_state(&self) -> Value {
+        let mut items = Vec::new();
+        let mut total = 0;
+        let mut add = |id: &str, name: &str, detail: &str, openable: bool| {
+            total += 1;
+            if items.len() < 200 {
+                items.push(json!({"id":id,"name":name,"detail":detail,"openable":openable}));
+            }
+        };
+        let profile = self.profile.as_ref();
+        match self.page {
+            _ if profile.is_some() => {
+                let shared = profile.and_then(ProfilePage::known);
+                for listing in shared.iter().flat_map(|p| &p.listings) {
+                    add(&listing.repo_id, &listing.name, &listing.tagline, true);
+                }
+            }
+            Page::Extensions => {
+                for listing in self.display_listings() {
+                    add(&listing.repo_id, &listing.name, &listing.tagline, true);
+                }
+            }
+            Page::MadeByYou => {
+                for item in &self.yours {
+                    add(&item.id, &item.name, &item.version, item.coordinate.is_some());
+                }
+            }
+            Page::Installed | Page::Updates => {
+                let known: std::collections::HashSet<_> = self.known_listings()
+                    .into_iter().map(|l| l.repo_id).collect();
+                for item in self.screen_installed() {
+                    add(&item.id, &item.name, &item.version,
+                        item.repo.as_ref().is_some_and(|repo| known.contains(repo)));
+                }
+            }
+        }
+        fn status<T>(load: &Load<T>) -> (bool, Option<&str>) {
+            match load {
+                Load::Loading => (true, None),
+                Load::Failed(error) => (false, Some(error)),
+                Load::Ready(_) => (false, None),
+            }
+        }
+        let (loading, error) = if let Some((_, state)) = &self.detail {
+            status(state)
+        } else if let Some(page) = profile {
+            status(&page.load)
+        } else if self.page == Page::Extensions {
+            match self.catalog.state {
+                CatalogState::Idle | CatalogState::Loading => (true, None),
+                CatalogState::Failed(_) => (false, Some(GENERIC)),
+                CatalogState::Ready => (false, None),
+            }
+        } else {
+            status(&self.library)
+        };
+        json!({"page":self.screen_page(), "query":self.query, "items":items, "total":total,
+            "busy":self.busy.is_some() || loading || (self.page == Page::Updates && self.checking_updates),
+            "error":error, "detail":self.detail.as_ref().map(|(l,_)| &l.repo_id),
+            "profile":profile.map(|page| &page.handle)})
+    }
+
+    fn screen_installed(&self) -> impl Iterator<Item = &Installed> {
+        let installed = match &self.library {
+            Load::Ready(rows) => rows.as_slice(),
+            _ => &[],
+        };
+        installed.iter().filter(|item| self.page != Page::Updates
+            || item.attention_key().is_some_and(|key| !self.dismissed_updates.contains(&key)))
+    }
+
+    pub(crate) fn screen_action(
+        &mut self,
+        kind: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.publishing.is_some() {
+            if kind == "back" {
+                self.close_publish(cx);
+            }
+            return Ok(());
+        }
+        match kind {
+            "extensions" => self.set_page(Page::Extensions, cx),
+            "installed" => self.set_page(Page::Installed, cx),
+            "updates" => self.set_page(Page::Updates, cx),
+            "madeByYou" => self.set_page(Page::MadeByYou, cx),
+            "search" => self.set_query(value, cx),
+            "more" => self.more(cx),
+            "back" => self.back(cx),
+            "open" if self.profile.is_some() => {
+                let listing = self.profile.as_mut()
+                    .and_then(|page| page.listings().iter().find(|l| l.repo_id == value).cloned());
+                if let Some(listing) = listing {
+                    self.open_detail(listing, cx);
+                }
+            }
+            "open" if self.page == Page::MadeByYou => {
+                if let Some(coordinate) = self.yours.iter().find(|row| row.id == value)
+                    .and_then(|row| row.coordinate.clone())
+                {
+                    self.open_owner(&coordinate, cx);
+                }
+            }
+            "open" => {
+                let listing = if self.page == Page::Extensions {
+                    self.display_listings().into_iter().find(|l| l.repo_id == value)
+                } else {
+                    let repo = self.screen_installed().find(|row| row.id == value)
+                        .and_then(|row| row.repo.as_ref());
+                    self.known_listings().into_iter().find(|l| Some(&l.repo_id) == repo)
+                };
+                if let Some(listing) = listing {
+                    self.open_detail(listing, cx);
+                }
+            }
+            _ => return Err("Unknown Store action".into()),
+        }
+        Ok(())
     }
 }
 
@@ -5585,6 +5832,7 @@ impl Render for StoreWindow {
             ),
             _ => (Skeleton::Library, matches!(self.library, Load::Loading)),
         };
+        self.watch_load(loading.then_some(kind), cx);
         self.transitions
             .frame(loading.then_some(kind), &self.tokens, window);
         self.ensure_switches(window, cx);
@@ -5616,6 +5864,7 @@ impl Render for StoreWindow {
                 kind,
                 loading,
                 div().flex().flex_col().gap(px(t.space.xl)).children(list),
+                cx,
             );
             div()
                 .flex()
@@ -5763,8 +6012,11 @@ impl Render for StoreWindow {
             .text_color(rgb(t.colors.text))
             .text_role(&t, Text::Body)
             .font_family(pm_design::TEXT_FONT)
-            .child(self.sidebar(cx))
-            .child(sheet)
+            .children(crate::builtins::screens::render(
+                self.slot_owner.as_ref(), "store", || self.screen_state(),
+                Some(self.sidebar(cx).into_any_element()), sheet.into_any_element(),
+                self.native_content.clone(), window, cx,
+            ))
             .children(agent)
             .child(self.kit().settle())
             .track_focus(&self.focus)
@@ -5923,6 +6175,14 @@ pub(crate) fn art(seed: &str) -> (u32, u32) {
 
 #[cfg(test)]
 impl StoreWindow {
+    /// Stands the page in a load that has run long, for a capture.
+    pub(crate) fn wait_long_for_tests(&mut self) {
+        self.waiting = Some(Waiting {
+            kind: Skeleton::Catalogue,
+            slow: true,
+            _timer: Task::ready(()),
+        });
+    }
     pub(crate) fn catalog_state_for_tests(&self) -> &CatalogState {
         &self.catalog.state
     }
@@ -6262,6 +6522,19 @@ impl StoreWindow {
     /// Whether the open listing's files are here, asked for or not.
     pub(crate) fn source_ready(&self) -> bool {
         self.source_release.is_some() && self.source_fetching.is_none()
+    }
+    /// The release whose files are held.
+    pub(crate) fn source_held(&self) -> Option<String> {
+        self.source_release.as_ref().map(|(id, _)| id.clone())
+    }
+    /// `release`'s files are on their way.
+    pub(crate) fn source_asked(&mut self, release: &str) {
+        self.source_fetching = Some(release.to_owned());
+    }
+    /// They came, as a listing with none.
+    pub(crate) fn source_answered(&mut self, release: &str, cx: &mut Context<Self>) {
+        let files = Ok(Arc::new(SourceFiles::new()));
+        self.receive(Reply::SourceRelease(release.to_owned(), files), cx);
     }
 
     /// The failed checks with their findings open.

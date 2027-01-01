@@ -100,6 +100,11 @@ impl Default for FontBroker {
 }
 
 impl FontBroker {
+    /// Whether both ask the same font service.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn new() -> Self {
         FontBroker(Arc::new(Shared {
             asks: Mutex::new(VecDeque::new()),

@@ -16,6 +16,7 @@ fn main() {
     macos::drawables();
     macos::paints(mtm);
     macos::rows();
+    macos::popup_keys(mtm);
     macos::host_rows();
     macos::viewer_slot(mtm);
     macos::held_picture();
@@ -1154,6 +1155,80 @@ mod macos {
         probe::forget(&gpui);
     }
 
+    /// Record when AppKit would enter menu tracking without opening a menu.
+    pub fn popup_keys(mtm: MainThreadMarker) {
+        use objc2::define_class;
+        use objc2_app_kit::{NSControl, NSPopUpButton, NSResponder};
+        use objc2_foundation::NSObject;
+
+        define_class!(
+            #[unsafe(super(NSPopUpButton, NSButton, NSControl, NSView, NSResponder, NSObject))]
+            #[thread_kind = MainThreadOnly]
+            #[name = "PMTestKeyboardPopup"]
+            struct KeyboardPopup;
+            impl KeyboardPopup {
+                #[unsafe(method(performClick:))]
+                fn perform_click(&self, _: Option<&AnyObject>) {
+                    self.setTag(self.tag() + 1);
+                }
+            }
+        );
+        let frame = NSRect::new(NSPoint::ZERO, NSSize::new(120., 32.));
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                true,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        let button = KeyboardPopup::alloc(mtm).set_ivars(());
+        let popup: Retained<KeyboardPopup> = unsafe {
+            msg_send![super(button), initWithFrame: frame, pullsDown: false]
+        };
+        let rows = PopupRows::with_popup(Retained::into_super(popup), &[json!("A")]);
+        rows.popup.setTag(0);
+        window.contentView().unwrap().addSubview(&rows.popup);
+        let drain_press = || {
+            let start = Instant::now();
+            while rows.key_pending() {
+                assert!(start.elapsed() < Duration::from_secs(2), "press never ran");
+                NSRunLoop::currentRunLoop()
+                    .runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.005));
+            }
+        };
+        assert!(!rows.key("left"));
+        assert!(!rows.key_pending());
+        for key in ["space", "enter", "up", "down"] {
+            let before = rows.popup.tag();
+            assert!(rows.key(key));
+            assert_eq!(rows.popup.tag(), before, "{key} tracked during GPUI dispatch");
+            drain_press();
+            assert_eq!(rows.popup.tag(), before + 1, "{key} should open the menu");
+        }
+        // The shortcut resolver can replay several keys in one turn.
+        assert!(rows.key("down"));
+        assert!(rows.key("down"));
+        drain_press();
+        assert_eq!(rows.popup.tag(), 5, "replayed keys should open only once");
+
+        // The panel can change before AppKit handles the request.
+        assert!(rows.key("enter"));
+        rows.popup.setEnabled(false);
+        drain_press();
+        rows.popup.setEnabled(true);
+        assert!(rows.key("space"));
+        rows.popup.setHidden(true);
+        drain_press();
+        rows.popup.setHidden(false);
+        assert!(rows.key("up"));
+        rows.popup.removeFromSuperview();
+        drain_press();
+        assert_eq!(rows.popup.tag(), 5, "a stale press should be discarded");
+    }
+
     /// A pop-up whose rows the host lists (Parent: every layer) shows only
     /// its current row until its menu is about to show; then it lists them
     /// all with the current row still selected, and a choice is that row.
@@ -1233,6 +1308,8 @@ mod macos {
         let shown = items();
         assert_eq!(shown.len(), 3);
         unsafe { post(NSMenuDidBeginTrackingNotification) };
+        assert!(rows.key("down"));
+        assert!(!rows.key_pending(), "an open menu must not reopen");
         // The zoom row names the current zoom: a new title, the same items
         // (the one under the pointer stays the one under the pointer).
         let renamed = [

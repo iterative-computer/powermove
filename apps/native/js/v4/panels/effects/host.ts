@@ -61,6 +61,8 @@ export class EffectsHost {
       const collapsed = await this.client.getSetting("pm.fx.collapsed");
       if (!this.stopped)
         model.restoreSettings(recent.value, collapsed.value, stamp);
+      // First opened, the panel is its list of categories.
+      if (!this.stopped && collapsed.value == null) model.foldGroups();
       if (this.stopped) return;
       await retain(
         await this.client.subscribe(

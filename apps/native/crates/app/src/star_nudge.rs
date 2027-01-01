@@ -4,7 +4,7 @@
 //! never. Never in the launch that ran onboarding, never while playback,
 //! another export or an agent run is going (that export is skipped; a later
 //! one may ask), and never after a star, here or in onboarding
-//! (`communityStarred`, which onboarding sets too).
+//! (`communityStarred`, which earlier versions of onboarding could set).
 use crate::session::Controller;
 use gpui::*;
 use pm_kernel::KernelHandle;

@@ -382,13 +382,14 @@ fn the_primary_button_never_moves_between_frames() {
 }
 
 /// The account step's Continue with Google stands under the email's note,
-/// above the actions: with it or without it, the title, the note (and the
-/// email above it), Continue and the links stay where they were. The email
+/// above the actions, and the news line under the links: with them or without
+/// them, the title, the note (and the email above it), Continue and the links
+/// stay where they were, and the line is whole. The email
 /// is a real AppKit field, which a headless window can't make: the note
 /// under it stands for it.
 #[test]
 fn continue_with_google_moves_nothing_on_the_account_step() {
-    let account = |google: bool| {
+    let account = |google: bool, fine: bool| {
         let mut buttons = vec![
             Button::new("continue", "Continue"),
             Button::new("not_now", "Not now"),
@@ -402,6 +403,7 @@ fn continue_with_google_moves_nothing_on_the_account_step() {
             line: "Your account remembers the extensions you install on each Mac, and lets you publish your own on the Store.".into(),
             note: Some("Already have an account? Use the same email.".into()),
             buttons,
+            fine: fine.then(|| "We’ll email you about updates. Unsubscribe anytime.".into()),
             default: Some("continue".into()),
             back: Some("Back to Timeline Choice".into()),
             ..Frame::default()
@@ -424,8 +426,8 @@ fn continue_with_google_moves_nothing_on_the_account_step() {
         );
         let window_size = size(px(m.welcome_width), px(m.welcome_height));
         let mut laid = vec![];
-        for google in [false, true] {
-            let frame = account(google);
+        for (google, fine) in [(false, false), (true, false), (true, true)] {
+            let frame = account(google, fine);
             let window = cx
                 .open_window(window_size, |_, cx| {
                     cx.new(|cx| {
@@ -443,7 +445,7 @@ fn continue_with_google_moves_nothing_on_the_account_step() {
                 std::fs::create_dir_all(&dir).unwrap();
                 let image = cx.capture_screenshot(window.into()).unwrap();
                 image
-                    .save(format!("{dir}/account-google-{google}.png"))
+                    .save(format!("{dir}/account-google-{google}-fine-{fine}.png"))
                     .unwrap();
             }
             let mut bounds = |id: &str| cx.debug_bounds(window.into(), id).unwrap();
@@ -455,6 +457,12 @@ fn continue_with_google_moves_nothing_on_the_account_step() {
                 bounds("welcome-google-row"),
             );
             assert_eq!(button.is_some(), google);
+            let line = cx.debug_bounds(window.into(), "welcome-fine").unwrap();
+            assert_eq!(line.is_some(), fine);
+            if let Some(line) = line {
+                assert!(line.top() >= links.bottom(), "{line:?} over {links:?}");
+                assert!(line.bottom() <= window_size.height - px(16.), "{line:?}");
+            }
             // The links row is as wide as before: Google is not one of them.
             if let Some(button) = button {
                 assert!(button.top() >= note.bottom(), "{button:?} over {note:?}");
@@ -466,5 +474,71 @@ fn continue_with_google_moves_nothing_on_the_account_step() {
             laid.push((title, note, primary, links));
         }
         assert_eq!(laid[0], laid[1], "something moved for the Google button");
+        assert_eq!(laid[1], laid[2], "something moved for the news line");
+    });
+}
+
+/// An agent has the library: each choice on its own line, whole in the window,
+/// and the middle one at one place with and without a primary above it.
+#[test]
+fn each_choice_while_an_agent_works_has_its_own_line() {
+    objc2::rc::autoreleasepool(|_| {
+        let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+        let m = tokens.metrics;
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(
+                gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
+                    .with_automatic_optical_sizing(),
+            ),
+            Arc::new(()),
+            || {
+                Some(Box::new(
+                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                ))
+            },
+        );
+        let window_size = size(px(m.welcome_width), px(m.welcome_height));
+        let mut middle = vec![];
+        for again in [false, true] {
+            let mut buttons = vec![
+                Button::new("quit", "Quit Powermove").leading(),
+                Button::new("stop_agent", "Stop Agent and Open…").wide(),
+            ];
+            if again {
+                buttons.push(Button::new("try_again", "Try Again"));
+            }
+            let frame = Frame {
+                surface: "N001".into(),
+                title: "An agent is still working".into(),
+                buttons,
+                default: again.then(|| "try_again".into()),
+                ..Frame::default()
+            };
+            let window = cx
+                .open_window(window_size, |_, cx| {
+                    cx.new(|cx| {
+                        let mut view =
+                            WelcomeView::new(tokens.clone(), frame, Rc::new(|_, _| {}), cx);
+                        view.stage = true;
+                        view.ground = true;
+                        view.clock = Some(1.);
+                        view
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let mut bounds = |id: &str| cx.debug_bounds(window.into(), id).unwrap();
+            assert_eq!(bounds("welcome-try_again").is_some(), again);
+            let (primary, stop, quit) = (
+                bounds("welcome-primary").expect("the primary's place"),
+                bounds("welcome-stop_agent").expect("Stop Agent and Open"),
+                bounds("welcome-quit").expect("Quit"),
+            );
+            assert!(stop.top() > primary.bottom(), "{stop:?} on {primary:?}");
+            assert!(quit.top() > stop.bottom(), "{quit:?} on {stop:?}");
+            assert!(quit.bottom() <= window_size.height - px(16.), "{quit:?}");
+            middle.push(stop);
+        }
+        assert_eq!(middle[0], middle[1]);
     });
 }

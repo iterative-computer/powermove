@@ -92,7 +92,9 @@ struct Pack {
     film_mode: u32,
     backdrop: [f32; 4],
     glow_rays: f32,
-    pad: [f32; 3],
+    wax: f32,
+    haze: f32,
+    pad: f32,
 }
 
 #[repr(C)]
@@ -277,7 +279,7 @@ fn cover_empty(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) h
   if (near.z < .002 || g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
   var blur = gbuf[i].w;
-  if (ebuf[i].w <= 0.) { blur = -near.x; }
+  if (ebuf[i].w <= 0. || blur < 0.) { blur = -near.x; }
   if (near.y >= .002) { blur += select(MIXED, -MIXED, blur < 0.); }
   gbuf[i].w = blur;
 }
@@ -294,19 +296,30 @@ fn cover_sum(p: vec2i, across: bool) -> f32 {
   let blur = abs(gbuf[i].w) - MIXED;
   let soft = smoothstep(1., 2., blur);
   if (soft <= 0.) { return own; }
-  let sigma = clamp(0.3 * blur, 0.5, 6.);
+  let sigma = clamp(Q.exposure.x * blur, 0.5, 6.);
+  // What lies in focus behind something blurred has a sharp edge in its count,
+  // and that is no grain.
+  let grain = Q.exposure.y;
   let axis = select(vec2i(0, 1), vec2i(1, 0), across);
   var sum = own;
   var total = 1.;
   for (var d = 1; d <= i32(ceil(2. * sigma)); d++) {
-    let near = exp(-f32(d * d) / (2. * sigma * sigma));
     for (var side = -1; side <= 1; side += 2) {
       let q = p + axis * d * side;
       if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { continue; }
       let k = u32(q.y) * Q.dims.x + u32(q.x);
-      // What is in focus has an edge of its own.
-      let a = near * smoothstep(0.6, 1.5, abs(blur_of(gbuf[k].w)));
-      sum += cover_at(k, across) * a;
+      // What is in focus has an edge of its own, and what nearly is has one no
+      // wider than its own blur. An empty pixel has the most of any around it.
+      let theirs = abs(blur_of(gbuf[k].w));
+      let reach = min(sigma, max(Q.exposure.x * theirs, 0.1));
+      let there = cover_at(k, across);
+      var a = exp(-f32(d * d) / (2. * reach * reach)) * smoothstep(0.6, 1.5, theirs);
+      if (grain > 0.) {
+        // Two counts of as many rays differ by about this much, squared.
+        let mean = 0.5 * (there + own);
+        a *= exp(-(there - own) * (there - own) / (2. * grain * (mean * (1. - mean) + 0.01)));
+      }
+      sum += there * a;
       total += a;
     }
   }
@@ -342,9 +355,7 @@ fn cover_unmark(@builtin(global_invocation_id) g: vec3u) {
 // On screen a shadow is darker than that. Dim it by what its wide surroundings
 // call for: near enough to its final light for the filter to weigh it rightly
 // against what stands on it, and too smooth for noise to show. The rest is up to
-// finish_floor() in oidn-pack.wgsl, which finds the dimming beside the film: at
-// .49, as the bits of a larger one may not be those of a number.
-const FLOOR_MOST = 4.;
+// finish_floor() in oidn-pack.wgsl, which finds the dimming beside the film.
 fn floor_around() -> i32 { return clamp(i32(Q.dims.y) / 27, 16, 40); }
 // Reads the film as aov.
 @compute @workgroup_size(8, 8)
@@ -376,48 +387,172 @@ fn floor_v(@builtin(global_invocation_id) g: vec3u) {
   let around = select(1., sum.x / max(sum.y, 1e-6), sum.y > 0.);
   let dim = .2 + .8 * pow(max(around, 0.) / pow(1. + pow(max(around, 0.), 8.), .125), 1.5);
   let film = accum[i];
+  let beside = pack_floor(FloorShare(FLOOR_MOST * film.w, 1. - clamp(ebuf[i].w, 0., 1.), dim));
   let whole = inv_neutral(decode_srgb(clamp(Q.backdrop.xyz, vec3f(0.), vec3f(1.))));
-  let hdr = film.xyz + (dim - 1.) * whole * FLOOR_MOST * film.w;
-  accum[i] = vec4f(clamp(hdr, vec3f(0.), vec3f(60000.)), bitcast<f32>(pack2x16unorm(vec2f(film.w, .49 * dim))));
+  let hdr = film.xyz + (floor_share(beside).dim - 1.) * whole * FLOOR_MOST * film.w;
+  accum[i] = vec4f(clamp(hdr, vec3f(0.), vec3f(60000.)), beside);
+}
+
+// A lens mixes the floor with what stands before it by a few rays to a pixel, and
+// where the two are not as bright, the count of each is deep grain. Once the
+// coverage is smooth, the count can go by that: find how bright each side is from
+// all the rays around, and trade one for the other until the shares are right.
+// finish_floor() needs the shade of the floor to tell the two apart again.
+// Light the guide pass drew by itself, beside the film, has a count of its own.
+fn front_drawn(i: u32) -> vec3f {
+  return select(vec3f(0.), max(ebuf[Q.dims.x * Q.dims.y + i].xyw, vec3f(0.)), Q.dims.z != 0u);
+}
+fn floor_whole() -> vec3f { return inv_neutral(decode_srgb(clamp(Q.backdrop.xyz, vec3f(0.), vec3f(1.)))); }
+
+// Reads the film as aov. Writes the light of what stands in front, and the shade.
+@compute @workgroup_size(8, 8)
+fn floor_behind(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  let blur = abs(gbuf[i].w);
+  if (blur <= 1. || ebuf[i].w <= 0.) { return; }
+  let whole = floor_whole();
+  // Neither is finer than the blur, but each ray met one point of it.
+  let reach = i32(clamp(ceil(1.5 * blur), 2., 12.));
+  var front = vec4f(0.);
+  var behind = vec2f(0.);
+  // Toward what stands on the floor its shade falls off, and most of the floor
+  // seen around here is on the far side. So follow that slope beneath it.
+  var place = vec2f(0.);
+  var spread = vec3f(0.);
+  var rise = vec2f(0.);
+  for (var y = -reach; y <= reach; y++) {
+    for (var x = -reach; x <= reach; x++) {
+      let q = clamp(vec2i(g.xy) + vec2i(x, y), vec2i(0), vec2i(Q.dims.xy) - 1);
+      let k = u32(q.y) * Q.dims.x + u32(q.x);
+      let floor = floor_share(aov[k].w);
+      let kernel = f32((reach + 1 - abs(x)) * (reach + 1 - abs(y)));
+      behind += kernel * vec2f(floor.light, floor.open);
+      let at = vec2f(f32(x), f32(y));
+      place += kernel * floor.open * at;
+      spread += kernel * floor.open * vec3f(at * at, at.x * at.y);
+      rise += kernel * floor.light * at;
+      front += kernel * vec4f(aov[k].xyz - floor.light * floor.dim * whole - front_drawn(k), 1. - floor.open);
+    }
+  }
+  let all = pow(f32(reach + 1), 4.);
+  let wide = shade_around(floor_share(aov[i].w).dim);
+  let seen = max(behind.y, 1e-6);
+  let middle = place / seen;
+  // Where the few that see it are all in one spot there is no telling a slope.
+  let own = spread / seen - vec3f(middle * middle, middle.x * middle.y) + vec3f(1., 1., 0.);
+  let lean = rise / seen - middle * (behind.x / seen);
+  let slope = vec2f(own.y * lean.x - own.z * lean.y, own.x * lean.y - own.z * lean.x) / max(own.x * own.y - own.z * own.z, 1e-6);
+  let level = behind.x / seen;
+  let there = clamp(level - dot(slope, middle), 0., 2. * level);
+  accum[i] = vec4f(max(front.xyz, vec3f(0.)) / max(front.w, .004 * all),
+                   mix(wide, there, smoothstep(.004, .03, behind.y / all)));
+}
+
+// Reads those as aov, writes the film.
+@compute @workgroup_size(8, 8)
+fn floor_back(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
+  let i = g.y * Q.dims.x + g.x;
+  if (abs(gbuf[i].w) <= 1. || ebuf[i].w <= 0.) { return; }
+  let film = accum[i];
+  let old = floor_share(film.w);
+  let beside = pack_floor(FloorShare(aov[i].w, 1., old.dim));
+  let open = 1. - min(ebuf[i].w, 1.);
+  let light = film.xyz + (open - old.open) * (floor_share(beside).light * old.dim * floor_whole() - aov[i].xyz);
+  accum[i] = vec4f(max(light, vec3f(0.)), beside);
 }
 
 // The clean floor still has a trace of cloudiness, a level or so. Even out what
 // is that faint, along each row and then each column. A step of the shade is a
 // step on screen, so the edge of a shadow stands out by the same measure all over.
 const FLOOR_EVEN = 12;
+// Whether something stands before the floor. Even haze covers a little of every
+// pixel, but the floor behind it is as smooth as without, and what the haze adds
+// is smooth as well. The depth beside the guide is of the nearest surface.
+fn stands(i: u32) -> bool { return ebuf[i].w > 0. && (Q.dims.w == 0u || bgsum[i].w > 0.); }
 const FLOOR_FAINT = .012;
-fn floor_shade(at: vec2i) -> f32 {
-  // The filter sees nothing past the frame and errs on its last two pixels.
-  let inside = min(clamp(at, vec2i(2), max(vec2i(Q.dims.xy) - 3, vec2i(2))), vec2i(Q.dims.xy) - 1);
-  let k = u32(inside.y) * Q.dims.x + u32(inside.x);
-  let own = u32(at.y) * Q.dims.x + u32(at.x);
-  let i = select(own, k, ebuf[k].w <= 0.);
-  let dim = unpack2x16unorm(bitcast<u32>(accum[i].w)).y / .49;
+fn filtered_shade(i: u32) -> f32 {
+  let dim = floor_share(accum[i].w).dim;
   let whole = inv_neutral(decode_srgb(clamp(Q.backdrop.xyz, vec3f(0.), vec3f(1.))));
   return dot(aov[i].xyz, vec3f(1.)) / max(dot(whole, vec3f(1.)) * dim, 1e-6);
 }
-fn floor_step(p: vec2i, across: bool) -> f32 {
+fn floor_shade(at: vec2i) -> f32 {
+  // The filter sees nothing past the frame and errs on its last two pixels: go
+  // on from those further in as they do.
+  let inside = min(clamp(at, vec2i(2), max(vec2i(Q.dims.xy) - 3, vec2i(2))), vec2i(Q.dims.xy) - 1);
+  let own = u32(at.y) * Q.dims.x + u32(at.x);
+  let k = u32(inside.y) * Q.dims.x + u32(inside.x);
+  if (k == own || stands(k) || Q.dims.w != 0u) { return filtered_shade(own); }
+  let further = clamp(inside - 2 * (at - inside), vec2i(0), vec2i(Q.dims.xy) - 1);
+  let j = u32(further.y) * Q.dims.x + u32(further.x);
+  let shade = filtered_shade(k);
+  if (stands(j)) { return shade; }
+  return max(shade + .5 * (shade - filtered_shade(j)), 0.);
+}
+// The filter draws the edge of a soft shadow a little too early or too late, the
+// same in every frame. The rays around a point tell its shade almost exactly, for
+// they share one even set (floor_pixel_point() in trace.wgsl): give back what the
+// filter changed on average among those that ended up alike.
+const FLOOR_ALIKE = .06;
+const FLOOR_LUCK = 1.;
+fn floor_change(at: vec2i, across: bool) -> vec2f {
+  let i = u32(at.y) * Q.dims.x + u32(at.x);
+  if (!across) { return unpack2x16float(bitcast<u32>(accum[i].z)).yx; }
+  // Haze adds its own light to what is clean, and more of it from pixel to pixel:
+  // go by the shade alone, and by the clean picture only for what is alike.
+  if (Q.dims.w != 0u) { return vec2f(floor_share(accum[i].w).light, 0.); }
+  let change = floor_share(accum[i].w).light - floor_shade(at);
+  return vec2f(change, change * change);
+}
+// How far apart two shades look. Lighter than the backdrop is all the same, except
+// for haze: before a dark one its light alone is many times that.
+fn shade_apart(a: f32, b: f32) -> f32 {
+  if (Q.dims.w != 0u) { return (a - b) / max(max(a, b), 1.); }
+  return min(a, 1.) - min(b, 1.);
+}
+// The shade, the change, and by how much that may be off, squared.
+fn floor_step(p: vec2i, across: bool) -> vec3f {
   let i = u32(p.y) * Q.dims.x + u32(p.x);
   var own = accum[i].x;
   if (across) { own = floor_shade(p); }
-  var sum = own;
-  var total = 1.;
+  // Shade falls off evenly past where an average ends: at the frame, beside what
+  // stands there, where a shadow runs out. So fit a line, not a level.
+  var sum = vec2f(own, 0.);
+  var total = vec3f(1., 0., 0.);
+  var changed = floor_change(p, across);
+  var among = 1.;
+  var aside = vec3f(0.);
   let axis = select(vec2i(0, 1), vec2i(1, 0), across);
   for (var side = -1; side <= 1; side += 2) {
     for (var d = 1; d <= FLOOR_EVEN; d++) {
       let q = p + axis * d * side;
       if (any(q < vec2i(0)) || any(q >= vec2i(Q.dims.xy))) { break; }
       let k = u32(q.y) * Q.dims.x + u32(q.x);
-      if (ebuf[k].w > 0.) { break; }
+      if (stands(k)) { break; }
       var there = accum[k].x;
       if (across) { there = floor_shade(q); }
-      let apart = (min(there, 1.) - min(own, 1.)) / FLOOR_FAINT;
+      let apart = shade_apart(there, own) / FLOOR_FAINT;
       let weight = f32(FLOOR_EVEN + 1 - d) / f32(FLOOR_EVEN + 1) * exp(-.5 * apart * apart);
-      sum += weight * there;
-      total += weight;
+      let off = f32(d * side);
+      sum += weight * there * vec2f(1., off);
+      total += weight * vec3f(1., off, off * off);
+      let like = f32(FLOOR_EVEN + 1 - d) * exp(-.5 * pow(shade_apart(there, own) / FLOOR_ALIKE, 2.)) / f32(FLOOR_EVEN + 1);
+      let change = floor_change(q, across);
+      changed += vec2f(like, like * like) * change;
+      aside += like * off * vec3f(1., off, change.x);
+      among += like;
     }
   }
-  return sum / total;
+  let middle = total.y / total.x;
+  let slope = (sum.y - middle * sum.x) / (total.z - middle * total.y + 4.);
+  let level = sum.x / total.x - slope * middle;
+  if (Q.dims.w != 0u) {
+    let center = aside.x / among;
+    let lean = (aside.z - center * changed.x) / (aside.y - center * aside.x + 4.);
+    return vec3f(level, changed.x / among - lean * center, 0.);
+  }
+  return vec3f(level, changed / vec2f(among, among * among));
 }
 
 // Both read the filter's output as aov, and keep the shade beside the film's
@@ -426,14 +561,22 @@ fn floor_step(p: vec2i, across: bool) -> f32 {
 fn floor_even_h(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
-  if (ebuf[i].w <= 0.) { accum[i].x = floor_step(vec2i(g.xy), true); }
+  if (!stands(i)) {
+    let row = floor_step(vec2i(g.xy), true);
+    accum[i].x = row.x;
+    accum[i].z = bitcast<f32>(pack2x16float(row.zy));
+  }
 }
 
 @compute @workgroup_size(8, 8)
 fn floor_even_v(@builtin(global_invocation_id) g: vec3u) {
   if (g.x >= Q.dims.x || g.y >= Q.dims.y) { return; }
   let i = g.y * Q.dims.x + g.x;
-  if (ebuf[i].w <= 0.) { accum[i].y = floor_step(vec2i(g.xy), false); }
+  if (!stands(i)) {
+    let column = floor_step(vec2i(g.xy), false);
+    accum[i].y = max(column.x + column.y * max(1. - FLOOR_LUCK * column.z / max(column.y * column.y, 1e-12), 0.), 0.);
+    if (Q.dims.w != 0u) { accum[i].y = clamp(column.y, 0., max(1. - ebuf[i].w, 0.)); }
+  }
 }
 
 // The filter copies its guides, so what a handful of lens samples leaves in
@@ -470,6 +613,17 @@ fn dof_spread(own: f32, lid: vec3u, vertical: bool) -> f32 {
   return select(own, front, front < -abs(own));
 }
 
+// Whether the rays of two pixels may have come to these by chance: the mean of
+// so many of anything from 0 to 1 is off by no more. See cover_sum().
+fn dof_alike(a: vec3f, b: vec3f) -> f32 {
+  if (Q.exposure.y <= 0.) { return 1.; }
+  // A normal's parts go from -1.
+  let part = select(1., .5, (Q.dims.z & 1u) != 0u);
+  let mean = clamp(.5 * part * (a + b) + 1. - part, vec3f(0.), vec3f(1.));
+  let apart = part * part * (a - b) * (a - b) / (Q.exposure.y * (mean * (1. - mean) + .01));
+  return exp(-.5 * max(apart.x, max(apart.y, apart.z)));
+}
+
 // Horizontal separable DoF-aware aux smooth: reads ONLY bgsum/gbuf, writes ONLY accum (scratch).
 @compute @workgroup_size(8, 8)
 fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_id) here: vec3u,
@@ -487,6 +641,7 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_
   let idx = u32(y * w + x);
   let is_normal = (Q.dims.z & 1u) != 0u;
   let b0 = dof_spread(dof_near(lid, false, 0), lid, false);
+  let own = select(bgsum[idx].xyz, gbuf[idx].xyz, is_normal);
   if (abs(b0) <= 1.25) {
     if (is_normal) {
       accum[idx] = vec4f(gbuf[idx].xyz, b0);
@@ -512,8 +667,9 @@ fn smooth_dof_aux_h(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_
     } else {
       val = bgsum[nidx].xyz;
     }
-    sum += val * wt;
-    wsum += wt;
+    let kept = wt * dof_alike(val, own);
+    sum += val * kept;
+    wsum += kept;
   }
   accum[idx] = vec4f(sum / max(wsum, 1e-6), b0);
 }
@@ -556,8 +712,9 @@ fn smooth_dof_aux_v(@builtin(global_invocation_id) g: vec3u, @builtin(workgroup_
     let ws = exp(-f32(d * d) * inv_2s2);
     let wd = select(smoothstep(0.6, 1.5, abs(dof_near(lid, true, d))), 1.0, d == 0 || b0 < 0.);
     let wt = ws * wd;
-    sum += tap.xyz * wt;
-    wsum += wt;
+    let kept = wt * dof_alike(tap.xyz, center.xyz);
+    sum += tap.xyz * kept;
+    wsum += kept;
   }
   let avg = sum / max(wsum, 1e-6);
   if (is_normal) {
@@ -868,7 +1025,6 @@ pub(super) struct ZeroCopyOidn {
     bound_size: (u32, u32),
     bound_quality: i32,
     bound_clean_aux: Option<bool>,
-    horizontal: wgpu::ComputePipeline,
     steady_glow: wgpu::ComputePipeline,
     pack: wgpu::ComputePipeline,
     prepare: wgpu::ComputePipeline,
@@ -876,13 +1032,16 @@ pub(super) struct ZeroCopyOidn {
     smooth_dof_aux_v: wgpu::ComputePipeline,
     /// `cover_tiles`, `cover_empty`, `cover_h`, `cover_v`, `cover_unmark`, in this order.
     cover: [wgpu::ComputePipeline; 5],
-    /// `floor_h`, `floor_v` before the filter, `floor_even_h`, `floor_even_v` after.
-    floor: [wgpu::ComputePipeline; 4],
+    /// `floor_h`, `floor_v` before the filter, `floor_even_h`, `floor_even_v` after,
+    /// then `floor_behind` and `floor_back`, which belong before it with a lens.
+    floor: [wgpu::ComputePipeline; 6],
     prepare_layout: wgpu::BindGroupLayout,
-    /// refine.wgsl: `gather`, `choose`, `finish`, `mark`, and the tiles counted.
-    refine: [wgpu::ComputePipeline; 4],
+    /// refine.wgsl: `gather`, `choose`, `fill`, `collect`, `finish`, `mark`, and the tiles counted.
+    refine: [wgpu::ComputePipeline; 6],
+    /// In place of all of those: see `forget_doubt`.
+    forget: wgpu::ComputePipeline,
     refine_layout: wgpu::BindGroupLayout,
-    refine_args: wgpu::Buffer,
+    pub(super) refine_args: wgpu::Buffer,
     prepare_params: wgpu::Buffer,
     pack_layout: wgpu::BindGroupLayout,
     pack_params: wgpu::Buffer,
@@ -891,8 +1050,6 @@ pub(super) struct ZeroCopyOidn {
     frame_slot: usize,
     pub(super) temporal: ExportTemporal,
     split: Option<wgpu::RenderPipeline>,
-    /// The last frame's shadow blur reused the albedo guide's storage.
-    guide_spent: bool,
     layered: Option<LayeredOidn>,
 }
 
@@ -990,20 +1147,13 @@ impl ZeroCopyOidn {
             source: wgpu::ShaderSource::Wgsl(concat!(
                 include_str!("../shaders/oidn-pack.wgsl"),
                 include_str!("../shaders/inverse-tone.wgsl"),
+                include_str!("../shaders/floor-share.wgsl"),
             ).into()),
         });
         let pipeline_layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("oidn-pack layout"),
             bind_group_layouts: &[Some(&pack_layout)],
             immediate_size: 0,
-        });
-        let horizontal = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("horizontal floor light"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("receiver_horizontal"),
-            compilation_options: Default::default(),
-            cache: None,
         });
         let steady_glow = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("steady glow"),
@@ -1043,6 +1193,7 @@ impl ZeroCopyOidn {
             source: wgpu::ShaderSource::Wgsl([
                 OIDN_ADAPTIVE_PREPARE_WGSL,
                 include_str!("../shaders/inverse-tone.wgsl"),
+                include_str!("../shaders/floor-share.wgsl"),
             ].concat().into()),
         });
         let prepare_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1085,7 +1236,7 @@ impl ZeroCopyOidn {
             })
         };
         let cover = ["cover_tiles", "cover_empty", "cover_h", "cover_v", "cover_unmark"].map(film_pipeline);
-        let floor = ["floor_h", "floor_v", "floor_even_h", "floor_even_v"].map(film_pipeline);
+        let floor = ["floor_h", "floor_v", "floor_even_h", "floor_even_v", "floor_behind", "floor_back"].map(film_pipeline);
         let refine_module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("refine"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/refine.wgsl").into()),
@@ -1098,6 +1249,7 @@ impl ZeroCopyOidn {
                 storage(2, false),
                 storage(3, false),
                 storage(4, false),
+                storage(5, true),
             ],
         });
         let refine_pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1107,11 +1259,14 @@ impl ZeroCopyOidn {
         });
         let refine_args = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("refine tiles"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let refine = ["gather", "choose", "finish", "mark"].map(|entry| {
+        let [refine @ .., forget] = ["gather", "choose", "fill", "collect", "finish", "mark", "forget"].map(|entry| {
             r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("refine"),
                 layout: Some(&refine_pl),
@@ -1228,7 +1383,6 @@ impl ZeroCopyOidn {
             bound_size: (0, 0),
             bound_quality: -1,
             bound_clean_aux: None,
-            horizontal,
             steady_glow,
             pack,
             prepare,
@@ -1238,6 +1392,7 @@ impl ZeroCopyOidn {
             floor,
             prepare_layout,
             refine,
+            forget,
             refine_layout,
             refine_args,
             prepare_params,
@@ -1248,9 +1403,13 @@ impl ZeroCopyOidn {
             frame_slot: OIDN_FRAME_RING - 1,
             temporal,
             split: None,
-            guide_spent: false,
             layered: None,
         })
+    }
+
+    /// The filtered picture of the last frame.
+    pub(super) fn output(&self) -> &wgpu::Buffer {
+        self.output.as_ref().unwrap()
     }
 
     fn make_frame_image(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
@@ -2202,15 +2361,13 @@ impl Renderer {
     /// Divide a frame from [`Self::render_instant_cycles_texture`] into the
     /// pixels that show geometry and those that show only the background.
     /// `owners`: which of the two shows the background; at most one. Stacking both
-    /// then restores the frame. Fixed-budget frames only: adaptive ones keep no
-    /// first-hit distance.
+    /// then restores the frame. Adaptive frames only with [`Self::keep_first_hits`]:
+    /// the denoiser's guides take the place of the first-hit distance.
     pub fn split_background(&mut self, frame: &wgpu::Texture, flip_y: bool, owners: [bool; 2]) -> [wgpu::Texture; 2] {
         let (w, h) = (self.width, self.height);
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let device = self.device.clone();
         let zc = self.oidn_zc.as_mut().expect("a native frame was rendered");
-        // A defocused shadow floor keeps its first-hit coverage beside the film.
-        let guide = if zc.guide_spent { &self.ebuf } else { &self.bgsum };
         let pipeline = zc.split.get_or_insert_with(|| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("split-background.wgsl"),
@@ -2239,9 +2396,8 @@ impl Renderer {
             })
         });
         let flags = u32::from(flip_y)
-            | u32::from(zc.guide_spent) << 1
-            | u32::from(owners[0]) << 2
-            | u32::from(owners[1]) << 3;
+            | u32::from(owners[0]) << 1
+            | u32::from(owners[1]) << 2;
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Studio split background"),
             contents: bytemuck::cast_slice(&[w, h, flags, 0]),
@@ -2256,7 +2412,7 @@ impl Renderer {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&frame.create_view(&Default::default())),
                 },
-                wgpu::BindGroupEntry { binding: 2, resource: guide.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.first_hits.as_ref().unwrap_or(&self.bgsum).as_entire_binding() },
             ],
         });
         let parts = ["Studio geometry", "Studio background"].map(|label| {
@@ -2296,11 +2452,13 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([enc.finish()]);
+        self.first_hits = None;
         parts
     }
 
     /// Forget the stabilised history, e.g. at a cut or a new export.
     pub fn reset_export_temporal(&mut self) {
+        self.noisy_shot = false;
         if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
         }
@@ -2310,9 +2468,46 @@ impl Renderer {
     /// Give the pixels the denoiser cannot settle by itself more samples. See
     /// refine.wgsl. Costs next to nothing where a frame is already clean.
     fn refine_native(&mut self) {
-        let Some(noted) = self.refine_noted.take() else { return };
-        self.choose_refined();
-        self.trace_refined(noted);
+        if let Some(noted) = self.refine_noted.take() {
+            self.choose_refined(noted.0);
+            self.trace_refined(noted);
+        }
+        self.forget_doubt();
+    }
+
+    /// A frame may note its doubt and then do without the second look. What is
+    /// left of it beside the coverage would pass for more floor than there is.
+    fn forget_doubt(&mut self) {
+        if !std::mem::take(&mut self.doubt_in_film) { return }
+        let (w, h) = (self.width, self.height);
+        let zc = self.oidn_zc.as_ref().unwrap();
+        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.; 4], exposure: [0.; 4] };
+        self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
+        let group = self.refine_group();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&zc.forget);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    fn refine_group(&self) -> wgpu::BindGroup {
+        let zc = self.oidn_zc.as_ref().unwrap();
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("refine"),
+            layout: &zc.refine_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: zc.output.as_ref().unwrap().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.accum.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.ebuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: zc.refine_args.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.gbuf.as_entire_binding() },
+            ],
+        })
     }
 
     /// Whether the frame's exposure so far asks for a second look, given with
@@ -2334,11 +2529,31 @@ impl Renderer {
         result.map(drop)
     }
 
+    /// Trace one moment of a frame with motion blur the way High traces a sharp
+    /// one. The moments are gone through [`Self::exposure_rounds`] times at most; the
+    /// film shows after each `round` who needs the next. False where nobody does.
+    /// [`Self::finish_whole_exposure`] makes a picture of them.
+    pub fn trace_whole_exposure(&mut self, round: u32, moment: u32, moments: u32, bounces: u32, sampling: AdaptiveConfig) -> Result<bool, String> {
+        self.moment = Some((moment, moments));
+        self.whole_round = round;
+        let result = self.render_instant_cycles_impl(
+            1, bounces, crate::oidn::Quality::Balanced, true, false, Some(sampling), None, Stage::Trace,
+        );
+        self.moment = None;
+        self.whole_round = 0;
+        result.map(|_| self.whole_active > 0)
+    }
+
+    /// How often [`Self::trace_whole_exposure`] may go through the moments.
+    pub fn exposure_rounds(moments: u32, sampling: AdaptiveConfig) -> u32 {
+        super::compact::exposure_shares(moments, sampling.min_samples, sampling.max_samples).len() as u32
+    }
+
     /// Give this moment its share of the second look.
     pub fn refine_exposure(&mut self, moment: u32, moments: u32) {
         let Some(noted) = self.refine_noted else { return };
         if moment == 0 {
-            self.choose_refined();
+            self.choose_refined(noted.0);
         }
         // Going back to an earlier moment does not ask for its photons again.
         // The last map stands in: it is a fraction of a frame away.
@@ -2351,40 +2566,53 @@ impl Renderer {
     /// Denoise the traced moments as one frame. The last moment's scene must
     /// be current.
     pub fn finish_exposure(&mut self, quality: crate::oidn::Quality, flip_y: bool) -> Result<wgpu::Texture, String> {
+        self.finish_moments(quality, flip_y, None)
+    }
+
+    /// The same for the moments of [`Self::trace_whole_exposure`].
+    pub fn finish_whole_exposure(&mut self, flip_y: bool, sampling: AdaptiveConfig) -> Result<wgpu::Texture, String> {
+        self.finish_moments(crate::oidn::Quality::Balanced, flip_y, Some(sampling))
+    }
+
+    fn finish_moments(&mut self, quality: crate::oidn::Quality, flip_y: bool, sampling: Option<AdaptiveConfig>) -> Result<wgpu::Texture, String> {
         self.refine_noted = None;
         self.moment = Some((0, 1));
-        let result = self.render_instant_cycles_impl(1, 1, quality, true, flip_y, None, None, Stage::Filter);
+        let result = self.render_instant_cycles_impl(1, 1, quality, true, flip_y, sampling, None, Stage::Filter);
         self.moment = None;
         Ok(result?.1.unwrap())
     }
 
-    fn choose_refined(&mut self) {
+    /// `spp`: how much longer than usual the first look was.
+    fn choose_refined(&mut self, spp: u32) {
+        self.doubt_in_film = false;
         let (w, h) = (self.width, self.height);
         let zc = self.oidn_zc.as_ref().unwrap();
+        // Only a frame that goes on to the film window gets its detail back.
+        // More than these take long where detail is all over, and hardly show:
+        // the frames beside it bring theirs. A still has none, and is looked at
+        // for longer.
+        let most = match (self.centred, self.takes > 1 && w * h <= super::frame_doubt::LARGE) {
+            (false, _) => 0.,
+            (true, false) => 4.,
+            (true, true) => 12.,
+        } / self.takes.max(1) as f32;
+        // Rays spread over the whole filter borrow nothing from the pixels
+        // around them, which hid part of their noise: see the film's weight below.
+        let spread = self.ebuf_full && !self.can_trace_opaque_native() && !self.use_native_guides();
+        let rays = if spread { self.pixel_filter.spread_rays() } else { 1. };
         let params = AdaptivePrepare {
             // Allow for up to 16 first-pass rays. Complete 16-point
             // patterns keep the subpixel coverage balanced on both paths.
-            dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 24).min(48)],
-            backdrop: [0.; 4],
-            exposure: [0.004, 0.006, 0., 0.],
+            dims: [w, h, 16, (self.detail_samples.saturating_sub(16) / 16 * 24).min(32)],
+            backdrop: [spp as f32, 1.5 / 255., 16. / 255., most],
+            exposure: [0.004, 0.006, rays, 0.],
         };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
-        let output = zc.output.as_ref().unwrap();
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("refine"),
-            layout: &zc.refine_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: zc.prepare_params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.accum.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.ebuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: zc.refine_args.as_entire_binding() },
-            ],
-        });
+        let group = self.refine_group();
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.clear_buffer(&zc.refine_args, 0, None);
-        // One invocation a block, a tile, one in all, then one a pixel.
-        let sizes = [32, 64, u32::MAX, 8];
+        // One invocation a block, a tile three times, one in all, then one a pixel.
+        let sizes = [32, 64, 64, 64, u32::MAX, 8];
         for (pipeline, size) in zc.refine.iter().zip(sizes) {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
@@ -2394,12 +2622,12 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
     }
 
-    fn trace_refined(&mut self, (bounces, clamp, mapped): (u32, u32, bool)) {
+    fn trace_refined(&mut self, (spp, bounces, clamp, mapped): (u32, u32, u32, bool)) {
         let cycles = std::mem::replace(&mut self.instant_cycles, true);
         let live = std::mem::replace(&mut self.live, false);
         let kernel = self.prepare_trace(3, self.uses_photons(false), bounces, false);
         self.frame = self.frame.wrapping_add(1);
-        let mut p = self.trace_params(&kernel, 1, bounces, clamp, false, mapped);
+        let mut p = self.trace_params(&kernel, spp, bounces, clamp, false, mapped);
         p.ambient[3] = self.moment.map_or(-2., |(moment, moments)| {
             -((4 + moment + 32 * moments + 1024) as f32)
         });
@@ -2443,7 +2671,7 @@ impl Renderer {
     }
 
     fn set_floor(&self) {
-        let params = AdaptivePrepare { dims: [self.width, self.height, 0, 0], backdrop: self.base.backdrop, exposure: [0.0; 4] };
+        let params = AdaptivePrepare { dims: [self.width, self.height, 0, u32::from(self.even_haze)], backdrop: self.base.backdrop, exposure: [0.0; 4] };
         self.queue.write_buffer(&self.oidn_zc.as_ref().unwrap().prepare_params, 0, bytemuck::bytes_of(&params));
     }
 
@@ -2460,7 +2688,7 @@ impl Renderer {
     fn even_floor(&self, enc: &mut wgpu::CommandEncoder) {
         let zc = self.oidn_zc.as_ref().unwrap();
         self.set_floor();
-        for pipeline in &zc.floor[2..] {
+        for pipeline in &zc.floor[2..4] {
             self.floor_pass(enc, pipeline, [&self.accum, zc.output.as_ref().unwrap()]);
         }
     }
@@ -2482,16 +2710,19 @@ impl Renderer {
 
     /// Average the grain out of a blurred shot's coverage: see `cover_tiles`.
     /// With `floor` the film's spare channel is taken (see `floor_v`), so that the
-    /// filter's output stands in for it.
-    fn smooth_coverage(&self, w: u32, h: u32, floor: bool) {
+    /// filter's output stands in for it, and what is in the film goes by the result:
+    /// see `floor_behind`. It says whether the guide pass drew blurred light there.
+    /// `reach`: how far to average, in shares of the blur, and how far apart two
+    /// counts may be by chance, as cover_sum() has it (0: any).
+    fn smooth_coverage(&self, w: u32, h: u32, [reach, grain]: [f32; 2], floor: Option<bool>) {
         let zc = self.oidn_zc.as_ref().unwrap();
         let scratch = zc.output.as_ref().unwrap();
-        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.0; 4], exposure: [0.0; 4] };
+        let params = AdaptivePrepare { dims: [w, h, 0, 0], backdrop: [0.0; 4], exposure: [reach, grain, 0., 0.] };
         self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
         let [tiles, pixels] = [[scratch, &self.aov], [&self.accum, scratch]].map(|[written, read]| self.prepare_group(written, read));
         let mut enc = self.device.create_command_encoder(&Default::default());
         for (step, pipeline) in zc.cover.iter().enumerate() {
-            let group = if step == 0 || floor && step > 1 { &tiles } else { &pixels };
+            let group = if step == 0 || floor.is_some() && step > 1 { &tiles } else { &pixels };
             let unit = if step == 0 { 64 } else { 8 };
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
@@ -2499,10 +2730,21 @@ impl Renderer {
             pass.dispatch_workgroups(w.div_ceil(unit), h.div_ceil(unit), 1);
         }
         self.queue.submit([enc.finish()]);
+        if let Some(drawn) = floor {
+            let params = AdaptivePrepare { dims: [w, h, u32::from(drawn), 0], backdrop: self.base.backdrop, exposure: [0.0; 4] };
+            self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&params));
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            for (pipeline, [written, read]) in zc.floor[4..].iter().zip([[scratch, &self.accum], [&self.accum, scratch]]) {
+                self.floor_pass(&mut enc, pipeline, [written, read]);
+            }
+            self.queue.submit([enc.finish()]);
+        }
     }
 
     /// Average the lens grain out of a blurred shot's guides: see `smooth_dof_aux_h`.
-    fn smooth_guides(&self, w: u32, h: u32, focus: f32) {
+    /// With `grain`, only out of the normals, and only what may be chance (as for
+    /// `smooth_coverage`): the filter then cleans both guides itself.
+    fn smooth_guides(&self, w: u32, h: u32, focus: f32, grain: Option<f32>) {
         let zc = self.oidn_zc.as_ref().unwrap();
         let output_buf = zc.output.as_ref().unwrap();
         let smooth_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2520,11 +2762,12 @@ impl Renderer {
         // Separable dense H + V Gaussian smooth on defocused pixels (blur_px > 1.25)
         // using distinct H (reads src, writes scratch) and V (reads scratch, writes src)
         // entry points so no buffer is both read and written in the same dispatch.
-        for (is_normal, is_vert) in [(0u32, false), (0u32, true), (1u32, false), (1u32, true)] {
+        let passes = [(0u32, false), (0u32, true), (1u32, false), (1u32, true)];
+        for (is_normal, is_vert) in passes.into_iter().skip(if grain.is_some() { 2 } else { 0 }) {
             let prep = AdaptivePrepare {
                 dims: [w, h, is_normal, 0],
                 backdrop: [0.0; 4],
-                exposure: [0.0, 0.0, focus, 0.0],
+                exposure: [0.0, grain.unwrap_or(0.0), focus, 0.0],
             };
             self.queue.write_buffer(&zc.prepare_params, 0, bytemuck::bytes_of(&prep));
             let mut enc = self.device.create_command_encoder(&Default::default());
@@ -2587,8 +2830,10 @@ impl Renderer {
             }
             _ => None,
         };
+        // Settling the gain over time makes it trail a moving camera.
+        let follows = t.previous_camera.is_some() && !self.centred;
         let params = TemporalParams {
-            dims: [w, h, u32::from(t.previous_camera.is_some()), ortho],
+            dims: [w, h, u32::from(follows), ortho],
             cameras: [
                 camera[0], camera[1], camera[2], camera[3],
                 previous[0], previous[1], previous[2], previous[3],
@@ -2660,7 +2905,10 @@ impl Renderer {
             (&t.blend, pixels, &swapped),
             (&t.apply, pixels, &swapped),
         ];
-        for (pipeline, groups, buffers) in if before { &input[..] } else { &finish[..] } {
+        // A frame that is averaged with those on both sides of it later takes no
+        // history. It only gets back the light it lost.
+        let finish = if self.centred { &finish[..3] } else { &finish[..] };
+        for (pipeline, groups, buffers) in if before { &input[..] } else { finish } {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, *buffers, &[]);
@@ -2710,14 +2958,12 @@ impl Renderer {
         //    mode-3 tracing: return an error so callers fall through to the
         //    policy-preserving classic OIDN path.
         let use_guides = self.use_native_guides();
-        let separate_dof_catcher = use_guides && self.base.backdrop[3] > 0.0 && self.backdrop[3] > 0.5;
         if adaptive_cfg.is_some()
             && (!self.uses_hardware_rt()
-                || separate_dof_catcher
                 || std::env::var_os("STUDIO_NO_ADAPTIVE_IC").is_some())
         {
             return Err(
-                "Adaptive zero-copy Metal OIDN requires hardware RT without separate shadow-catcher pass".into(),
+                "Adaptive zero-copy Metal OIDN requires hardware RT".into(),
             );
         }
         let use_adaptive = adaptive_cfg.is_some();
@@ -2804,15 +3050,27 @@ impl Renderer {
         let opaque_native = self.can_trace_opaque_native();
         let q_int = match quality {
             _ if opaque_native && self.base.cam_pos[3] <= 0.0 && self.light_count >= 3 && self.base.opts[1] & 1 == 0 => 6,
+            // The few rays of an export leave more in some shots than the lighter
+            // filter can tell from detail: it blurs small shapes, and draws the
+            // soft reflections of a glaze as streaks, other ones in every frame.
+            // Hair is all thin highlights, which it blurs as well, and light that
+            // wanders inside wax or skin leaves scratches along its edge. Clean shots
+            // look the same with either, and at 4K this one takes a second
+            // longer. Keep to it for the whole shot, so that no frame stands out.
+            crate::oidn::Quality::Balanced if self.export_temporal
+                && (self.noisy_shot || self.scene_caps & (super::SPEC_CLEARCOAT | super::CAP_SUBSURFACE) != 0 || self.scene_caps2 & super::SPEC2_HAIR != 0) => 6,
             crate::oidn::Quality::Fast => 4,
             crate::oidn::Quality::Balanced => 5,
             crate::oidn::Quality::High => 6,
         };
         let (w, h) = (self.width, self.height);
-        if !texture_only {
+        if !texture_only || (self.whole_paths && use_adaptive) {
             self.ensure_packed_buffer();
+        }
+        if !texture_only {
             self.ensure_readback_buffer();
         }
+        let light_apart = !use_adaptive && self.draws_light_apart();
         let directional_film = !use_adaptive
             && opaque_native
             && !use_guides
@@ -2820,6 +3078,10 @@ impl Renderer {
         self.oidn_zc.as_mut().unwrap().ensure_bound(
             w, h, q_int, use_guides, &self.device, &self.queue, &self.oidn_mtl,
         )?;
+        if stage != Stage::Filter && !self.whole_paths {
+            let (moment, moments) = self.moment.unwrap_or((0, 1));
+            self.light_relief(moment, moments);
+        }
         if stage == Stage::Trace {
             self.exposure_photons = self.photons_emitted;
             if ic_timings {
@@ -2834,7 +3096,7 @@ impl Renderer {
         }
 
         // See floor_apart() in trace.wgsl.
-        let floor_apart = !use_guides && self.film_holds_backdrop();
+        let floor_apart = self.film_holds_backdrop();
         if floor_apart && !use_adaptive {
             self.dim_floor();
             // The floor's share of the film is spent: more rays cannot join it.
@@ -2842,6 +3104,23 @@ impl Renderer {
         }
 
         let t_guides = Instant::now();
+        // While the film still holds the spread of every pixel's rays.
+        self.film_guide = None;
+        self.first_hits = (use_adaptive && self.keep_first_hits).then(|| {
+            let hits = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("first hits"),
+                size: self.gbuf.size(),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(&self.gbuf, 0, &hits, 0, hits.size());
+            self.queue.submit([enc.finish()]);
+            hits
+        });
+        if self.whole_paths && use_adaptive {
+            self.keep_traced_guide(self.has_shadow_catcher());
+        }
         if use_adaptive {
             if !use_guides {
                 let mut enc = self.device.create_command_encoder(&Default::default());
@@ -2879,28 +3158,45 @@ impl Renderer {
                 pass.set_bind_group(0, &prep_group, &[]);
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
-            if use_guides {
-                self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, true);
-            }
             self.queue.submit([enc.finish()]);
             if floor_apart {
                 self.dim_floor();
             }
-        } else if use_guides {
+        }
+        if use_guides {
             let mut enc = self.device.create_command_encoder(&Default::default());
             // Only the densest tiles use this ceiling. Keep lower tiers
             // unchanged for flat surfaces, textures and ordinary edges.
-            self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, false);
+            self.encode_guides_native(&mut enc, if q_int == 6 { 128 } else { 64 }, use_adaptive, super::Guides::All);
             self.queue.submit([enc.finish()]);
         }
-        if !use_guides && self.base.cam_pos[3] > 0.0
+        if light_apart {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.encode_guides_native(&mut enc, 128, false, super::Guides::Light);
+            self.queue.submit([enc.finish()]);
+        }
+        let cover_apart = !use_adaptive && self.counts_cover_apart();
+        if cover_apart {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            self.encode_guides_native(&mut enc, 128, false, super::Guides::Cover);
+            self.queue.submit([enc.finish()]);
+        }
+        if self.base.cam_pos[3] > 0.0 && !(self.whole_paths && use_adaptive)
             && (floor_apart || self.backdrop[3] < 0.5 || !self.film_holds_backdrop())
         {
-            self.smooth_coverage(w, h, floor_apart);
+            // The guide pass counts it with many rays (OUTLINE_COUNT), which leave
+            // little to even out, and averaging makes every outline wider.
+            // Else each step of the tracer adds 16, in clusters: they stray further.
+            let reach = if use_guides || cover_apart { [0.1, 4. / 128.] } else { [0.3, 16. / (16 * sample_scale.max(1)) as f32] };
+            self.smooth_coverage(w, h, reach, floor_apart.then_some(use_guides && !use_adaptive));
         }
         let use_neural_aux = !use_guides && q_int >= 6;
-        if !use_adaptive && !use_guides && !use_neural_aux && self.base.cam_pos[3] > 0.0 {
-            self.smooth_guides(w, h, self.base.cam_fwd[3]);
+        if self.base.cam_pos[3] > 0.0 && !(use_neural_aux && use_adaptive) {
+            // Where something far out of focus lies before what is behind it, the
+            // filter takes the grain of the normals for relief, and scratches the
+            // picture with it. Its own cleaning leaves enough of that.
+            let grain = use_neural_aux.then(|| 4. / (16 * sample_scale.max(1)) as f32);
+            self.smooth_guides(w, h, self.base.cam_fwd[3], grain);
         }
         if ic_timings { self.wait(); }
         if cancelled.is_some_and(|c| c()) {
@@ -2952,21 +3248,26 @@ impl Renderer {
         let t_pack = Instant::now();
 
         // 4. GPU tone-map + pack into rgba8unorm texture & packed buffer.
-        // Radius of the aperture blur at infinity, in pixels. A wide
-        // shadow kernel on a nearly focused shot erases contact lines.
-        let (contact_radius, shadow_radius) = if !use_adaptive && use_guides && self.base.backdrop[3] > 0.0 && self.backdrop[3] > 0.5 {
-            let blur = self.base.cam_pos[3] * h as f32
-                / (2.0 * self.base.cam_up[3] * self.base.cam_fwd[3]).max(1e-6);
-            let contact = (blur / 3.0).round().clamp(2.0, 6.0) as u32;
-            let broad = (blur / 6.0).round().clamp(4.0, 20.0) as u32;
-            (contact, broad.max(contact))
-        } else {
-            (0, 0)
-        };
         if !use_adaptive && self.export_temporal {
             self.encode_export_temporal(w, h, false);
         } else if let Some(zc) = self.oidn_zc.as_mut() {
             zc.temporal.previous_camera = None;
+        }
+        // After the history, so that no frame hands its own to the next.
+        if !self.whole_paths {
+            self.restore_relief(self.oidn_zc.as_ref().unwrap().output(), self.exposure);
+        }
+        if self.centred && !use_adaptive {
+            let denoised = self.oidn_zc.as_ref().unwrap().output().clone();
+            self.keep_film_guide(&denoised, if floor_apart { 1 + u32::from(light_apart) } else { 0 });
+        }
+        let as_traced = self.whole_paths && use_adaptive;
+        if as_traced {
+            let picture = self.oidn_zc.as_ref().unwrap().output().clone();
+            self.show_traced(&picture);
+            if !self.centred {
+                self.film_guide = None;
+            }
         }
         // One pass adds the backdrop itself only where it also draws its floor.
         let mut backdrop = self.backdrop;
@@ -2978,22 +3279,35 @@ impl Renderer {
         }
         // Where the guide pass draws the light seen directly it has rays of its
         // own, and stills have many more. This path spends about 16 a pixel.
-        let glow_rays = if use_adaptive || use_guides { 0.0 } else { 16.0 * sample_scale.max(1) as f32 };
+        let glow_rays = if use_adaptive || use_guides || light_apart { 0.0 } else { 16.0 * sample_scale.max(1) as f32 };
         let pack_params = Pack {
-            dims: [w, h, contact_radius, shadow_radius],
-            film_weight: if use_adaptive || use_guides { 0.0 } else { self.pixel_filter.neighbour_weight() },
+            dims: [w, h, 0, 0],
+            // Rays spread over the whole filter need no neighbours: see film_jitter().
+            film_weight: if use_adaptive || use_guides || (self.ebuf_full && !opaque_native) {
+                0.0
+            } else {
+                self.pixel_filter.neighbour_weight()
+            },
             texture_only: u32::from(texture_only),
             flip_y: u32::from(flip_y),
             // 0 = ordinary filter, 1 = directional emitter footprint,
-            // 2 = residual lens sampling noise on opaque interiors.
-            film_mode: if use_guides && !self.has_shadow_catcher() && self.base.cam_pos[3] > 0.0 {
+            // 2 = residual lens sampling noise on opaque interiors,
+            // 3 = all but the light seen directly, which has the whole footprint.
+            // 4 = none at all, for the picture is the film itself.
+            film_mode: if as_traced {
+                4
+            } else if use_guides && self.base.cam_pos[3] > 0.0 {
                 2
+            } else if light_apart {
+                3
             } else {
                 u32::from(directional_film)
             },
             backdrop,
             glow_rays,
-            pad: [0.0; 3],
+            wax: f32::from(self.scene_caps & super::CAP_SUBSURFACE != 0),
+            haze: f32::from(self.even_haze),
+            pad: 0.0,
         };
         let slot = {
             let zc_mut = self.oidn_zc.as_mut().unwrap();
@@ -3008,19 +3322,10 @@ impl Renderer {
             zc_mut.ensure_pack_slot(&self.device, s, tw, th, &self.ebuf, &self.packed, [&self.bgsum, &self.accum, &self.gbuf]);
             s
         };
-        self.oidn_zc.as_mut().unwrap().guide_spent = shadow_radius != 0;
         let zc = self.oidn_zc.as_ref().unwrap();
         let pack_group = zc.pack_groups[slot].as_ref().unwrap();
         self.queue.write_buffer(&zc.pack_params, 0, bytemuck::bytes_of(&pack_params));
         let mut enc = self.device.create_command_encoder(&Default::default());
-        if shadow_radius != 0 {
-            // OIDN already consumed the albedo guide. Reuse its storage for
-            // the horizontal light sums, without allocating a new frame.
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&zc.horizontal);
-            pass.set_bind_group(0, pack_group, &[]);
-            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
-        }
         if floor_apart {
             self.even_floor(&mut enc);
         }
@@ -3035,6 +3340,10 @@ impl Renderer {
         }
         if texture_only {
             self.queue.submit([enc.finish()]);
+            // Not where it is to be cut in layers with pictures of their own.
+            if as_traced && self.first_hits.is_none() {
+                self.keep_rest();
+            }
             self.timings.denoise_ms += oidn_start.elapsed().as_secs_f64() * 1000.0;
             let tex = self.oidn_zc.as_ref().unwrap().frame_images[slot].as_ref().unwrap().clone();
             return Ok((Vec::new(), Some(tex), start.elapsed().as_secs_f64() * 1000.0));
@@ -3101,7 +3410,7 @@ fn native_guides_match_mapped_normals_and_instance_tint() {
     r.set_maps(&[255, 128, 255, 255], 1, 1, 1);
     assert!(r.use_native_guides());
     let mut encoder = r.device.create_command_encoder(&Default::default());
-    r.encode_guides_native(&mut encoder, 64, false);
+    r.encode_guides_native(&mut encoder, 64, false, super::Guides::All);
     r.queue.submit([encoder.finish()]);
     let center = (16 * 32 + 16) * 4;
     let diagonal = std::f32::consts::FRAC_1_SQRT_2;
@@ -3187,7 +3496,7 @@ fn reflected_instances_preserve_normal_map_axes() {
             if !imported {
                 assert!(r.use_native_guides());
                 let mut enc = r.device.create_command_encoder(&Default::default());
-                r.encode_guides_native(&mut enc, 64, false);
+                r.encode_guides_native(&mut enc, 64, false, super::Guides::All);
                 r.queue.submit([enc.finish()]);
                 let guide = r.read_f32(&r.gbuf, 32 * 32 * 16);
                 let n = &guide[center..center + 3];
@@ -3295,7 +3604,7 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
     }
     r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&alb));
     r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&nrm));
-    r.smooth_guides(w, h, 0.);
+    r.smooth_guides(w, h, 0., None);
     let out_alb = r.read_f32(&r.bgsum, (pixels * 16) as u64);
     let out_nrm = r.read_f32(&r.gbuf, (pixels * 16) as u64);
     // In-focus left half must remain bit-exact untouched.
@@ -3315,6 +3624,53 @@ fn smooth_dof_aux_preserves_in_focus_and_smooths_defocused_without_race() {
             assert!((out_nrm[idx]).abs() < 0.08 && out_nrm[idx + 2] > 0.99, "defocused normal not smoothed at ({x},{y}): {:?}", &out_nrm[idx..idx + 3]);
         }
     }
+}
+
+/// Behind something far out of focus the normals are as grainy as the few rays
+/// that passed it. The filter drew that as scratches.
+#[cfg(test)]
+#[test]
+fn normals_lose_their_grain_behind_something_blurred_and_keep_their_edges() {
+    let (w, h) = (96u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 6, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    let mut albedo = vec![0.0f32; (w * h) as usize * 4];
+    let mut guide = albedo.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // 64 rays: some meet the veil, which faces up, the others what is
+            // behind it, a wall and from column 48 the side of a box.
+            let luck = ((x * 73 + y * 151).wrapping_mul(2654435761) >> 16) as f32 / 65536. - 0.5;
+            let veil = 0.4 + 0.12 * luck;
+            let behind = if x < 48 { [0., 1. - veil] } else { [1. - veil, 0.] };
+            let n = crate::math::v3(behind[0], veil, behind[1]).normalize();
+            albedo[at(x, y)..at(x, y) + 4].copy_from_slice(&[veil, veil, veil, 1.]);
+            guide[at(x, y)..at(x, y) + 4].copy_from_slice(&[n.x, n.y, n.z, 60.]);
+        }
+    }
+    r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&albedo));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
+    r.smooth_guides(w, h, 0.35, Some(4. / 64.));
+    let out = r.read_f32(&r.gbuf, u64::from(w * h) * 16);
+    let grain = |all: &[f32]| {
+        let rows = (14..h - 14).flat_map(|y| (14..34).map(move |x| (x, y)));
+        rows.map(|(x, y)| (all[at(x, y) + 1] - all[at(x + 1, y) + 1]).powi(2)).sum::<f32>().sqrt()
+    };
+    assert!(grain(&out) < 0.25 * grain(&guide), "grain left: {} of {}", grain(&out), grain(&guide));
+    for y in 14..h - 14 {
+        let [before, after] = [47, 48].map(|x| out[at(x, y)]);
+        assert!(before < 0.02 && after > 0.75, "the edge is gone in row {y}: {before} {after}");
+    }
+    let colours = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+    assert_eq!(colours, albedo, "the filter cleans those itself");
 }
 
 #[cfg(test)]
@@ -3351,7 +3707,7 @@ fn a_blurred_edge_met_by_few_lens_samples_leaves_no_dots_in_the_guide() {
     }
     r.queue.write_buffer(&r.bgsum, 0, bytemuck::cast_slice(&albedo));
     r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
-    r.smooth_guides(w, h, 0.35);
+    r.smooth_guides(w, h, 0.35, None);
     let out = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
     let mut worst = 0f32;
     for y in 14..h - 14 {
@@ -3391,7 +3747,7 @@ fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
     }
     r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&emission));
     r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
-    r.smooth_coverage(w, h, false);
+    r.smooth_coverage(w, h, [0.3, 0.], None);
     let out = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
     for y in 14..h - 14 {
         for x in 0..40 {
@@ -3405,6 +3761,55 @@ fn blurred_coverage_loses_its_grain_and_sharp_coverage_stays_exact() {
     // The temporal filter reads the blur next, in pixels.
     let blur = r.read_f32(&r.gbuf, u64::from(w * h) * 16);
     assert!(blur.chunks(4).all(|p| p[3].abs() <= 16.), "a mark was left in the blur");
+}
+
+/// An empty pixel has the most blur of what is around it. That spread the sharp
+/// outline of one thing over the empty pixels beside it, as a dark halo, wherever
+/// another one far out of focus came near.
+#[cfg(test)]
+#[test]
+fn an_outline_stays_sharp_beside_something_far_out_of_focus() {
+    let (w, h) = (160u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.oidn_zc
+        .as_mut()
+        .unwrap()
+        .ensure_bound(w, h, 5, false, &r.device, &r.queue, &r.oidn_mtl)
+        .expect("bind");
+    let at = |x: u32, y: u32| (y * w + x) as usize * 4;
+    let mut emission = vec![0.0f32; (w * h) as usize * 4];
+    let mut guide = emission.clone();
+    for y in 0..h {
+        for x in 0..w {
+            // Nearly in focus up to column 72, then nothing, then a soft edge as
+            // 128 rays count it. A few of those also pass over the first.
+            let ramp = (x as f32 - 76.).clamp(0., 60.) / 60.;
+            let noise = ((x * 7 + y * 13) % 5) as f32 / 4. - 0.5;
+            let soft = ramp + noise * 0.08 * (ramp * (1. - ramp) * 4.).sqrt();
+            emission[at(x, y) + 3] = if x < 72 { 1. } else { soft.clamp(0., 1.) };
+            guide[at(x, y) + 3] = match x {
+                ..60 => 1.2,
+                60..72 => if (x + y) % 3 == 0 { 60. } else { 1.2 },
+                _ if soft > 0. => 60.,
+                _ => -1e-3,
+            };
+        }
+    }
+    r.queue.write_buffer(&r.ebuf, 0, bytemuck::cast_slice(&emission));
+    r.queue.write_buffer(&r.gbuf, 0, bytemuck::cast_slice(&guide));
+    r.smooth_coverage(w, h, [0.1, 4. / 128.], None);
+    let out = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+    let grain = |all: &[f32]| (14..h - 14).map(|y| (all[at(106, y) + 3] - 0.5).abs()).sum::<f32>() / (h - 28) as f32;
+    for y in 14..h - 14 {
+        for x in 0..76 {
+            let (cover, was) = (out[at(x, y) + 3], emission[at(x, y) + 3]);
+            assert!((cover - was).abs() < 0.01, "the outline moved at ({x},{y}): {was} to {cover}");
+        }
+    }
+    assert!(grain(&out) < 0.6 * grain(&emission), "grain left: {} of {}", grain(&out), grain(&emission));
 }
 
 #[cfg(test)]
@@ -3464,7 +3869,9 @@ fn the_edge_of_a_glow_is_even_and_lettering_in_it_stays_sharp() {
         film_mode: 0,
         backdrop: [0.0; 4],
         glow_rays: 16.0,
-        pad: [0.0; 3],
+        wax: 0.0,
+        haze: 0.0,
+        pad: 0.0,
     };
     r.oidn_zc.as_mut().unwrap().ensure_pack_slot(&r.device, 0, 1, 1, &r.ebuf, &r.packed, [&r.bgsum, &r.accum, &r.gbuf]);
     let zc = r.oidn_zc.as_ref().unwrap();
@@ -3551,24 +3958,42 @@ fn a_slightly_blurred_glowing_edge_is_even_in_video() {
     r.set_void(Some([0.; 3]));
     r.caustics_enabled = false;
     r.instant_cycles = true;
-    let (pixels, _) = r.render_instant_cycles(1, 4, Quality::Balanced).unwrap();
-    assert_eq!(r.last_trace_mode, 3);
-    assert!(!r.use_native_guides());
-    let film = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
-    let marked = |x: u32| (0..h).filter(|y| film[((y * w + x) * 4 + 3) as usize].to_bits() & 1 != 0).count();
-    assert!(marked(64) > h as usize * 4 / 5, "{} marked", marked(64));
-    assert_eq!((marked(40), marked(90)), (0, 0));
     let spread = |at: &dyn Fn(u32) -> f32| {
         let mean = (0..h).map(at).sum::<f32>() / h as f32;
         ((0..h).map(|y| (at(y) - mean).powi(2)).sum::<f32>() / h as f32).sqrt()
     };
-    let light = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
-    let before = spread(&|y| light[((y * w + 64) * 4) as usize]);
-    let after = spread(&|y| film[((y * w + 64) * 4) as usize]);
+    // How uneven the edge is as traced, in the film and in the picture: the
+    // mean of eight frames, as one alone says as much of its own noise.
+    let mut edge = |scale: u32| {
+        let mut sums = [0f32; 4];
+        for seed in 1..9 {
+            r.set_time_seed(seed);
+            let (pixels, _) = r.render_instant_cycles(scale, 4, Quality::Balanced).unwrap();
+            assert_eq!(r.last_trace_mode, 3);
+            assert!(!r.use_native_guides());
+            let film = r.read_f32(&r.bgsum, u64::from(w * h) * 16);
+            let marked = |x: u32| (0..h).filter(|y| film[((y * w + x) * 4 + 3) as usize].to_bits() & 1 != 0).count();
+            assert!(marked(64) > h as usize * 4 / 5, "{} marked", marked(64));
+            assert_eq!((marked(40), marked(90)), (0, 0));
+            let light = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+            let at = |x: &[f32], y: u32| x[((y * w + 64) * 4) as usize];
+            for (sum, one) in sums.iter_mut().zip([
+                spread(&|y| at(&light, y)),
+                spread(&|y| at(&film, y)),
+                spread(&|y| 255. * at(&light, y).powf(1. / 2.2)),
+                spread(&|y| f32::from(pixels[((y * w + 64) * 4) as usize])),
+            ]) {
+                *sum += one / 8.;
+            }
+        }
+        sums
+    };
+    let [before, after, uneven, shown] = edge(1);
     assert!(after < 0.5 * before, "the edge is dotted: {before} became {after}");
-    let shown = spread(&|y| f32::from(pixels[((y * w + 64) * 4) as usize]));
-    let uneven = spread(&|y| 255. * light[((y * w + 64) * 4) as usize].powf(1. / 2.2));
-    assert!(shown < 0.5 * uneven, "the picture's edge is dotted: {uneven} became {shown}");
+    assert!(shown < 0.6 * uneven, "the picture's edge is dotted: {uneven} became {shown}");
+    // With the rays of a video frame it is all but even.
+    let [.., video] = edge(8);
+    assert!(video < 0.2 * uneven, "the video's edge is dotted: {uneven} became {video}");
 }
 
 #[cfg(test)]
@@ -4049,5 +4474,85 @@ fn an_exposure_averages_its_moments() {
         let [left, right] = read(&r, &texture);
         assert!((left - 0.5).abs() < 0.03, "{scale} of {moments}: left {left}");
         assert!((right - 0.5).abs() < 0.03, "{scale} of {moments}: right {right}");
+    }
+}
+
+/// The outline of a surface covers a pixel by as much however many steps its
+/// rays come in, and whether or not the first of them meets it.
+#[cfg(test)]
+#[test]
+fn an_outline_covers_as_much_in_few_rays_as_in_many() {
+    use crate::{
+        math::{Vec3, v3},
+        mesh::Mesh,
+        scene::{self, Camera, Material, Object},
+    };
+    let (w, h) = (128u32, 64u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    r.hardware_rt = true;
+    // A lit card over a black void. Its top runs slowly down the rows.
+    let mut s = scene::preset("hero", "blue", 0.).unwrap();
+    s.camera = Camera::lens(v3(0., 0., 100.), Vec3::ZERO, 48., 1e6);
+    s.shadow_catcher = false;
+    s.lights.clear();
+    s.environment = (Vec3::splat(0.5), Vec3::splat(0.5));
+    s.objects = vec![Object {
+        material: 0,
+        mesh: Mesh {
+            positions: vec![v3(-90., -90., 0.), v3(90., -90., 0.), v3(90., 3., 0.), v3(-90., -3., 0.)],
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0., 0.]; 4],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        },
+    }];
+    // The guide pass counts the outlines of both (guides-native.wgsl): all that it
+    // does for a cloth, which the tracer draws.
+    for sheen in [0.8, 0.] {
+        s.materials = vec![Material { specular: 0., sheen, ..Material::dielectric(Vec3::splat(0.6), 1.) }];
+        r.set_scene(&s, &s.prepare());
+        r.set_void(None);
+        assert_eq!(r.can_trace_opaque_native(), sheen == 0.);
+        let mut covers = |scale: u32| {
+            r.set_time_seed(7);
+            r.render_instant_cycles_texture(scale, 2, crate::oidn::Quality::Balanced, false).unwrap();
+            let bytes = u64::from(w * h) * 16;
+            let of = |buffer: &wgpu::Buffer| r.read_f32(buffer, bytes).chunks(4).map(|c| c[3]).collect::<Vec<_>>();
+            (of(&r.ebuf), of(&r.bgsum))
+        };
+        let (truth, _) = covers(64);
+        for scale in [4, 8, 12] {
+            let (cover, distance) = covers(scale);
+            // split-background.wgsl takes a pixel without a distance for empty.
+            let lost = cover.iter().zip(&distance).filter(|(cover, distance)| **cover > 0. && **distance <= 0.).count();
+            assert_eq!(lost, 0, "sheen {sheen}, scale {scale}");
+            let outline: Vec<_> = truth.iter().zip(&cover).filter(|(truth, _)| (0.005..0.995).contains(*truth)).collect();
+            assert!(outline.len() > 100, "{}", outline.len());
+            let off = outline.iter().map(|(truth, cover)| **cover - **truth).sum::<f32>() / outline.len() as f32;
+            assert!(off.abs() < 0.015, "sheen {sheen}, scale {scale}: off by {off}");
+        }
+        // Frames that are averaged look at places of their own, so what a few
+        // rays miss evens out over any nine in a row.
+        let mut apart = |centred: bool, stride: u32| {
+            r.centred = centred;
+            let mut sum = vec![0f32; truth.len()];
+            for frame in 0..9 {
+                r.set_time_seed(7 + stride * frame);
+                r.render_instant_cycles_texture(1, 2, crate::oidn::Quality::Balanced, false).unwrap();
+                let film = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+                sum.iter_mut().zip(film.chunks(4)).for_each(|(sum, c)| *sum += c[3] / 9.);
+            }
+            r.centred = false;
+            let off: Vec<_> = truth.iter().zip(&sum).filter(|(truth, _)| (0.005..0.995).contains(*truth)).map(|(truth, sum)| (sum - truth).powi(2)).collect();
+            (off.iter().sum::<f32>() / off.len() as f32).sqrt()
+        };
+        for stride in [4, 8, 10] {
+            let (same, own) = (apart(false, stride), apart(true, stride));
+            // The guide pass has rays enough in every one of them.
+            assert!(own.max(same) < 0.015, "sheen {sheen}, {stride} apart: {same} became {own}");
+        }
     }
 }

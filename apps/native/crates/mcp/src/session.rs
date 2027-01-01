@@ -42,7 +42,7 @@ fn live_layout(mut saved: Value, live: &Value) -> Value {
     if !live.is_object() {
         return saved;
     }
-    for key in ["workspace", "docks"] {
+    for key in ["workspace", "docks", "window"] {
         if !live[key].is_null() {
             saved[key] = live[key].clone();
         }
@@ -148,6 +148,8 @@ pub(crate) struct Active {
     stage: Option<crate::extensions::Stage>,
     run: String,
     publications: u32,
+    /// What it published and has not removed since.
+    published: std::collections::BTreeSet<String>,
     owner: Option<String>,
     committed: bool,
     external_actions: bool,
@@ -211,10 +213,18 @@ pub struct McpSession {
     rolled_back: bool,
     panel_lease: Option<crate::panel_lease::Lease>,
     pub(crate) aero_project: Option<String>,
+    /// The project this connection last created or opened outside a session:
+    /// its next session works there, whichever window is in front by then.
+    opened: Option<String>,
     aero_revision: Option<u64>,
     /// While a script runs: when its time is up. Its calls wait at most
     /// until then, and nothing it asked for lands after.
     script_deadline: Option<std::time::Instant>,
+    /// While a script runs: the clock its own time is counted on.
+    script_clock: Option<Arc<pm_runtime_v8::Clock>>,
+    /// The extensions a running script published. They stay installed when
+    /// it fails, so the interface it goes back to keeps their panels.
+    pub(crate) script_published: Vec<String>,
     /// While a script runs: Aero's Stop flag (if any), polled alongside
     /// `script_deadline` and `run_revoked()` during waits (pause, exports).
     script_halt: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -232,6 +242,9 @@ pub struct McpSession {
     /// Frames `pm.show` couldn't show this run (past the cap, or unknown):
     /// said in the script's result, never only in pm.show's return.
     pub(crate) script_not_shown: usize,
+    /// The script wrote staged extension files: what already runs is updated
+    /// when it ends.
+    pub(crate) script_wrote: bool,
     /// What the running script watched (`pm.watch`): each watch's digest,
     /// frames and sound, as content blocks for its result.
     pub(crate) script_watched: Vec<Value>,
@@ -408,10 +421,13 @@ impl McpSession {
             hold_note: None,
             panel_lease: None,
             aero_project: None,
+            opened: None,
             aero_revision: None,
             aero_captions: false,
             rolled_back: false,
             script_deadline: None,
+            script_clock: None,
+            script_published: Vec::new(),
             script_halt: None,
             script_live: None,
             connection_lost: Arc::default(),
@@ -419,6 +435,7 @@ impl McpSession {
             deferred: None,
             script_shown: Vec::new(),
             script_not_shown: 0,
+            script_wrote: false,
             script_watched: Vec::new(),
             script_watch_spent: crate::watch::Room::NONE,
             heard: 0.,
@@ -1259,14 +1276,17 @@ impl McpSession {
                 "open_project" if result["recoveryRequired"] != true => args["projectId"].as_str(),
                 _ => None,
             };
-            if let (Some(id), Some(active)) = (opened, self.active.as_mut()) {
-                attach(
-                    active,
-                    &mut host,
-                    id,
-                    self.writer,
-                    self.agent_token.is_some(),
-                )?;
+            if let Some(id) = opened {
+                match self.active.as_mut() {
+                    Some(active) => attach(
+                        active,
+                        &mut host,
+                        id,
+                        self.writer,
+                        self.agent_token.is_some(),
+                    )?,
+                    None => self.opened = Some(id.to_owned()),
+                }
             }
             return Ok(result);
         }
@@ -1296,7 +1316,16 @@ impl McpSession {
                 .ok_or_else(|| Error::unavailable(catalog::backing(name)))?;
             drop(host);
             let agent = agent_name(self.agent_token.as_deref());
-            return publish(session, extensions.as_ref(), args, &self.host, agent);
+            let published = publish(session, extensions.as_ref(), args, &self.host, agent)?;
+            if self.script_deadline.is_some() && published["changeSetId"].is_string() {
+                let ids = published["extensions"].as_array().into_iter().flatten()
+                    .filter_map(|change| Some((change["id"].as_str()?, change["action"] == "removed")));
+                for (id, removed) in ids {
+                    self.script_published.retain(|old| old != id);
+                    if !removed { self.script_published.push(id.to_owned()); }
+                }
+            }
+            return Ok(published);
         }
         if matches!(name, "import_media_to_timeline" | "update_svg_from_file")
             && (session.access == "editor" || session.project.is_none())
@@ -1453,6 +1482,20 @@ impl McpSession {
             } else {
                 crate::extensions::fork(extensions.as_ref(), id, args["forkId"].as_str(), &staging)
             };
+        }
+        if name == "run_command" {
+            pm_shell::control_plane::check_interface_commands(args).map_err(Error::invalid)?;
+        }
+        // pm.ui.bind writes the whole stored map via the shortcuts command.
+        // It may edit bindings, never switch the user's base shortcut scheme.
+        if name == "run_command" && args["command"] == "shortcuts" {
+            let action = &args["args"][0];
+            let current = host.state().settings.get("keymap").map(json_value)
+                .and_then(|v| v["preset"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| pm_shell::keymap::Keymap::default().preset);
+            if action["op"] != "set" || action["value"]["preset"] != current {
+                return Err(Error::invalid("Edit individual shortcuts with pm.ui.bind."));
+            }
         }
         // Every session is an agent's (in-app runs and external MCP clients
         // alike): the user's view, playhead and playback stay theirs. With
@@ -1894,6 +1937,22 @@ impl McpSession {
             host = Automation::fenced(&shared, session.document)?;
             host.composition = composition;
             assert_project(session, &host, &id)?;
+        }
+        // The person goes on editing while an agent runs in the app. Its media
+        // edits start from the project as it is now, as its other edits do
+        // (`defer_if_touched`): they read it fresh, and refused here they
+        // failed until the agent happened to read something. Deleting keeps
+        // the strict check: it could take a layer the agent never saw.
+        if self.agent_token.is_some()
+            && self.aero_revision.is_none()
+            && match name {
+                "import_media" | "replace_media" | "import_media_to_timeline"
+                | "update_svg_from_file" => true,
+                "manage_media" => args["operation"] != "delete",
+                _ => false,
+            }
+        {
+            refresh(session, &mut host, &id, self.writer)?;
         }
         if ["get_project_state", "get_timeline", "list_media"].contains(&name) {
             let mut result = if name == "get_project_state" {
@@ -2776,7 +2835,7 @@ impl McpSession {
                     .as_deref()
                     .and_then(|token| (host.agent_projects.as_ref()?)(token))
             });
-            if pinned.is_some() || host.active_project().is_some() {
+            if pinned.is_some() || self.opened.is_some() || host.active_project().is_some() {
                 "project"
             } else {
                 "app"
@@ -2924,9 +2983,19 @@ impl McpSession {
                 }
                 Some(id)
             }
-            ("project", None) => Some(host.active_project().ok_or_else(|| {
-                Error::invalid("Create or open a project before starting a project session.")
-            })?),
+            ("project", None) => Some(match self.opened.clone() {
+                Some(id) if host.view(&id).is_ok() => id,
+                // Said once: starting again knowingly takes the one in front.
+                Some(_) => {
+                    self.opened = None;
+                    return Err(Error::invalid(
+                        "The project you created or opened has closed. Open it again with open_project, or call start_session again to work in the project that is open now.",
+                    ));
+                }
+                None => host.active_project().ok_or_else(|| {
+                    Error::invalid("Create or open a project before starting a project session.")
+                })?,
+            }),
             _ => None,
         };
         let view = project
@@ -3058,6 +3127,7 @@ impl McpSession {
         self.script_overflow = project
             .as_deref()
             .and_then(|id| host.script_overflow(&state_key(id, owner.as_deref())));
+        self.opened = None;
         self.active = Some(Active {
             project,
             document,
@@ -3071,6 +3141,7 @@ impl McpSession {
             owner: agent(self.agent_token.as_deref(), &host).map(|(run, _)| run),
             run: run_id,
             publications: 1,
+            published: Default::default(),
             committed: false,
             external_actions: false,
             panel_actions: false,
@@ -3507,7 +3578,8 @@ fn publish(
         .stage
         .as_ref()
         .ok_or_else(|| Error::invalid("Extension staging requires project access"))?;
-    let declared = args["extensions"].as_array().cloned().unwrap_or_default();
+    let asked = args["extensions"].as_array().cloned().unwrap_or_default();
+    let (declared, drafts) = crate::extensions::requested(stage, &asked, &session.published)?;
     // Capture the window before promotion can make a new fork or look live.
     // Headless services have no window and simply return None.
     let interface_change = declared.iter().filter(|change| change["action"] != "removed")
@@ -3528,7 +3600,7 @@ fn publish(
         }
     }
     crate::extensions::record_publication(extensions, &declared, None, agent);
-    let record = match crate::extensions::publish(extensions, stage, &declared) {
+    let record = match crate::extensions::publish_beside(extensions, stage, &declared, &drafts) {
         Ok(record) => record,
         Err(error) => {
             if let Some(services) = &interface_services {
@@ -3539,6 +3611,14 @@ fn publish(
         }
     };
     if let Some(record) = &record {
+        for change in &declared {
+            let id = change["id"].as_str().unwrap_or_default();
+            if change["action"] == "removed" {
+                session.published.remove(id);
+            } else {
+                session.published.insert(id.to_owned());
+            }
+        }
         crate::extensions::record_publication(extensions, &declared, record["id"].as_str(), agent);
         // What an agent publishes belongs to the interface mod it builds:
         // the app turns it off with the mod (`mod-extensions.json`).
@@ -3577,10 +3657,16 @@ fn publish(
     session.publications += 1;
     let run = format!("{}-{}", session.run, session.publications);
     let project_name = stage.project.clone();
-    let next = crate::extensions::prepare(extensions, &stage.staging, &project_name, &run)?;
+    let next = crate::extensions::renew(extensions, stage, &drafts, &run)?;
     let staging = next.staging.clone();
     session.stage = Some(next);
     let mut out = json!({"changeSetId":record.as_ref().map(|r| r["id"].clone()),"extensions":declared,"stagingDirectory":staging});
+    if !drafts.is_empty() {
+        out["drafts"] = json!(drafts);
+    }
+    if record.is_none() && declared.is_empty() {
+        out["note"] = json!("Already published with these files: nothing to change.");
+    }
     if record.is_some() {
         let ids: Vec<String> = declared
             .iter()
@@ -3632,7 +3718,7 @@ fn attach_workspace_metadata(
         result["stagingDirectory"] = json!(staging);
         result["apiPackDirectory"] = json!(root.join("api"));
         result["extensionGuide"] = json!(if has_extensions {
-            "Before authoring a new panel, call panel_begin with its title, placement and planned controls. Say where you put it. Send panel_build plan/commit events as you commit controls; after publishing send ready with the registered panelId, or cancel/error on failure. To change the app itself, read api/EXTENSIONS.md, write extensions only in stagingDirectory (folder name = manifest id) and call publish_extensions: it validates, compiles and loads them into the running app."
+            "Use native controls and live theme tokens for new panels by default. Preserve open user panels across interface changes. Before authoring a new panel, call panel_begin with its title, placement and planned controls. Say where you put it. Send panel_build plan/commit events as you commit controls; after publishing send ready with the registered panelId, or cancel/error on failure. To change the app itself, read api/EXTENSIONS.md, write extensions only in stagingDirectory (folder name = manifest id) and call publish_extensions: it validates, compiles and loads them into the running app."
         } else {
             "Extension staging is inert: nothing here activates."
         });

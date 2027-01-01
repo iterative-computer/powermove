@@ -251,7 +251,8 @@ mod tests {
                     window
                         .rendered_frame
                         .debug_bounds
-                        .contains_key("NESTED_MENU")
+                        .get("NESTED_MENU")
+                        .is_some()
                 );
             })
             .unwrap();

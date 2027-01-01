@@ -342,18 +342,25 @@ impl ViewerSource {
         observer: Option<RefineObserver>,
         viewer_frame: Option<ViewerFrameProbe>,
         cache: StudioResourceCache,
+        before: Option<&Self>,
     ) -> Result<Option<std::sync::Arc<Self>>, String> {
         if pm_eval::node::is_str(pm_eval::node::member(doc.root(), "render3d"), "electron") {
             return Ok(None);
         }
         camera.validate()?;
-        let document = DocumentSource::new(doc, media.clone())
+        let mut document = DocumentSource::new(doc, media.clone())
             .with_native_fonts(fonts)
             .with_camera_for(&request.composition, camera)
             .with_refine_observer(observer)
             .with_viewer_frame(viewer_frame)
             .with_resource_cache(cache)
             .with_capture_definitions(renderer.definitions());
+        if let Some(before) = before {
+            before.read(|before| {
+                document.share_captures(before);
+                Ok(())
+            })?;
+        }
         let tier = preview_tier(&document, request, preview)?;
         Ok(Some(std::sync::Arc::new(Self {
             revision: document.revision(),
@@ -387,6 +394,15 @@ impl ViewerSource {
         let changed = *tier != next;
         *tier = next;
         Ok(changed)
+    }
+
+    /// See [`pm_render::Renderer::expect_studio_shots`].
+    pub(crate) fn expect_shots(
+        self: std::sync::Arc<Self>,
+        renderer: &mut pm_render::Renderer,
+        requests: &[SceneRequest],
+    ) -> Result<(), String> {
+        renderer.expect_studio_shots(&pm_studio3d_engine::compositor::Adapter(self), requests, Tier::QualityPlayback)
     }
 
     pub(crate) fn attach(self: &std::sync::Arc<Self>, renderer: &mut pm_render::Renderer) {
@@ -423,8 +439,12 @@ impl SceneSource for ViewerSource {
         self.read(|s| s.scene(request))
     }
 
-    fn moving_scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
-        self.read(|s| s.moving_scene(request))
+    fn moving_scene(
+        &self,
+        request: &SceneRequest,
+        held: &[pm_studio3d_engine::extract::MeshInstance],
+    ) -> Result<SceneInput, String> {
+        self.read(|s| s.moving_scene(request, held))
     }
 
     fn refine_progress(&self, request: &SceneRequest, progress: RefineProgress) -> bool {
@@ -454,6 +474,10 @@ impl SceneSource for ViewerSource {
 
     fn same_shot(&self, one: &SceneRequest, other: &SceneRequest) -> bool {
         self.read(|s| Ok(s.same_shot(one, other))).unwrap_or(true)
+    }
+
+    fn layers_on(&self, request: &SceneRequest) -> Vec<String> {
+        self.read(|s| Ok(s.layers_on(request))).unwrap_or_default()
     }
 
     fn layer_failures(
@@ -539,11 +563,26 @@ pub fn attach_with_export_options(
     fonts:Option<&pm_render::text::host::RenderFonts>,
     video_sequence: bool,
 )->Result<(),String>{
+    attach_frames(renderer, doc, media, composition, quality, scale, fonts, video_sequence, None)
+}
+/// As above, for a delivery that draws every frame of `frames` in turn. Its 3D
+/// frames are each averaged with the ones on either side.
+#[cfg(feature="kernel")]
+#[allow(clippy::too_many_arguments)]
+pub fn attach_frames(
+    renderer:&mut pm_render::Renderer, doc:std::sync::Arc<pm_model::Document>,
+    media:&pm_export::render::MediaPaths, composition:&str,
+    quality:Option<serde_json::Value>, scale:f32,
+    fonts:Option<&pm_render::text::host::RenderFonts>,
+    video_sequence: bool,
+    frames: Option<pm_export::schedule::FrameSchedule>,
+)->Result<(),String>{
     if keep_electron_renderer(renderer, &doc) { return Ok(()); }
     let mut source=DocumentSource::new(doc,media.clone())
         .with_native_fonts(fonts)
         .with_export_render_scale(scale)?
-        .with_video_sequence(video_sequence);
+        .with_video_sequence(video_sequence)
+        .with_frames(frames);
     if let Some(quality)=quality {source=source.with_quality_override(composition,quality)?;}
     attach_source(renderer,source,Tier::QualityLive);Ok(())
 }

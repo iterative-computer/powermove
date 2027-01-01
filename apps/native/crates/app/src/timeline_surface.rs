@@ -20,7 +20,7 @@ use pm_panel_timeline::{
     graph_render::{self, Graph},
     render::{
         BarState, Edge, Frame, Interpolation, Label, Media, ModelPresenter, Op, Rect, Scene, SceneSelection,
-        Viewport, WaveformCache,
+        SelectedGap, Viewport, WaveformCache,
     },
 };
 use std::{
@@ -225,7 +225,7 @@ enum Spec {
     QuickOffsetKeys,
     TextStagger {
         band: pm_panel_timeline::stagger::Band,
-        end: bool,
+        edge: Option<Edge>,
     },
 
 }
@@ -298,8 +298,13 @@ impl TransformBox {
 enum Job {
     Sync,
     RebuildPresentation,
-    Disclosure(String),
+    Disclosure(RowId),
     SelectLayer(String, Mods),
+    SelectAnimator(String, String, Mods),
+    /// A mask, effect, animator, group or property row, by its name.
+    SelectRow(RowId, Mods),
+    /// The rows selected inside layers are no longer.
+    ClearRows,
     /// A layer picked in the viewer comes into view.
     ScrollToLayer(String),
     PaletteSelectLayer {
@@ -692,6 +697,8 @@ pub struct TimelineSurface {
     service_dirty: bool,
     zooming: bool,
     transition_selected: Option<(String, String)>,
+    selected_gap: Option<SelectedGap>,
+    selected_timing: Option<(String, String)>,
     /// The rows a viewport past each edge, and while `sideways` the tracks
     /// and the ruler the tracks' width past each side (`Scene::prepare_native`,
     /// that reach), prepared for the view of the `frame` they follow: what
@@ -956,6 +963,8 @@ impl TimelineSurface {
             service_dirty: true,
             zooming: false,
             transition_selected: None,
+            selected_gap: None,
+            selected_timing: None,
             rows: None,
             rows_handle: ScrollHandle::new(),
             tracks_handle: ScrollHandle::new(),
@@ -1196,6 +1205,8 @@ impl TimelineSurface {
                 let _ = timeline.update(cx, |t, cx| t.cancel_pointer_gesture(cx));
             });
             self.focused_layer = None;
+            self.selected_gap = None;
+            self.selected_timing = None;
             self.pending_scene = None;
             self.key_preview = None;
             self.marquee_selection = None;
@@ -1237,9 +1248,27 @@ impl TimelineSurface {
         true
     }
 
-    pub(crate) fn toggle_disclosure(&mut self, layer: String, cx: &mut Context<Self>) {
-        self.queue.push_back(Job::Disclosure(layer));
+    pub(crate) fn toggle_disclosure(&mut self, row: RowId, cx: &mut Context<Self>) {
+        self.queue.push_back(Job::Disclosure(row));
         self.pump(cx);
+    }
+    /// A row inside a layer (its mask, effect, animator or property) clicked.
+    pub(crate) fn select_row(&mut self, row: RowId, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
+        self.select_gap(None, cx);
+        // Delete takes a selected transition before anything else.
+        if self.transition_selected.is_some() {
+            self.set_transition_selection(None, cx);
+        }
+        self.queue.push_back(Job::SelectRow(row, Self::mods(modifiers)));
+        self.pump(cx);
+    }
+    fn clear_rows(&mut self, cx: &mut Context<Self>) {
+        if self.model.has_row_selection()
+            || self.queue.iter().any(|job| matches!(job, Job::SelectRow(..)))
+        {
+            self.queue.push_back(Job::ClearRows);
+            self.pump(cx);
+        }
     }
     pub fn set_offline_media(&mut self, offline: BTreeSet<String>, cx: &mut Context<Self>) {
         if *self.offline != offline {
@@ -1327,6 +1356,13 @@ impl TimelineSurface {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
+        if id == "delete" && let Some(gap) = self.selected_gap.clone() {
+            self.close_gap(&gap, cx);
+            return;
+        }
+        if id == "deselect" {
+            self.select_gap(None, cx);
+        }
         if id == "delete"
             && let Some((layer, edge)) = self.transition_selected.take()
             && self.model.selection.layers().len() == 1
@@ -1598,6 +1634,7 @@ impl TimelineSurface {
 
     fn start_pointer_gesture(&mut self, cx: &mut Context<Self>) {
         self.cancel_pointer_gesture(cx);
+        self.select_gap(None, cx);
         if self.marquee_selection.take().is_some() {
             self.frame = None;
         }
@@ -2420,6 +2457,17 @@ impl TimelineSurface {
             return;
         }
         let model = built.model.clone();
+        // Gap bounds belong to one projection. An edit, mode switch or
+        // selection from another panel retires the local Delete target.
+        if self.selected_gap.is_some()
+            && (!Arc::ptr_eq(&self.model.index, &model.index)
+                || model.mode != TimelineMode::Tracks
+                || self.model.focused_group != model.focused_group
+                || !model.selection.layers().is_empty()
+                || !model.selection.keys().is_empty())
+        {
+            self.select_gap(None, cx);
+        }
         if built.selection_only {
             self.model = model.clone();
             self.expanded_properties
@@ -2937,7 +2985,7 @@ impl TimelineSurface {
                     break;
                 };
                 let layer = match parse_row(&row.id) {
-                    Ok(RowId::Layer(id)) => id,
+                    Ok(RowId::Layer(id) | RowId::Animator { layer_id: id, .. } | RowId::Text(id) | RowId::Transform(id) | RowId::Section { layer_id: id, .. }) => id,
                     Ok(
                         RowId::Property { layer_id, .. }
                         | RowId::Effect { layer_id, .. }
@@ -3252,7 +3300,7 @@ impl TimelineSurface {
         let scene = self.scene.as_ref()?;
         let row = scene.row_at(y - ruler + self.view.scroll_y)?;
         let layer = match v4::parse_row(&row.id).ok()? {
-            RowId::Layer(id) => id,
+            RowId::Layer(id) | RowId::Animator { layer_id: id, .. } | RowId::Text(id) | RowId::Transform(id) | RowId::Section { layer_id: id, .. } => id,
             RowId::Property { layer_id, .. }
             | RowId::Effect { layer_id, .. }
             | RowId::Path { layer_id, .. } => layer_id,
@@ -3481,10 +3529,7 @@ impl TimelineSurface {
             }
         }
     }
-    /// The work-area handle under a point of the ruler (panel space): its
-    /// grab zone is `WORK_HANDLE_REACH` either side of the edge, the ruler's
-    /// full height; when both edges are that close, the nearer one (v1's
-    /// workAreaHit).
+    /// The work area's handle under the pointer; the closer one wins.
     fn work_handle_at(&self, x: f64, y: f64) -> Option<Spec> {
         let frame = self.frame.as_ref()?;
         if y < 0. || y >= self.tokens.metrics.ruler as f64 || x < self.view.layer_column {
@@ -3516,7 +3561,7 @@ impl TimelineSurface {
     fn on_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let (x, _) = self.local(event.position);
         // The outline can arm a gesture before this same press bubbles to
-        // the canvas. Only the divider owns presses on the name side here.
+        // the canvas. Let the outline finish gestures it already owns.
         if x < self.view.layer_column
             && matches!(
                 self.gesture,
@@ -3530,6 +3575,13 @@ impl TimelineSurface {
             )
         {
             return;
+        }
+        if event.button == MouseButton::Left && self.selected_timing.take().is_some() {
+            if let Some(scene) = &mut self.scene {
+                Arc::make_mut(scene).selected_timing = None;
+            }
+            self.frame = None;
+            cx.notify();
         }
         self.ensure_frame(cx);
         if event.button == MouseButton::Left {
@@ -3735,6 +3787,25 @@ impl TimelineSurface {
             return;
         }
         if x < column && !self.key_at(x, y) {
+            // Below the last row there is no outline item to take a click.
+            // Use the same content coordinates as paint, including expanded
+            // property rows. A drag cancels this release without seeking.
+            let row_y = y - m.ruler as f64 + self.view.scroll_y;
+            if event.button == MouseButton::Left
+                && event.modifiers == Modifiers::none()
+                && x >= 0.
+                && y >= m.ruler as f64
+                && self.scene.as_ref().is_some_and(|scene| row_y >= scene.content_height())
+            {
+                self.gesture = Gesture::Pressed(Press {
+                    origin: event.position,
+                    spec: None,
+                    release: Some(Job::Apply(Plan {
+                        calls: vec![SelectionCall::Clear.user().into()],
+                        ..Default::default()
+                    })),
+                });
+            }
             return;
         }
         if self.tool.get() == pm_panel_timeline::EditTool::Split
@@ -3864,13 +3935,7 @@ impl TimelineSurface {
         // v1 textStagger.hit runs before a clip body's slide.
         let clip_hit = frame.hit_clip(x, y);
         if clip_hit.is_none_or(|(_, edge)| edge.is_none())
-            && let Some(op) = frame.ops.iter().rev().find(|op| {
-                let right = op.bounds.x + op.bounds.width;
-                op.shape == "stagger"
-                    && y >= op.detail["hitTop"].as_f64().unwrap_or(f64::INFINITY)
-                    && y <= op.detail["hitBottom"].as_f64().unwrap_or(f64::NEG_INFINITY)
-                    && ((x - right).abs() < 5. || (op.bounds.x - 2. ..=right).contains(&x))
-            })
+            && let Some((op, edge)) = frame.hit_stagger(x, y)
         {
             if let Ok(band) = serde_json::from_value::<pm_panel_timeline::stagger::Band>(
                 op.detail["band"].clone(),
@@ -3897,12 +3962,11 @@ impl TimelineSurface {
                     self.pump(cx);
                     return;
                 }
-                let end = (x - (op.bounds.x + op.bounds.width)).abs() < 5.;
-                self.queue
-                    .push_back(Job::SelectLayer(band.layer.clone(), mods));
+                self.selected_timing = Some((band.layer.clone(), band.animator.clone()));
+                self.queue.push_back(Job::SelectAnimator(band.layer.clone(), band.animator.clone(), mods));
                 self.gesture = Gesture::Pressed(Press {
                     origin: event.position,
-                    spec: Some(Spec::TextStagger { band, end }),
+                    spec: Some(Spec::TextStagger { band, edge }),
                     release: None,
                 });
                 self.pump(cx);
@@ -4067,7 +4131,7 @@ impl TimelineSurface {
             if y >= ruler && row_at >= 0. {
                 let mut cursor = 0.;
                 for row in self.model.rows() {
-                    let h = if matches!(row.id, RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. }) {
+                    let h = if matches!(row.id, RowId::Property { .. } | RowId::Animator { .. } | RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. }) {
                         self.tokens.metrics.property_row as f64
                     } else {
                         self.tokens.metrics.track_row as f64
@@ -4118,6 +4182,7 @@ impl TimelineSurface {
         cx: &mut Context<Self>,
     ) {
         self.start_pointer_gesture(cx);
+        self.clear_rows(cx);
         self.focused_layer = Some((
             self.model.index.doc_id,
             self.model.index.comp_id.clone(),
@@ -4312,7 +4377,7 @@ impl TimelineSurface {
                 vec![pressed.clone()]
             };
         let multi = initial_ids.len() > 1;
-        let patch = TimelineModel::switch_patch(switch, target);
+        let patch = TimelineModel::switch_patch_at(switch, target, self.delegate.time(cx));
         let mut applied = BTreeSet::new();
         applied.insert(layer.clone());
         applied.insert(pressed.clone());
@@ -4354,6 +4419,7 @@ impl TimelineSurface {
             .iter()
             .position(|row| matches!(&row.id, RowId::Layer(id) if id.as_str() == layer.as_str()));
         let label = match switch {
+            LayerSwitch::MotionBlur => if target { "Enable Motion Blur" } else { "Disable Motion Blur" },
             LayerSwitch::ThreeD => if target { "Enable 3D" } else { "Disable 3D" },
             LayerSwitch::Visible => if target { "Show Layers" } else { "Hide Layers" },
             LayerSwitch::Locked => if target { "Lock Layers" } else { "Unlock Layers" },
@@ -4845,7 +4911,7 @@ impl TimelineSurface {
                         }
                     }
                 }
-                let patch = TimelineModel::switch_patch(switch, target);
+                let patch = TimelineModel::switch_patch_at(switch, target, self.delegate.time(cx));
                 let mut commands = Vec::new();
                 for id in swept {
                     if self.model.switch_eligible(&id, switch)
@@ -5001,7 +5067,6 @@ impl TimelineSurface {
                             return true;
                         }
                     }
-                    Some(Spec::TextStagger { .. }) => {}
                     _ if f32::from(delta.x).hypot(f32::from(delta.y)) < threshold => return true,
                     _ => {}
                 }
@@ -5649,6 +5714,13 @@ impl TimelineSurface {
                         });
                     }
                 } else {
+                    // Resolve only a click. A drag from the same empty space
+                    // still belongs to the marquee.
+                    if !session.in_graph() && self.model.mode == TimelineMode::Tracks {
+                        let (x, y) = self.local(origin);
+                        let gap = self.gap_at(y, self.time_at(x));
+                        self.select_gap(gap, cx);
+                    }
                     self.queue.push_back(Job::Apply(Plan {
                         calls: vec![SelectionCall::Clear.user().into()],
                         ..Default::default()
@@ -5734,6 +5806,53 @@ impl TimelineSurface {
             self.reskim(x, cx);
         }
     }
+    pub(crate) fn has_selected_gap(&self) -> bool {
+        self.selected_gap.is_some()
+    }
+
+    fn gap_at(&self, y: f64, time: f64) -> Option<SelectedGap> {
+        let row = self.scene.as_ref()?.row_at(
+            y - f64::from(self.tokens.metrics.ruler) + self.view.scroll_y,
+        )?;
+        let (area, lane) = pm_panel_timeline::v4::parse_track_row(&row.id)?;
+        let (start, end) = self.model.track_gap(area, lane, time)?;
+        Some(SelectedGap { row: row.id.clone(), start, end })
+    }
+
+    fn select_gap(&mut self, gap: Option<SelectedGap>, cx: &mut Context<Self>) {
+        if self.selected_gap == gap {
+            return;
+        }
+        self.selected_gap = gap;
+        if let Some(scene) = &mut self.scene {
+            Arc::make_mut(scene).selected_gap = self.selected_gap.clone();
+        }
+        self.frame = None;
+        cx.notify();
+    }
+
+    fn close_gap(&mut self, gap: &SelectedGap, cx: &mut Context<Self>) {
+        self.select_gap(None, cx);
+        let Some((area, lane)) = pm_panel_timeline::v4::parse_track_row(&gap.row) else {
+            return;
+        };
+        let time = gap.start.midpoint(gap.end);
+        if self.model.mode != TimelineMode::Tracks
+            || self.model.track_gap(area, lane, time) != Some((gap.start, gap.end))
+        {
+            return;
+        }
+        match self.model.ripple_delete_gap(area, lane, time) {
+            Ok(mut plan) if !plan.calls.is_empty() => {
+                plan.expected_document = Some(self.model.index.doc_id);
+                self.queue.push_back(Job::Apply(plan));
+                self.pump(cx);
+            }
+            Err(err) => self.delegate.report(err.to_string(), cx),
+            _ => {}
+        }
+    }
+
     fn on_context(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_frame(cx);
         let (x, y) = self.local(event.position);
@@ -5781,7 +5900,7 @@ impl TimelineSurface {
                 serde_json::json!({"kind":kind,"layerId":layer,"time":time}),
             )]
         };
-        let mut track_gap: Option<(pm_panel_timeline::tracks::Area, usize, f64)> = None;
+        let mut track_gap = None;
         let context = if let Some(track) = column_track {
             track
         } else if y < ruler {
@@ -5822,12 +5941,8 @@ impl TimelineSurface {
                 .scene
                 .as_ref()
                 .and_then(|s| s.row_at(y - ruler + self.view.scroll_y));
-            if self.model.mode == TimelineMode::Tracks
-                && let Some(hit) = hit
-                && let Some((area, lane)) = pm_panel_timeline::v4::parse_track_row(&hit.id)
-                && self.model.track_gap(area, lane, time).is_some()
-            {
-                track_gap = Some((area, lane, time));
+            if self.model.mode == TimelineMode::Tracks {
+                track_gap = self.gap_at(y, time);
             }
             let row = hit.and_then(|r| pm_panel_timeline::v4::parse_row(&r.id).ok());
             match row {
@@ -5916,18 +6031,9 @@ impl TimelineSurface {
             Box::new(move |index, cx| {
                 if index.is_some()
                     && index == gap_index
-                    && let Some((area, lane, click_time)) = track_gap
+                    && let Some(gap) = &track_gap
                 {
-                    let _ = weak.update(cx, |s, cx| {
-                        match s.model.ripple_delete_gap(area, lane, click_time) {
-                            Ok(plan) if !plan.calls.is_empty() => {
-                                s.queue.push_back(Job::Apply(plan));
-                                s.pump(cx);
-                            }
-                            Err(err) => s.delegate.report(err.to_string(), cx),
-                            _ => {}
-                        }
-                    });
+                    let _ = weak.update(cx, |s, cx| s.close_gap(gap, cx));
                     return;
                 }
                 if let Some(command) = index.and_then(|i| commands.get(&i)).cloned() {
@@ -6189,6 +6295,8 @@ impl TimelineSurface {
         );
     }
     fn layer_menu(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // The menu's Delete is the layer's.
+        self.clear_rows(cx);
         if !self.model.selection.contains(&id) {
             self.queue
                 .push_back(Job::SelectLayer(id.clone(), Mods::default()));
@@ -6408,7 +6516,8 @@ impl TimelineSurface {
         offset.abs() <= m.hit as f64 / 4.
             && y >= m.ruler as f64
             && (offset <= 0.
-                || self.clip_at(x, y).is_none_or(|(_, edge)| edge.is_none()))
+                || (self.clip_at(x, y).is_none_or(|(_, edge)| edge.is_none())
+                    && self.frame.as_ref().and_then(|f| f.hit_stagger(x, y)).is_none()))
     }
 
     /// The layer bar at `(x, y)` and the edge under it, where a bar shows.
@@ -6552,6 +6661,11 @@ impl TimelineSurface {
         } else if self.frame.as_ref().is_some_and(|f| f.hit_layer_key_across(x, y, KEY_REACH, m.row as f64).is_some()) {
             // The owner's rule: no pointing hand; a key keeps the arrow.
             CursorStyle::Arrow
+        } else if clip.as_ref().is_none_or(|(_, edge)| edge.is_none())
+            && let Some((op, edge)) = self.frame.as_ref().and_then(|f| f.hit_stagger(x, y))
+            && op.detail["locked"] != true
+        {
+            if edge.is_some() { CursorStyle::ResizeLeftRight } else { CursorStyle::OpenHand }
         } else if let Some(capsule) = self
             .frame
             .as_ref()
@@ -6713,6 +6827,10 @@ impl TimelineSurface {
             return false;
         }
         self.focused = focused;
+        if !focused {
+            self.select_gap(None, cx);
+            self.clear_rows(cx);
+        }
         if let Some(scene) = self.scene.take() {
             let scene = self.with_focus(scene);
             self.outline.set_scene(Some(scene.clone()));
@@ -6737,6 +6855,9 @@ impl TimelineSurface {
     fn with_focus(&self, scene: Arc<Scene>) -> Arc<Scene> {
         let mut next = Scene::clone(&scene);
         next.focused = self.focused;
+        next.selected_gap = self.selected_gap.clone();
+        next.selected_timing = self.selected_timing.clone()
+            .filter(|(layer, _)| self.model.selection.layers().contains(layer));
         let styles = if self.clip_style_scope.as_ref().is_some_and(|(doc, comp)|
             *doc == self.model.index.doc_id && *comp == self.model.index.comp_id) {
             self.clip_styles.clone()
@@ -6918,19 +7039,22 @@ fn frame_time(model: &TimelineModel, time: f64) -> f64 {
 }
 async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, String> {
     let text = |e: pm_panel_timeline::ClientError| e.to_string();
+    if let Job::SelectAnimator(layer, animator, _) = &job {
+        client.model.select_animator(layer.clone(), animator.clone());
+    }
     match job {
         Job::Sync | Job::RebuildPresentation => {
             client.sync().map_err(text)?;
             client.adopt_view().map_err(text)?;
             Ok(vec![])
         }
-        Job::Disclosure(layer) => {
+        Job::Disclosure(row) => {
             client.sync().map_err(text)?;
             client
                 .model
-                .toggle_disclosure(&layer)
+                .toggle_row_disclosure(&row)
                 .map_err(|error| error.to_string())?;
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(vec![])
         }
         Job::SelectAll(focused) => {
@@ -6951,7 +7075,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 .await
                 .map_err(text)
         }
-        Job::SelectLayer(id, mods) => {
+        Job::SelectLayer(id, mods) | Job::SelectAnimator(id, _, mods) => {
             let calls = if client.model.mode == TimelineMode::Tracks {
                 client.model.select_track_layer(&id, mods).map(|r| r.0)
             } else {
@@ -6966,10 +7090,27 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 .await
                 .map_err(text)
         }
+        Job::SelectRow(row, mods) => {
+            client.sync().map_err(text)?;
+            // A selected transition is Delete's before any row.
+            client.model.transition = None;
+            let calls = client.model.select_row(&row, mods).map_err(|e| e.to_string())?;
+            client
+                .dispatch(Plan {
+                    calls,
+                    ..Default::default()
+                })
+                .await
+                .map_err(text)
+        }
+        Job::ClearRows => {
+            client.model.clear_row_selection();
+            Ok(vec![])
+        }
         Job::ScrollToLayer(layer) => {
             client.sync().map_err(text)?;
             client.model.scroll_to_layer(layer);
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(vec![])
         }
         Job::PaletteSelectLayer { layer, document, composition } => {
@@ -6989,7 +7130,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             }).await.map_err(text)?;
             if client.model.index.comp_id == composition {
                 client.model.reveal_layer(layer);
-                client.publish_view_if_changed().await.map_err(text)?;
+                client.publish_view().await.map_err(text)?;
             }
             Ok(effects)
         }
@@ -7114,6 +7255,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
         }
         Job::FinishMarquee { plan, composition, .. } => {
             client.sync().map_err(text)?;
+            client.model.clear_row_selection();
             if client.model.index.comp_id != composition {
                 return Ok(vec![]);
             }
@@ -7137,6 +7279,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             frames,
             shift,
         } => {
+            client.sync().map_err(text)?;
             let plan = client
                 .model
                 .command(
@@ -7149,7 +7292,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 )
                 .map_err(|e| e.to_string())?;
             let effects = client.dispatch(plan).await.map_err(text)?;
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(effects)
         }
         Job::Menu {
@@ -7157,6 +7300,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             action,
             time,
         } => {
+            client.sync().map_err(text)?;
             let plan = client
                 .model
                 .menu_action(&context, &action, time)
@@ -7164,7 +7308,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             let effects = client.dispatch(plan).await.map_err(text)?;
             // The menu and the Layers | Tracks control drive one state: a
             // mode chosen here reaches the header and the layer column.
-            client.publish_view_if_changed().await.map_err(text)?;
+            client.publish_view().await.map_err(text)?;
             Ok(effects)
         }
         Job::Reveal { layer, keys } => {
@@ -7198,9 +7342,14 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
         }
         Job::Persist(view) => {
             use pm_kernel::state::{StateOp, StateTransaction};
-            let state = client.kernel.state();
-            let mut ui = state.ui.get(&client.project).cloned().unwrap_or_default();
-            let mut timeline = ui.timeline.as_object().cloned().unwrap_or_default();
+            let ui = |timeline| pm_kernel::state::UiState {
+                timeline: Arc::new(pm_model::Value::Object(timeline)),
+                ..Default::default()
+            };
+            // The column goes when none is chosen; the rest is always written.
+            let mut read = pm_model::Map::new();
+            read.insert("nativeLayerColumn", pm_model::Value::Null);
+            let mut timeline = pm_model::Map::new();
             timeline.insert("nativePps", pm_model::Value::from(view.pps));
             timeline.insert("nativeScrollTime", pm_model::Value::from(view.scroll_time));
             timeline.insert("nativeScrollY", pm_model::Value::from(view.scroll_y));
@@ -7209,14 +7358,12 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                     "nativeLayerColumn",
                     pm_model::Value::from(view.layer_column),
                 );
-            } else {
-                timeline.remove("nativeLayerColumn");
             }
-            ui.timeline = Arc::new(pm_model::Value::Object(timeline));
             let pending = client.kernel.state_transaction(StateTransaction {
-                ops: vec![StateOp::Ui {
+                ops: vec![StateOp::UiMerge {
                     project: client.project.clone(),
-                    next: ui,
+                    base: ui(read),
+                    next: ui(timeline),
                 }],
                 ..Default::default()
             });
@@ -7332,7 +7479,7 @@ fn drag_kind(model: &TimelineModel, spec: Spec, time: f64) -> Result<DragKind, S
         Spec::Trim(Edge::Out) => DragKind::TrimOut { ids },
         Spec::Offset => DragKind::QuickOffsetLayers { ids },
         Spec::Keys => DragKind::Keys { ids: keys },
-        Spec::TextStagger { band, end } => DragKind::TextStagger { band, end, time },
+        Spec::TextStagger { band, edge } => DragKind::TextStagger { band, edge, time },
         Spec::QuickOffsetKeys => {
             let groups: Vec<Vec<String>> = model
                 .index
@@ -7523,6 +7670,10 @@ impl ModelPresenter for Presenter<'_> {
         match row {
             RowId::Layer(id) => id.clone(),
             RowId::Property { channel, .. } => channel.clone(),
+            RowId::Animator { animator, .. } => animator.clone(),
+            RowId::Text(_) => "Text".into(),
+            RowId::Transform(_) => "Transform".into(),
+            RowId::Section { section, .. } => section.clone(),
             RowId::Effect { effect, .. } => effect.clone(),
             RowId::Path { path, .. } => path.clone(),
         }
@@ -7606,19 +7757,24 @@ impl ModelPresenter for Presenter<'_> {
         }) {
             return vec![];
         }
-        crate::text_host::query(self.published, |q| {
-            let layout = q.text_layout(None, &layer.id, time)?;
-            let lines: Vec<pm_model::JsString> = layout
-                .get("lines")
+        let layout = crate::text_host::query(self.published, |q| q.text_layout(None, &layer.id, time));
+        let lines: Vec<pm_model::JsString> = match layout {
+            Ok(layout) => layout.get("lines")
                 .and_then(pm_model::Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|l| {
-                    l.get("text")
-                        .and_then(pm_model::Value::as_str)
-                        .map(Into::into)
-                })
-                .collect();
+                .filter_map(|l| l.get("text").and_then(pm_model::Value::as_str).map(Into::into))
+                .collect(),
+            // A font can still be loading. Keep the timing strip editable
+            // using explicit line breaks until measured wrapping is available.
+            Err(pm_kernel::QueryError::NeedsFonts) => {
+                let Some(text) = node.get("d").and_then(|d| d.get("text")) else { return vec![] };
+                let value = text.get("v").unwrap_or(text).to_value();
+                value.as_str().unwrap_or_default().split('\n').map(Into::into).collect()
+            }
+            Err(_) => return vec![],
+        };
+        crate::text_host::query(self.published, |q| {
             let mut bands = Vec::new();
             for animator in raw.as_array().into_iter().flatten() {
                 if animator["enabled"] == false
@@ -7645,7 +7801,7 @@ impl ModelPresenter for Presenter<'_> {
                         return Ok(0.);
                     }
                     Ok(
-                        q.evaluate(None, &layer.id, &format!("ta.{id}.{key}"), time)?
+                        q.evaluate_property(None, &layer.id, &format!("ta.{id}.{key}"), time)?
                             .as_f64()
                             .filter(|v| v.is_finite())
                             .unwrap_or(0.),
@@ -7751,7 +7907,9 @@ fn build_with(
     // property via keyProperty:s) change the row window. Start fetching its
     // outline while the scene is built, then swap after checking row IDs.
     let outline_requested = outline.is_some_and(|(runtime, previous_mode, disclosure, previous_model)| {
-        let rows_changed = previous_model.is_some_and(|old| old.rows() != model.rows());
+        let rows_changed = previous_model.is_some_and(|old| {
+            old.rows() != model.rows() || old.selected_rows() != model.selected_rows()
+        });
         (disclosure || model.mode != previous_mode || rows_changed)
             && runtime.update_timeline_outline(model.clone(), true)
     });
@@ -7797,8 +7955,10 @@ fn build_with(
 fn same_timeline_layout(old: &TimelineModel, next: &TimelineModel) -> bool {
     Arc::ptr_eq(&old.index, &next.index)
         && std::ptr::eq(old.rows(), next.rows())
+        && old.selected_rows() == next.selected_rows()
         && old.mode == next.mode
         && old.chrome == next.chrome
+        && old.visible_columns == next.visible_columns
         && old.graph_display == next.graph_display
         && old.graph_mode == next.graph_mode
         && old.graph_focus == next.graph_focus
@@ -8096,10 +8256,10 @@ impl Render for TimelineSurface {
         let rows_ruler = ruler;
         let layout_bar = Self::bar_of(self.body, &self.tokens, self.dock(), self.show_footer, self.header_band);
         {
-            // The layer names stop above the change bar's band, as the rows do.
-            let docked = (layout_bar - ruler).max(0.);
+            // Share the complete measured inset, including a visible footer
+            // or docked change bar. A hidden footer consumes no rows.
             let outline = self.outline.clone();
-            cx.defer(move |cx| outline.set_dock(docked, cx));
+            cx.defer(move |cx| outline.set_dock(layout_bar, cx));
         }
         let fixed_tokens = self.tokens.clone();
         let fixed_controls = self.controls.clone();
@@ -8661,15 +8821,15 @@ impl Render for TimelineSurface {
                                 let covered = |o: &Op| {
                                     o.id.starts_with("time:")
                                         && pins.iter().filter(|p| p.shape == "cut-pin").any(|p| {
-                                            let half = pm_panel_timeline::changes::text_width(
+                                            let width = pm_panel_timeline::changes::text_width(
                                                 o.text.as_deref().unwrap_or_default(),
                                                 o.font_size,
-                                            ) / 2.;
-                                            // Where the label stands: centred,
-                                            // kept clear of its `minX`.
-                                            let left = (o.bounds.x + o.bounds.width / 2. - half)
+                                            );
+                                            // Where the label stands: over its
+                                            // dot, kept clear of its `minX`.
+                                            let left = (o.bounds.x + (o.bounds.width - width) / 2.)
                                                 .max(o.detail["minX"].as_f64().unwrap_or(f64::MIN));
-                                            left < p.bounds.x + p.bounds.width + 2. && left + 2. * half > p.bounds.x - 2.
+                                            left < p.bounds.x + p.bounds.width + 2. && left + width > p.bounds.x - 2.
                                         })
                                 };
                                 paint_ops_where_with_controls(
@@ -10893,6 +11053,30 @@ fn paint_with_controls(
                 None => diamond(area, color, window),
             }
         }
+        // An eased key: two triangles meeting at its middle.
+        "hourglass" => {
+            let glass = |area: Bounds<Pixels>, ink: Rgba, window: &mut Window| {
+                let (l, r) = (area.origin.x + area.size.width * 0.06, area.right() - area.size.width * 0.06);
+                let waist = area.size.width * 0.1;
+                let c = area.center();
+                let mut path = PathBuilder::fill();
+                path.move_to(point(l, area.origin.y));
+                path.line_to(point(r, area.origin.y));
+                path.line_to(point(c.x + waist, c.y));
+                path.line_to(point(r, area.bottom()));
+                path.line_to(point(l, area.bottom()));
+                path.line_to(point(c.x - waist, c.y));
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, ink);
+                }
+            };
+            if let Some(keyline) = op.detail["keyline"].as_u64() {
+                let w = px(op.detail["keylineWidth"].as_f64().unwrap_or(1.) as f32);
+                glass(area.dilate(w), rgb(keyline as u32), window);
+            }
+            glass(area, color, window);
+        }
         // Snap guide pin with a flat top and pointed foot.
         "snap-pin" => {
             let (l, r) = (area.origin.x, area.origin.x + area.size.width);
@@ -11168,6 +11352,29 @@ fn paint_with_controls(
                 };
                 let lane_h = (floor - inner_top) / peaks.len().max(1) as f32;
                 let mask = window.content_mask().bounds;
+                let bars = d["bars"] == true;
+                // The bars begin where the clip's name ends.
+                let named = d["nameX"].as_f64().filter(|_| bars).map_or(f32::MIN, |x| {
+                    let name = op.text.clone().unwrap_or_default();
+                    let run = TextRun {
+                        len: name.len(),
+                        font: Font {
+                            family: pm_design::TEXT_FONT.into(),
+                            weight: FontWeight(t.strip_name_weight() as f32),
+                            ..window.text_style().font()
+                        },
+                        color: rgb_to_hsla(color),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                        letter_spacing: None,
+                    };
+                    let width = window
+                        .text_system()
+                        .shape_line(name.into(), px(t.typography.body), &[run])
+                        .width;
+                    f32::from(origin.x) + x as f32 + f32::from(width).min(b.width as f32 * 0.4) + 12.
+                });
                 let first = (((f32::from(mask.left()) - x0) * per).floor().max(0.) as usize)
                     .saturating_sub(1);
                 let last = (((f32::from(mask.right()) - x0) * per).ceil().max(0.) as usize) + 2;
@@ -11176,6 +11383,13 @@ fn paint_with_controls(
                     let lane_floor = inner_top + (lane + 1) as f32 * lane_h;
                     let end_at = last.min(values.len());
                     if first >= end_at {
+                        continue;
+                    }
+                    if bars {
+                        let area = (lane_floor - lane_h, lane_floor);
+                        if let Some(path) = wave_bars(values, first, end_at, x0, per, named, area, &inside) {
+                            window.paint_path(path, shade(tone, strength));
+                        }
                         continue;
                     }
                     let values = &values[first..end_at];
@@ -11389,15 +11603,15 @@ fn paint_with_controls(
                 }
             }
             let y = b.y + (b.height - f32::from(height) as f64) / 2.;
-            // Centred labels (the ruler's) keep clear of `minX`.
             let x = if op.detail["align"] == "center" {
-                let x = b.x + (b.width - f32::from(line.width) as f64) / 2.;
-                x.max(op.detail["minX"].as_f64().unwrap_or(f64::MIN))
+                b.x + (b.width - f32::from(line.width) as f64) / 2.
             } else if op.detail["align"] == "right" {
                 b.x + b.width - f32::from(line.width) as f64
             } else {
                 b.x
-            };
+            }
+            // The ruler's labels keep clear of `minX`.
+            .max(op.detail["minX"].as_f64().unwrap_or(f64::MIN));
             let origin = at(x, y.max(b.y));
             match cut {
                 // Nothing past the room: the fade has ended there.
@@ -11653,7 +11867,7 @@ pub fn default_layer_column(m: &pm_design::Metrics) -> f64 {
 const V1_LEAST_LAYER_COLUMN: f64 = 320.;
 /// The narrowest the layer column goes: 0 when hidden via `showHeaders: false`
 /// or `gutterWidth: 0`, the explicit narrow width when overridden below 320 pt,
-/// else a layer row's number, disclosure, kind badge, name and switches.
+/// else a layer row's disclosure, kind badge, name and switches.
 pub fn least_layer_column(m: &pm_design::Metrics) -> f64 {
     if m.layer_column <= 0.5 {
         return 0.0;
@@ -11662,7 +11876,8 @@ pub fn least_layer_column(m: &pm_design::Metrics) -> f64 {
         return m.layer_column as f64;
     }
     let (gap, hit) = (m.gap as f64, m.hit as f64);
-    // Insets and the gaps between number, disclosure, badge and name.
+    // Insets, the gaps between disclosure, badge and name, and the three
+    // switches before them.
     let room = 2. * gap + 4. * gap;
     let row = room + hit + hit + m.kind_badge as f64 + 3. * hit + 4. * hit;
     row.max(V1_LEAST_LAYER_COLUMN).ceil()
@@ -12044,6 +12259,47 @@ mod wave_cache_tests {
         timeline_closed();
         WAVE_CACHE.with(|c| assert_eq!((c.borrow().entries.len(), c.borrow().bytes), (0, 0)));
     }
+}
+
+/// Bars two points apart, as tall either side of the lane's middle: a bar is
+/// the loudest of the columns it stands for.
+#[allow(clippy::too_many_arguments)]
+fn wave_bars(
+    values: &[f32],
+    first: usize,
+    end: usize,
+    x0: f32,
+    per: f32,
+    from: f32,
+    (top, floor): (f32, f32),
+    inside: &dyn Fn(f32) -> (f32, f32),
+) -> Option<Path<Pixels>> {
+    const PITCH: f32 = 3.;
+    const WIDTH: f32 = 1.6;
+    let step = ((PITCH * per).round() as usize).max(1);
+    let middle = (top + floor) / 2.;
+    let reach = ((floor - top) / 2. - 3.).max(1.);
+    let fill = (point(0., 1.), point(0., 1.), point(0., 1.));
+    let mut path = Path::new(point(px(x0), px(middle)));
+    let mut at = first - first % step;
+    while at < end {
+        let x = x0 + at as f32 / per;
+        let loud = values[at..(at + step).min(end)].iter().copied().fold(0., f32::max);
+        at += step;
+        let (ceiling, ground) = inside(x);
+        if x < from || ground <= ceiling {
+            continue;
+        }
+        let half = (loud.clamp(0., 1.) * reach).max(0.75);
+        let (a, b) = ((middle - half).max(ceiling), (middle + half).min(ground));
+        if a >= b {
+            continue;
+        }
+        let corner = |x: f32, y: f32| point(px(x), px(y));
+        path.push_triangle((corner(x, a), corner(x, b), corner(x + WIDTH, a)), fill);
+        path.push_triangle((corner(x + WIDTH, a), corner(x, b), corner(x + WIDTH, b)), fill);
+    }
+    (!path.vertices.is_empty()).then_some(path)
 }
 
 /// Fill between the rounded strip floor and the softened heights. The

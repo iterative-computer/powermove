@@ -12,6 +12,7 @@ import { lineagesFor, toListing, toPublisher } from '../dto';
 import { canViewDetail } from '../lifecycle';
 import { requirePublisher, requireSession } from './session';
 import { enforce } from '../abuse';
+import { leaveNews } from '../newsletter';
 import { cancelSubscriptionsNow } from '../billing/checkout';
 export const me = new Hono<Env>()
   .get('/', async (c) => {
@@ -150,6 +151,7 @@ export const me = new Hono<Env>()
           );
         }
       }
+      await leaveNews(tx, s.userId);
       await tx.delete(user).where(eq(user.id, s.userId));
     });
     await dropIcon(c.var.data.db, c.env.ICONS, was?.avatarKey ?? null);

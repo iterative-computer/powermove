@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::SceneExt;
 use crate::bvh::{self, WideNode};
 use crate::math::{Vec3, v3};
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, packed_corners};
 use crate::scene::{GpuMaterial, GpuTri, Prepared, Scene};
 
 pub use pm_render::scene3d::provider::SceneRequest;
@@ -33,13 +33,21 @@ pub trait SceneSource: Send + Sync {
     /// False across a cut to another camera: neither the picture of the frame
     /// before nor the blur of this one reaches over it.
     fn same_shot(&self, _one: &SceneRequest, _other: &SceneRequest) -> bool { true }
+    /// The 3D layers that are on at a time, from the top. Where these change, a
+    /// video frame cannot be laid over the one beside it.
+    fn layers_on(&self, _request: &SceneRequest) -> Vec<String> { vec![] }
     /// False while a viewer looks around the scene on its own (Viewport),
     /// rather than through the composition's camera.
     fn through_shot(&self, _request: &SceneRequest) -> bool { true }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String>;
     /// The same scene while someone scrubs, looks around or plays it. Very
     /// fine shapes that are worked out anew for every picture may be coarser.
-    fn moving_scene(&self, request: &SceneRequest) -> Result<SceneInput, String> { self.scene(request) }
+    /// `held` is what the last picture left on the GPU: a scene with the same
+    /// meshes in the same order loads nothing, so one that something has just
+    /// left may keep it, too small to be seen.
+    fn moving_scene(&self, request: &SceneRequest, _held: &[MeshInstance]) -> Result<SceneInput, String> {
+        self.scene(request)
+    }
     /// Optional layer transforms before rounding for the GPU. They only hint
     /// which layers to guard when capturing light paths for moving objects.
     fn layer_motion_hints(&self, _request: &SceneRequest, _layers: &[String]) -> Vec<Option<[f64; 16]>> {
@@ -81,17 +89,17 @@ pub struct FinalQuality {
     pub max_bounces: u32,
     pub caustics: bool,
     pub denoise: bool,
-    /// Draft uses the spatial GPU filter; Final retains OIDN.
-    pub fast_denoise: bool,
+    /// Off for a reference picture, which tests compare a video with.
     pub half_resolution_guides: bool,
-    /// True when authored via the explicit `custom` quality preset (not a
-    /// built-in Draft/Preview/Final/Cinema preset).
+    /// Has sampling bounds of its own instead of the usual ones.
     pub custom: bool,
+    /// Shows what its rays found, which are many more. The export quality High.
+    pub high: bool,
 }
 impl FinalQuality {
-    /// Explicit Cinema preset: retains full adaptive path tracing.
+    /// A reference picture: retains full adaptive path tracing.
     pub fn unhurried(&self) -> bool {
-        !self.fast_denoise && !self.half_resolution_guides
+        !self.half_resolution_guides
     }
 
     /// Authored custom quality or explicit high-sample / zero-threshold policy
@@ -101,7 +109,7 @@ impl FinalQuality {
         // budget, not a request for a reference render. Treating every custom
         // preset as strict sent whole video exports down the per-frame
         // adaptive path (30+ s a frame at 1080p).
-        !self.fast_denoise
+        !self.high
             && (self.noise_threshold == 0.0
                 || self.min_samples >= 32
                 || (self.max_samples >= 256 && self.noise_threshold <= 0.03))
@@ -111,6 +119,14 @@ impl FinalQuality {
     /// frame, whose fixed passes do not count samples one by one.
     pub fn video_passes(&self) -> u32 {
         if self.custom { (self.max_samples / 128).clamp(1, 16) } else { 1 }
+    }
+
+    /// How many times the few rays of a preview a native video frame takes, a
+    /// scene of this kind needing `least`. Finely textured things in many lamps
+    /// gain from four, and little more from eight. Most shots need fewer, as
+    /// refine.wgsl adds rays where they are missed.
+    pub fn video_scale(&self, least: u32) -> u32 {
+        (least * self.video_passes()).max(4)
     }
 
     pub fn validate(self) -> Result<Self, String> {
@@ -419,8 +435,44 @@ pub(crate) struct RtStreamJob {
     tri_count: usize,
 }
 
+impl RtStreamJob {
+    /// The same triangles would be written, but for where their corners are and
+    /// what those carry. Counts, materials and places in the buffers all hold.
+    fn same_slots(&self, other: &Self) -> bool {
+        let palette = |j: &Self| j.material_palette.clone();
+        self.tri_offset == other.tri_offset
+            && self.tri_count == other.tri_count
+            && self.material == other.material
+            && palette(self) == palette(other)
+            && self.same_faces(other)
+    }
+
+    /// Each triangle names the same one of the mesh's materials.
+    fn same_faces(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.mesh, &other.mesh) || self.mesh.triangle_materials == other.mesh.triangle_materials
+    }
+
+    fn same_corners(&self, other: &Self) -> bool {
+        fn same<T: bytemuck::Pod>(a: &[T], b: &[T]) -> bool {
+            bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b)
+        }
+        let (a, b) = (&self.mesh, &other.mesh);
+        (Arc::ptr_eq(a, b)
+            || (same(&a.positions, &b.positions)
+                && same(&a.indices, &b.indices)
+                && same(&a.normals, &b.normals)
+                && same(&a.uvs, &b.uvs)
+                && same(&a.colors, &b.colors)))
+            && match (&self.attributes, &other.attributes) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.same_bytes(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 pub(crate) struct RtGeometryStream {
-    jobs: Vec<RtStreamJob>,
+    jobs: Arc<Vec<RtStreamJob>>,
     total_tris: usize,
 }
 
@@ -431,7 +483,7 @@ impl RtGeometryStream {
     /// when meshes have uniform materials (avoiding a 244 MB full-scene scan).
     pub(crate) fn material_tri_counts(&self, mat_count: usize) -> Vec<u32> {
         let mut counts = vec![0u32; mat_count];
-        for job in &self.jobs {
+        for job in self.jobs.iter() {
             let mesh = &job.mesh;
             if mesh.triangle_materials.is_empty() {
                 if let Some(c) = counts.get_mut(job.material) {
@@ -495,9 +547,7 @@ impl RtGeometryStream {
                         let uv = [uvs[i0], uvs[i1], uvs[i2]];
                         let tan = crate::packing::tangent(p, uv);
                         let dst = written + k;
-                        out_positions[dst * 3] = p[0].to4(0.);
-                        out_positions[dst * 3 + 1] = p[1].to4(0.);
-                        out_positions[dst * 3 + 2] = p[2].to4(0.);
+                        out_positions[dst * 3..dst * 3 + 3].copy_from_slice(&packed_corners(p));
                         out_tris[dst] = GpuTri {
                             n: [
                                 normals[i0].to4(PACKED_WHITE),
@@ -530,9 +580,7 @@ impl RtGeometryStream {
                         };
                         let tan = crate::packing::tangent(p, uv);
                         let dst = written + k;
-                        out_positions[dst * 3] = p[0].to4(0.);
-                        out_positions[dst * 3 + 1] = p[1].to4(0.);
-                        out_positions[dst * 3 + 2] = p[2].to4(0.);
+                        out_positions[dst * 3..dst * 3 + 3].copy_from_slice(&packed_corners(p));
                         out_tris[dst] = GpuTri {
                             n: [
                                 normals[i0].to4(PACKED_WHITE),
@@ -566,9 +614,7 @@ impl RtGeometryStream {
                         has_vertex_alpha = true;
                     }
                     let dst = written + k;
-                    out_positions[dst * 3] = p[0].to4(0.);
-                    out_positions[dst * 3 + 1] = p[1].to4(0.);
-                    out_positions[dst * 3 + 2] = p[2].to4(0.);
+                    out_positions[dst * 3..dst * 3 + 3].copy_from_slice(&packed_corners(p));
                     out_tris[dst] = tri;
                 }
             }
@@ -749,6 +795,33 @@ fn rigid_joins(parts: &[MeshInstance]) -> Vec<bool> {
     }).collect()
 }
 
+/// Note the numbers that the materials of `there` have in `here`, unless one of
+/// them has another already.
+fn renumber(materials: &mut [Option<u32>], here: &[RtStreamJob], there: &[RtStreamJob]) -> bool {
+    let mut pairs = Vec::new();
+    for (a, b) in here.iter().zip(there) {
+        match (&a.material_palette, &b.material_palette) {
+            _ if a.mesh.triangle_materials.is_empty() => pairs.push((b.material, a.material)),
+            (Some(a), Some(b)) if a.len() == b.len() => pairs.extend(b.iter().copied().zip(a.iter().copied())),
+            (None, None) => pairs.extend(a.mesh.triangle_materials.iter().map(|&m| (m as usize, m as usize))),
+            _ => return false,
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    let agrees = pairs.windows(2).all(|p| p[0].0 != p[1].0)
+        && pairs.iter().all(|&(old, new)| materials.get(old).is_some_and(|m| m.is_none_or(|m| m as usize == new)));
+    if agrees {
+        for (old, new) in pairs {
+            materials[old] = Some(new as u32);
+        }
+    }
+    agrees
+}
+
+/// More than this at once goes through the full upload, which is made for it.
+const PATCH_TRIANGLES: usize = 400_000;
+
 pub struct Extracted {
     pub(crate) rt_joins: Vec<bool>,
     pub(crate) world_generation: u64,
@@ -765,6 +838,9 @@ pub struct Extracted {
     pub(crate) geometry_digest: [u64; 4],
     pub(crate) digest_ready: bool,
     pub(crate) rt_stream: Option<RtGeometryStream>,
+    /// What fills the streamed buffers, in order. The meshes themselves are
+    /// the scene's own: this keeps no copy of them.
+    rt_jobs: Arc<Vec<RtStreamJob>>,
     pub prepared: Prepared,
     /// Stable first-appearance order; indices are exactly the shader's IDs.
     pub layers: Vec<String>,
@@ -776,6 +852,80 @@ impl Extracted {
         self.rt_joins.is_empty() || (parts.len() == self.rt_joins.len() + 1
             && self.rt_joins.iter().zip(parts.windows(2))
                 .all(|(&join, pair)| !join || same_placement(&pair[0], &pair[1])))
+    }
+
+    /// The meshes to write again over those of `old`, as indices into the
+    /// geometries, when everything else keeps its place in the buffers. One
+    /// moving cloth must not send the million triangles around it again.
+    /// `None` when too much differs for that.
+    pub(crate) fn patch_of(&self, old: &Self) -> Option<Vec<usize>> {
+        let ranges = |e: &Self| -> Option<Vec<(u32, u32)>> {
+            Some(e.prepared.instancing.as_ref()?.geometries.iter().map(|g| (g.first_vertex, g.vertex_count)).collect())
+        };
+        if self.rt_stream.is_none()
+            || old.rt_jobs.is_empty()
+            || self.triangle_count != old.triangle_count
+            || self.position_count != old.position_count
+            || self.rt_jobs.len() != old.rt_jobs.len()
+            || ranges(self)? != ranges(old)?
+            || !self.rt_jobs.iter().zip(old.rt_jobs.iter()).all(|(a, b)| a.same_slots(b))
+        {
+            return None;
+        }
+        let geometries = &self.prepared.instancing.as_ref()?.geometries;
+        let mut dirty = Vec::new();
+        let mut triangles = 0;
+        for (job, _) in self.rt_jobs.iter().zip(old.rt_jobs.iter()).filter(|(a, b)| !a.same_corners(b)) {
+            // Primitives joined into one geometry are written together.
+            let index = geometries.partition_point(|g| g.first_vertex as usize <= job.tri_offset * 3).checked_sub(1)?;
+            if dirty.last() != Some(&index) {
+                dirty.push(index);
+                triangles += geometries[index].vertex_count as usize / 3;
+            }
+        }
+        (triangles <= PATCH_TRIANGLES).then_some(dirty)
+    }
+
+    /// The meshes of `old` that are here too, for when others came or went.
+    /// `None` when most of it has to be written anyway.
+    pub(crate) fn kept_from(&self, old: &Self) -> Option<pm_studio::gpu::KeptMeshes> {
+        self.rt_stream.as_ref()?;
+        let before = &old.prepared.instancing.as_ref()?.geometries;
+        let now = &self.prepared.instancing.as_ref()?.geometries;
+        // Primitives joined into one geometry are its triangles together.
+        fn jobs<'a>(all: &'a [RtStreamJob], g: &pm_studio::gpu::RtGeometry) -> &'a [RtStreamJob] {
+            let at = |vertex: u32| all.partition_point(|j| j.tri_offset * 3 < vertex as usize);
+            &all[at(g.first_vertex)..at(g.first_vertex + g.vertex_count)]
+        }
+        let mut unclaimed: HashMap<Vec<usize>, Vec<usize>> = HashMap::new();
+        let counts = |jobs: &[RtStreamJob]| jobs.iter().map(|j| j.tri_count).collect::<Vec<_>>();
+        for (index, g) in before.iter().enumerate().rev() {
+            unclaimed.entry(counts(jobs(&old.rt_jobs, g))).or_default().push(index);
+        }
+        let mut materials = vec![None; old.prepared.materials.len()];
+        let mut written = 0;
+        let mut from = Vec::with_capacity(now.len());
+        for g in now {
+            let here = jobs(&self.rt_jobs, g);
+            let found = unclaimed.get_mut(&counts(here)).and_then(|list| {
+                // The next one in order is nearly always it.
+                let at = list.iter().rposition(|&index| {
+                    let there = jobs(&old.rt_jobs, &before[index]);
+                    here.iter().zip(there).all(|(a, b)| a.same_faces(b) && a.same_corners(b))
+                        && renumber(&mut materials, here, there)
+                })?;
+                Some(list.remove(at))
+            });
+            if found.is_none() {
+                written += g.vertex_count as usize / 3;
+            }
+            from.push(found);
+        }
+        (written <= PATCH_TRIANGLES && written * 2 <= self.triangle_count).then(|| pm_studio::gpu::KeptMeshes {
+            from,
+            old: before.clone(),
+            materials: materials.iter().enumerate().map(|(i, m)| m.unwrap_or(i as u32)).collect(),
+        })
     }
 
     /// Ensure `geometry_digest` is populated (computing from `rt_stream` if
@@ -1004,9 +1154,7 @@ fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>, build_bvh: 
     let mut tris = Vec::with_capacity(face_count);
     for &i in &order {
         let p = corners[i as usize];
-        positions.push(p[0].to4(0.));
-        positions.push(p[1].to4(0.));
-        positions.push(p[2].to4(0.));
+        positions.extend(packed_corners(p));
         tris.push(raw[i as usize]);
     }
     let wide = bvh::widen(&nodes);
@@ -1467,6 +1615,7 @@ impl Extractor {
         let mut geometry_digest = [0u64; 4];
         let mut digest_ready = true;
         let mut rt_stream = None;
+        let mut rt_jobs = Arc::default();
         let position_count = triangle_count * 3;
         let blas_node_count;
         let sdata_len;
@@ -1485,6 +1634,7 @@ impl Extractor {
             materials = std::mem::take(&mut previous.materials);
             geometry_digest = old.geometry_digest;
             digest_ready = old.digest_ready;
+            rt_jobs = old.rt_jobs.clone();
             blas_node_count = old.blas_node_count;
             sdata_len = old.sdata_len;
         } else {
@@ -1545,7 +1695,7 @@ impl Extractor {
                 positions = Vec::new();
                 tris = Vec::new();
                 digest_ready = triangle_count == 0;
-                let jobs = upload_jobs
+                let jobs: Vec<_> = upload_jobs
                     .iter()
                     .map(|job| RtStreamJob {
                         mesh: job.instance.mesh.clone(),
@@ -1556,8 +1706,9 @@ impl Extractor {
                         tri_count: self.cache[&job.key].tri_count,
                     })
                     .collect();
+                rt_jobs = Arc::new(jobs);
                 rt_stream = Some(RtGeometryStream {
-                    jobs,
+                    jobs: rt_jobs.clone(),
                     total_tris: triangle_count,
                 });
             }
@@ -1646,6 +1797,7 @@ impl Extractor {
             geometry_digest,
             digest_ready,
             rt_stream,
+            rt_jobs,
             prepared: Prepared {
                 instancing: Some(pm_studio::geometry::Instancing {
                     geometries,

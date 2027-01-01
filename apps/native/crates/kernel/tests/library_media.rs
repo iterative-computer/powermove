@@ -1,7 +1,7 @@
 //! Media the first launch moved into the library's `Media Store`: provenance
 //! survives into exports and files, and Undo-only references travel.
 //! All projects and bytes here are synthetic.
-mod common;
+use crate::common;
 use pm_kernel::{persistence::DiskFormat, session::*, *};
 use pm_model::json::parse;
 use sha2::{Digest, Sha256};

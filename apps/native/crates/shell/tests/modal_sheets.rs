@@ -176,6 +176,77 @@ fn main() {
         host.set_extension_toolbar_mods(&[]);
         assert_eq!(ids(), editor);
     }
+    fn home_project_controls(host: &mut Host) {
+        use objc2_app_kit::{NSAccessibility, NSButton, NSView};
+        fn button(view: &NSView, id: &str) -> Option<Retained<NSButton>> {
+            for child in view.subviews().to_vec() {
+                if let Some(b) = child.downcast_ref::<NSButton>()
+                    && NSAccessibility::accessibilityIdentifier(b)
+                        .is_some_and(|value| value.to_string() == id)
+                {
+                    return child.downcast().ok();
+                }
+                if let Some(found) = button(&child, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let strip = host.window.toolbar().unwrap().items().iter()
+            .find(|i| i.itemIdentifier().to_string() == "title").unwrap().view().unwrap();
+        let back = || button(&strip, "shell.toolbar.backToProject");
+        let close = || button(&strip, "shell.toolbar.closeProject");
+        let original = pm_shell::tabs_mode();
+        for tabs in [false, true] {
+            pm_shell::set_tabs_mode(tabs);
+            host.set_document_metadata("Solstice", "", true, None);
+            assert!(back().is_none() && close().is_none());
+            host.set_home(true);
+            let b = back().unwrap();
+            let c = close().unwrap();
+            assert_eq!(NSAccessibility::accessibilityLabel(&*b).unwrap().to_string(), "Back to Solstice");
+            assert!(b.title().to_string().contains("Esc"));
+            assert!(b.frame().size.width < c.frame().origin.x);
+            assert!(c.toolTip().unwrap().to_string().contains("Solstice"));
+            assert!(button(&strip, "shell.toolbar.tab").is_none());
+            let root = unsafe { host.window.contentView().unwrap().superview() }.unwrap();
+            root.layoutSubtreeIfNeeded();
+            for control in [&b, &c] {
+                let size = control.bounds().size;
+                let center = NSPoint::new(size.width / 2., size.height / 2.);
+                let point = control.convertPoint_toView(center, None);
+                let hit = root.hitTest(point).expect("button is visible");
+                assert_eq!(hit.downcast_ref::<NSButton>(), Some(&**control));
+            }
+            unsafe {
+                b.performClick(None);
+                c.performClick(None);
+            }
+            let mut hidden = pm_shell::ToolbarOverride::default();
+            hidden.apply_patch(&serde_json::json!({"home": {"visible": false}})).unwrap();
+            host.apply_toolbar_override(&hidden);
+            assert!(back().is_none() && close().is_none());
+            host.apply_toolbar_override(&pm_shell::ToolbarOverride::default());
+            assert!(back().is_some() && close().is_some());
+            host.set_pages(vec![("settings".into(), "Settings".into())], Some(0));
+            assert!(back().is_none() && close().is_none());
+            host.set_pages(vec![], None);
+            host.set_document_metadata(&"Long name ".repeat(30), "", false, None);
+            let limit = pm_design::tab::MAX + host.tokens.metrics.control;
+            assert!(back().unwrap().frame().size.width <= f64::from(limit));
+            host.set_document_metadata("Untitled", "", false, None);
+            assert!(back().unwrap().title().to_string().contains("Untitled"));
+            // Close while already browsing, then open a project named Home.
+            host.set_home_title();
+            assert!(back().is_none() && close().is_none());
+            host.set_document_metadata("Home", "", false, None);
+            assert!(back().is_some() && close().is_some());
+            host.set_home(false);
+            assert!(back().is_none() && close().is_none());
+        }
+        pm_shell::set_tabs_mode(original);
+        host.set_document_metadata("Untitled", "", false, None);
+    }
     /// The commands the menu bar offers now: every row the shell answers for
     /// (its tag is the row's place in `menu::menus`, separators counted).
     fn offered() -> BTreeSet<String> {
@@ -265,6 +336,12 @@ fn main() {
                 wait(800).await;
                 export_toolbar(&mut host.borrow_mut());
                 home_toolbar(&mut host.borrow_mut());
+                home_project_controls(&mut host.borrow_mut());
+                wait(200).await;
+                let actions: Vec<_> = heard.borrow().iter()
+                    .filter(|name| matches!(name.as_str(), "leaveHome" | "closeProject" | "closeTab"))
+                    .cloned().collect();
+                assert_eq!(actions, ["leaveHome", "closeProject", "leaveHome", "closeProject"]);
                 tool_segments(&mut host.borrow_mut());
                 // Nothing over the editor: the project's commands are offered
                 // (else the checks below would prove nothing).

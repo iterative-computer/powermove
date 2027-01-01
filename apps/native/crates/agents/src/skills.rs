@@ -366,6 +366,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn editor_guidance_uses_targeted_edits() {
+        let guide = find_in(None, "customize-editor").unwrap();
+        for text in [crate::AGENT_INSTRUCTIONS, crate::AGENT_CALLS, guide.text.as_str()] {
+            assert!(text.contains("targeted"));
+            for example in ["after-effects", "davinci-resolve", "flat-square", "applyPreset", "setPreset", "controls.preset"] {
+                assert!(!text.contains(example), "editor guidance suggests {example}");
+            }
+        }
+    }
+
+    /// "Like After Effects" is asked as often as "1:1", and means the same:
+    /// that editor's look, checked against a picture of it until it matches.
+    #[test]
+    fn an_editor_they_name_is_matched_without_saying_one_to_one() {
+        let build = find_in(None, "build-extensions").unwrap().text;
+        let (_, steps) = build.split_once("## Another editor's window").unwrap();
+        for rule in ["\"Like After Effects\"", "See it first", "ask again", "Draw every part yourself", "the first capture is never the last"] {
+            assert!(steps.contains(rule), "missing: {rule}");
+        }
+        let customize = find_in(None, "customize-editor").unwrap().text;
+        for text in [crate::AGENT_INSTRUCTIONS, customize.as_str()] {
+            assert!(!text.contains("1:1 copy"), "the look is no longer only for a 1:1 copy");
+        }
+    }
+
     /// Lean guides (w254): what good looks like, the calls that get there and
     /// how to check. A skill and a clip read must fit one 16 KB return.
     #[test]
@@ -377,10 +403,14 @@ mod tests {
                 // Behaviour per editor (keys, timeline, pages, workflows)
                 // and its checks, not only a look.
                 "mash-editors" => 10 * 1024,
-                // Every route to an interface change, once in every prompt.
-                "customize-editor" => 5 * 1024,
+                // Every route to an interface change, screens and tweaks
+                // included, once in every prompt.
+                "customize-editor" => 6656,
                 // Timing, look and the calls; and every kind of extension.
-                "motion" | "build-extensions" => 4608,
+                "motion" => 4608,
+                // Effects, panels, whole-window interfaces, and the steps for
+                // one like another editor.
+                "build-extensions" => 7 * 1024,
                 _ => 2560,
             };
             assert!(

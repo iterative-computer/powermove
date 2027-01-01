@@ -18,6 +18,7 @@ for (const project of [undefined, { id: "p", name: "Fixture" }])
       "storage",
       "agents",
       "transcription",
+      "interface",
       "extensions",
       "privacy",
       "about",
@@ -557,7 +558,6 @@ test("Shortcuts: found by command, menu or key, and its rows send their actions"
   });
   const { model, actions } = fixture({
     shortcuts: {
-      preset: "after-effects",
       changed: false,
       rows: [
         row(

@@ -244,6 +244,7 @@ pub enum PrimitiveBatch {
     Quads {
         range: Range<usize>,
         smoothed: bool,
+        erases: bool,
     },
     Paths {
         range: Range<usize>,
@@ -332,8 +333,9 @@ impl PrimitiveBatch {
                 if *smoothed { "smoothed " } else { "" },
                 range.len()
             ),
-            Self::Quads { range, smoothed } => format!(
-                "{}quads ({})",
+            Self::Quads { range, smoothed, erases } => format!(
+                "{}{}quads ({})",
+                if *erases { "erasing " } else { "" },
                 if *smoothed { "smoothed " } else { "" },
                 range.len()
             ),

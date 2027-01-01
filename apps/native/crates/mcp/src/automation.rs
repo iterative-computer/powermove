@@ -1,4 +1,6 @@
 use crate::{Error, Result, json_value, model};
+pub use pm_exports::project::{composition_snapshot, export_projection};
+pub(crate) use pm_exports::project::{document_json, working_document};
 use pm_kernel::session::{SessionHandle, SessionSource, ShellCall, ShellReply};
 use pm_kernel::{
     Ack, ActorHistoryMark, Call, Caller, Command, Kernel, KernelConfig, KernelEvent, KernelHandle,
@@ -556,6 +558,7 @@ impl Automation {
             options,
             directory: self.exports.clone(),
             cancel: Arc::default(),
+            by: "Agent".into(),
         })
     }
     pub(crate) fn original_view(&self, id: &str) -> Result<ProjectView> {
@@ -695,7 +698,7 @@ impl Automation {
         }
         Ok(project)
     }
-    fn project_identity(&self, id: &str) -> Result<Value> {
+    pub(crate) fn project_identity(&self, id: &str) -> Result<Value> {
         // Only the response metadata needs a Unicode projection. An unrelated
         // opaque authored field may contain any JavaScript UTF-16 code units.
         let view = self.view(id)?;
@@ -1280,16 +1283,15 @@ impl Automation {
         pm_kernel::model::set_new_project_output(&mut value, output, peak)
             .map_err(Error::invalid)?;
         if let Some(host) = self.app() {
-            host.open(id.clone(), SessionSource::New(model(&value)))?;
+            host.open(id.clone(), SessionSource::Created(model(&value)))?;
         } else {
             let reply = self.shell(ShellCall::Open {
                 id: id.clone(),
-                source: SessionSource::New(model(&value)),
+                source: SessionSource::Created(model(&value)),
                 electron_profile: None,
             })?;
             self.adopt(reply)?;
         }
-        self.save_library(&id)?;
         let mut result = json!({"projectId":id,"name":name,"width":w,"height":h,"fps":fps,"duration":dur,"output":output.id()});
         if output.hdr() {
             result["masteringPeak"] = json!(peak);
@@ -1690,7 +1692,7 @@ impl Automation {
             .exports
             .join(format!("{}-{}.pmv", name, pm_kernel::new_id("export")));
         let session = self.session(id)?;
-        let mut plan = match &self.backend {
+        let plan = match &self.backend {
             Backend::Owned(kernel) => {
                 kernel.prepare_session_export(session, view.document, path.clone())
             }
@@ -1705,29 +1707,7 @@ impl Automation {
             .app()
             .map(|host| host.project_extensions(plan.doc_id))
             .unwrap_or_default();
-        let bundle = plan
-            .root()
-            .map(|root| {
-                crate::project_extensions::collect_from_library(
-                    root,
-                    &self.state().for_project(id),
-                    &self.profile,
-                    &scope,
-                )
-            })
-            .unwrap_or_default();
-        bundle.add_to(&mut plan).map_err(Error::invalid)?;
-        let receipt = plan.run().map_err(Error::kernel)?;
-        if !receipt.unavailable_links.is_empty() {
-            return Err(Error::unavailable(
-                "original media unavailable for complete portable project export",
-            ));
-        }
-        bundle.trust_all(&self.profile);
-        let mut result = json!({"path":path,"projectId":id});
-        if !bundle.entries.is_empty() {
-            result["requiredExtensions"] = json!(bundle.entries);
-        }
+        let result = write_project_file(plan, id, &path, &self.state(), &self.profile, &scope)?;
         self.emit(id, "saved");
         Ok(result)
     }
@@ -2084,77 +2064,35 @@ impl ActorAutomation {
 #[path = "layout_tests.rs"]
 mod layout_tests;
 
-/// A published document as the realized project JSON tools read, with its
-/// revision.
-pub(crate) fn document_json(snapshot: &pm_kernel::Snapshot) -> Result<Value> {
-    let mut project = json_value(&pm_model::canonical::realize_project(working_document(
-        snapshot,
-    )?));
-    project["revision"] = json!(snapshot.revision);
-    Ok(project)
-}
-
-// Also exclude the retired field from snapshots supplied in memory, before
-// converting any nodes to owned values (file ingress already skips it).
-pub(crate) fn working_document(snapshot: &pm_kernel::Snapshot) -> Result<pm_model::Value> {
-    let root = snapshot
+/// Writes a prepared export with the extensions its project needs, and says
+/// what the file is.
+pub(crate) fn write_project_file(
+    mut plan: pm_kernel::SavePlan,
+    id: &str,
+    path: &std::path::Path,
+    state: &StateSnapshot,
+    profile: &std::path::Path,
+    scope: &crate::app_host::ProjectExtensions,
+) -> Result<Value> {
+    let bundle = plan
         .root()
-        .ok_or_else(|| Error::invalid("Missing document"))?;
-    let pm_model::NodeKind::Object(members) = root.kind() else {
-        return Err(Error::invalid("Invalid project"));
-    };
-    let mut project = pm_model::Map::new();
-    for (key, node) in members.iter() {
-        if key.as_str() != Some("native3dHistoryArchive") {
-            project.insert(key.clone(), node.to_value());
-        }
+        .map(|root| {
+            crate::project_extensions::collect_from_library(root, &state.for_project(id), profile, scope)
+        })
+        .unwrap_or_default();
+    bundle.add_to(&mut plan).map_err(Error::invalid)?;
+    let receipt = plan.run().map_err(Error::kernel)?;
+    if !receipt.unavailable_links.is_empty() {
+        return Err(Error::unavailable(
+            "original media unavailable for complete portable project export",
+        ));
     }
-    Ok(pm_model::Value::Object(project))
-}
-
-#[cfg(test)]
-mod retired_archive_projection_tests {
-    #[test]
-    fn an_in_memory_snapshot_does_not_expose_the_recovery_archive() {
-        let value = pm_model::json::parse(r#"{"id":"P","w":640,"h":360,"layers":[],"native3dHistoryArchive":{"obsolete":true},"scene":{"keep":42}}"#).unwrap();
-        let snapshot = pm_kernel::Snapshot {
-            doc_id: 0,
-            revision: 0,
-            document: std::sync::Arc::new(pm_model::Document::new(Some(value), 0)),
-        };
-        let p = super::document_json(&snapshot).unwrap();
-        assert!(p.get("native3dHistoryArchive").is_none());
-        assert_eq!(p["scene"]["keep"], 42);
+    bundle.trust_all(profile);
+    let mut result = json!({"path":path,"projectId":id});
+    if !bundle.entries.is_empty() {
+        result["requiredExtensions"] = json!(bundle.entries);
     }
-}
-
-/// Change only a private snapshot's projection; never publish navigation.
-pub fn composition_snapshot(snapshot: &Snapshot, comp: &str) -> Result<Snapshot> {
-    let root = snapshot
-        .root()
-        .ok_or_else(|| Error::invalid("Missing document"))?;
-    if snapshot.open_comp().is_none() && snapshot.render_comp() == comp {
-        return Ok(snapshot.clone());
-    }
-    if pm_kernel::model::comp_node(root, Some(comp)).is_none() {
-        return Err(Error::invalid(format!("Unknown compositionId: {comp}")));
-    }
-    let mut document = (*snapshot.document).clone();
-    document
-        .apply_ops(&[pm_model::Op::Leaf(pm_model::patch::Patch::set(
-            vec!["compId".into()],
-            pm_model::Value::from(comp),
-        ))])
-        .map_err(Error::kernel)?;
-    Ok(Snapshot {
-        // A projection retains the publication's revision; navigation is not
-        // an authored edit and must not look like a newer engine document.
-        document: Arc::new(pm_model::Document::from_root(
-            document.root().cloned(),
-            snapshot.revision,
-        )),
-        ..snapshot.clone()
-    })
+    Ok(result)
 }
 
 /// One effect parameter as an agent needs it before setting it: its key, its

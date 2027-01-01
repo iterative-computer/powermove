@@ -245,8 +245,8 @@ edited_fork!(
     edited_fork_timeline,
     "timeline",
     "panel.tsx",
-    "<Header frame={f} send={send} />",
-    "<Header frame={f} send={send} /><text>Custom Timeline</text>",
+    "<Head frame={f} send={send} />",
+    "<><Head frame={f} send={send} /><text>Custom Timeline</text></>",
     "Custom Timeline"
 );
 edited_fork!(
@@ -269,8 +269,8 @@ edited_fork!(
     edited_fork_assets,
     "assets",
     "index.tsx",
-    "{searchOpen && view ? (",
-    "<text>Custom Project</text>{searchOpen && view ? (",
+    "<ToolbarItem\n            id=\"media-import\"",
+    "<text>Custom Project</text><ToolbarItem\n            id=\"media-import\"",
     "Custom Project"
 );
 edited_fork!(
@@ -301,9 +301,17 @@ edited_fork!(
     edited_fork_easing,
     "easing",
     "panel.tsx",
-    r#"<div role="toolbar" label="Easing tools" style={toolbar}>"#,
-    r#"<text>Custom Easing</text><div role="toolbar" label="Easing tools" style={toolbar}>"#,
+    "          {PANEL_TITLE}\n        </text>",
+    "          {PANEL_TITLE}\n        </text><text>Custom Easing</text>",
     "Custom Easing"
+);
+edited_fork!(
+    edited_fork_outliner,
+    "outliner",
+    "panel.tsx",
+    "3D objects, lights and cameras in this composition appear here.",
+    "Custom Outliner",
+    "Custom Outliner"
 );
 edited_fork!(
     edited_fork_export,
@@ -1254,4 +1262,14 @@ fn panel_header_fork_pixels_order_and_failure() {
     runtime.close();
     actor.shutdown();
     fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
+fn screen_forks_can_replace_the_whole_native_screen() {
+    for screen in pm_builtins::SCREENS {
+        publish_fork(screen, Some(("mount.tsx",
+            r#"<div id="screen.sidebar" role="group" label="Navigation" />
+      <div id="screen.content" role="group" label="Content" />"#,
+            "<text>My own screen</text>", "My own screen")));
+    }
 }

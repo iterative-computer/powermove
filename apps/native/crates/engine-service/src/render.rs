@@ -34,6 +34,19 @@ pub(crate) const CACHED_OUTPUT_FRAMES: u64 = 8;
 /// a frame dearer than its time (a scene cut in, a still decoded) may take
 /// before one is dropped.
 const PLAYING_AHEAD_SECONDS: f64 = 0.15;
+/// How long before a cut its 3D scene is begun: a garden of a million
+/// triangles takes over a second while the shot before it plays on, and three
+/// where Metal has not compiled its pipelines on this Mac before.
+#[cfg(feature = "kernel")]
+const SHOT_AHEAD_SECONDS: f64 = 5.;
+/// Frames without 3D this near to some keep its scene on the GPU: hundreds of
+/// megabytes, but making it anew stops playback for a third of a second, and
+/// for several while its pipelines were never compiled.
+#[cfg(feature = "kernel")]
+const STUDIO_NEAR_SECONDS: f64 = 10.;
+/// Closer than this, the cut gets there first.
+#[cfg(feature = "kernel")]
+const SHOT_LEAST_SECONDS: f64 = 0.1;
 /// The frames that may wait drawn ahead when each shows for `frame` seconds:
 /// none while they are drawn at their turn only, or while memory is short.
 fn playing_ahead(frame: Option<f64>, pressure: crate::memory::Pressure) -> usize {
@@ -712,6 +725,10 @@ pub struct Engine {
     camera_motion: bool,
     #[cfg(feature = "kernel")]
     studio_source: Option<Arc<crate::studio::ViewerSource>>,
+    /// The frames now have no 3D, but some do nearby: its models, structures
+    /// and pipelines stay on the GPU.
+    #[cfg(feature = "kernel")]
+    studio_parked: bool,
     #[cfg(feature = "kernel")]
     studio_source_view: crate::studio::ViewCamera,
     #[cfg(feature = "kernel")]
@@ -1209,6 +1226,16 @@ impl Engine {
             crate::memory::pressure_relief();
             maintained.released = true;
         }
+        #[cfg(feature = "kernel")]
+        if self.renderer.holds_studio_shots() && !self.keeps_studio_shots() {
+            self.renderer.release_studio_shots();
+            maintained.released = true;
+        }
+        #[cfg(feature = "kernel")]
+        if self.studio_parked && !self.keeps_studio_shots() {
+            self.drop_studio_source();
+            maintained.released = true;
+        }
         if !self.idle_released && self.last_frame.elapsed() >= Duration::from_secs(2) {
             self.release_idle_memory();
             maintained.released = true;
@@ -1227,6 +1254,11 @@ impl Engine {
             self.budgeted_extra,
             self.renderer.kept_decoders(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_studio_shots(&self) -> bool {
+        self.renderer.holds_studio_shots()
     }
 
     #[cfg(test)]
@@ -1255,6 +1287,7 @@ impl Engine {
         #[cfg(feature = "kernel")]
         {
             self.studio_source = None;
+            self.studio_parked = false;
             self.studio_source_preview = None;
             // A previous project's worker may still finish an import. Its
             // results must never repopulate the next project's cache.
@@ -1321,6 +1354,10 @@ impl Engine {
         }
         self.renderer
             .set_memory_pressure(pressure == crate::memory::Pressure::Critical);
+        #[cfg(feature = "kernel")]
+        if pressure == crate::memory::Pressure::Critical {
+            self.renderer.release_studio_shots();
+        }
         let request = self.memory_request.swap(u64::MAX, Ordering::AcqRel);
         let mut surfaces = self.surface_bytes();
         let share = self.memory_client.grant();
@@ -1762,6 +1799,8 @@ impl Engine {
             #[cfg(feature = "kernel")]
             studio_source: None,
             #[cfg(feature = "kernel")]
+            studio_parked: false,
+            #[cfg(feature = "kernel")]
             studio_source_view: Default::default(),
             #[cfg(feature = "kernel")]
             studio_source_preview: None,
@@ -1980,6 +2019,103 @@ impl Engine {
                     .warm_models(pending, 64 * 1024 * 1024);
             })
             .ok();
+    }
+
+    /// Whether 3D shots that are not on screen stay ready: until memory runs
+    /// short, or the app is out of sight for a minute.
+    #[cfg(feature = "kernel")]
+    fn keeps_studio_shots(&self) -> bool {
+        match crate::memory::pressure() {
+            crate::memory::Pressure::Critical => false,
+            // The next shot is needed in a moment either way.
+            _ if self.visible_playback => true,
+            crate::memory::Pressure::Normal => {
+                self.last_frame.elapsed() < Duration::from_secs(60) || app_in_front()
+            }
+            _ => false,
+        }
+    }
+
+    /// Playing on from `spec`, at `speed`, and around in `turns` if it loops,
+    /// cuts to other 3D models may come soon: they are loaded on another thread,
+    /// and a heavy one is made as a whole, for the frame that needs it to find it
+    /// done.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn expect_studio_shots(&mut self, scene: &Scene, spec: &FrameSpec, speed: f64, turns: Option<pm_protocol::common::TickRange>) {
+        if speed <= 0.
+            || pm_eval::node::is_str(pm_eval::node::member(scene.doc.root(), "render3d"), "electron")
+            || spec.output.is_zoomed()
+            || !self.keeps_studio_shots()
+        {
+            return;
+        }
+        let ticks = |seconds: f64| (seconds * speed * pm_protocol::common::TICKS_PER_SECOND as f64) as i64;
+        let now = spec.time.get();
+        let (least, ahead) = (ticks(SHOT_LEAST_SECONDS), ticks(SHOT_AHEAD_SECONDS));
+        let activity = self.studio_activity(scene);
+        // The shot of a cut this near may be waiting to be taken: one made
+        // for a later cut would take its place.
+        if !activity.shots_in_play(now, now + least, turns).is_empty() {
+            return;
+        }
+        let shots = activity.shots_in_play(now + least, now + ahead, turns);
+        if shots.is_empty() {
+            return;
+        }
+        let size = spec.render_size();
+        let extent = |comp: &str| {
+            let comp = pm_eval::Comp::resolve(&scene.doc, comp).ok()?;
+            let side = |key| pm_eval::node::number(comp.node().get(key)).filter(|v| *v >= 1.);
+            Some((side("w")?, side("h")?))
+        };
+        let own = if shots.iter().any(|shot| shot.nested.is_some()) { extent(&scene.comp) } else { None };
+        let requests: Vec<_> = shots.into_iter().map(|shot| {
+            // A nested one is drawn at its own size, as much smaller as this one.
+            let (width, height) = shot.nested.as_deref().and_then(|comp| {
+                let ((w, h), (outer_w, outer_h)) = (extent(comp)?, own?);
+                let scaled = |side: f64, outer: f64, drawn: u32| ((side / outer * f64::from(drawn)).round() as u32).max(1);
+                Some((scaled(w, outer_w, size.width), scaled(h, outer_h, size.height)))
+            }).unwrap_or((size.width, size.height));
+            crate::studio::SceneRequest {
+                composition: shot.nested.unwrap_or_else(|| scene.comp.clone()),
+                revision: scene.doc.revision(),
+                ticks: shot.ticks,
+                width,
+                height,
+                still: None,
+            }
+        }).collect();
+        if self.studio_source.is_some() && !self.renderer.needs_studio_shots(&requests) {
+            return;
+        }
+        // A source of its own: what one last read says which frame it was for.
+        let source = crate::studio::ViewerSource::new(
+            &self.renderer,
+            scene.doc.clone(),
+            scene.media.as_ref(),
+            &requests[0],
+            crate::studio::Preview::Playback,
+            self.studio_view.clone(),
+            self.fonts.as_ref(),
+            None,
+            self.studio_viewer_frame.clone(),
+            self.studio_resources.clone(),
+            self.studio_source.as_deref(),
+        );
+        if let Ok(Some(source)) = source {
+            if self.studio_source.is_none() {
+                // Nothing in 3D was drawn yet: the frame that is first to
+                // draw some attaches its own.
+                source.attach(&mut self.renderer);
+                self.renderer.park_studio();
+                self.studio_source = Some(source.clone());
+                self.studio_source_view = self.studio_view.clone();
+                self.studio_source_preview = Some(crate::studio::Preview::Playback);
+                self.studio_content = None;
+                self.studio_parked = true;
+            }
+            let _ = source.expect_shots(&mut self.renderer, &requests);
+        }
     }
 
     pub(crate) fn draws_studio(&mut self, scene: &Scene, time: Ticks) -> bool {
@@ -2293,11 +2429,11 @@ impl Engine {
     }
     #[cfg(feature = "kernel")]
     pub(crate) fn start_export_calibration(
-        &mut self, scene: &Scene, time: Ticks, size: Size, frames: u64, render_scale:f32,wake:std::sync::mpsc::SyncSender<()>,
+        &mut self, scene: &Scene, time: Ticks, size: Size, frames: u64, render_scale:f32,high:bool,wake:std::sync::mpsc::SyncSender<()>,
     ) -> Result<crate::export_estimate::Calibration> {
         self.sync_studio(scene, time)?;
         crate::export_estimate::Calibration::new(
-            self.gpu.device.clone(), self.gpu.queue.clone(), scene, time, size, frames,render_scale,
+            self.gpu.device.clone(), self.gpu.queue.clone(), scene, time, size, frames,render_scale,high,
             self.renderer.definitions(), self.fonts.as_ref(),wake,
         ).map_err(anyhow::Error::msg)
     }
@@ -2403,14 +2539,24 @@ impl Engine {
             self.effects_edition = Some(edition);
         }
         self.check_frame_interrupt()?;
+        // Going by what is flat, playback comes to the next 3D scene with all
+        // that it can use of the last one, and not to a cold start.
+        #[cfg(feature = "kernel")]
+        {
+            if !studio && self.studio_source.is_some() && self.studio_is_near(scene, time) {
+                self.studio_parked = true;
+                self.renderer.park_studio();
+                self.prewarm_scene(scene, edition);
+                return Ok(());
+            }
+            if std::mem::take(&mut self.studio_parked)
+                && self.studio_content.as_ref() == Some(&key)
+                && let Some(source) = &self.studio_source
+            {
+                source.attach(&mut self.renderer);
+            }
+        }
         if self.studio_content.as_ref() != Some(&key) {
-            let prewarm_key = (
-                edition,
-                scene.content,
-                scene.comp.clone(),
-                self.resources.generation,
-            );
-            let need_prewarm = self.prewarm_key.as_ref() != Some(&prewarm_key);
             #[cfg(feature = "kernel")]
             {
                 if studio {
@@ -2435,6 +2581,7 @@ impl Engine {
                         self.studio_progress.clone(),
                         self.studio_viewer_frame.clone(),
                         self.studio_resources.clone(),
+                        self.studio_source.as_deref(),
                     )
                     .map_err(anyhow::Error::msg)?;
                     if let Some(source) = &self.studio_source {
@@ -2446,18 +2593,7 @@ impl Engine {
                 self.studio_source_view = self.studio_view.clone();
                 self.studio_source_preview = self.studio_source.as_ref().map(|_| self.studio_preview);
             }
-            if need_prewarm && !self.drag_frame {
-                // Background program compilation (effects + custom GLSL shader
-                // layers) runs off the frame thread, so large scenes benefit
-                // from priming them ahead of playback without blocking the
-                // current frame. Synchronous core/text pipeline priming stays
-                // restricted to smaller scenes and standalone renders.
-                if self.frame_interrupt.is_none() || !large_scene(scene) {
-                    self.renderer.prewarm(&scene.doc);
-                }
-                self.renderer.prewarm_programs_for(&scene.doc, &scene.comp);
-                self.prewarm_key = Some(prewarm_key);
-            }
+            self.prewarm_scene(scene, edition);
             self.studio_content = Some(key);
         }
         #[cfg(feature = "kernel")]
@@ -2493,6 +2629,42 @@ impl Engine {
             }
         }
         Ok(())
+    }
+    /// Has the programs of a scene not seen before made, off this thread.
+    fn prewarm_scene(&mut self, scene: &Scene, edition: u64) {
+        let key = (
+            edition,
+            scene.content,
+            scene.comp.clone(),
+            self.resources.generation,
+        );
+        if self.drag_frame || self.prewarm_key.as_ref() == Some(&key) {
+            return;
+        }
+        // Background program compilation (effects + custom GLSL shader
+        // layers) runs off the frame thread, so large scenes benefit
+        // from priming them ahead of playback without blocking the
+        // current frame. Synchronous core/text pipeline priming stays
+        // restricted to smaller scenes and standalone renders.
+        if self.frame_interrupt.is_none() || !large_scene(scene) {
+            self.renderer.prewarm(&scene.doc);
+        }
+        self.renderer.prewarm_programs_for(&scene.doc, &scene.comp);
+        self.prewarm_key = Some(key);
+    }
+    #[cfg(feature = "kernel")]
+    fn drop_studio_source(&mut self) {
+        self.studio_parked = false;
+        self.studio_content = None;
+        self.studio_source_preview = None;
+        if self.studio_source.take().is_some() {
+            self.renderer.set_studio_source(None, Default::default());
+        }
+    }
+    /// Whether a flat frame at `time` keeps what the 3D near it needs.
+    #[cfg(feature = "kernel")]
+    fn studio_is_near(&mut self, scene: &Scene, time: Ticks) -> bool {
+        self.keeps_studio_shots() && self.studio_activity(scene).near(time.get(), STUDIO_NEAR_SECONDS)
     }
     /// The output tone of `scene`'s frames as its media are now observed:
     /// what the disk render cache's identity takes
@@ -7224,6 +7396,10 @@ fn keep_paused_decoders() -> bool {
     if std::env::var_os("PM_KEEP_PAUSED_DECODERS").is_some_and(|v| v == "0") {
         return false;
     }
+    app_in_front()
+}
+
+fn app_in_front() -> bool {
     let app = objc2_app_kit::NSRunningApplication::currentApplication();
     app.isActive() && !app.isHidden()
 }
@@ -7254,7 +7430,7 @@ mod layer_drag_profile {
         use pm_scene3d::{schema::Role, service::new_layer};
         use serde_json::json;
 
-        let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":4,"layers":[]});
+        let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":30,"layers":[]});
         let mut object = new_layer(
             &comp, "sphere", "Sphere", Role::Object,
             json!({"object":{"source":{"primitive":"sphere"}}}), json!({}), true, None, 0.,
@@ -7289,15 +7465,19 @@ mod layer_drag_profile {
             ).unwrap().unwrap();
             frame.commit();
             frame.complete().unwrap();
-            assert!(engine.studio_source.is_none());
             assert_eq!(engine.renderer.studio_counters(), Default::default());
         };
         draw_inactive(&mut engine, Ticks::ZERO);
+        assert!(engine.studio_source.is_none());
         engine.studio_preview(crate::studio::Preview::Fast);
         engine.sync_studio(&scene, Ticks::from_whole_seconds(1)).unwrap();
         assert!(engine.studio_source.is_some());
         let registrations = engine.effects_registered;
+        // It stays for a while, for when playback comes back to it.
         draw_inactive(&mut engine, Ticks::from_whole_seconds(3));
+        assert!(engine.studio_source.is_some());
+        draw_inactive(&mut engine, Ticks::from_whole_seconds(20));
+        assert!(engine.studio_source.is_none());
         assert_eq!(engine.effects_registered, registrations);
     }
 

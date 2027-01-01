@@ -2269,6 +2269,76 @@ fn let_through(gate: &Gate) {
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
 }
+/// A stalled connection fails only at its 30-second deadline. The page says
+/// it is slow well before that, with a way to ask again (#514).
+#[::core::prelude::v1::test]
+fn a_load_that_runs_long_says_so_and_can_be_tried_again() {
+    use crate::store_window::SLOW_LOAD;
+    let f = fixture();
+    let (svc, gate) = held(&f);
+    let mut test = TestAppContext::single();
+    let (view, cx) = open(&mut test, svc);
+    let pass = |cx: &mut VisualTestContext, time| {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    };
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("store-skeleton").is_some());
+    pass(cx, SLOW_LOAD - Duration::from_millis(100));
+    assert!(cx.debug_bounds("store-slow").is_none());
+    pass(cx, Duration::from_millis(200));
+    assert!(cx.debug_bounds("store-slow").is_some());
+    assert!(cx.debug_bounds("store-skeleton").is_some());
+
+    // Trying again is a new load, quiet until it runs long too.
+    click(cx, "store-retry");
+    assert!(cx.debug_bounds("store-skeleton").is_some());
+    assert!(cx.debug_bounds("store-slow").is_none());
+    pass(cx, SLOW_LOAD + Duration::from_millis(100));
+    assert!(cx.debug_bounds("store-slow").is_some());
+
+    // Both requests now answer, and the list takes the notice's place.
+    let_through(&gate);
+    shown(cx, "store-row-soft-glow");
+    assert!(cx.debug_bounds("store-slow").is_none());
+
+    // An extension's own page does the same.
+    *gate.0.lock().unwrap() = false;
+    click(cx, "store-row-soft-glow");
+    assert!(cx.debug_bounds("store-slow").is_none());
+    pass(cx, SLOW_LOAD + Duration::from_millis(100));
+    assert!(cx.debug_bounds("store-slow").is_some());
+    let_through(&gate);
+    settle(&view, cx, "detail", |v| {
+        v.detail.as_ref().is_some_and(|(_, load)| ready(load))
+    });
+    assert!(cx.debug_bounds("store-slow").is_none());
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "writes synthetic review captures"]
+fn capture_a_slow_store() {
+    use crate::utility_capture_tests::capture;
+    if std::env::var("PM_UTILITY_CAPTURE").is_err() {
+        return;
+    }
+    for (name, slow) in [("store-redesign-loading", false), ("store-redesign-slow", true)] {
+        // Its own profile: a storefront seen before would draw at once.
+        let f = fixture();
+        let (svc, gate) = held(&f);
+        capture(name, |_, cx| {
+            cx.new(|cx| {
+                let mut view = StoreWindow::new(svc, pm_shell::tokens(), cx);
+                if slow {
+                    view.wait_long_for_tests();
+                }
+                view
+            })
+        });
+        let_through(&gate);
+    }
+}
+
 fn shelf_titles(v: &StoreWindow) -> Option<Vec<String>> {
     match &v.shelves {
         crate::store_window::Load::Ready(shelves) => {
@@ -2397,6 +2467,28 @@ fn a_made_extension_with_a_broken_manifest_says_why() {
     assert_eq!(made.len(), 1);
     let why = made[0].broken.clone().expect("listed as broken");
     assert!(why.contains("author") && why.contains("\"user\""), "{why}");
+}
+
+#[::core::prelude::v1::test]
+fn publish_sign_in_can_reach_its_parent_after_the_click() {
+    let f = fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, false));
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    cx.update(|window, cx| {
+        let parent = window.window_handle();
+        let opened = opened.clone();
+        view.update(cx, |v, cx| {
+            v.message = Some(crate::publish::SIGN_IN.into());
+            v.request_publish_sign_in(cx, move |cx| {
+                // Like sign_in::open, look the parent up by updating its handle.
+                opened.set(parent.update(cx, |_, _, _| ()).is_ok());
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert!(opened.get());
+    assert!(view.read_with(cx, |v, _| v.message.is_none()));
 }
 
 #[::core::prelude::v1::test]
@@ -2554,6 +2646,36 @@ fn store_window_populates_listing_detail_and_library_sizes() {
         let yours = v.yours.iter().find(|y| y.id == "made-here").unwrap();
         assert!(yours.size_bytes > 0);
     });
+}
+
+#[::core::prelude::v1::test]
+fn made_by_you_lists_newest_first_even_after_replacing_an_older_folder() {
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path().join("extensions");
+    let create = |id: &str| {
+        let folder = root.join(id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("manifest.json"),
+            json!({"id":id,"name":id,"version":"1.0.0","apiVersion":3,"author":"user"}).to_string(),
+        )
+        .unwrap();
+    };
+    create("alpha");
+    let history = pm_ext_history::History::new(profile.path());
+    std::fs::create_dir_all(history.root().join("local~alpha")).unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    create("zulu");
+    let ids = || {
+        crate::store_window::yours(profile.path())
+            .into_iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), ["zulu", "alpha"]);
+    std::fs::rename(root.join("alpha"), profile.path().join("previous")).unwrap();
+    create("alpha");
+    assert_eq!(ids(), ["zulu", "alpha"]);
 }
 
 #[::core::prelude::v1::test]
@@ -2962,6 +3084,7 @@ fn capture_store_redesign() {
             media: None,
             keychain_prefix: String::new(),
             user_mcp: Default::default(),
+            runtime_updates: Default::default(),
         },
         Arc::new(|_| Ok(())),
     );
@@ -3315,4 +3438,56 @@ fn returning_to_the_store_reads_this_mac_again() {
         v.yours.iter().any(|item| item.id == "made-elsewhere")
     });
     shown(cx, "store-yours-made-elsewhere");
+}
+
+#[::core::prelude::v1::test]
+fn screen_fork_store_navigation_uses_current_catalogue_rows() {
+    let f = fixture();
+    let profile = f.profile.path().canonicalize().unwrap();
+    // An earlier install of 1.0.0.
+    let source = services(&f, true).source.unwrap();
+    store_install::install_from(
+        &source,
+        f.kernel.as_ref(),
+        &profile,
+        "native",
+        &store_install::Request {
+            release: GLOW_OLD,
+            repo: GLOW_REPO,
+            extension: "soft-glow",
+            version: "1.0.0",
+            declared: Some(&[]),
+            approved: &[],
+        },
+    )
+    .unwrap();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves));
+    view.update(cx, |v, cx| {
+        let state = v.screen_state();
+        assert_eq!(state["page"], "extensions");
+        assert!(state["items"].as_array().unwrap().iter().any(|i| i["id"] == GLOW_REPO));
+        v.screen_action("open", "missing", cx).unwrap();
+        assert_eq!(v.screen_page(), "extensions");
+        v.screen_action("open", GLOW_REPO, cx).unwrap();
+        assert_eq!(v.screen_page(), "detail");
+        assert_eq!(v.screen_state()["detail"], GLOW_REPO);
+        assert_eq!(v.screen_state()["busy"], true);
+        v.detail.as_mut().unwrap().1 = crate::store_window::Load::Failed("Offline".into());
+        assert_eq!(v.screen_state()["error"], "Offline");
+        v.screen_action("back", "", cx).unwrap();
+        for page in ["installed", "updates", "madeByYou", "extensions"] {
+            v.screen_action(page, "", cx).unwrap();
+            assert_eq!(v.screen_page(), page);
+        }
+        assert!(v.screen_action("settings", "", cx).is_err());
+        v.screen_action("installed", "", cx).unwrap();
+    });
+    settle(&view, cx, "installed library", |v| ready(&v.library));
+    view.update(cx, |v, cx| {
+        assert_eq!(v.screen_state()["items"][0]["openable"], true);
+        v.screen_action("open", "soft-glow", cx).unwrap();
+        assert_eq!(v.screen_state()["detail"], GLOW_REPO);
+    });
 }

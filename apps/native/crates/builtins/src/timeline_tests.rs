@@ -316,8 +316,8 @@ fn easing_library_actions_share_service_validation_and_never_drop_prior_versions
     assert_eq!(destination["presets"][0]["color"], "#aabbcc");
 }
 
-/// v1–3's `showLayerNumbers` (and v4 `timeline.chrome`): numbers show until
-/// the workspace says false, and come back when the extension leaves.
+/// v1–3's `showLayerNumbers` (and v4 `timeline.chrome`): numbers show once
+/// the workspace says true, and go again when the extension leaves.
 #[test]
 fn layer_numbers_follow_the_workspace_chrome() {
     let actor = actor();
@@ -345,19 +345,19 @@ fn layer_numbers_follow_the_workspace_chrome() {
             thread::sleep(Duration::from_millis(2));
         }
     };
-    numbered(&panels, true);
-    let graph = graph_of(
-        "export function activate({ timeline }) { timeline.chrome({ showLayerNumbers: false }); }
-        export const view = () => jsx('text', { children: 'Numbers off' });",
-    );
-    finish(panels.mount_extension("numbers-off", &graph, None).unwrap());
-    chrome_when(&actor, Some(&panels), |c| c["timeline"]["showLayerNumbers"] == false);
-    republish(&panels);
     numbered(&panels, false);
-    panels.unmount_extension("numbers-off");
+    let graph = graph_of(
+        "export function activate({ timeline }) { timeline.chrome({ showLayerNumbers: true }); }
+        export const view = () => jsx('text', { children: 'Numbers on' });",
+    );
+    finish(panels.mount_extension("numbers-on", &graph, None).unwrap());
+    chrome_when(&actor, Some(&panels), |c| c["timeline"]["showLayerNumbers"] == true);
+    republish(&panels);
+    numbered(&panels, true);
+    panels.unmount_extension("numbers-on");
     chrome_when(&actor, Some(&panels), |c| c["timeline"].get("showLayerNumbers").is_none());
     republish(&panels);
-    numbered(&panels, true);
+    numbered(&panels, false);
     panels.close();
     actor.shutdown();
 }
@@ -393,6 +393,57 @@ fn the_graph_intent_sets_the_panels_view_as_asked() {
     assert_eq!(ask(json!({"type":"graph","shown":false})), DopeSheet);
     assert_eq!(ask(json!({"type":"view","view":"Combined"})), Combined);
     assert_eq!(ask(json!({"type":"graph","shown":true})), Combined);
+}
+
+/// A frame drawn while the canvas still showed Layers kept that mode in the
+/// panel's own model, and the next intent (the timeline taking the keyboard
+/// on a click or a drop) wrote it back over the Tracks just chosen.
+#[test]
+fn a_canvas_a_mode_behind_never_undoes_the_mode_chosen() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("timeline").unwrap());
+    let published = || actor.handle().published("synthetic").unwrap();
+    let mut canvas = pm_panel_timeline::TimelineModel::default();
+    canvas.sync(&published());
+    let canvas = std::sync::Arc::new(canvas);
+    assert_eq!(canvas.mode, pm_panel_timeline::TimelineMode::Layers);
+    panels.update_timeline_outline(canvas, false);
+    finish(panels.timeline_action(json!({"type":"mode","mode":"Tracks"})).unwrap());
+    for (_, ticket) in panels.publish() {
+        finish(ticket.unwrap());
+    }
+    finish(panels.timeline_action(json!({"type":"panelFocus","focused":true})).unwrap());
+    assert_eq!(
+        published().ui_state.timeline.get("mode").and_then(pm_model::Value::as_str),
+        Some("tracks")
+    );
+    panels.close();
+    actor.shutdown();
+}
+
+#[test]
+fn compact_timeline_columns_follow_the_model_without_document_edits() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("timeline").unwrap());
+    let published = || actor.handle().published("synthetic").unwrap();
+    let before = published().snapshot.revision;
+    let mut model = pm_panel_timeline::TimelineModel::default();
+    model.sync(&published());
+    let count = model.rows().len();
+    assert!(count > 0);
+    finish(panels.timeline_action(json!({"type":"columns","columns":["visibility", "matte"]})).unwrap());
+    model.sync(&published());
+    assert_eq!(model.rows().len(), count);
+    assert_eq!(model.visible_columns, Some(vec!["visibility".into(), "matte".into()]));
+    finish(panels.timeline_action(json!({"type":"columns","columns":null})).unwrap());
+    model.sync(&published());
+    assert!(model.visible_columns.is_none());
+    assert_eq!(model.rows().len(), count);
+    assert_eq!(published().snapshot.revision, before);
+    panels.close();
+    actor.shutdown();
 }
 
 #[test]
@@ -553,4 +604,54 @@ fn position_scrubs_move_selected_layers_together_from_either_panel() {
         }
         assert_eq!(positions(), [41., 127., 213., 347., 250., 300.]);
     }
+}
+
+#[test]
+fn expanding_a_group_with_3d_code_controls_publishes_its_whole_outline() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let project = pm_model::json::parse(r##"{
+        "id":"synthetic","name":"Controls","w":640,"h":360,"fps":30,"dur":5,"assets":{},"comps":{},
+        "layers":[
+            {"id":"g","type":"group","name":"Group","from":0,"dur":5,"on":true,"collapsed":true,
+             "p":{"opacity":{"v":100,"kf":[]}},"d":{},"fx":[],
+             "smartControls":[{"layer":"a","path":"code.tint","label":"Tint"},
+                              {"layer":"a","path":"code.width","label":"Width"}]},
+            {"id":"a","group":"g","type":"extension","name":"Outline","from":0,"dur":5,"on":true,
+             "p":{},"fx":[],"d":{"definition":"powermove.3d.object","data":{"object":{"source":{"code":"tint=#ff8800\nwidth=4\nbox(width,1,1,{color:tint})"},"code":{"p":{
+                 "tint":{"v":"#ff8800","kf":[]},"width":{"v":4,"kf":[]}
+             }}}}}},
+            {"id":"b","type":"shape","name":"Below","from":0,"dur":5,"on":true,"p":{},"d":{},"fx":[]}
+        ]
+    }"##).unwrap();
+    let kernel = actor.handle();
+    kernel.open("synthetic", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    select_layer(&kernel, "g");
+    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    finish(panels.mount("timeline").unwrap());
+    panels.take_publications();
+
+    let mut canvas = pm_panel_timeline::TimelineModel::default();
+    canvas.sync(&kernel.published("synthetic").unwrap());
+    for open in [true, false, true] {
+        canvas.toggle_disclosure("g").unwrap();
+        let ids = canvas.rows().iter()
+            .map(|r| pm_panel_timeline::v4::row_id(&r.id))
+            .collect::<Vec<_>>();
+        assert_eq!(ids.iter().any(|id| id.contains("code.tint")), open);
+        assert!(panels.update_timeline_outline(std::sync::Arc::new(canvas.clone()), true));
+        let panel = publication(&panels, |p| {
+            p.panel == "timeline" && has(p, "id", r#"timeline:row:["layer","a"]"#) == open
+        });
+        let nodes = panel.surface.nodes();
+        for id in &ids {
+            assert!(nodes.values().any(|node| node.props.get("metadata")
+                .and_then(|m| m.get("nativeRow")).and_then(Value::as_str) == Some(id)), "{id}");
+        }
+        if open {
+            assert!(has(&panel, "label", "Tint, #ff8800"));
+            assert!(has(&panel, "label", "Width, 4"));
+        }
+    }
+    panels.close();
+    actor.shutdown();
 }

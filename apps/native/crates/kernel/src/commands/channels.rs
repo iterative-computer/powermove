@@ -197,6 +197,18 @@ pub(crate) fn materialize(layer: &mut Value, channel: &str) -> Option<Vec<Step>>
             wrap(layer, &path);
         }
     }
+    // Older stagger animators can omit zero-valued timing controls.
+    // Create those channels only when the timing strip first edits them.
+    if let Some((id, field @ ("delay" | "stagger"))) =
+        channel.strip_prefix("ta.").and_then(|s| s.split_once('.'))
+        && let Some(i) = index_by_id(layer.get("d").and_then(|d| d.get("animators")), id)
+        && let Some(animator) = get_mut(layer, &[key("d"), key("animators"), Step::Index(i)])
+        && super::values::text(animator, "mode") == Some("stagger")
+        && let Some(p) = animator.as_object_mut().and_then(|a| a.get_mut("p")).and_then(Value::as_object_mut)
+        && p.get(field).is_none()
+    {
+        p.insert(field, property(Value::Number(0.)));
+    }
     if matches!(channel, "dofBlur" | "dofFocus")
         && super::values::flag(layer, "threeD")
         && let Some(p) = layer

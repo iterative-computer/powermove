@@ -2,12 +2,18 @@ import { expect, test, spyOn } from 'bun:test';
 import { consume, RULES } from '../src/abuse';
 import { createApp } from '../src/app';
 import { withData } from './db';
-import { makeEnv, FakeEmail } from './env';
+import { makeEnv } from './env';
+import { loopsOf } from './loops';
 import { files, publisher, publishRequest, uploadTree } from './publish-fixture';
 import { eq } from 'drizzle-orm';
 import { abuseCounters } from '../src/db/schema';
 
 const post = (body: unknown, clearance?: string) => ({ method: 'POST', headers: { 'Content-Type': 'application/json', ...(clearance ? { 'X-Powermove-Human': clearance } : {}) }, body: JSON.stringify(body) });
+/** Answers for Cloudflare's check; anything else goes where it would. */
+const siteverify = (answer: () => Response) => {
+  const real = globalThis.fetch;
+  return spyOn(globalThis, 'fetch').mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => String(input).startsWith('https://challenges.cloudflare.com/') ? answer() : real(input, init)) as typeof fetch);
+};
 const configure = (env: CloudflareBindings) => { env.TURNSTILE_SITE_KEY = 'real-site-key'; env.TURNSTILE_SECRET_KEY = 'real-secret-key'; };
 const digest = async (ticket: string) => Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ticket))).toString('base64url');
 
@@ -18,7 +24,7 @@ test('email clearance is verified, bound to identity/action, expires, and never 
   const required = await request('alice@example.com');
   expect(required.status).toBe(403);
   const challenge = await required.json() as any;
-  expect((env.EMAIL as unknown as FakeEmail).outbox).toHaveLength(0);
+  expect(loopsOf(env).outbox).toHaveLength(0);
   const page = await app.request(`/v1/human?ticket=${challenge.ticket}`, {}, env);
   const html = await page.text();
   expect(html).not.toContain('alice@example.com');
@@ -26,7 +32,7 @@ test('email clearance is verified, bound to identity/action, expires, and never 
   expect(html).toContain("appearance:'interaction-only'");
   expect(page.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
   const expected = { success: true, hostname: 'cloud.trypowermove.com', action: 'email_send', cdata: await digest(challenge.ticket) };
-  const verify = spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(expected));
+  const verify = siteverify(() => Response.json(expected));
   try {
     const solved = await app.request('/v1/human/verify', post({ ticket: challenge.ticket, token: 'test-token' }), env);
     expect(solved.status).toBe(200);
@@ -46,6 +52,40 @@ test('email clearance is verified, bound to identity/action, expires, and never 
   } finally { verify.mockRestore(); }
 }));
 
+test('the check\'s page answers a person in every case: a page that says what to do, and fetches only from Cloudflare', () => withData(async data => {
+  const env = makeEnv(data); configure(env);
+  const app = createApp({ data: () => data });
+  const { ticket } = await (await app.request('/v1/auth/email/send', post({ email: 'alice@example.com' }), env)).json() as { ticket: string };
+  const visit = async (query: string) => { const response = await app.request(`/v1/human${query}`, {}, env); return { response, html: await response.text() }; };
+  const works = await visit(`?ticket=${ticket}`);
+  expect(works.response.status).toBe(200);
+  expect(works.html).toContain('aria-label="Powermove"');
+  expect(works.html).toContain('<noscript>');
+  // Its script parses, and the ticket's remaining life goes along so the page can say when it is over.
+  const script = works.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1]!;
+  expect(() => new Function(script)).not.toThrow();
+  expect(Number(script.match(/"left":(\d+)/)![1])).toBeWithin(1, 5 * 60_000 + 1);
+  const date = spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
+  let late; try { late = await visit(`?ticket=${ticket}`); } finally { date.mockRestore(); }
+  for (const { response, html } of [late, await visit('?ticket=junk'), await visit('')]) {
+    expect(response.status).toBe(400);
+    expect(html).toContain('This page has expired');
+    expect(html).not.toContain('<script');
+  }
+  delete env.TURNSTILE_SECRET_KEY;
+  const down = await visit(`?ticket=${ticket}`);
+  expect(down.response.status).toBe(500);
+  expect(down.html).toContain('Verification is unavailable');
+  for (const { response, html } of [works, late, down]) {
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('referrer-policy')).toBe('no-referrer');
+    const policy = response.headers.get('content-security-policy')!;
+    expect(policy).toContain("default-src 'none'");
+    expect([...new Set(policy.match(/https?:[^ ;]+/g))]).toEqual(['https://challenges.cloudflare.com']);
+    expect((html.match(/(?:src|href)="(?!data:)[^"]+"/g) ?? [])).toEqual([]);
+  }
+}));
+
 test('the help site\'s sign-in page binds its human check to the ticket, as the verifier requires', () => withData(async data => {
   const env = makeEnv(data); configure(env);
   const app = createApp({ data: () => data });
@@ -62,8 +102,7 @@ test('the help site\'s sign-in page binds its human check to the ticket, as the 
   const turnstile = { render: (_target: string, options: (typeof rendered)[number]) => { rendered.push(options); queueMicrotask(() => options.callback('widget-token')); } };
   new Function('document', 'window', 'turnstile', 'fetch', script)(document, { turnstile }, turnstile, (path: string, init: RequestInit) => app.request(path, init, env));
   // Cloudflare's answer for the widget exactly as the page rendered it.
-  const verify = spyOn(globalThis, 'fetch').mockImplementation((async () =>
-    Response.json({ success: true, hostname: 'cloud.trypowermove.com', action: rendered.at(-1)!.action, cdata: rendered.at(-1)!.cData })) as unknown as typeof fetch);
+  const verify = siteverify(() => Response.json({ success: true, hostname: 'cloud.trypowermove.com', action: rendered.at(-1)!.action, cdata: rendered.at(-1)!.cData }));
   try {
     document.getElementById('email').value = 'mara@example.com';
     await document.getElementById('send').listeners.click();
@@ -71,7 +110,7 @@ test('the help site\'s sign-in page binds its human check to the ticket, as the 
   expect(rendered).toHaveLength(1);
   expect(rendered[0]).toMatchObject({ action: 'email_send', cData: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
   expect(document.getElementById('status').textContent).toBe('We sent a code to mara@example.com.');
-  expect((env.EMAIL as unknown as FakeEmail).outbox.map(message => message.to)).toEqual(['mara@example.com']);
+  expect(loopsOf(env).outbox.map(message => message.to)).toEqual(['mara@example.com']);
 }));
 
 test('asking for a check\'s result has a budget per caller, roomy enough for the app\'s polling', () => withData(async data => {

@@ -813,10 +813,7 @@ pub struct TimelineChromeOverride {
     pub ruler_timecode: Option<bool>,
     /// Clip bar fill per layer kind (`text`, `shape`, `video`, `image`,
     /// `audio`, `solid`, `precomp`, …) as `#rrggbb`; kinds left out keep
-    /// Powermove's type palette. Scoped to the timeline. Kinds that share a
-    /// swatch change together: video+sequence, image+captions,
-    /// solid+adjustment+effect+shader+extension; precomp and unknown kinds
-    /// share gray.
+    /// their default hue. Scoped to the timeline.
     #[serde(default, alias = "clipColors", skip_serializing_if = "Option::is_none")]
     pub clip_colors: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, alias = "clipColorMode", skip_serializing_if = "Option::is_none")]
@@ -1129,7 +1126,7 @@ impl TimelineChromeOverride {
             "showTransport": self.show_transport.unwrap_or(true),
             "showTimecode": self.show_timecode.unwrap_or(true),
             "showZoomSlider": self.show_zoom_slider.unwrap_or(true),
-            "showFooter": self.show_footer.unwrap_or(true),
+            "showFooter": self.show_footer.unwrap_or(false),
             "showGraphToggle": self.show_graph_toggle.unwrap_or(true),
             "showModeSwitch": self.show_mode_switch.unwrap_or(true),
             "showCompTabs": self.show_comp_tabs.unwrap_or(true),
@@ -1188,6 +1185,65 @@ pub struct EditorChromeState {
     /// shown.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub extensions: std::collections::BTreeSet<String>,
+    /// The custom interface that has the whole window (`pm.chrome.window`):
+    /// one extension panel instead of the toolbar, docks and status bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowInterface>,
+}
+
+/// An extension panel drawn as the whole window. The standard interface stays
+/// as it was underneath: Settings and the window controls always show over it,
+/// and Settings ▸ Mods & Extensions turns it off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInterface {
+    pub panel: String,
+    /// Home, the project's name with its menu and the Agent stay in the title
+    /// bar. Off for an interface that draws its own way to them.
+    #[serde(default = "on_by_default")]
+    pub navigation: bool,
+}
+fn on_by_default() -> bool {
+    true
+}
+impl WindowInterface {
+    /// The title bar over a custom interface: Home, the project's name, the
+    /// Agent and Settings, looking as in the person's `standard` toolbar, and
+    /// none of the standard interface's tools and panel buttons.
+    pub fn toolbar(&self, standard: &ToolbarOverride) -> ToolbarOverride {
+        let mut home = standard.home.clone();
+        if let Some(home) = &mut home {
+            home.visible = None;
+        }
+        let mut project_title = standard.project_title.clone();
+        if let Some(title) = &mut project_title {
+            title.visible = None;
+        }
+        ToolbarOverride {
+            visible: Some(self.navigation),
+            hidden: ["tools", "add", "tasks", "export", "panelLibrary"].map(str::to_owned).to_vec(),
+            hide_extension_items: Some(true),
+            home,
+            project_title,
+            project_menu: standard.project_menu.clone(),
+            settings: standard.settings.clone(),
+            ..Default::default()
+        }
+    }
+    fn validate(&self) -> Result<(), String> {
+        let id = self.panel.trim();
+        if id.is_empty() {
+            return Err("The window's interface needs a panel id".into());
+        }
+        if is_protected_ui_target(id).is_some() {
+            return Err(format!("Panel {id:?} is protected and cannot be the window's interface"));
+        }
+        if crate::layout::PANELS.contains(&id) {
+            return Err(format!(
+                "{id:?} is a built-in panel. The window's interface is an extension panel: put the picture in it with <Viewer> from powermove/components"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl EditorChromeState {
@@ -1211,6 +1267,9 @@ impl EditorChromeState {
         }
         for (panel_id, rect) in &self.floating_panels {
             validate_floating_target(panel_id, rect)?;
+        }
+        if let Some(window) = &self.window {
+            window.validate()?;
         }
         Ok(())
     }
@@ -1276,6 +1335,9 @@ pub struct WorkspaceSummary {
 /// Complete programmatic state of the Powermove editor shell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditorControlPlane {
+    /// A local preference, never taken from an imported or saved interface.
+    #[serde(skip)]
+    pub close_extension_panels: bool,
     pub layout: Layout,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximized_panel: Option<String>,
@@ -1307,6 +1369,7 @@ impl Default for EditorControlPlane {
             .unwrap_or_else(|| Layout::preset(workspace::FALLBACK));
         Self {
             layout,
+            close_extension_panels: false,
             maximized_panel: None,
             active_tool: "toolSelect".into(),
             active_shape_variant: "rect".into(),
@@ -1387,6 +1450,62 @@ impl EditorControlPlane {
             );
         }
         spec
+    }
+
+    /// A destination's own placements win. Only carry open extension tabs,
+    /// never built-ins, workspace-local sections or in-progress build slots.
+    pub fn carry_panels(&mut self, previous: &Self) {
+        self.carry_panels_except(previous, &Default::default());
+    }
+
+    pub fn carry_panels_except(&mut self, previous: &Self, retiring: &std::collections::BTreeSet<String>) {
+        self.close_extension_panels = previous.close_extension_panels;
+        if self.close_extension_panels {
+            return;
+        }
+        let local = workspace::generated(&previous.get_workspace(&previous.active_workspace_id).unwrap_or_default());
+        let record = self.get_workspace(&self.active_workspace_id).unwrap_or_default();
+        let dismissed = workspace::dismissed_panels(&record);
+        let next = &mut self.layout;
+        let eligible = |id: &str| {
+            !retiring.contains(id) && !PANELS.contains(&id) && id != "settings" && !id.starts_with("panel-build-")
+                && !local.iter().any(|(key, _)| key == id) && !dismissed.contains(id)
+        };
+        // A replacement layout may explicitly dock a previously floating panel.
+        self.chrome.floating_panels.retain(|id, _| !eligible(id) || next.find(id).is_none());
+        for (id, rect) in &previous.chrome.floating_panels {
+            if rect.visible && eligible(id) && next.find(id).is_none() {
+                self.chrome.floating_panels.entry(id.clone()).or_insert_with(|| rect.clone());
+            }
+        }
+        for dock in &previous.layout.docks {
+            for group in &dock.groups {
+                for id in &group.tabs {
+                    if !eligible(id) || next.find(id).is_some() || self.chrome.floating_panels.contains_key(id) {
+                        continue;
+                    }
+                    // Prefer the old tab group, then the same dock, then a
+                    // familiar side panel. Leave the destination's selection intact.
+                    let target = group.tabs.iter().find_map(|tab| next.find(tab))
+                        .or_else(|| next.docks.iter().enumerate().find_map(|(d, dest)| {
+                            if dest.id != dock.id { return None; }
+                            dest.groups.iter().position(|g| crate::layout::stacks(g.active()))
+                                .map(|g| (d, g, 0))
+                        }))
+                        .or_else(|| next.find("inspector")).or_else(|| next.find("assets"));
+                    if let Some((d, g, _)) = target {
+                        let mut candidate = next.clone();
+                        candidate.docks[d].groups[g].tabs.push(id.clone());
+                        if candidate.validate().is_ok() {
+                            *next = candidate;
+                            continue;
+                        }
+                    }
+                    let panels = Panels::new(vec![(id.clone(), crate::layout::readable_title(id))]);
+                    let _ = next.restore_panel(id, &panels);
+                }
+            }
+        }
     }
 
     /// Applies a full or partial layout spec atomically, syncing the active workspace record.
@@ -1581,6 +1700,7 @@ impl EditorControlPlane {
         if !workspace::usable(&record) {
             return Err(format!("Workspace {id} has no usable docks"));
         }
+        let previous = self.clone();
         let resolved_id = workspace::record_id(&record).unwrap_or(id).to_owned();
         if let Some(mod_val) = record.get("interfaceMod").filter(|v| !v.is_null()) {
             let bundle: crate::interface_mod::PersistedInterfaceMod =
@@ -1597,7 +1717,6 @@ impl EditorControlPlane {
                 self.chrome.floating_panels = workspace::floating_panels(&record);
             }
         } else {
-            let snap = self.capture_ui_snapshot();
             // Leaving a page whose mod set the keys: Powermove's own keys
             // come back with Powermove's own interface.
             let leaving_mod = self
@@ -1606,24 +1725,12 @@ impl EditorControlPlane {
             if leaving_mod {
                 self.keymap = keymap::Keymap::default();
             }
-            let reset_result = (|| -> Result<(), String> {
-                if presets::EDITORS.contains(&resolved_id.as_str()) {
-                    self.wear_preset(&resolved_id)?;
-                    self.chrome.floating_panels = workspace::floating_panels(&record);
-                } else {
-                    self.theme = ThemeOverride::default();
-                    self.controls = ControlStyleRegistry::default();
-                    self.chrome = EditorChromeState {
-                        floating_panels: workspace::floating_panels(&record),
-                        ..EditorChromeState::default()
-                    };
-                }
-                Ok(())
-            })();
-            if let Err(err) = reset_result {
-                let _ = self.restore_ui_snapshot(&snap);
-                return Err(err);
-            }
+            self.theme = ThemeOverride::default();
+            self.controls = ControlStyleRegistry::default();
+            self.chrome = EditorChromeState {
+                floating_panels: workspace::floating_panels(&record),
+                ..EditorChromeState::default()
+            };
         }
         if let Some(timeline) = record.pointer("/chrome/timeline") {
             self.chrome.timeline.apply_patch(timeline);
@@ -1632,6 +1739,10 @@ impl EditorControlPlane {
         self.upsert_record(record.clone());
         self.layout = workspace::layout(&record);
         self.active_workspace_id = resolved_id;
+        self.carry_panels(&previous);
+        record = workspace::write(&self.layout, &record);
+        workspace::write_floating_panels(&mut record, &self.chrome.floating_panels);
+        self.upsert_record(record.clone());
         self.maximized_panel = None;
         Ok(record)
     }
@@ -1962,6 +2073,7 @@ impl EditorControlPlane {
             self.maximized_panel = None;
             self.chrome.floating_panels.clear();
             self.active_workspace_id = self.layout.workspace.clone();
+            self.carry_panels(&snap.control_plane);
             if let Some(mut record) = workspace::named_preset_record(preset_id) {
                 self.write_workspace_timeline(&mut record);
                 self.upsert_record(record);
@@ -2351,6 +2463,67 @@ pub enum ThemeReplyShape {
     HeadlessMcp,
 }
 
+fn editor_template(id: &str) -> bool {
+    presets::EDITORS.contains(&presets::canonical(id.trim()))
+}
+
+// A mounted button or shortcut can dispatch a shell command later, outside
+// the script. Check nested children and tab options as well as the root.
+pub fn check_interface_commands(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Array(items) => items.iter().try_for_each(check_interface_commands),
+        Value::Object(fields) => {
+            match value["command"].as_str().map(str::trim) {
+                Some("workspace.applyPreset" | "layout.applyPreset" | "controls.preset" | "keymap.setPreset") => {
+                    return Err("Use targeted layout and control edits.".into());
+                }
+                Some("workspace.activate" | "workspace.switch") => {
+                    for key in ["commandArgs", "command_args", "args", "id", "value"] {
+                        let arg = &value[key];
+                        let arg = arg.as_array().and_then(|a| a.first()).unwrap_or(arg);
+                        if let Some(id) = arg.as_str() {
+                            check_workspace_id(id)?;
+                        }
+                        for field in ["id", "workspace", "preset", "mode", "name", "value"] {
+                            if let Some(id) = arg[field].as_str() {
+                                check_workspace_id(id)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            fields.values().try_for_each(check_interface_commands)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_workspace_id(id: &str) -> Result<(), String> {
+    if editor_template(id) {
+        return Err("Use a saved workspace or build the layout with pm.layout.".into());
+    }
+    Ok(())
+}
+
+/// A workspace imported by an agent can carry custom bindings, but cannot
+/// select a different base shortcut scheme.
+fn check_workspace_import(record: &Value, current: &Keymap) -> Result<(), String> {
+    if let Some(id) = workspace::record_id(record) {
+        check_workspace_id(id)?;
+    }
+    check_interface_commands(&record["interfaceMod"])?;
+    let map = &record["interfaceMod"]["keymap"];
+    if !map.is_null() {
+        keymap::parse(map)?;
+        // As written: once read, every keymap is on Powermove's own preset.
+        if map["preset"].as_str().is_some_and(|preset| preset != current.preset) {
+            return Err("Workspace import cannot change the shortcut scheme.".into());
+        }
+    }
+    Ok(())
+}
+
 /// Explicit host-visible defaults and reply-shape differences between the three
 /// control-plane hosts (`Extension`, `LiveMcp`, `HeadlessMcp`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2367,14 +2540,11 @@ pub struct HostProfile {
     pub workspace_return_id: bool,
     pub workspace_export_string: bool,
     pub workspace_delete_bool: bool,
-    pub preset_include_active_id: bool,
-    pub preset_include_workspace_id: bool,
-    pub preset_include_theme: bool,
+    pub allow_editor_presets: bool,
     pub theme_shape: ThemeReplyShape,
     pub chrome_replace_overrides: bool,
     pub preserve_raw_tool_segments: bool,
     pub unwrap_keymap_collections: bool,
-    pub keymap_preset_fields: (bool, bool),
 }
 
 impl HostProfile {
@@ -2389,14 +2559,11 @@ impl HostProfile {
         workspace_return_id: false,
         workspace_export_string: false,
         workspace_delete_bool: false,
-        preset_include_active_id: false,
-        preset_include_workspace_id: true,
-        preset_include_theme: false,
+        allow_editor_presets: true,
         theme_shape: ThemeReplyShape::Extension,
         chrome_replace_overrides: true,
         preserve_raw_tool_segments: true,
         unwrap_keymap_collections: false,
-        keymap_preset_fields: (true, false),
     };
 
     pub const LIVE_MCP: Self = Self {
@@ -2410,14 +2577,11 @@ impl HostProfile {
         workspace_return_id: true,
         workspace_export_string: true,
         workspace_delete_bool: true,
-        preset_include_active_id: true,
-        preset_include_workspace_id: true,
-        preset_include_theme: true,
+        allow_editor_presets: false,
         theme_shape: ThemeReplyShape::LiveMcp,
         chrome_replace_overrides: false,
         preserve_raw_tool_segments: false,
         unwrap_keymap_collections: true,
-        keymap_preset_fields: (true, true),
     };
 
     pub const HEADLESS_MCP: Self = Self {
@@ -2431,14 +2595,11 @@ impl HostProfile {
         workspace_return_id: true,
         workspace_export_string: true,
         workspace_delete_bool: true,
-        preset_include_active_id: true,
-        preset_include_workspace_id: false,
-        preset_include_theme: true,
+        allow_editor_presets: false,
         theme_shape: ThemeReplyShape::HeadlessMcp,
         chrome_replace_overrides: false,
         preserve_raw_tool_segments: false,
         unwrap_keymap_collections: true,
-        keymap_preset_fields: (false, true),
     };
 }
 
@@ -2658,6 +2819,8 @@ impl EditorControlPlane {
                 | "chrome.statusBar.set"
                 | "chrome.timeline.get"
                 | "chrome.timeline.set"
+                | "chrome.window.get"
+                | "chrome.window.set"
                 | "keymap.get"
                 | "keymap.presets"
                 | "keymap.setPreset"
@@ -2798,6 +2961,17 @@ impl EditorControlPlane {
         host: HostProfile,
     ) -> Result<ExecuteOutput, String> {
         let op = raw_op.strip_prefix("ext.").unwrap_or(raw_op);
+        // Extensions retain their existing contract. Both agent hosts allow
+        // individual edits without access to editor templates.
+        let agent = !host.allow_editor_presets;
+        if agent {
+            if op.starts_with("workspace.") && let Some(id) = args["id"].as_str() {
+                check_workspace_id(id)?;
+            }
+            if matches!(op, "controls.mount" | "keymap.bind" | "keymap.set") || op.starts_with("chrome.") {
+                check_interface_commands(args)?;
+            }
+        }
         match op {
             "layout.get" => Ok(ExecuteOutput::read_only(self.layout_reply(host))),
             "layout.set" => {
@@ -3153,7 +3327,10 @@ impl EditorControlPlane {
             }
 
             "workspace.list" => {
-                let list = self.list_workspaces();
+                let mut list = self.list_workspaces();
+                if agent {
+                    list.retain(|row| !editor_template(&row.id));
+                }
                 let val = if host.wrap_workspace_list {
                     json!({
                         "activeWorkspaceId": self.active_workspace_id,
@@ -3280,6 +3457,9 @@ impl EditorControlPlane {
                     .and_then(Value::as_str)
                     .unwrap_or(&self.active_workspace_id)
                     .to_owned();
+                if agent {
+                    check_workspace_id(&target)?;
+                }
                 let reset = self.reset_workspace(&target)?;
                 Ok(ExecuteOutput::mutated(reset))
             }
@@ -3308,6 +3488,9 @@ impl EditorControlPlane {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let prev_km = self.keymap.clone();
+                if agent {
+                    check_workspace_import(&parsed, &self.keymap)?;
+                }
                 let imported = self.import_workspace_json(&parsed, activate)?;
                 let val = if host.workspace_return_id {
                     json!(imported["id"].as_str().unwrap_or_default())
@@ -3318,26 +3501,17 @@ impl EditorControlPlane {
                 out.keymap_changed = self.keymap != prev_km;
                 Ok(out)
             }
-            "workspace.applyPreset" => {
+            "workspace.applyPreset" if host.allow_editor_presets => {
                 let preset_id = req_str_any(args, &["id", "presetId", "preset"])?.to_owned();
                 let prev_km = self.keymap.clone();
                 if self.apply_named_preset(&preset_id).is_err() {
                     self.activate_workspace(&preset_id)?;
                 }
-                let mut obj = serde_json::Map::new();
-                obj.insert("preset".into(), json!(preset_id));
-                if host.preset_include_active_id {
-                    obj.insert("activeWorkspaceId".into(), json!(self.active_workspace_id));
-                }
-                if host.preset_include_workspace_id {
-                    obj.insert("workspaceId".into(), json!(self.active_workspace_id));
-                }
-                obj.insert("layout".into(), self.layout_reply(host));
-                if host.preset_include_theme {
-                    obj.insert("keymapPreset".into(), json!(self.keymap.preset));
-                    obj.insert("theme".into(), self.theme_reply("theme.get", ctx, host)?);
-                }
-                let mut out = ExecuteOutput::mutated(Value::Object(obj));
+                let mut out = ExecuteOutput::mutated(json!({
+                    "preset": preset_id,
+                    "workspaceId": self.active_workspace_id,
+                    "layout": self.layout_reply(host),
+                }));
                 out.keymap_changed = self.keymap != prev_km;
                 Ok(out)
             }
@@ -3588,6 +3762,31 @@ impl EditorControlPlane {
                 };
                 Ok(ExecuteOutput::chrome(val))
             }
+            "chrome.window.get" => Ok(ExecuteOutput::read_only(json!(self.chrome.window))),
+            "chrome.window.set" => {
+                let p = args.get("patch").unwrap_or(args);
+                let panel = match p.get("panel") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(id)) => Some(id.trim().to_owned()),
+                    Some(_) => return Err("panel is an extension panel's id, or null for the standard interface".into()),
+                    None => match &self.chrome.window {
+                        Some(window) => Some(window.panel.clone()),
+                        None => return Err("Name the panel that takes the window: { panel: \"my-interface\" }".into()),
+                    },
+                };
+                let navigation = match p.get("navigation") {
+                    None => self.chrome.window.as_ref().is_none_or(|window| window.navigation),
+                    Some(Value::Null) => true,
+                    Some(Value::Bool(navigation)) => *navigation,
+                    Some(_) => return Err("navigation is true or false".into()),
+                };
+                let next = panel.map(|panel| WindowInterface { panel, navigation });
+                if let Some(next) = &next {
+                    next.validate()?;
+                }
+                self.chrome.window = next;
+                Ok(ExecuteOutput::chrome(json!(self.chrome.window)))
+            }
             "chrome.timeline.get" => Ok(ExecuteOutput::read_only(
                 self.chrome.timeline.to_camel_json(),
             )),
@@ -3608,30 +3807,14 @@ impl EditorControlPlane {
                 }
                 Ok(ExecuteOutput::read_only(val))
             }
-            "keymap.presets" => {
-                let (inc_label, inc_name) = host.keymap_preset_fields;
+            "keymap.presets" if host.allow_editor_presets => {
                 let presets: Vec<Value> = crate::keymap::list_presets()
                     .into_iter()
-                    .map(|(id, label)| {
-                        let mut obj = serde_json::Map::new();
-                        obj.insert("id".into(), json!(id));
-                        if inc_label {
-                            obj.insert("label".into(), json!(label));
-                        }
-                        if inc_name {
-                            obj.insert("name".into(), json!(label));
-                        }
-                        Value::Object(obj)
-                    })
+                    .map(|(id, label)| json!({"id": id, "label": label}))
                     .collect();
-                let val = if host.unwrap_keymap_collections {
-                    json!(presets)
-                } else {
-                    json!({ "presets": presets })
-                };
-                Ok(ExecuteOutput::read_only(val))
+                Ok(ExecuteOutput::read_only(json!({ "presets": presets })))
             }
-            "keymap.setPreset" => {
+            "keymap.setPreset" if host.allow_editor_presets => {
                 let preset = req_str_any(args, &["id", "presetId", "preset"])?.to_owned();
                 let km = self.apply_keymap_preset(&preset)?;
                 let mut out = ExecuteOutput::mutated(crate::keymap::to_value(&km));
@@ -3673,13 +3856,26 @@ impl EditorControlPlane {
                     .get("keymap")
                     .or_else(|| args.get("value"))
                     .unwrap_or(args);
-                let km = self.import_keymap_json(val)?;
+                let km = if agent {
+                    if val.get("preset").is_some() || !val["bindings"].is_array() {
+                        return Err("pm.keymap.set takes only a bindings array in {bindings}.".into());
+                    }
+                    self.import_keymap_json(&json!({"preset": self.keymap.preset, "bindings": val["bindings"]}))?
+                } else {
+                    self.import_keymap_json(val)?
+                };
                 let mut out = ExecuteOutput::mutated(crate::keymap::to_value(&km));
                 out.keymap_changed = true;
                 Ok(out)
             }
 
-            "controls.inventory" => Ok(ExecuteOutput::read_only(self.controls_inventory())),
+            "controls.inventory" => {
+                let mut inventory = self.controls_inventory();
+                if agent && let Some(fields) = inventory.as_object_mut() {
+                    fields.remove("validPresets");
+                }
+                Ok(ExecuteOutput::read_only(inventory))
+            }
             "controls.get" => {
                 let target = args.get("target").and_then(Value::as_str);
                 Ok(ExecuteOutput::read_only(self.controls_get(target)))
@@ -3706,7 +3902,7 @@ impl EditorControlPlane {
                     .unwrap_or(args);
                 Ok(ExecuteOutput::mutated(self.controls_set_many(map)?))
             }
-            "controls.preset" => {
+            "controls.preset" if host.allow_editor_presets => {
                 let name = req_str_any(args, &["name", "preset", "id"])?.to_owned();
                 Ok(ExecuteOutput::mutated(self.controls_preset(&name)?))
             }
@@ -3739,6 +3935,38 @@ impl EditorControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interface_carries_open_extension_tabs_once_and_respects_destination_and_opt_out() {
+        let mut source = EditorControlPlane::default();
+        let (d, g, _) = source.layout.find("inspector").unwrap();
+        for id in ["mine.tools", "mine.closed", "panel-build-temp"] {
+            source.layout.docks[d].groups[g].tabs.push(id.into());
+        }
+        let mut dest = EditorControlPlane::default();
+        let mut record = dest.get_workspace(&dest.active_workspace_id).unwrap();
+        record["dismissedPanels"] = json!(["mine.closed"]);
+        dest.upsert_record(record);
+        let before = dest.clone();
+        dest.carry_panels(&source);
+        let once = dest.clone();
+        dest.carry_panels(&source);
+        assert_eq!(dest, once);
+        assert!(dest.layout.find("mine.tools").is_some());
+        assert!(dest.layout.find("mine.closed").is_none());
+        assert!(dest.layout.find("panel-build-temp").is_none());
+        assert!(dest.layout.validate().is_ok());
+        let mut retiring = before.clone();
+        retiring.carry_panels_except(&source, &["mine.tools".to_owned()].into());
+        assert!(retiring.layout.find("mine.tools").is_none());
+        let mut explicit = source.clone();
+        explicit.apply_layout_spec(&before.layout_spec()).unwrap();
+        assert!(explicit.layout.find("mine.tools").is_none());
+        source.close_extension_panels = true;
+        let mut off = before;
+        off.carry_panels(&source);
+        assert!(off.layout.find("mine.tools").is_none());
+    }
 
     #[test]
     fn extensions_move_a_panel_into_a_docks_group_and_agents_open_one_at_its_edge() {
@@ -4476,7 +4704,9 @@ mod tests {
         plane.apply_named_preset("davinci-resolve").unwrap();
         assert_eq!(plane.active_workspace_id, "davinci-resolve");
         assert!(plane.layout.full_width_bottom);
-        assert_eq!(plane.keymap.preset, "davinci-resolve");
+        // The preset's keys, as changes over Powermove's own.
+        assert_eq!(plane.keymap, keymap::from_preset("davinci-resolve").unwrap());
+        assert_eq!(plane.keymap.preset, Keymap::default().preset);
         assert_eq!(plane.chrome.toolbar.style.as_deref(), Some("unifiedCompact"));
         assert_eq!(plane.chrome.toolbar.centered, Some(Vec::new()));
 
@@ -4487,7 +4717,7 @@ mod tests {
             .expect("davinci-resolve must appear in workspace list");
         assert!(active_ws.active);
         assert_eq!(active_ws.name, "DaVinci Resolve");
-        assert!(active_ws.builtin);
+        assert!(!active_ws.builtin);
         assert!(
             list.iter().filter(|w| w.active).count() == 1,
             "exactly one workspace must be active: {list:?}"
@@ -4913,6 +5143,39 @@ mod title_chrome_checks {
         // Persisted form round-trips.
         let back: ToolbarOverride = serde_json::from_value(serde_json::to_value(&tb).unwrap()).unwrap();
         assert_eq!(back, tb);
+    }
+
+    #[test]
+    fn a_custom_interface_takes_an_extension_panel_and_keeps_the_way_around() {
+        let mut plane = EditorControlPlane::default();
+        let ctx = ExecuteContext::default();
+        let mut run = |op: &str, args: Value| plane.execute(op, &args, &ctx, HostProfile::LIVE_MCP).map(|out| out.value);
+        assert_eq!(run("chrome.window.get", json!({})).unwrap(), Value::Null);
+        assert!(run("chrome.window.set", json!({"patch": {"navigation": false}})).is_err(), "no panel named");
+        for bad in ["", "viewer", "timeline", "settings"] {
+            assert!(run("chrome.window.set", json!({"patch": {"panel": bad}})).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            run("chrome.window.set", json!({"patch": {"panel": "shot-desk"}})).unwrap(),
+            json!({"panel": "shot-desk", "navigation": true})
+        );
+        run("chrome.window.set", json!({"patch": {"navigation": false}})).unwrap();
+        assert_eq!(run("chrome.window.get", json!({})).unwrap(), json!({"panel": "shot-desk", "navigation": false}));
+        assert_eq!(run("chrome.window.set", json!({"patch": {"panel": null}})).unwrap(), Value::Null);
+
+        // Whatever the person hid in their own bar, a custom interface has
+        // Home, the project's name and the Agent.
+        let mut standard = ToolbarOverride::default();
+        standard.apply_patch(&json!({"hidden": ["agent"], "home": {"visible": false, "icon": "star"},
+            "projectTitle": {"visible": false}, "customItems": []})).unwrap();
+        let bar = WindowInterface { panel: "shot-desk".into(), navigation: true }.toolbar(&standard);
+        assert_eq!(bar.visible, Some(true));
+        assert_eq!(bar.hidden, ["tools", "add", "tasks", "export", "panelLibrary"]);
+        let home = bar.home.unwrap();
+        assert_eq!((home.visible, home.icon.as_deref()), (None, Some("star")));
+        assert_eq!(bar.project_title.unwrap().visible, None);
+        let bare = WindowInterface { panel: "shot-desk".into(), navigation: false }.toolbar(&standard);
+        assert_eq!(bare.visible, Some(false));
     }
 
     #[test]

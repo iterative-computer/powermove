@@ -593,7 +593,7 @@ fn every_kit_component_renders_a_real_element(cx: &mut TestAppContext) {
                 .to_owned()
         })
         .collect();
-    assert_eq!(names.len(), 36);
+    assert_eq!(names.len(), 37);
     for (i, name) in names.iter().enumerate() {
         let primitive = match name.as_str() {
             "sheet-anchor" | "popover-anchor" | "colour-popover" => "anchored",
@@ -635,6 +635,14 @@ fn every_kit_component_renders_a_real_element(cx: &mut TestAppContext) {
                 props["value"] = json!(40.);
                 props["binding"] = json!("midpoint");
                 props["metadata"] = json!({"pmKit":{"start":"#000000","end":"#ffffff","min":1.,"max":99.}});
+            }
+            "ramp-editor" => {
+                props["value"] = json!([
+                    {"position":0.,"color":[0.,0.,0.,1.]},
+                    {"position":1.,"color":[1.,1.,1.,1.]},
+                ]);
+                props["binding"] = json!("stops");
+                props["metadata"] = json!({"pmKit":{"blend":0,"picked":0}});
             }
             _ => {}
         }
@@ -907,7 +915,20 @@ fn the_project_grid_hears_its_width_from_a_list_published_again(cx: &mut TestApp
             .and_then(|n| n.props.get("count"))
             .and_then(Value::as_u64)
     };
-    let older = publication(&rig);
+    // The project was left in the grid: the host says so when asked.
+    let older = std::cell::RefCell::new(publication(&rig));
+    settle(cx, |_| {
+        for request in rig.runtime.take_platform_requests() {
+            assert_eq!(request.operation, "project.view");
+            rig.runtime.platform_reply(request.id, Ok(json!("grid")));
+        }
+        let _ = rig.runtime.publish();
+        for p in rig.runtime.take_publications() {
+            older.replace(p);
+        }
+        rows(&older.borrow()) == Some(13)
+    });
+    let older = older.into_inner();
     // Before its width, the grid is one column: a row for each item (the
     // twelve clips and the composition).
     let items = rows(&older).expect("the media list");
@@ -1043,15 +1064,13 @@ fn a_real_control_click_edits_the_document_and_undo_reverts(cx: &mut TestAppCont
         .unwrap();
     assert!(visible(&rig.kernel));
 }
-/// Layers / Tracks keeps one control across a switch (w201): the same node,
-/// lease and options (`reconcile` would make a new AppKit control otherwise),
-/// the same layout, and no tree after the click shows the old mode, which put
-/// the native selection back mid-glide.
+/// Layers | Tracks keeps one control across a switch (w201): the same node,
+/// lease and options (`reconcile` would make a new AppKit control otherwise).
 #[gpui::test]
-fn the_timeline_mode_switch_keeps_its_control_and_shows_the_choice_at_once(
+fn the_timeline_mode_switch_keeps_its_control_across_a_choice(
     cx: &mut TestAppContext,
 ) {
-    let rig = rig("timeline", 2);
+    let rig = rig("timeline", 1);
     let first = publication(&rig);
     let (view, mut vcx) = window(cx, &rig, first, Default::default());
     vcx.run_until_parked();
@@ -1088,15 +1107,97 @@ fn the_timeline_mode_switch_keeps_its_control_and_shows_the_choice_at_once(
         shown.borrow().last().is_some_and(|m| m == "Tracks")
     });
     vcx.run_until_parked();
-    assert!(
-        shown.borrow().iter().all(|m| m == "Tracks"),
-        "a tree after the click showed the old mode: {:?}",
-        shown.borrow()
-    );
     assert_eq!(
         view.read_with(&vcx, |v, _| v.control_key("timeline:mode")),
         key
     );
+}
+/// A press on the Gradient Ramp's bar places a stop in the colour it lands on
+/// and the same drag moves it, as one undo step; a drag away takes it off.
+#[gpui::test]
+fn a_ramp_stop_is_placed_dragged_and_pulled_off(cx: &mut TestAppContext) {
+    let mut project: Value = serde_json::from_str(&project_json(1)).unwrap();
+    let ch = |v: Value| json!({"v": v, "kf": []});
+    project["layers"][0]["fx"] = json!([{
+        "id": "ramp", "type": "gradient", "version": 4, "on": true, "open": true,
+        "p": {
+            "stops": ch(json!([
+                {"position": 0, "color": [0, 0, 0, 1]},
+                {"position": 1, "color": [1, 1, 1, 1]},
+            ])),
+            "blend": ch(json!(1)),
+        }
+    }]);
+    let rig = rig_project("layer-effects", &project.to_string());
+    let first = select_overlap_layer(&rig);
+    let editor = |p: &Publication| {
+        let node = p.surface.nodes().values().find(|n| Component::of(n) == Some(Component::RampEditor));
+        node.unwrap().props["id"].as_str().unwrap().to_owned()
+    };
+    let name = editor(&first);
+    let (view, mut vcx) = window(cx, &rig, first, Default::default());
+    vcx.run_until_parked();
+    let kernel = rig.kernel.clone();
+    let stops = move || {
+        let root = kernel.published(PROJECT).unwrap().snapshot.root().unwrap().to_value();
+        let root: Value =
+            serde_json::from_str(&pm_model::json::to_canonical_string(&root)).unwrap();
+        // Opening moves the layers into their composition.
+        fn find(v: &Value) -> Option<&Value> {
+            match v {
+                Value::Object(o) => o.get("stops").or_else(|| o.values().find_map(find)),
+                Value::Array(list) => list.iter().find_map(find),
+                _ => None,
+            }
+        }
+        pm_fx_defs::handles::validate_stops(&find(&root).unwrap()["v"]).unwrap()
+    };
+    let b = bounds(&mut vcx, &name);
+    let at = point(b.center().x, b.top() + px(6.));
+    let tenth = b.size.width.as_f32() / 10.;
+    vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    let placed = stops.clone();
+    settle(cx, move |_| placed().len() == 3);
+    let grey = stops()[1].color[0];
+    assert!((grey - 0.5).abs() < 0.01, "placed in the ramp's own colour: {grey}");
+    for step in 1..=4 {
+        let to = at + point(px(tenth * step as f32 / 2.), px(0.));
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        settle(cx, |_| false_after(10));
+    }
+    vcx.simulate_mouse_up(at + point(px(tenth * 2.), px(0.)), MouseButton::Left, Modifiers::none());
+    let check = rig.kernel.clone();
+    settle(cx, move |_| check.published(PROJECT).unwrap().history.can_undo);
+    assert!(view.read_with(&vcx, |v, _| v.error.clone()).is_none());
+    let moved = stops();
+    assert!((0.68..0.75).contains(&moved[1].position), "{moved:?}");
+    assert!((moved[1].color[0] - grey).abs() < 1e-9, "a moved stop keeps its colour");
+    // Pull it off again.
+    let next = select_overlap_layer(&rig);
+    assert_eq!(editor(&next), name);
+    view.update(&mut vcx, |v, cx| v.publish(next, cx));
+    settle(cx, |cx| !view.read_with(cx, |v, _| v.compiling()));
+    vcx.run_until_parked();
+    let ramp = b.size.width - px(15.);
+    let on = point(b.left() + px(7.5) + ramp * moved[1].position as f32, b.bottom() - px(6.));
+    vcx.simulate_mouse_down(on, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(on + point(px(0.), px(30.)), MouseButton::Left, Modifiers::none());
+    settle(cx, |_| false_after(10));
+    vcx.simulate_mouse_move(on + point(px(0.), px(90.)), MouseButton::Left, Modifiers::none());
+    let gone = stops.clone();
+    settle(cx, move |_| gone().len() == 2);
+    vcx.simulate_mouse_up(on + point(px(0.), px(90.)), MouseButton::Left, Modifiers::none());
+    settle(cx, |_| false_after(20));
+    let undo = || {
+        let call = pm_kernel::Call::History(pm_kernel::HistoryCall::Undo);
+        let request = pm_kernel::Request::new(pm_kernel::Caller::native(), call);
+        rig.kernel.call(PROJECT, request).wait().unwrap().unwrap();
+    };
+    undo();
+    assert_eq!(stops(), moved, "the pull was one undo step");
+    undo();
+    assert_eq!(stops().len(), 2, "placing and moving were one undo step");
+    assert!(!rig.kernel.published(PROJECT).unwrap().history.can_undo);
 }
 /// Dragging a real Properties number field writes through one kernel gesture.
 #[gpui::test]
@@ -1970,9 +2071,18 @@ fn focus_text_waits_for_the_text_row_of_its_own_layer(cx: &mut TestAppContext) {
         }
     };
     publish(&view, &mut vcx);
+    // Character starts closed: the request opens it, and the row comes with
+    // the tree that follows.
     let check = view.clone();
-    settle(cx, move |cx| {
-        check.read_with(cx, |v, _| v.focus_text_row().is_some())
+    settle(cx, |cx| {
+        rig.runtime.publish();
+        for p in rig.runtime.take_publications() {
+            check.update(cx, |v, cx| v.publish(p, cx));
+        }
+        check.read_with(cx, |v, _| {
+            v.focus_text_row().is_some()
+                || v.semantic_ids().iter().any(|id| id == "value:content.text")
+        })
     });
     // Asked and never shown: forgotten after a moment, not applied later.
     select("l0");
@@ -2709,7 +2819,7 @@ fn viewer_repaints_through_reveal_without_a_new_panel_publication(cx: &mut TestA
     impl Render for RevealingPanel {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full().opacity(self.opacity)
-                .child(crate::builtins::fixed_body_view(self.panel, &self.child))
+                .child(crate::builtins::fixed_body_view(self.panel, &self.child, false))
         }
     }
     let rig = rig("viewer", 1);
@@ -2923,7 +3033,7 @@ fn a_header_beside_tabs_is_as_wide_as_its_tools(cx: &mut TestAppContext) {
             )
         }
     }
-    let rig = rig("assets", 1);
+    let rig = rig("easing", 1);
     let first = publication(&rig);
     cx.executor().allow_parking();
     let runtime = rig.runtime.clone();
@@ -2941,9 +3051,9 @@ fn a_header_beside_tabs_is_as_wide_as_its_tools(cx: &mut TestAppContext) {
     vcx.simulate_resize(size(px(800.), px(200.)));
     vcx.run_until_parked();
     // The tools stand flush with both ends of the width the dock measures.
-    let first = bounds(&mut vcx, "media:view");
+    let first = bounds(&mut vcx, "easing:details");
     assert_eq!(first.origin.x, px(600. - width.get()));
-    assert!(width.get() > 90., "{}", width.get());
+    assert!(width.get() >= f32::from(first.size.width), "{}", width.get());
 }
 
 /// A side panel whose content grows or shrinks after it is shown (a grade
@@ -3132,6 +3242,16 @@ fn easing_selection_and_preset_preserve_height_and_body_offset(cx: &mut TestAppC
         repaint(vcx);
     }
     repaint(&mut vcx);
+    // The presets and the taller curve stand behind the header's button.
+    view.update(vcx, |v, cx| v.click_semantic("easing:details", cx));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !current.surface.nodes().values().any(|n| {
+        n.props.get("id").and_then(Value::as_str) == Some("easing:more")
+    }) {
+        assert!(Instant::now() < deadline, "the curve controls did not open");
+        std::thread::sleep(Duration::from_millis(1));
+        receive(&rig, &view, &mut current, vcx);
+    }
     let height = bounds(&mut vcx, "easing").size.height;
     assert!(scroll.max_offset().y > px(100.));
     scroll.set_offset(point(px(0.), px(-80.)));

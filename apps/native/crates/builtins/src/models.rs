@@ -35,12 +35,16 @@ type TimelineJob = Pin<
             > + Send,
     >,
 >;
+/// The window's playhead in seconds and whether it plays, shared by its
+/// extensions' panels. `None` until the host says where it is.
+pub(crate) type Playhead = std::sync::Arc<std::sync::Mutex<Option<(f64, bool)>>>;
 pub(crate) struct Models {
     pub properties: Properties,
     pub timeline: Option<TimelineClient>,
     /// The window's `timeline.chrome` contributions, shown over the stored
     /// workspace in every publication this panel reads.
     pub(crate) timeline_chrome: std::sync::Arc<crate::chrome::Contributions>,
+    pub(crate) playhead: Playhead,
     pub(crate) timeline_view:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<pm_panel_timeline::TimelineModel>>>>,
     pub(crate) timeline_outline:
@@ -188,6 +192,7 @@ impl Models {
             timeline: None,
             timeline_view: Default::default(),
             timeline_chrome: Default::default(),
+            playhead: Default::default(),
             timeline_outline: Default::default(),
             timeline_source,
             viewer: Default::default(),
@@ -281,7 +286,16 @@ impl pm_agents::persistence::Store for KernelStore {
 
 impl Backend {
     pub(crate) fn time(&self) -> f64 {
-        self.native.facts["time"].as_f64().unwrap_or(0.)
+        self.playhead().0
+    }
+    /// Where the playhead is and whether it plays. An extension's panel reads
+    /// the window's own; a built-in one the facts it is published with.
+    pub(crate) fn playhead(&self) -> (f64, bool) {
+        let own = crate::builtin_panel(&self.panel_id).is_none();
+        own.then(|| *self.native.playhead.shared()).flatten().unwrap_or_else(|| {
+            let facts = &self.native.facts;
+            (facts["time"].as_f64().unwrap_or(0.), facts["playing"].as_bool().unwrap_or(false))
+        })
     }
     fn field(&self, name: &str) -> String {
         format!(
@@ -324,6 +338,7 @@ impl Backend {
         let time = self.time();
         let playing = self.native.facts["playing"].as_bool().unwrap_or(false);
         self.native.properties.failures = self.native.facts["layerFailures"].clone();
+        self.native.properties.text_selection(&self.native.facts["textSelection"]);
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();
         self.native
@@ -339,11 +354,7 @@ impl Backend {
             self.native.properties.transitions = registered_transitions(&state);
             self.native.transition_registry = Some(state.registries.clone());
         }
-        if self.native.properties.originals != self.native.originals {
-            self.native.properties.replace_originals(&self.native.originals);
-            self.native.properties.part_profile = self.native.agent_link.environment()
-                .map(|env| env.profile).filter(|p| !p.as_os_str().is_empty());
-        }
+        self.follow_originals();
         let started = std::time::Instant::now();
         self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
@@ -368,6 +379,8 @@ impl Backend {
         let time = self.time();
         let playing = self.native.facts["playing"].as_bool().unwrap_or(false);
         let p = self.published().ok_or("closed")?;
+        // Effects and their settings go by registered names from the first frame.
+        self.ensure_model()?;
         let outline = self.native.timeline_outline.shared().clone();
         let first = request["first"].as_u64().ok_or("first row")? as usize;
         let visible = request["visible"]
@@ -378,6 +391,7 @@ impl Backend {
             Some(TimelineEditor::Property(l, p)) => Some((l.clone(), p.clone())),
             _ => None,
         };
+        let as_drawn;
         // A hosted outline decorates the same immutable model as the canvas.
         let timeline =
             if let Some(outline) = outline.as_deref().filter(|m| m.follows_publication(&p)) {
@@ -390,20 +404,30 @@ impl Backend {
                     .as_mut()
                     .ok_or("timeline action in flight")?;
                 client.model.sync(&p);
+                // Rows are selected on the canvas's own model.
+                if let Some(canvas) = outline.as_deref().filter(|m| m.index.doc_id == client.model.index.doc_id) {
+                    client.model.adopt_row_selection(canvas);
+                }
                 if client.model.editing_property != editing {
                     client.model.editing_property = editing;
                     client.model.rebuild_rows();
                 }
                 // The canvas shows the mode the person sees: the outline
                 // beside it never lists tracks over a layers canvas (or the
-                // reverse) while this model catches up with its publication.
+                // reverse) while the canvas catches up with the publication.
+                // On a copy: this model's own mode is what its next intent
+                // publishes, and must stay the one chosen.
                 if let Some(canvas) = outline.as_deref()
                     && canvas.mode != client.model.mode
                 {
-                    client.model.mode = canvas.mode;
-                    client.model.rebuild_rows();
+                    let mut model = client.model.clone();
+                    model.mode = canvas.mode;
+                    model.rebuild_rows();
+                    as_drawn = model;
+                    &as_drawn
+                } else {
+                    &client.model
                 }
-                &client.model
             };
         // Retain modest outlines across scrolls. Only the native host mounts rows;
         // wheel input must never wait for another JS publication. Property
@@ -439,6 +463,16 @@ impl Backend {
             row["focused"] = json!(false);
             row["hovered"] = json!(false);
             if row["kind"] == "track" || row["kind"] == "heading" {
+                // An effect goes by its registered name, as everywhere else.
+                if let Some(id) = row["section"].as_str().and_then(|s| s.strip_prefix("fx:"))
+                    && let Some(name) = row["layer"].as_str()
+                        .and_then(|layer| timeline.index.layer(layer))
+                        .and_then(|l| l.effects.iter().find(|(fx, _)| fx == id))
+                        .and_then(|(_, kind)| self.model.as_ref()?.effect_definitions().get(kind))
+                        .map(|d| d.label.clone()).filter(|name| !name.is_empty())
+                {
+                    row["label"] = json!(name);
+                }
                 row["accessibilityLabel"] = row["label"].clone();
                 display.push(row);
                 continue;
@@ -456,7 +490,15 @@ impl Backend {
                 ));
                 row["canOpen"] = json!(timeline.layer_disclosable(&layer));
                 row["transformable"] = json!(l.kind != "audio");
-                row["parent"] = json!({"name":l.parent.as_deref().and_then(|p|timeline.index.layer(p)).map(|p|p.name.to_string_lossy()).unwrap_or_else(|| "None".into()),"set":l.parent.is_some()});
+                let link = |id: Option<&str>| id.and_then(|id| {
+                    let target = timeline.index.layer(id)?;
+                    let ordinal = timeline.index.layer_ordinal(id)? + 1;
+                    Some(format!("{ordinal}. {}", target.name.to_string_lossy()))
+                });
+                row["parent"] = json!({"name":link(l.parent.as_deref()).unwrap_or_else(|| "None".into()),"set":l.parent.is_some()});
+                row["matte"] = json!(link(timeline.index.matte_source(&layer).as_deref()));
+                row["hasEffects"] = json!(!l.effects.is_empty());
+                row["effectsEnabled"] = json!(timeline.index.effects_enabled(&layer));
                 if self.native.timeline_editor == Some(TimelineEditor::Name(layer.clone())) {
                     row["nameEditor"] = json!({
                         "value": l.name.to_string_lossy(),
@@ -470,6 +512,18 @@ impl Backend {
                 });
             } else {
                 let path = row["path"].as_str().ok_or("property path")?.to_owned();
+                // An effect's setting is named as its panel names it.
+                if let Some(l) = timeline.index.layer(&layer)
+                    && let Some((id, kind)) = l.effects.iter()
+                        .find(|(id, _)| path.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('.')))
+                    && !timeline.is_control(&layer, &path)
+                {
+                    let key = path[id.len() + 1..].to_owned();
+                    row["label"] = json!(self.native.properties.effect_params
+                        .get(&(kind.clone(), key.clone()))
+                        .map(|p| p.label.clone()).filter(|l| !l.is_empty())
+                        .unwrap_or_else(|| pm_surface::humanize(&key)));
+                }
                 let label = row["label"].as_str().ok_or("property label")?.to_owned();
                 let channels = timeline.track_channels(&layer, &path);
                 let mut values = Vec::new();
@@ -477,9 +531,18 @@ impl Backend {
                 let mut animated = false;
                 let mut at_key = !channels.is_empty();
                 for channel in &channels {
-                    let binding = pm_panel_inspector::Binding::Property(
-                        pm_panel_inspector::PropertyId::new(&layer, &channel.path),
-                    );
+                    let binding = if let Some(field) = channel.path.strip_prefix("c.")
+                        .filter(|field| {
+                            matches!(*field, "gain" | "audioGain" | "fadeIn" | "fadeOut")
+                                || matches!(*field, "text" | "size" | "tracking" | "leading")
+                                    && timeline.index.layer(&layer).is_some_and(|l| l.kind == "text")
+                        }) {
+                        pm_panel_inspector::Binding::Content { layer: layer.clone(), field: field.into() }
+                    } else {
+                        pm_panel_inspector::Binding::Property(
+                            pm_panel_inspector::PropertyId::new(&layer, &channel.path),
+                        )
+                    };
                     let state = self
                         .model
                         .get_or_insert_with(|| {
@@ -490,8 +553,22 @@ impl Backend {
                         })
                         .binding_state(&binding, time)
                         .map_err(|e| format!("{e:?}"))?;
-                    let value = wire(&state.value);
+                    let mut value = wire(&state.value);
+                    if value.is_null() {
+                        // A sound nobody has changed plays as recorded.
+                        match channel.path.as_str() {
+                            "c.gain" | "c.audioGain" => value = json!(1.),
+                            "c.fadeIn" | "c.fadeOut" => value = json!(0.),
+                            _ => {}
+                        }
+                    }
                     let model = self.model.as_ref().ok_or("No open project")?;
+                    if channel.path == "c.text" && value.is_string() {
+                        let model = self.model.as_ref().ok_or("No open project")?;
+                        let id = format!("timeline:{}:{:?}:{layer}:c.text", model.document_id(), model.selected_layers());
+                        let lease = self.native.properties.lease(model, &id, binding.clone())?;
+                        row["sourceText"] = json!({"binding":lease["handle"], "value":value});
+                    }
                     let number = if value.is_number() {
                         let id = format!(
                             "timeline:{}:{:?}:{layer}:{}",
@@ -529,6 +606,7 @@ impl Backend {
                             "position.x" | "position.y" | "position.z" | "anchor.x"
                             | "anchor.y" | "anchor.z" => number["unit"] = json!("px"),
                             "scale.x" | "scale.y" | "scale.z" => number["unit"] = json!("%"),
+                            "c.fadeIn" | "c.fadeOut" => number["unit"] = json!("s"),
                             "rotation" | "rotation.x" | "rotation.y" | "rotation.z" => {
                                 number["unit"] = json!("°")
                             }
@@ -546,7 +624,11 @@ impl Backend {
                                 .map(|contour| contour["points"].as_array().map_or(0, Vec::len)).sum();
                             format!("{points} {}", if points == 1 { "point" } else { "points" })
                         }
-                        None => value.to_string(),
+                        None => match &value {
+                            Value::String(text) => text.clone(),
+                            Value::Bool(on) => if *on { "On" } else { "Off" }.to_owned(),
+                            value => value.to_string(),
+                        },
                     });
                     animated |= state.animated;
                     at_key &= state.key_at_playhead;
@@ -947,6 +1029,14 @@ impl Backend {
                 }
             }
         }
+        // Threads stay with the person: the ones begun in other projects are
+        // in the list too, and go on here when chosen.
+        if !self.application {
+            let here = panel.summaries();
+            snapshot["elsewhere"] = json!(link.elsewhere().iter()
+                .filter(|t| t["project"] != panel.project() && !here.iter().any(|h| t["id"] == h.id))
+                .take(60).collect::<Vec<_>>());
+        }
         // The page's own starting suggestions (`agentStarters` on the
         // active workspace), set by an agent that shaped the interface.
         if let Some(starters) = self.native.facts["agentStarters"].as_array()
@@ -1149,7 +1239,7 @@ impl Backend {
                     .collect();
                 json!({"id":e.id,"name":name.unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
                     // A D11 Stop turns it off for this run, not in the saved choice.
-                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,
+                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,"contributes":includes,
                     "isFork":is_fork,"replaces":replaces,
                     // From the Store: its row shows the Store's picture of it.
                     "store":slot_manifest.is_some(),
@@ -1181,7 +1271,11 @@ impl Backend {
             e["history"] = history["versions"].clone();
             e["waiting"] = history["waiting"].clone();
         }
+        let mut effects = installed_effects(&state, &self.identity.project);
         for e in &mut extensions {
+            if let Some(items) = effects.remove(e["id"].as_str().unwrap_or_default()) {
+                e["effects"] = Value::Array(items);
+            }
             let name = format!("extension.{}", e["id"].as_str().unwrap_or(""));
             let lease = self.fields(&json!([name]))?;
             e["binding"] = lease[&name].clone();
@@ -1214,7 +1308,7 @@ impl Backend {
             "shortcuts":self.native.facts["shortcuts"],
             // Settings › Project's header (poster, path, the projects open).
             "header":self.native.facts["settingsHeader"]});
-        let shortcut_rows = self.shortcut_rows()?;
+        let shortcut_rows = self.shortcut_rows();
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(speech_rows.iter().cloned());
         }
@@ -1663,6 +1757,11 @@ impl Backend {
         let p = self.published().ok_or("closed")?;
         self.native.ensure_timeline()?;
         let mut client = self.native.timeline.take().ok_or("Timeline closed")?;
+        if let Some(canvas) = self.native.timeline_outline.shared().as_deref()
+            .filter(|m| m.index.doc_id == client.model.index.doc_id)
+        {
+            client.model.adopt_row_selection(canvas);
+        }
         let time = self.time();
         self.native.timeline_job = Some(Box::pin(async move {
             if intent["type"] == "easingLibrary" {
@@ -1840,6 +1939,24 @@ impl Backend {
                 }
                 done(Value::Null)
             }
+            Some("addTextAnimator") => {
+                let layer = args["layer"].as_str().ok_or("Text layer")?;
+                let preset = args["preset"].as_str().ok_or("Animator preset")?;
+                let published = self.published().ok_or("No open project")?;
+                let mut inspector = pm_panel_inspector::Inspector::new(
+                    published, pm_panel_inspector::EffectClipboard::default(),
+                );
+                if !inspector.editable(layer) ||
+                    inspector.layer(layer).map_err(|e| e.to_string())?.get("type")
+                        .and_then(pm_model::Value::as_str) != Some("text") {
+                    return Err("Choose an unlocked text layer".into());
+                }
+                let size = inspector.binding_state(&pm_panel_inspector::Binding::Content {
+                    layer: layer.into(), field: "size".into(),
+                }, self.time()).ok().and_then(|s| s.value.as_f64()).unwrap_or(64.);
+                inspector.add_text_animator(self.caller, layer, preset, size)
+                    .map(NativeCommand::Kernel).map_err(|e| e.to_string())
+            }
             Some("rename") => {
                 let RowId::Layer(id) =
                     v4::parse_row(args["id"].as_str().ok_or("row")?).map_err(|e| e.to_string())?
@@ -1910,6 +2027,49 @@ impl Backend {
     /// Rows for a native menu the Timeline header opens, and the intent each
     /// row sends back. Graph options come from the model's own menu.
     fn timeline_menu(&mut self, args: &Value) -> Result<Value, String> {
+        if args["type"] == "textAnimatorMenu" {
+            let layer = args["layer"].as_str().ok_or("Text layer")?;
+            let mut rows = Vec::new();
+            for (preset, label) in pm_panel_inspector::text_animators::preset_menu() {
+                if let Some(id) = preset {
+                    rows.push(json!({"id":id,"label":label,
+                        "intent":{"type":"addTextAnimator","layer":layer,"preset":id}}));
+                } else if !rows.is_empty() {
+                    rows.push(Value::Null);
+                }
+            }
+            return Ok(Value::Array(rows));
+        }
+        if args["type"] == "columnsMenu" {
+            let mut rows = column_rows(args);
+            rows.push(Value::Null);
+            rows.push(json!({"id": "default", "label": "Default Columns",
+                "intent": {"type": "columns", "columns": null}}));
+            return Ok(Value::Array(rows));
+        }
+        if args["type"] == "optionsMenu" {
+            use pm_panel_timeline::{GraphDisplay, TimelineMode};
+            self.native.ensure_timeline()?;
+            let model = &self.native.timeline.as_ref().ok_or("Timeline closed")?.model;
+            let layers = model.mode == TimelineMode::Layers;
+            let graph = model.graph_display != GraphDisplay::DopeSheet;
+            return Ok(json!([
+                {"id": "layers", "label": "Layers", "checked": layers,
+                    "intent": {"type": "mode", "mode": "Layers"}},
+                {"id": "tracks", "label": "Tracks", "checked": !layers,
+                    "intent": {"type": "mode", "mode": "Tracks"}},
+                null,
+                {"id": "columns", "label": "Columns", "children": column_rows(args)},
+                {"id": "graph", "label": "Graph Editor", "checked": graph, "command": "graph",
+                    "intent": {"type": "graph", "shown": !graph}},
+                null,
+                {"id": "snap", "label": "Snap to Keyframes", "checked": !model.track_snap_disabled,
+                    "intent": {"type": "snap"}},
+                null,
+                {"id": "reset", "label": "Reset Timeline Layout",
+                    "intent": {"type": "columns", "columns": null}},
+            ]));
+        }
         if args["type"] == "tabContext" {
             let id = args["id"].as_str().ok_or("composition id")?;
             if id.starts_with("group:") {
@@ -1967,6 +2127,19 @@ impl Backend {
         else {
             return Err("Only layers have parents".into());
         };
+        if args["name"] == "matte" {
+            let current = client.model.index.matte_source(&id);
+            let item = |source: Option<&str>, name: String| json!({
+                "id": source.map(|id| format!("layer:{id}")).unwrap_or_else(|| "none".into()),
+                "label": name, "checked": source == current.as_deref(),
+                "intent": {"type":"switch","id":row,"name":"matte","source":source}
+            });
+            let mut rows = vec![item(None, "None".into())];
+            rows.extend(client.model.index.layers.iter().enumerate()
+                .filter(|(_, l)| l.id != id && l.kind != "audio")
+                .map(|(n, l)| item(Some(&l.id), format!("{}. {}", n + 1, l.name.to_string_lossy()))));
+            return Ok(json!(rows));
+        }
         let current = client.model.index.layer(&id).and_then(|l| l.parent.clone());
         let mut rows = vec![json!({
             "id": "none", "label": "None", "checked": current.is_none(),
@@ -2118,7 +2291,7 @@ impl Backend {
                 "depth",
                 "dynamicRange",
                 "useProxies",
-                "studioQuality",
+                "studioRender",
                 "studioReducedSize",
                 "colorTag",
                 "timecode",
@@ -2256,11 +2429,9 @@ impl Backend {
             }
             Value::Object(stub)
         });
-        if let Some((_, label)) = comp_stub
-            .as_ref()
-            .and_then(|c| pm_panel_studio3d::properties::export_quality(c, None))
-        {
-            self.native.export["project"]["studio"] = json!({ "saved": label });
+        let policy = comp_stub.as_ref().and_then(pm_panel_studio3d::properties::export_quality);
+        if policy.is_some() {
+            self.native.export["project"]["studio"] = json!({});
             // Which filter cleans the frames: a build without Open Image
             // Denoise uses the engine's own, and the sheet says so.
             if let Some(d) = self.native.facts["studioDenoiser"].as_str() {
@@ -2270,13 +2441,7 @@ impl Backend {
         // The viewer measures this export's 3D cost on its idle worker; the
         // sheet asks when the size, length or scene changes and shows the
         // measured range once it's ready (Sol's export-estimate state).
-        let choice = options.opaque.get("studioQuality").and_then(Value::as_str);
-        if let (Some(settings), Some((policy, label))) = (
-            plan.settings.as_ref(),
-            comp_stub
-                .as_ref()
-                .and_then(|c| pm_panel_studio3d::properties::export_quality(c, choice)),
-        ) {
+        if let (Some(settings), Some(policy)) = (plan.settings.as_ref(), policy) {
             let (w, h, frames) = (
                 settings.size.width,
                 settings.size.height,
@@ -2292,7 +2457,8 @@ impl Backend {
             } else {
                 1.
             };
-            let key = format!("{w}x{h}x{frames}@{}:{render_scale}", p.revision());
+            let high = crate::delivery::high(&options);
+            let key = format!("{w}x{h}x{frames}@{}:{render_scale}:{high}", p.revision());
             let status = self.native.facts["studioExportEstimate"]["status"]
                 .as_str()
                 .unwrap_or("idle")
@@ -2313,37 +2479,27 @@ impl Backend {
                 self.native.export_estimate_key = Some(key);
                 self.native.platform.push((
                     "export.estimate".into(),
-                    json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale}),
+                    json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale,"high":high}),
                 ));
             }
-            let preset = policy["preset"].as_str().unwrap_or("final");
+            // It measures the usual quality and High; numbers a project set itself
+            // keep the static guess.
+            let state = if !high && policy["preset"] == "custom" {
+                Value::Null
+            } else {
+                self.native.facts["studioExportEstimate"].clone()
+            };
             // Asked just now: say so until the viewer's state catches up,
             // rather than flash the static guess before the measured range.
-            let asked =
-                ((changed || superseded) && !exporting).then(|| format!("3D {label}, measuring…"));
-            let from_viewer = asked.is_some()
-                || crate::delivery::measured_estimate_scaled(
-                    &self.native.facts["studioExportEstimate"],
-                    preset,
-                    &label,
-                    w,
-                    h,
-                    frames,
-                    render_scale,
-                )
-                .is_some();
-            if let Some(note) = asked.or_else(|| {
-                crate::delivery::measured_estimate_scaled(
-                    &self.native.facts["studioExportEstimate"],
-                    preset,
-                    &label,
-                    w,
-                    h,
-                    frames,
-                    render_scale,
-                )
-            }) {
-                let base = plan.summary.split(" · 3D ").next().unwrap_or("").to_owned();
+            let asked = ((changed || superseded) && !exporting && !state.is_null())
+                .then(|| format!("{}measuring…", crate::delivery::ESTIMATE));
+            let note = asked.or_else(|| {
+                crate::delivery::measured_estimate_scaled(&state, w, h, frames, render_scale, high)
+            });
+            let from_viewer = note.is_some();
+            let intro = format!(" · {}", crate::delivery::ESTIMATE);
+            if let Some(note) = note {
+                let base = plan.summary.split(&intro).next().unwrap_or("").to_owned();
                 self.native.export["project"]["summary"] = json!(format!("{base} · {note}"));
             }
             // The estimate on its own, for the sheet's Render Time row: the
@@ -2351,11 +2507,7 @@ impl Backend {
             let summary = self.native.export["project"]["summary"]
                 .as_str()
                 .unwrap_or("");
-            if let Some((_, time)) = summary
-                .split(" · 3D ")
-                .nth(1)
-                .and_then(|tail| tail.split_once(", "))
-            {
+            if let Some((_, time)) = summary.split_once(&intro) {
                 let measuring = time.ends_with("measuring…");
                 let measured = !measuring && from_viewer;
                 self.native.export["project"]["studio"]["estimate"] = json!(time);
@@ -2366,7 +2518,6 @@ impl Backend {
                 } else {
                     "guess"
                 });
-                self.native.export["project"]["studio"]["preset"] = json!(preset);
             }
         }
         self.native.export["presets"] = self.export_presets();
@@ -2461,6 +2612,7 @@ impl Backend {
             "profile.set" => Ok(json!({"stateRevision":self.kernel.state().revision})),
             "panel.settings" => self.settings_snapshot(),
             "panel.easing" => self.easing_state(),
+            "panel.outliner" => self.outliner_state(),
             "panel.inspector" | "panel.binding" => self.inspector_snapshot(),
             "viewer.chrome.drive" => self.viewer_snapshot(),
             "panel.project" => {
@@ -2474,6 +2626,25 @@ impl Backend {
             }
             _ => self.projection(),
         }
+    }
+    fn follow_originals(&mut self) {
+        if self.native.properties.originals != self.native.originals {
+            self.native.properties.replace_originals(&self.native.originals);
+            self.native.properties.part_profile = self.native.agent_link.environment()
+                .map(|env| env.profile).filter(|p| !p.as_os_str().is_empty());
+        }
+    }
+    /// The Outliner's view: the open composition's 3D scene as a tree.
+    pub(crate) fn outliner_state(&mut self) -> Result<Value, String> {
+        if self.published().is_none() {
+            return Ok(json!({"open":false,"rows":[],"part":null}));
+        }
+        self.sync()?;
+        self.follow_originals();
+        let time = self.time();
+        self.ensure_model()?;
+        let model = self.model.as_mut().ok_or("No open project")?;
+        self.native.properties.scene_tree(model, time)
     }
     /// The Easing panel's view: how many keyframes are selected (what its
     /// actions change) and the kernel preset curves it offers.
@@ -2713,6 +2884,7 @@ impl Backend {
         gesture: Option<u64>,
     ) -> Result<Request, String> {
         let time = self.time();
+        self.native.properties.text_selection(&self.native.facts["textSelection"]);
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         if self.native.fields.contains_key(handle) {
             return Err("Local controls must dispatch their authored change listener".into());
@@ -2775,6 +2947,7 @@ impl Backend {
         }
         let value = match command {
             "panel.inspector" => {
+                self.native.properties.text_selection(&self.native.facts["textSelection"]);
                 self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
                 self.ensure_model()?;
                 let request = self.native.properties.intent(
@@ -2799,6 +2972,12 @@ impl Backend {
             }
             "panel.timeline" => {
                 return self.timeline_intent(args);
+            }
+            "panel.outliner" => {
+                self.ensure_model()?;
+                let model = self.model.as_ref().ok_or("No open project")?;
+                return self.native.properties.scene_intent(model, self.caller, args, time)
+                    .map(NativeCommand::Kernel);
             }
             "panel.easing" => return self.easing_intent(args).map(NativeCommand::Kernel),
             "panel.timeline.menu" => self.timeline_menu(args)?,
@@ -2857,6 +3036,22 @@ impl Backend {
                         drop(state);
                         link.touch();
                         link.publish_now();
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
+                    if action["type"] == "bringThread" {
+                        let (Some(project), Some(id)) = (action["project"].as_str(), action["id"].as_str()) else {
+                            return Err("Which thread?".into());
+                        };
+                        let mut store = KernelStore::new(self.kernel.clone(), self.application);
+                        let archive = pm_agents::persistence::Store::get(&mut store, &format!("agentThreads.{project}"))
+                            .map_err(|e| e.to_string())?.unwrap_or_default();
+                        let record = archive["threads"].as_array().into_iter().flatten()
+                            .find(|t| t["id"] == id).ok_or("That thread was deleted")?;
+                        let now = crate::agent_host::now_ms();
+                        state.panel.bring(record, now).map_err(|e| format!("{e:?}"))?;
+                        state.panel.save(&mut store, now).map_err(|e| format!("{e:?}"))?;
+                        drop(state);
+                        link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "connect" {
@@ -3628,16 +3823,38 @@ fn readout(value: f64) -> String {
     }
 }
 
+/// The columns a layer's row can show, in the order they stand.
+const TIMELINE_COLUMNS: [(&str, &str); 14] = [
+    ("visibility", "Visibility"), ("solo", "Solo"), ("lock", "Lock"), ("label", "Label Color"),
+    ("audio", "Audio"), ("shy", "Shy"), ("effects", "Effects"), ("motionBlur", "Motion Blur"),
+    ("threeD", "3D Layer"), ("blendMode", "Blending Mode"), ("matte", "Track Matte"),
+    ("parent", "Parent"), ("inOut", "In and Out"), ("duration", "Duration"),
+];
+
+/// A menu's row per column a layer can show, checked while it does
+/// (`args.columns`).
+fn column_rows(args: &Value) -> Vec<Value> {
+    let shown: Vec<&str> = args["columns"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).collect();
+    TIMELINE_COLUMNS.iter().map(|(id, label)| {
+        let on = shown.contains(id);
+        // Turned on, a column takes its usual place among the others.
+        let columns: Vec<&str> = TIMELINE_COLUMNS.iter().map(|(c, _)| *c)
+            .filter(|c| if c == id { !on } else { shown.contains(c) }).collect();
+        json!({"id": id, "label": label, "checked": on,
+            "intent": {"type": "columns", "columns": columns}})
+    }).collect()
+}
+
 /// `workspace.chrome.timeline.showLayerNumbers` (v1–3 and v4
-/// `timeline.chrome`): only an explicit false hides the timeline's layer
-/// numbers. v1's shipped workspaces all write true; v1.2.0 showed them when
-/// the field was missing.
+/// `timeline.chrome`): the timeline's layer numbers stand in its rows only
+/// where a workspace or an extension asks for them.
 pub(crate) fn layer_numbers(p: &Published) -> bool {
     p.workspace
         .get("chrome")
         .and_then(|c| c.get("timeline"))
         .and_then(|t| t.get("showLayerNumbers"))
-        .is_none_or(|v| *v != pm_model::Value::Bool(false))
+        .is_some_and(|v| *v == pm_model::Value::Bool(true))
 }
 
 /// The home folder `~/` paths in replies resolve against.
@@ -3650,6 +3867,44 @@ fn prose_rows(message: &Value) -> Vec<&Value> {
         Some(steps) if message["role"] == "trace" => steps.iter().collect(),
         _ => vec![message],
     }
+}
+
+/// Publish only display metadata, never effect parameters or shader source.
+/// Each pack keeps one Settings switch even if it contributes several effects.
+fn installed_effects(state: &state::StateSnapshot, project: &str) -> BTreeMap<String, Vec<Value>> {
+    let recent: Vec<_> = state.settings.get(&crate::data::panel_storage("fxbrowser"))
+        .and_then(|v| v.get("pm.fx.recent"))
+        .and_then(pm_model::Value::as_array)
+        .into_iter().flatten().filter_map(pm_model::Value::as_str).take(8).collect();
+    let mut groups = BTreeMap::new();
+    let mut by_owner: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for registry in ["effects", "transitions"] {
+        for entry in state.registries.get(registry).into_iter().flatten()
+            .filter(|entry| entry.visible_to(project))
+        {
+            let group = if registry == "transitions" {
+                "Transitions"
+            } else {
+                entry.definition.get("group").and_then(pm_model::Value::as_str).unwrap_or("").trim()
+            };
+            let index = groups.len();
+            let order = *groups.entry(group).or_insert(index);
+            let text = |key: &str| entry.definition.get(key).and_then(pm_model::Value::as_str);
+            let Some(owner) = text("owner") else { continue };
+            if !state.extensions.contains_key(owner) { continue; }
+            let id = if registry == "transitions" {
+                format!("transition:{}", entry.id)
+            } else {
+                entry.id.clone()
+            };
+            let rank = recent.iter().position(|&item| item == id);
+            by_owner.entry(owner.to_owned()).or_default().push(json!({
+                "id": id, "label": text("label").unwrap_or(&entry.id),
+                "group": group, "order": order, "recent": rank,
+            }));
+        }
+    }
+    by_owner
 }
 
 /// The Mods records (S105) of the extensions the kernel knows: built-ins and
@@ -3697,7 +3952,7 @@ pub(crate) fn extension_kind(contributes: &[String]) -> &'static str {
     let has = |kinds: &[&str]| contributes.iter().any(|c| kinds.contains(&c.as_str()));
     if has(&["effects", "transitions"]) {
         "Effects"
-    } else if has(&["themes"]) {
+    } else if has(&["themes", "window"]) {
         "Appearance"
     } else if has(&["layers"]) {
         "Layer Types"

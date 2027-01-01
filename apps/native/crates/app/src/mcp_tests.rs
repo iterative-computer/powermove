@@ -1096,9 +1096,8 @@ fn window_jumps_import_completion_keeps_the_key_windows_project() {
         "delta",
         "and becomes MCP's"
     );
-    // Every window has a project: the key window's is replaced (v1's one
-    // window). MCP places it, the window is told, and alpha stays open until
-    // the window closes it itself.
+    // Every window has a project: MCP places it in the key window, which is
+    // told, and alpha stays open.
     host.activate_window(1);
     host.open("gamma".into(), project("gamma")).unwrap();
     assert!(woke(&first) && !woke(&second) && !woke(&third));
@@ -1108,11 +1107,16 @@ fn window_jumps_import_completion_keeps_the_key_windows_project() {
         "MCP doesn't close a project a window still shows"
     );
     assert_eq!(host.window_session(2), Some(beta));
-    // A closed window's project is no longer anyone's.
+    // A closed window's project is no longer anyone's; the one that waited
+    // there waits for another window, which is told.
     host.detach_window(1);
-    assert_eq!(host.session_of("gamma"), None);
-    // Two opens before a window catches up: the first placement nobody took is
-    // closed (no session or lock left behind); the window takes the second.
+    assert_eq!(host.session_of("alpha"), None);
+    assert_eq!(host.current().unwrap().project, "gamma");
+    assert!(woke(&second) && !woke(&third));
+    assert_eq!(host.hand_over(2).unwrap().project, "gamma");
+    // Two opens before a window catches up: both stay open and MCP means the
+    // later one. The empty window shows the first and is told again, then
+    // hands the second over to a window of its own.
     let fourth = host.attach_window(4);
     host.activate_window(4);
     host.open("epsilon".into(), project("epsilon")).unwrap();
@@ -1121,13 +1125,18 @@ fn window_jumps_import_completion_keeps_the_key_windows_project() {
     assert!(
         host.kernel
             .published("epsilon")
-            .is_none_or(|p| p.session.is_none()),
-        "the displaced placement was closed"
+            .is_some_and(|p| p.session.is_some()),
+        "a project waiting for its window stays open"
     );
-    assert_eq!(host.claim_placed(4).unwrap().project, "zeta");
-    // Once taken, a later open leaves it to the window to close.
+    assert_eq!(host.current().unwrap().project, "zeta");
+    assert_eq!(host.claim_placed(4).unwrap().project, "epsilon");
+    assert!(woke(&fourth), "one more waits");
+    assert_eq!(host.current().unwrap().project, "zeta");
+    assert_eq!(host.hand_over(4).unwrap().project, "zeta");
+    assert!(!woke(&fourth));
+    // Once taken, a later open leaves it open.
     host.open("eta".into(), project("eta")).unwrap();
-    assert!(host.kernel.published("zeta").unwrap().session.is_some());
+    assert!(host.kernel.published("epsilon").unwrap().session.is_some());
     assert_eq!(host.window_session(4).unwrap().project, "eta");
     actor.shutdown();
 }
@@ -1997,7 +2006,7 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
             7 => tool("look", "window", json!({})),
             8 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
             9 if frames => {
-                assert!(text.contains("Capture id"), "{text}");
+                assert!(text.contains("from look frames"), "{text}");
                 Reply::Text("Published the repaired gradient tint.".into())
             }
             _ => Reply::Text("Published the repaired gradient tint.".into()),
@@ -3936,7 +3945,7 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
                 }
                 "workspace.list" => json!([{ "id": "editing", "name": "Editing" }]),
                 "workspace.get" => json!({ "id": s.layout_preset }),
-                "workspace.applyPreset" => {
+                "workspace.activate" => {
                     s.layout_preset = args["id"].as_str().unwrap_or("editing").to_string();
                     json!({ "id": s.layout_preset })
                 }
@@ -3987,10 +3996,7 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
                     }
                     s.timeline_chrome.clone()
                 }
-                "keymap.get" | "keymap.setPreset" => {
-                    if let Some(p) = args.get("preset").or_else(|| args.get("id")).and_then(Value::as_str) {
-                        s.keymap_preset = p.to_string();
-                    }
+                "keymap.get" => {
                     json!({ "preset": s.keymap_preset, "bindings": s.bindings })
                 }
                 "keymap.bind" => {
@@ -4129,14 +4135,14 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
                 await pm.tools.set("pen");
                 await pm.tools.setDefaults("shape", { cornerRadius: 12 });
                 await pm.layout.set({ preset: "color" });
-                await pm.workspace.applyPreset("animation");
+                await pm.workspace.activate("animation");
                 await pm.theme.setMode("light");
                 await pm.theme.patch({ accent: "#33aaee" });
                 await pm.chrome.toolbar.set({ hidden: ["share"] });
                 await pm.chrome.panelHeaders.set("timeline", { hidden: true });
                 await pm.chrome.statusBar.set({ visible: false });
                 await pm.chrome.timeline.set({ rowHeight: 32, clipRadius: 6 });
-                await pm.keymap.setPreset("ae");
+                await pm.keymap.get();
                 await pm.keymap.bind({ command: "play", keys: "k" });
                 await pm.viewport.set({ zoom: 2.5, channels: "alpha" });
                 await pm.timelineUi.set({ pps: 180, mode: "tracks", snapping: true, shy: true, graph: true });
@@ -4245,14 +4251,14 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
         "tools.set",
         "tools.setDefaults",
         "layout.set",
-        "workspace.applyPreset",
+        "workspace.activate",
         "theme.setMode",
         "theme.patch",
         "chrome.toolbar.set",
         "chrome.panelHeaders.set",
         "chrome.statusBar.set",
         "chrome.timeline.set",
-        "keymap.setPreset",
+        "keymap.get",
         "keymap.bind",
         "viewport.set",
         "timelineUi.set",
@@ -4451,15 +4457,18 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert_eq!(live_del, json!({ "deleted": true, "id": live_dup_id }));
     assert_eq!(head_del, json!({ "deleted": true, "id": head_dup_id }));
 
-    let ext_ap = call_ext(cx, "ext.workspace.applyPreset", json!({ "presetId": "after-effects" })).unwrap();
-    let live_ap = call_live(cx, "workspace.applyPreset", json!({ "id": "after-effects" })).unwrap();
-    let head_ap = call_headless(&mut headless, "workspace.applyPreset", json!({ "id": "after-effects" })).unwrap();
-    assert_eq!(ext_ap["preset"], "after-effects");
-    assert!(ext_ap.get("workspaceId").is_some() && ext_ap.get("theme").is_none());
-    assert_eq!(live_ap["preset"], "after-effects");
-    assert!(live_ap.get("activeWorkspaceId").is_some() && live_ap.get("workspaceId").is_some() && live_ap.get("theme").is_some());
-    assert_eq!(head_ap["preset"], "after-effects");
-    assert!(head_ap.get("activeWorkspaceId").is_some() && head_ap.get("workspaceId").is_none() && head_ap.get("theme").is_some());
+    // Preset selectors are available only to the extension host.
+    for (op, args) in [
+        ("workspace.applyPreset", json!({"id":"after-effects"})),
+        ("workspace.activate", json!({"id":"fcpx"})),
+        ("keymap.presets", json!({})),
+        ("keymap.setPreset", json!({"id":"after-effects"})),
+        ("keymap.set", json!({"keymap":{"preset":"premiere-pro","bindings":[]}})),
+        ("controls.preset", json!({"name":"flat-square"})),
+    ] {
+        assert!(call_live(cx, op, args.clone()).is_err(), "{op}");
+        assert!(call_headless(&mut headless, op, args).is_err(), "{op}");
+    }
 
     assert!(call_ext(cx, "ext.workspace.reset", json!({ "id": "design" })).is_ok());
     assert!(call_live(cx, "workspace.reset", json!({ "id": "design" })).is_ok());
@@ -4502,6 +4511,11 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert!(call_live(cx, "theme.schema", json!({})).unwrap().is_array());
 
     // --- 7. chrome.* ---
+    // Give each host the same explicit order before patching visibility.
+    let toolbar = json!({ "order": ["tools", "add", "title"] });
+    call_ext(cx, "ext.chrome.toolbar.set", toolbar.clone()).unwrap();
+    call_live(cx, "chrome.toolbar.set", toolbar.clone()).unwrap();
+    call_headless(&mut headless, "chrome.toolbar.set", toolbar.clone()).unwrap();
     let ext_tb = call_ext(cx, "ext.chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
     let live_tb = call_live(cx, "chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
     let head_tb = call_headless(&mut headless, "chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
@@ -4519,7 +4533,7 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert_eq!(ext_tbg["hidden"], json!(["share"]));
     assert!(ext_tbg["order"].is_null());
     assert_eq!(live_tbg, head_tbg);
-    assert!(live_tbg["order"].is_array());
+    assert_eq!(live_tbg["order"], toolbar["order"]);
 
     assert!(call_ext(cx, "ext.chrome.panelHeaders", json!({ "panelId": "timeline", "title": "Tracks" })).is_ok());
     let live_ph = call_live(cx, "chrome.panelHeaders.set", json!({ "panelId": "timeline", "title": "Tracks" })).unwrap();
@@ -4557,15 +4571,9 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert!(head_kg.get("conflicts").is_some());
 
     let ext_kp = call_ext(cx, "ext.keymap.presets", json!({})).unwrap();
-    let live_kp = call_live(cx, "keymap.presets", json!({})).unwrap();
-    let head_kp = call_headless(&mut headless, "keymap.presets", json!({})).unwrap();
     assert!(ext_kp["presets"].is_array() && ext_kp["presets"][0].get("label").is_some());
-    assert!(live_kp.is_array() && live_kp[0].get("label").is_some() && live_kp[0].get("name").is_some());
-    assert!(head_kp.is_array() && head_kp[0].get("name").is_some() && head_kp[0].get("label").is_none());
 
     assert!(call_ext(cx, "ext.keymap.setPreset", json!({ "presetId": "after-effects" })).is_ok());
-    assert!(call_live(cx, "keymap.setPreset", json!({ "id": "after-effects" })).is_ok());
-    assert!(call_headless(&mut headless, "keymap.setPreset", json!({ "id": "after-effects" })).is_ok());
 
     assert!(call_ext(cx, "ext.keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
     assert!(call_live(cx, "keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
@@ -4580,9 +4588,10 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert!(call_headless(&mut headless, "keymap.conflicts", json!({})).unwrap().is_array());
 
     // --- 9. controls.* ---
-    let ext_ci = call_ext(cx, "ext.controls.inventory", json!({})).unwrap();
+    let mut ext_ci = call_ext(cx, "ext.controls.inventory", json!({})).unwrap();
     let live_ci = call_live(cx, "controls.inventory", json!({})).unwrap();
     let head_ci = call_headless(&mut headless, "controls.inventory", json!({})).unwrap();
+    assert!(ext_ci.as_object_mut().unwrap().remove("validPresets").is_some());
     assert_eq!(ext_ci, live_ci);
     assert_eq!(live_ci, head_ci);
 
@@ -4602,9 +4611,11 @@ async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
     assert!(call_ext(cx, "ext.controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
     assert!(call_live(cx, "controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
     assert!(call_headless(&mut headless, "controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
+    // Apply the extension-only presets after comparing the three hosts.
+    let ext_ap = call_ext(cx, "ext.workspace.applyPreset", json!({ "presetId": "after-effects" })).unwrap();
+    assert_eq!(ext_ap["preset"], "after-effects");
+    assert!(ext_ap.get("workspaceId").is_some() && ext_ap.get("theme").is_none());
     assert!(call_ext(cx, "ext.controls.preset", json!({ "name": "flat-square" })).is_ok());
-    assert!(call_live(cx, "controls.preset", json!({ "name": "flat-square" })).is_ok());
-    assert!(call_headless(&mut headless, "controls.preset", json!({ "name": "flat-square" })).is_ok());
     let mount_args = json!({
         "target": "chrome.topBar",
         "spec": { "id": "test-btn", "kind": "button", "label": "Hi" },
@@ -4666,4 +4677,126 @@ return await pm.compositions.with(reel, async (pm) => {
     assert_eq!(v["y"], v["same"], "{out}");
     // The group was made with the playhead before any of it plays.
     assert!(v["pivot"][0].as_f64().unwrap() > 0. && v["pivot"][1].as_f64().unwrap() > 0., "{out}");
+}
+/// Every format an extension can ask for, drawn by the real engine and read
+/// back: a part of the time, layers alone on nothing, a gif that keeps time.
+/// Needs the app binary as the engine worker (PM_TIMELINE_ENGINE_WORKER).
+#[test]
+fn extension_exports_write_every_format() {
+    use std::time::{Duration, Instant};
+    let Some(worker) = std::env::var_os("PM_TIMELINE_ENGINE_WORKER") else { return };
+    let f = Fixture::new();
+    {
+        let mut c = f.connection();
+        start(&mut c);
+        c.dispatch("apply_commands", &json!({"commands":[
+            {"type":"set_composition","patch":{"width":160,"height":90,"fps":30,"duration":2,"background":"#0000ff"}},
+            {"type":"add_layer","id":"left","layerType":"solid","name":"Left"},
+            {"type":"add_layer","id":"right","layerType":"solid","name":"Right"},
+        ]})).unwrap();
+        for (id, x, color) in [("left", 0., "#ff0000"), ("right", 80., "#00ff00")] {
+            c.dispatch("apply_commands", &json!({"commands":[
+                {"type":"set_property","target":id,"path":"c.w","value":80},
+                {"type":"set_property","target":id,"path":"c.h","value":90},
+                {"type":"set_property","target":id,"path":"position.x","value":x},
+                {"type":"set_property","target":id,"path":"position.y","value":0},
+                {"type":"set_property","target":id,"path":"c.color","value":color},
+            ]})).unwrap();
+        }
+        c.dispatch("finish_session", &json!({"commit":true})).unwrap();
+    }
+    let _jobs = crate::mcp_services::connect_engine_with_executable(
+        &f.tools, Default::default(), Default::default(), worker.into(),
+    ).unwrap();
+    let folder = f._root.path().join("Desktop");
+    std::fs::create_dir_all(&folder).unwrap();
+    let document = f.host.kernel.published("test").unwrap().snapshot.doc_id;
+    let exports = f.tools.exports.get().unwrap().clone();
+    // An agent's call holds the tool host all the while: nothing here waits.
+    let _call = f.tools.automation.lock().unwrap();
+    let begin = |file: &str, options: Value| {
+        let ask = pm_exports::Ask {
+            project: "test".into(), document, options, path: Some(folder.join(file)), by: "Test".into(),
+        };
+        exports.start(ask).unwrap_or_else(|e| panic!("{file}: {e:?}"))["jobId"]
+            .as_str().unwrap().to_owned()
+    };
+    // All started together: they line up.
+    let part = json!({"start": 0.5, "end": 1.5});
+    let with = |more: Value| {
+        let mut options = part.clone();
+        options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        options
+    };
+    let ids: Vec<(&str, String)> = [
+        ("Still.png", json!({"at": 1, "layers": ["left"], "alpha": true})),
+        ("Loop.gif", with(json!({}))),
+        ("Clear.gif", with(json!({"layers": ["right"], "alpha": true, "fps": 12}))),
+        ("Frames", with(json!({"format": "png-sequence", "fps": 10}))),
+        ("Film.mov", with(json!({"layers": ["left"], "alpha": true}))),
+        ("Film.mp4", with(json!({"scale": "custom", "width": 320, "height": 180}))),
+        ("Film.webm", part.clone()),
+        ("Sound.wav", part.clone()),
+        ("Sound.m4a", part.clone()),
+        ("Film.pmv", json!({})),
+    ].into_iter().map(|(file, options)| (file, begin(file, options))).collect();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut done = std::collections::HashMap::new();
+    for (file, id) in ids {
+        let result = loop {
+            let status = exports.find(&id).unwrap().described().unwrap();
+            match status["status"].as_str().unwrap() {
+                "done" => break status,
+                "queued" | "running" if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                _ => panic!("{file}: {status}"),
+            }
+        };
+        assert_eq!(result["path"], json!(folder.join(file)), "{result}");
+        assert!(result["bytes"].as_u64().unwrap() > 0, "{result}");
+        done.insert(file, result);
+    }
+    // One layer alone on nothing.
+    let still = image::open(folder.join("Still.png")).unwrap().to_rgba8();
+    assert_eq!((still.dimensions(), still.get_pixel(20, 45).0[3], still.get_pixel(120, 45).0[3]), ((160, 90), 255, 0));
+    assert!(still.get_pixel(20, 45).0[0] > 200);
+    // A second of 15 and 12 frames each keeps its second.
+    for (file, frames, clear) in [("Loop.gif", 15, false), ("Clear.gif", 12, true)] {
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut read = options.read_info(std::fs::File::open(folder.join(file)).unwrap()).unwrap();
+        assert_eq!((read.width(), read.height()), (160, 90));
+        let (mut count, mut time) = (0, 0);
+        while let Some(frame) = read.read_next_frame().unwrap() {
+            (count, time) = (count + 1, time + u32::from(frame.delay));
+            let at = |x: usize| &frame.buffer[(45 * 160 + x) * 4..][..4];
+            assert_eq!(at(20)[3] == 0, clear, "{file}");
+            assert!(at(120)[3] == 255 && at(120)[1] > 200, "{file}: {:?}", at(120));
+        }
+        assert_eq!((count, time), (frames, 100), "{file}");
+    }
+    assert_eq!(done["Frames"]["files"], 10);
+    assert_eq!((&done["Film.mp4"]["width"], &done["Film.mp4"]["seconds"]), (&json!(320), &json!(1.)));
+    assert!(done["Film.mov"]["codec"].as_str().unwrap().contains("ProRes"));
+    assert_eq!(done["Sound.wav"]["seconds"], 1.);
+    // The project was only read.
+    assert_eq!(f.host.kernel.published("test").unwrap().snapshot.doc_id, document);
+}
+
+/// An agent calling back to back never left the project free, so an import
+/// asked for meanwhile never began. It asks for its turn: the calls running
+/// end, the next ones wait, and the turn passes by itself if unused.
+#[test]
+fn an_import_gets_its_turn_between_an_agents_calls() {
+    let f = Fixture::new();
+    let running = f.host.try_shared_operation().unwrap();
+    assert!(f.host.try_operation().is_none());
+    f.host.request_turn(std::time::Duration::from_secs(60));
+    assert!(f.host.try_shared_operation().is_none());
+    drop(running);
+    let import = f.host.try_operation().expect("its turn");
+    drop(import);
+    // Its turn is over once taken.
+    drop(f.host.try_shared_operation().expect("the agent goes on"));
+    f.host.request_turn(std::time::Duration::ZERO);
+    assert!(f.host.try_shared_operation().is_some());
 }

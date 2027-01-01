@@ -55,25 +55,25 @@ const transform = section("transform", "Transform", [
   axes("anchor", "X", "Y"),
 ]);
 
-test("a layer's place and its size say what they are by their marks", () => {
-  const [place, size] = compose([transform], "text", 1);
-  expect(place.title).toBe("Position");
+test("Transform keeps labelled properties together in animation order", () => {
+  const [place] = compose([transform], "text", 1);
+  expect(place.title).toBe("Transform");
+  expect(place.alignAcross).toBe(true);
   expect(read(place.lines)).toEqual([
-    ["align.x", "align.y"],
-    ["position", "position.1", "rotation"],
-    ["anchor", "anchor.1", "flips"],
+    "=anchor",
+    "=position",
+    "=scale",
+    "=rotation",
+    "=opacity",
+    ["align.y", "flips", "skew"],
   ]);
-  expect(size.title).toBe("Layout");
-  expect(read(size.lines)).toEqual([["scale", "scale.1", "skew"]]);
-  expect(tools(size)).toEqual(["link"]);
-  expect(names([...place.lines, ...size.lines])).toEqual([]);
 });
 
 test("three layers can be spread out, and what is in no frame lines up with nothing", () => {
-  const first = (count: number) =>
-    read(compose([transform], "text", count)[0].lines)[0];
-  expect(first(3)).toEqual(["align.x", "align.y", "distribute"]);
-  expect(first(0)).toEqual(["position", "position.1", "rotation"]);
+  const values = (count: number) =>
+    read(compose([transform], "text", count)[0].lines);
+  expect(values(3)).toContainEqual(["align.y", "distribute", "flips"]);
+  expect(compose([transform], "text", 0)[0].alignAcross).toBe(false);
 });
 
 test("a value whose marks another has too keeps its name", () => {
@@ -85,7 +85,12 @@ test("a value whose marks another has too keeps its name", () => {
       axes("orientation", "X", "Y", "Z"),
     ]),
   ]).flatMap(({ lines }) => lines);
-  expect(names(lines)).toEqual(["target", "orientation"]);
+  expect(read(lines)).toEqual([
+    "=position",
+    "=target",
+    "=orientation",
+    "=rotation3d",
+  ]);
   expect(names(arrange(transform.rows))).toEqual(["Scale"]);
 });
 
@@ -146,16 +151,13 @@ test("every mask is laid out alike, whatever its id", () => {
 });
 
 test("each axis says what it is by its mark", () => {
-  const scale = axes("scale", "X", "Y");
-  const anchor = axes("anchor", "X", "Y");
-  expect([0, 1].map((i) => prefixOf(scale, i))).toEqual([
-    { symbol: "scale.horizontal" },
-    { symbol: "scale.vertical" },
-  ]);
-  expect([0, 1].map((i) => prefixOf(anchor, i))).toEqual([
-    { symbol: "scope" },
-    { symbol: "scope" },
-  ]);
+  for (const name of ["anchor", "position", "scale"]) {
+    const row = axes(name, "X", "Y");
+    expect([0, 1].map((i) => prefixOf(row, i))).toEqual([
+      { text: "X" },
+      { text: "Y" },
+    ]);
+  }
   expect(prefixOf(rows("trim")[0], 0)).toBeUndefined();
 });
 
@@ -186,7 +188,7 @@ test("sections say what they do to the picture, in one order", () => {
     "shape",
   );
   expect(titles(parts)).toEqual([
-    "Position",
+    "Transform",
     "Layout",
     "Appearance",
     "Shape",
@@ -199,10 +201,11 @@ test("sections say what they do to the picture, in one order", () => {
   expect(read(find(parts, "Layout").lines)).toEqual([
     ["content.w", "content.h"],
   ]);
-  expect(read(find(parts, "Appearance").lines)).toEqual([
-    ["opacity"],
-    ["content.radius"],
+  expect(read(find(parts, "Transform").lines)).toEqual([
+    "=position",
+    "=opacity",
   ]);
+  expect(read(find(parts, "Appearance").lines)).toEqual([["content.radius"]]);
   // Only the first part of a model's section carries it.
   const carried = parts.flatMap(({ section }) => section?.id ?? []);
   expect(new Set(carried).size).toBe(carried.length);

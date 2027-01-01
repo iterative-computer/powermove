@@ -153,6 +153,8 @@ def build(out, samples, denoise=False, seed=17, batch=1):
             tex = mat.node_tree.nodes.new('ShaderNodeTexImage')
             tex.image = screen
             tex.interpolation = 'Linear'
+            # A screen's picture ends at its edge: do not mix in the far one.
+            tex.extension = 'EXTEND'
             mul = mat.node_tree.nodes.new('ShaderNodeVectorMath')
             mul.operation = 'MULTIPLY'
             mul.inputs[1].default_value = vector(m['emission'])
@@ -181,11 +183,29 @@ def build(out, samples, denoise=False, seed=17, batch=1):
                 mat.node_tree.links.new(mix.outputs[0], mat.node_tree.nodes.get('Material Output').inputs['Surface'])
             if m.get('procedural'):
                 warnings.append(f'material {i}: shared vertex tint and thin leaves; Studio procedural grain/bark/vein detail is not baked into the reference')
+        if m.get('procedural') == 7:
+            # Studio's strands use the same model (Chiang 2016).
+            hair = mat.node_tree.nodes.new('ShaderNodeBsdfHairPrincipled')
+            hair.model = 'CHIANG'
+            hair.parametrization = 'COLOR'
+            hair.inputs['Color'].default_value = (*vector(m['base']), 1)
+            hair.inputs['Roughness'].default_value = m['roughness']
+            hair.inputs['Radial Roughness'].default_value = m['roughness']
+            hair.inputs['Coat'].default_value = 0
+            hair.inputs['IOR'].default_value = m['ior']
+            hair.inputs['Offset'].default_value = math.radians(2)
+            hair.inputs['Random Roughness'].default_value = 0
+            mat.node_tree.links.new(hair.outputs[0], mat.node_tree.nodes.get('Material Output').inputs['Surface'])
         materials.append(mat)
 
     meshes = []
     for i, obj in enumerate(data['objects']):
         m = obj['mesh']
+        # The poles of a sphere hold faces of no size. Nothing can hit them, but
+        # Blender gives them a normal of zero and lets it into those beside them.
+        corners = np.array([vector(p) for p in m['positions']])[np.array(m['indices'])]
+        size = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+        m['indices'] = [face for face, area in zip(m['indices'], size) if area > 1e-9 * size.max()]
         mesh = bpy.data.meshes.new(f'mesh-{i}')
         mesh.from_pydata([vector(p) * scale for p in m['positions']], [], m['indices'])
         mesh.update()
@@ -196,9 +216,11 @@ def build(out, samples, denoise=False, seed=17, batch=1):
         # source meshes too (the product stylus is one such mesh).
         loop_normals = []
         for polygon in mesh.polygons:
-            for vertex in polygon.vertices:
-                n = normals[vertex]
-                loop_normals.append(-n if n.dot(polygon.normal) < 0 else n)
+            # It does so with the blend across the face. Turned one by one, normals
+            # that lie in the face's own plane would point either way by rounding.
+            corners = [normals[vertex] for vertex in polygon.vertices]
+            side = -1 if sum(n.dot(polygon.normal) for n in corners) < 0 else 1
+            loop_normals += [n * side for n in corners]
         mesh.normals_split_custom_set(loop_normals)
         uv = mesh.uv_layers.new(name='UVMap')
         # Studio's first texture row is UV v=0; Blender's images start at the bottom.
@@ -213,6 +235,21 @@ def build(out, samples, denoise=False, seed=17, batch=1):
             mesh.polygons.foreach_set('material_index', m['triangle_materials'])
         else:
             mesh.materials.append(materials[obj['material']])
+        if data['materials'][obj['material']].get('procedural') == 7:
+            # Cycles draws hair as curves: each ring of a strand's tube (its
+            # second UV runs around, its first along) becomes one round point.
+            uv = np.array(m['uvs']); pos = np.array([vector(p) for p in m['positions']]) * scale
+            sides = int(np.argmax(uv[:, 1] >= .999)) + 1
+            rings = pos.reshape(-1, sides, 3)[:, :-1]
+            centre = rings.mean(1); radius = np.linalg.norm(rings - centre[:, None], axis=2).mean(1)
+            starts = np.flatnonzero(uv[::sides, 0] <= 0); sizes = np.diff([*starts, len(centre)])
+            mesh = bpy.data.hair_curves.new(f'hair-{i}')
+            mesh.add_curves([int(q) for q in sizes])
+            mesh.set_types(type='POLY')
+            mesh.position_data.foreach_set('vector', centre.astype(np.float32).ravel())
+            mesh.points.foreach_set('radius', radius.astype(np.float32))
+            mesh.materials.append(materials[obj['material']])
+            scene.render.hair_type = 'CYLINDER'
         meshes.append(mesh)
 
     instances = data.get('instances') or [dict(object=i) for i in range(len(meshes))]
@@ -251,6 +288,12 @@ def build(out, samples, denoise=False, seed=17, batch=1):
     links.new(combine.outputs[0], texture.inputs['Vector'])
     links.new(texture.outputs['Color'], background.inputs['Color'])
     links.new(background.outputs[0], output.inputs['Surface'])
+    if not data['world'].get('hdri') and not data['world'].get('sky'):
+        # The lamps cast no shadow, and Cycles aims rays at the world past them,
+        # as if they were not there, but its bounces do stop at them. Studio only
+        # finds a plain gradient by bouncing. Do the same, or the light behind
+        # every softbox counts in part and a studio shot is several percent lighter.
+        world.cycles.sampling_method = 'NONE'
 
     def emitter(label, mesh, radiance, rim=False, spot=None):
         mat = bpy.data.materials.new(label)
@@ -409,7 +452,8 @@ def build(out, samples, denoise=False, seed=17, batch=1):
         obj.data.materials.append(fog_material(f'volume-{i}', volume['density'], volume['color'], volume['anisotropy']))
 
     if data['shadow_catcher']:
-        bpy.ops.mesh.primitive_plane_add(size=2000*scale)
+        # Studio's floor has no end. A small one lifts the horizon in glass.
+        bpy.ops.mesh.primitive_plane_add(size=60000*scale)
         floor = bpy.context.object
         floor.name = 'display shadow catcher'
         floor.rotation_euler.x = -math.pi/2

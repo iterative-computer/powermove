@@ -14,7 +14,7 @@ fn document(card: bool, opacity: f64) -> Arc<pm_model::Document> {
     let mut comp = json!({"id":"test","w":64,"h":64,"fps":30,"dur":1,"backgroundFill":{"type":"none"},"layers":[]});
     // Tiny deterministic transport fixtures choose their sample policy explicitly.
     comp["studioQuality"] = pm_scene3d::quality::resolve(
-        &pm_scene3d::quality::preset("production").unwrap(),
+        &pm_scene3d::quality::standard(),
         &json!({"minSamples":4,"maxSamples":4,"noiseThreshold":0,"caustics":false}),
     )
     .unwrap();
@@ -498,6 +498,86 @@ fn viewer_tiers_reach_the_retained_native_backend_without_document_edits() {
     assert_eq!(pm_model::json::to_canonical_string(&doc.to_value().unwrap()), original);
     assert_eq!(studio::Preview::parse("fast").unwrap(),studio::Preview::Fast);
 }
+/// Playing past the end of an object loads nothing, and shows what playing from
+/// there does: neither the object, nor its light or shadow.
+#[test]
+fn an_object_that_leaves_while_playing_reloads_nothing_and_is_gone() {
+    use pm_scene3d::{schema::Role, service::new_layer};
+    const SIZE: u32 = 256;
+    let mut comp = json!({"id":"test","w":SIZE,"h":SIZE,"fps":30,"dur":3,"backgroundFill":{"type":"none"},"layers":[]});
+    let mut add = |id: &str, role, data, props, dur: f64| {
+        let mut layer = new_layer(&comp, id, id, role, data, props, true, None, 0.).unwrap();
+        layer["dur"] = json!(dur);
+        comp["layers"].as_array_mut().unwrap().push(layer);
+    };
+    let at = |x: f64, y: f64, z: f64| json!({"position.x":x,"position.y":y,"position.z":z});
+    let object = |source: Value, material: Value| json!({"object":{"source":source,"material":{"p":material}}});
+    add("camera", Role::Camera, json!({"camera":{"p":{"fov":41.,"targetX":0,"targetY":0,"targetZ":0}}}), at(0., 2., 6.), 3.);
+    add("sun", Role::Light, json!({"light":{"type":"sun","p":{"intensity":3}}}), at(3., 6., 3.), 3.);
+    add("floor", Role::Object, object(json!({"primitive":"box","parameters":{"width":8,"height":0.2,"depth":8}}), json!({"color":"#BBBBBB","roughness":0.4})), at(0., -1.2, 0.), 3.);
+    add("lamp", Role::Object, object(json!({"primitive":"sphere","parameters":{"radius":0.8}}), json!({"color":"#FF0000","emissive":"#FF0000","emissiveIntensity":4})), at(-1.2, 0., 0.), 0.5);
+    add("ball", Role::Object, object(json!({"primitive":"sphere","parameters":{"radius":0.8}}), json!({"color":"#F3F3F3","roughness":0.05,"metalness":1})), at(1.2, 0., 0.), 3.);
+    let doc = pm_kernel::DocumentStore::new_untitled(
+        pm_model::json::parse(&json!({"id":"project","compId":"test","comps":{"test":comp},"assets":{}}).to_string()).unwrap(),
+    )
+    .snapshot()
+    .document;
+    let scene = studio::SceneRequest {
+        composition: "test".into(), revision: doc.revision(), ticks: 0, width: SIZE, height: SIZE, still: None,
+    };
+    let mut request = RenderRequest::sized(Size::new(SIZE, SIZE), Precision::Float16);
+    request.output_kind = OutputKind::Preview;
+    // The mean of the last pictures in blocks, which leaves little of the grain.
+    // Edges have settled by then, whichever frame playback started on.
+    let play = |first: i64| {
+        let mut renderer = Renderer::headless().unwrap();
+        studio::attach_with_preview(&mut renderer, doc.clone(), &Default::default(), &scene, studio::Preview::Playback).unwrap();
+        let mut blocks = vec![[0.; 4]; 16 * 16];
+        let mut uploads = vec![];
+        for n in first..76 {
+            let time = Ticks::new(n * pm_protocol::common::TICKS_PER_SECOND / 30).unwrap();
+            let frame = renderer.render(&doc, "test", time, &request, &pm_render::MapResolver::default()).unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            uploads.push(renderer.studio_counters().geometry_uploads);
+            if n == 10 || n >= 60 {
+                let sum = if n == 10 { 1. } else { 1. / 16. };
+                if n == 60 { blocks.fill([0.; 4]); }
+                for (i, p) in renderer.read_rgba(&frame).unwrap().chunks_exact(4).enumerate() {
+                    let (x, y) = (i as u32 % SIZE / 16, i as u32 / SIZE / 16);
+                    for c in 0..4 { blocks[(y * 16 + x) as usize][c] += p[c] * sum / 256.; }
+                }
+            }
+            if n == 10 {
+                assert!(blocks.iter().any(|b| b[0] > 1.5 * b[1] && b[0] > 0.5), "the lamp shows at first");
+            }
+        }
+        (blocks, uploads)
+    };
+    // What draws outlines is made beside the picture. Here it is made before, for
+    // each to have it from its start: the system keeps it for the next.
+    play(70);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let (past, uploads) = play(10);
+    assert!(uploads.iter().all(|n| *n == 1), "{uploads:?}");
+    // Two that never saw it differ by the grain alone. A still scene also comes
+    // to rest at one or another place within its pixels, which shows along the
+    // edges of the picture.
+    let ([from, other], most) = ([play(20).0, play(24).0], |a: &[[f32; 4]], b: &[[f32; 4]], edges: bool| {
+        a.iter().zip(b)
+            .filter(|(a, b)| (a[3].min(b[3]) < 0.999) == edges)
+            .flat_map(|(a, b)| a.iter().zip(b))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max)
+    });
+    let red = |blocks: &[[f32; 4]]| blocks.iter().map(|b| b[0] - b[1]).fold(0f32, f32::max);
+    for (edges, least) in [(false, 0.005), (true, 0.025)] {
+        let (differs, grain) = (most(&past, &from, edges), most(&from, &other, edges));
+        println!("edges {edges} differs {differs} grain {grain} red {} of {}", red(&past), red(&from));
+        assert!(differs < least + 1.5 * grain, "a block differs by {differs}, by {grain} without it, edges {edges}");
+    }
+    assert!(red(&past) < red(&from) + 0.002, "its light is still there");
+}
+
 #[test]
 fn metal_native_document_reflection_final_repeat_and_service_export() {
     let gpu = pm_gpu::Gpu::new("studio integration").unwrap();
@@ -1392,7 +1472,7 @@ fn saved_quality_and_export_override_drive_samples_without_mutating_the_document
     let old = document(true, 100.);
     let mut project = pm_scene3d::from_model(&old.root().unwrap().to_value()).unwrap();
     let saved = pm_scene3d::quality::resolve(
-        &pm_scene3d::quality::preset("production").unwrap(),
+        &pm_scene3d::quality::standard(),
         &json!({"minSamples":8,"maxSamples":8,"noiseThreshold":0,"maxBounces":2,
             "denoise":false,"caustics":false,"timeLimitSeconds":0.000001}),
     )
@@ -1436,9 +1516,9 @@ fn saved_quality_and_export_override_drive_samples_without_mutating_the_document
             .unwrap()
             .unwrap()
     };
-    assert!(named("cinema").unhurried());
-    assert!(!named("final").unhurried());
-    assert_eq!(named("production"), named("final"));
+    for retired in ["draft", "preview", "production", "cinema"] {
+        assert_eq!(named(retired), named("final"), "{retired}");
+    }
     let mut renderer = Renderer::headless().unwrap();
     draw(&mut renderer, doc.clone());
     assert_eq!(
@@ -2649,6 +2729,90 @@ fn extrusion_test_fonts() -> Box<dyn pm_render::text::TextFonts> {
     };
     Box::new(pm_eval::text_measure::CompatMeasure::new(Face(face)))
 }
+
+#[test]
+fn flat_3d_text_shares_model_depth_in_preview_and_final() {
+    use studio::SceneSource;
+    // The sphere spans z = -1..1 in scene space. +/- 20 composition pixels
+    // put the title completely behind or in front of it, irrespective of stack order.
+    // Move the camera past the title, then look back from the other side.
+    for (z, camera_z, visible) in [
+        (20., 5., false),
+        (-20., 5., true),
+        (-20., 1.5, false),
+        (20., -5., true),
+    ] {
+        let mut project =
+            pm_scene3d::from_model(&document(false, 100.).to_value().unwrap()).unwrap();
+        let layers = project["comps"]["test"]["layers"].as_array_mut().unwrap();
+        layers.iter_mut().find(|l| l["id"] == "camera").unwrap()["p"]["position.z"]["v"] =
+            json!(camera_z);
+        let title = json!({"id":"title","type":"text","on":true,"threeD":true,"from":0,"dur":1,
+            "p":{"position.x":{"v":28,"kf":[]},"position.y":{"v":30,"kf":[]},
+                 "position.z":{"v":z,"kf":[]},"opacity":{"v":100,"kf":[]}},
+            "d":{"text":"H","font":"Geist","size":12,"color":"#FF0000"}});
+        layers.insert(if visible { layers.len() } else { 0 }, title);
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&project))
+            .snapshot()
+            .document;
+        let source = studio::DocumentSource::new(doc.clone(), Default::default())
+            .with_text_fonts(extrusion_test_fonts());
+        let req = studio::SceneRequest {
+            composition: "test".into(),
+            revision: doc.revision(),
+            ticks: 0,
+            width: 64,
+            height: 64,
+            still: None,
+        };
+        let scene = source.scene(&req).unwrap();
+        let ink = scene.instances.iter().find(|i| i.layer == "title").unwrap();
+        assert!(ink.mesh.positions.iter().all(|p| p.z == 0.));
+        let mut renderer = Renderer::headless().unwrap();
+        renderer.set_text_fonts(Some(extrusion_test_fonts()));
+        use pm_render::scene3d::provider::{Settings, Tier};
+        let source = Arc::new(pm_studio3d_engine::compositor::Adapter(Arc::new(source)));
+        for (tier, export) in [
+            (Tier::Fast, false),
+            (Tier::QualityLive, false),
+            (Tier::QualityLive, true),
+        ] {
+            renderer.set_studio_source(
+                Some(source.clone()),
+                Settings {
+                    revision: doc.revision(),
+                    preview: tier,
+                    ..Default::default()
+                },
+            );
+            let mut r = request();
+            if !export {
+                r.export = false;
+                r.output_kind = OutputKind::Preview;
+            }
+            let frame = renderer
+                .render(
+                    &doc,
+                    "test",
+                    Ticks::ZERO,
+                    &r,
+                    &pm_render::MapResolver::default(),
+                )
+                .unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            let pixels = renderer.read_rgba(&frame).unwrap();
+            let red = pixels
+                .chunks_exact(4)
+                .filter(|p| p[0] > 0.2 && p[0] > p[1] * 2. && p[0] > p[2] * 2.)
+                .count();
+            assert!(
+                if visible { red > 8 } else { red == 0 },
+                "z={z}, camera={camera_z}, red={red}, tier={tier:?}, export={export}"
+            );
+        }
+    }
+}
+
 #[test]
 fn text_extrusion_reaches_native_geometry_four_surfaces_and_the_compositor() {
     use studio::SceneSource;
@@ -2762,7 +2926,7 @@ fn shape_extrusion_and_empty_text_use_the_shared_native_scene() {
             json!({"shape":"rect","w":24,"h":20,"radius":0,"smoothing":0,"stroke":2,"strokeColor":"#00FF00","color":"#0000FF"})
         };
         content["extrusion"]=pm_scene3d::extrusion::parse(&json!({"enabled":true,"p":{"depth":8,"bevelStyle":"angular","bevelDepth":1},"surfaces":{"front":{"properties":{"emissionColor":"#FF0000","emissionIntensity":1}}}})).unwrap();
-        comp["layers"].as_array_mut().unwrap().push(json!({"id":"art","name":"Art","type":if empty{"text"}else{"shape"},"on":true,"threeD":true,"from":0,"dur":1,"p":{"position.x":{"v":32,"kf":[]},"position.y":{"v":32,"kf":[]},"opacity":{"v":100,"kf":[]}},"d":content}));
+        comp["layers"].as_array_mut().unwrap().push(json!({"id":"art","name":"Art","type":if empty{"text"}else{"shape"},"on":true,"threeD":true,"from":0,"dur":0.5,"p":{"position.x":{"v":32,"kf":[]},"position.y":{"v":32,"kf":[]},"opacity":{"v":100,"kf":[]}},"d":content}));
         let doc = pm_kernel::DocumentStore::new_untitled(
             pm_model::json::parse(&project.to_string()).unwrap(),
         )
@@ -2785,6 +2949,14 @@ fn shape_extrusion_and_empty_text_use_the_shared_native_scene() {
             source.layer_failures(&req).unwrap()
         );
         assert_eq!(scene.instances.is_empty(), empty);
+        // The compositor asks for it only while it is on. Were it named after
+        // that, no picture would seem to hold all the layers there are, and
+        // whatever follows would be drawn by the preview's quick path.
+        let over = studio::SceneRequest { ticks: pm_protocol::common::TICKS_PER_SECOND * 3 / 4, ..req.clone() };
+        let names = |req| -> Vec<_> { source.auxiliary_layers(req).unwrap().into_iter().map(|l| l.id).collect() };
+        assert_eq!([&req, &over].map(|at| names(at).contains(&"art".into())), [true, false]);
+        // Nor is a video frame laid over one beside it that shows other layers.
+        assert_eq!([&req, &over].map(|at| source.layers_on(at).contains(&"art".into())), [true, false]);
         let mut renderer = Renderer::headless().unwrap();
         renderer.set_text_fonts(Some(extrusion_test_fonts()));
         renderer.set_studio_source(
@@ -3605,7 +3777,7 @@ fn legacy_ambient_fog_keeps_a_visible_native_volume_and_foreground() {
         let old = document(false, 100.);
         let mut project = pm_scene3d::from_model(&old.to_value().unwrap()).unwrap();
         let comp = &mut project["comps"]["test"];
-        comp["studioQuality"]=pm_scene3d::quality::resolve(&pm_scene3d::quality::preset("production").unwrap(),&json!({"minSamples":128,"maxSamples":128,"noiseThreshold":0,"denoise":false,"caustics":false})).unwrap();
+        comp["studioQuality"]=pm_scene3d::quality::resolve(&pm_scene3d::quality::standard(),&json!({"minSamples":128,"maxSamples":128,"noiseThreshold":0,"denoise":false,"caustics":false})).unwrap();
         let fog=pm_scene3d::service::new_layer(comp,"fog","Fog",pm_scene3d::schema::Role::Object,json!({"object":{"source":{"primitive":"plane"},"fog":{"p":{"width":8,"height":8,"depth":8,"density":1.,"color":"#FFFFFF"}}}}),json!({}),true,None,0.).unwrap();
         let layers = comp["layers"].as_array_mut().unwrap();
         for layer in layers.iter_mut() {
@@ -3691,7 +3863,7 @@ fn terrain_live_and_refine_keep_the_same_exposure() {
             comp["w"] = json!(side);
             comp["h"] = json!(side);
             comp["studioQuality"] = pm_scene3d::quality::resolve(
-                &pm_scene3d::quality::preset("production").unwrap(),
+                &pm_scene3d::quality::standard(),
                 &json!({"minSamples":128,"maxSamples":128,"noiseThreshold":0,"caustics":false}),
             )
             .unwrap();
@@ -3770,7 +3942,7 @@ fn terrain_live_and_refine_keep_the_same_exposure() {
 }
 
 #[test]
-fn viewer_export_estimates_measure_the_shot_and_publish_four_presets_without_edits() {
+fn viewer_export_estimates_measure_the_shot_without_edits() {
     use pm_engine_service::{EngineService, ExportEstimateState, Output, ViewerConfig};
     let doc = document(false, 100.);
     let original = doc.to_value();
@@ -3782,9 +3954,10 @@ fn viewer_export_estimates_measure_the_shot_and_publish_four_presets_without_edi
         layer: None, rate: pm_time::Rate::FPS_30, end: None, audio: false,
     }).unwrap();
     let stamp = viewer.stamp().unwrap();
-    let response = viewer.estimate_studio_export(stamp, Ticks::ZERO, Size::new(1920,1080), 12).unwrap();
+    let size = Size::new(1920, 1080);
+    let settle = |response: async_channel::Receiver<Result<pm_engine_service::ExportEstimate, String>>| {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let estimate = loop {
+    loop {
         match response.try_recv() {
             Ok(result) => break result.unwrap(),
             Err(async_channel::TryRecvError::Empty) => {
@@ -3793,36 +3966,43 @@ fn viewer_export_estimates_measure_the_shot_and_publish_four_presets_without_edi
             }
             Err(e) => panic!("estimate worker closed: {e}"),
         }
+    }
     };
-    assert_eq!(estimate.presets.iter().map(|p|p.preset.as_str()).collect::<Vec<_>>(), ["draft","preview","final"]);
+    // High is measured on its own, and does not stand in for Fast.
+    let high = settle(viewer.estimate_studio_export_scaled(stamp, Ticks::ZERO, size, 12, 1., true).unwrap());
+    assert!(high.high && high.render.max_samples == 4096);
+    let estimate = settle(viewer.estimate_studio_export(stamp, Ticks::ZERO, size, 12).unwrap());
+    assert!(!estimate.high);
     assert_eq!((estimate.width, estimate.height, estimate.frames), (1920,1080,12));
     assert_eq!((estimate.calibration_width, estimate.calibration_height), (480,270));
     assert!(estimate.extrapolated);
-    for p in &estimate.presets {
-        assert!(p.frame_ms.min > 0. && p.frame_ms.max >= p.frame_ms.min, "{p:?}");
-        assert!((p.total_ms.max-p.frame_ms.max*12.).abs() <= p.total_ms.max.max(1.)*1e-9);
-        let policy=pm_scene3d::quality::preset(&p.preset).unwrap();
-        assert_eq!(p.min_samples,policy["minSamples"].as_u64().unwrap() as u32);
-        assert_eq!(p.max_samples,policy["maxSamples"].as_u64().unwrap() as u32);
-        // Calibration now follows each real preset until convergence or its
-        // ceiling, yielding in four-sample chunks; it no longer forces 8/16.
-        for done in [p.calibration.cold_samples,p.calibration.warm_samples] {
-            assert!(done>0 && done<=p.max_samples && done%4==0,"{p:?}");
-            if done<p.max_samples {assert_eq!(done%32,0,"early stop must use a convergence check");}
-        }
-        assert!(p.calibration.average_samples>=f64::from(p.min_samples));
-        assert!(p.calibration.average_samples<=f64::from(p.max_samples));
-        assert!((0. ..=1.).contains(&p.calibration.cap_fraction));
-        if p.preset=="draft" {
-            assert_eq!(p.calibration.denoise_backend,"none");
-            assert_eq!(p.calibration.oidn_ms,0.);assert_eq!(p.oidn_ms,0.);
-        } else if !studio::OIDN {
-            // OIDN-free builds retain the guided-filter fallback without
-            // charging an OIDN calibration or per-frame denoise cost.
-            assert_eq!((p.calibration.oidn_ms, p.oidn_ms), (0., 0.), "{p:?}");
-        } else if matches!(p.calibration.denoise_backend.as_str(),"cpu"|"metal") {
-            assert!(p.calibration.oidn_ms>0. && p.oidn_ms>0.);
-        }
+    let p = &estimate.render;
+    assert!(p.frame_ms.min > 0. && p.frame_ms.max >= p.frame_ms.min, "{p:?}");
+    assert!((p.total_ms.max-p.frame_ms.max*12.).abs() <= p.total_ms.max.max(1.)*1e-9);
+    let policy=pm_scene3d::quality::standard();
+    assert_eq!(p.min_samples,policy["minSamples"].as_u64().unwrap() as u32);
+    assert_eq!(p.max_samples,policy["maxSamples"].as_u64().unwrap() as u32);
+    if studio::OIDN && cfg!(target_os = "macos") {
+        // Whole frames are timed, made as the export makes them.
+        assert_eq!(p.calibration, Default::default(), "{p:?}");
+        assert!(p.trace_ms.min > 0. && estimate.warnings.is_empty(), "{estimate:?}");
+    } else {
+    // Calibration follows the real quality until convergence or its ceiling,
+    // yielding in four-sample chunks.
+    for done in [p.calibration.cold_samples,p.calibration.warm_samples] {
+        assert!(done>0 && done<=p.max_samples && done%4==0,"{p:?}");
+        if done<p.max_samples {assert_eq!(done%32,0,"early stop must use a convergence check");}
+    }
+    assert!(p.calibration.average_samples>=f64::from(p.min_samples));
+    assert!(p.calibration.average_samples<=f64::from(p.max_samples));
+    assert!((0. ..=1.).contains(&p.calibration.cap_fraction));
+    if !studio::OIDN {
+        // OIDN-free builds retain the guided-filter fallback without
+        // charging an OIDN calibration or per-frame denoise cost.
+        assert_eq!((p.calibration.oidn_ms, p.oidn_ms), (0., 0.), "{p:?}");
+    } else if matches!(p.calibration.denoise_backend.as_str(),"cpu"|"metal") {
+        assert!(p.calibration.oidn_ms>0. && p.oidn_ms>0.);
+    }
     }
     assert!(matches!(viewer.status().export_estimate, ExportEstimateState::Ready { .. }));
     assert_eq!(viewer.stamp(), Some(stamp));
@@ -3943,7 +4123,7 @@ fn front_view_extrusion_live_has_no_dark_speckle_on_a_flat_face() {
     use studio::{Axis, ViewCamera};
     let mut project = pm_scene3d::from_model(&document(false, 100.).to_value().unwrap()).unwrap();
     let comp = &mut project["comps"]["test"];
-    comp["studioQuality"]=pm_scene3d::quality::resolve(&pm_scene3d::quality::preset("final").unwrap(),&json!({"minSamples":512,"maxSamples":512,"noiseThreshold":0,"denoise":false,"caustics":false})).unwrap();
+    comp["studioQuality"]=pm_scene3d::quality::resolve(&pm_scene3d::quality::standard(),&json!({"minSamples":512,"maxSamples":512,"noiseThreshold":0,"denoise":false,"caustics":false})).unwrap();
     let world=pm_scene3d::service::new_layer(comp,"world","World",pm_scene3d::schema::Role::Object,json!({"object":{"source":{"primitive":"plane"},"world":{"mode":"sky","p":{"visible":false,"sunIntensity":2,"elevation":45,"azimuth":0}}}}),json!({}),true,None,0.).unwrap();
     let extrusion=pm_scene3d::extrusion::parse(&json!({"enabled":true,"p":{"depth":8,"bevelStyle":"convex","bevelDepth":1},"surfaces":{"front":{"properties":{"color":"#FFD080","roughness":0.35,"metallic":0.15}},"bevel":{"properties":{"color":"#FFD080","roughness":0.2,"metallic":0.65}}}})).unwrap();
     let layers = comp["layers"].as_array_mut().unwrap();
@@ -4162,7 +4342,7 @@ fn orthographic_live_text_keeps_bright_bevel_edges_free_of_dark_outliers() {
     comp["w"] = json!(1920);
     comp["h"] = json!(1080);
     comp["studioQuality"] = pm_scene3d::quality::resolve(
-        &pm_scene3d::quality::preset("final").unwrap(),
+        &pm_scene3d::quality::standard(),
         // The reference is denoised by Open Image Denoise when this build has
         // it; otherwise it stays as traced, not smoothed by the guided filter.
         &json!({"minSamples":512,"maxSamples":512,"noiseThreshold":0,"caustics":false,"denoise":studio::OIDN}),
@@ -4747,7 +4927,7 @@ fn a_paused_3d_frame_in_auto_ends_as_full_draws_it() {
         let mut project = pm_scene3d::from_model(&document(false, 100.).to_value().unwrap()).unwrap();
         let comp = &mut project["comps"]["test"];
         (comp["w"], comp["h"]) = (json!(SIZE.0), json!(SIZE.1));
-        comp["studioQuality"] = pm_scene3d::quality::preset("production").unwrap();
+        comp["studioQuality"] = pm_scene3d::quality::standard();
         let object = |id: &str, x: f64, z: f64, color: &str, roughness: f64| pm_scene3d::service::new_layer(comp, id, id, pm_scene3d::schema::Role::Object, json!({"object":{"source":{"primitive":"box","parameters":{"width":1.1,"height":1.1,"depth":1.1}},"material":{"p":{"color":color,"roughness":roughness,"metalness":0}}}}), json!({"position.x":x,"position.y":0,"position.z":z,"opacity":if layered { 90 } else { 100 }}), true, None, 0.).unwrap();
         let mut added = vec![object("near", 1.6, 1.6, "#E05060", 0.4), object("far", -2.2, -3., "#4070D0", 0.15)];
         added.push(pm_scene3d::service::new_layer(comp, "world", "World", pm_scene3d::schema::Role::Object, json!({"object":{"source":{"primitive":"plane"},"world":{"mode":"sky","p":{"intensity":1,"sunIntensity":1,"elevation":35,"azimuth":40,"haze":3,"visible":true}}}}), json!({}), true, None, 0.).unwrap());

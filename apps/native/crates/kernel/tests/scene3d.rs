@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use pm_kernel::commands::{
     keyframes::{CopiedKey, KeyframeSpec, ReplaceKeyframes},
     layers::LayerPatch,
@@ -1147,8 +1147,8 @@ fn studio_environment_quality_channels_undo_and_pmv_are_exact() {
         json!({"operation":"add_scatter","id":"trees","scatter":{"model":"nature:conifer","surface":"ground","p":{"count":12,"seed":71}}}),
         json!({"operation":"update_fog","target":"mist","patch":{"p":{"density":{"v":0.02,"kf":[{"t":2,"v":0.05,"i":"fog-key","future":"keep"}],"expr":null}}}}),
         json!({"operation":"set_material_options","target":"ground","patch":{"castsShadows":"only","appearsInReflections":false}}),
-        json!({"operation":"set_render_quality","preset":"preview"}),
-        json!({"operation":"set_render_quality","patch":{"maxSamples":128}}),
+        json!({"operation":"set_render_quality","patch":{"maxSamples":256}}),
+        json!({"operation":"set_render_quality","patch":{"caustics":false}}),
     ];
     for edit in edits {
         let before = project(&s);
@@ -1193,6 +1193,65 @@ fn studio_environment_quality_channels_undo_and_pmv_are_exact() {
     );
     assert_eq!(project(&reopened), saved);
     assert_eq!(saved["comps"]["C"]["studioQuality"]["preset"], "custom");
+}
+
+/// One World per shot, as pasting a shot's layers leaves them.
+fn two_worlds(first: (f64, f64), second: (f64, f64)) -> DocumentStore {
+    let mut s = store();
+    apply(&mut s, json!({"operation":"set_world","id":"first"}));
+    let mut copy = layer(&s, "first");
+    copy["id"] = json!("second");
+    let mut root = project(&s);
+    let layers = root["comps"]["C"]["layers"].as_array_mut().unwrap();
+    // The later shot on top, as a paste puts it.
+    layers.insert(0, copy);
+    for l in layers {
+        let (from, dur) = if l["id"] == "first" { first } else { second };
+        (l["from"], l["dur"]) = (json!(from), json!(dur));
+    }
+    DocumentStore::new_untitled(to_model(&root))
+}
+
+#[test]
+fn a_world_per_shot_leaves_the_composition_editable() {
+    // 3.4 + 3.0333… is no exact float: shots that touch don't overlap.
+    let mut s = two_worlds((0., 3.4), (3.4, 3.0333333333333337));
+    let before = project(&s);
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"laptop","object":{"source":{"primitive":"box"}}}),
+    );
+    assert_eq!(layer(&s, "laptop")["d"]["data"]["object"]["source"]["primitive"], "box");
+    s.undo().unwrap();
+    assert_eq!(project(&s), before);
+}
+
+#[test]
+fn set_world_edits_the_named_world_or_the_one_on_screen() {
+    let intensity = |s: &DocumentStore, id: &str| {
+        layer(s, id)["d"]["data"]["object"]["world"]["p"]["intensity"]["v"].as_f64()
+    };
+    let mut s = two_worlds((0., 3.), (3., 3.));
+    apply(&mut s, json!({"operation":"set_world","target":"first","world":{"p":{"intensity":2}}}));
+    assert_eq!((intensity(&s, "first"), intensity(&s, "second")), (Some(2.), Some(1.)));
+    // At 0 s, where `command` edits, only the first shot's World is up.
+    apply(&mut s, json!({"operation":"set_world","world":{"p":{"intensity":3}}}));
+    assert_eq!((intensity(&s, "first"), intensity(&s, "second")), (Some(3.), Some(1.)));
+}
+
+#[test]
+fn worlds_that_already_overlap_block_only_another_overlap() {
+    let mut s = two_worlds((0., 4.), (2., 4.));
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"laptop","object":{"source":{"primitive":"box"}}}),
+    );
+    let before = project(&s);
+    let error = s
+        .execute(command(json!({"operation":"duplicate","target":"first"})), Origin::Interface)
+        .unwrap_err();
+    assert!(error.to_string().contains("one World layer"), "{error}");
+    assert_eq!(project(&s), before);
 }
 
 #[test]
@@ -1325,12 +1384,12 @@ fn sky_presets_write_source_defaults_and_quality_combines_preset_with_patch() {
     assert_eq!(project(&s), before);
     apply(
         &mut s,
-        json!({"operation":"set_render_quality","preset":"draft","patch":{"maxSamples":8}}),
+        json!({"operation":"set_render_quality","patch":{"minSamples":4,"maxSamples":8}}),
     );
     let q = &project(&s)["comps"]["C"]["studioQuality"];
     assert_eq!(q["minSamples"], 4);
     assert_eq!(q["maxSamples"], 8);
-    assert_eq!(q["maxBounces"], 4);
+    assert_eq!(q["maxBounces"], 8);
 }
 
 #[test]
@@ -1731,14 +1790,13 @@ fn offline_sampling_limits_are_undoable_saved_and_legacy_quality_still_opens() {
     let path=dir.path("sampling.pmv");common::save_as(&mut s,&path).unwrap();
     let mut reopened=common::open_store(&path);assert_eq!(project(&reopened),authored);
     reopened.undo().unwrap();assert_eq!(project(&reopened),before);
-    let mut legacy=pm_scene3d::quality::preset("production").unwrap();
+    let mut legacy=pm_scene3d::quality::standard();
     for key in ["perceptualNoise","edgeSamplesMultiplier","diffuseBounces","glossyBounces","transmissionBounces"]{legacy.as_object_mut().unwrap().remove(key);}
     legacy["minSamples"]=json!(32);legacy["maxSamples"]=json!(256);legacy["noiseThreshold"]=json!(0.03);
     assert_eq!(pm_scene3d::quality::validate(legacy.clone()).unwrap(),legacy);
-    // Production is Final now, whichever numbers were saved with either name;
-    // authored numbers stay as they are.
-    let current=pm_scene3d::quality::preset("final").unwrap();
-    assert_eq!(pm_scene3d::quality::preset("production").unwrap(),current);
+    // A preset's name is the one quality now, whichever numbers were saved with
+    // it; authored numbers stay as they are.
+    let current=pm_scene3d::quality::standard();
     let mut old_final=legacy.clone();old_final["preset"]=json!("final");
     old_final["minSamples"]=json!(512);old_final["maxSamples"]=json!(1024);old_final["noiseThreshold"]=json!(0.015);
     let mut custom=old_final.clone();custom["preset"]=json!("custom");

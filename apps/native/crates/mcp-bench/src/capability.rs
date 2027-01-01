@@ -144,6 +144,7 @@ fn check_full_width_bottom_dock(
         full_width_bottom: true,
         horizontal_docks: Default::default(),
         row_groups: Default::default(),
+        row_widths: Default::default(),
         closed: Default::default(),
     };
 
@@ -258,7 +259,7 @@ pub fn run(session: &mut BenchSession) -> CapabilityBatteryReport {
     ));
     tasks.push(from_script(
         11,
-        "Workspace preset full CRUD (list/create/activate/duplicate/rename/delete/reset/exportJson/importJson)",
+        "Workspace full CRUD (list/create/activate/duplicate/rename/delete/reset/exportJson/importJson)",
         "layout_and_workspace",
         session.run_script(
             "const list = await pm.workspace.list(); const id = await pm.workspace.create({ name: 'Bench WS' }); await pm.workspace.activate(id); const dup = await pm.workspace.duplicate(id, 'Bench WS 2'); await pm.workspace.rename(dup, 'Bench WS Renamed'); const raw = await pm.workspace.exportJson(dup); await pm.workspace.importJson(raw); await pm.workspace.delete(dup); await pm.workspace.delete(id); await pm.workspace.reset('design'); return list;",
@@ -266,9 +267,9 @@ pub fn run(session: &mut BenchSession) -> CapabilityBatteryReport {
     ));
     tasks.push(from_script(
         12,
-        "One-shot workspace preset transform via pm.workspace.applyPreset('after-effects')",
+        "Workspace activation via pm.workspace.activate('edit')",
         "layout_and_workspace",
-        session.run_script("return await pm.workspace.applyPreset('after-effects');"),
+        session.run_script("return await pm.workspace.activate('edit');"),
     ));
     tasks.push(from_script(
         13,
@@ -296,10 +297,10 @@ pub fn run(session: &mut BenchSession) -> CapabilityBatteryReport {
     ));
     tasks.push(from_script(
         16,
-        "Keymap preset switching + bind/unbind + conflict check via pm.keymap.*",
+        "Keymap read + bind/unbind + conflict check via pm.keymap.*",
         "layout_and_workspace",
         session.run_script(
-            "await pm.keymap.setPreset('after-effects'); const conflicts = await pm.keymap.conflicts(); await pm.keymap.bind({ command: 'toolText', keys: ['cmd+t'] }); await pm.keymap.unbind({ command: 'toolText', keys: ['cmd+t'] }); return conflicts;",
+            "await pm.keymap.get(); const conflicts = await pm.keymap.conflicts(); await pm.keymap.bind({ command: 'toolText', keys: ['cmd+t'] }); await pm.keymap.unbind({ command: 'toolText', keys: ['cmd+t'] }); return conflicts;",
         ),
     ));
     tasks.push(from_script(

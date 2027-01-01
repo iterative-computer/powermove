@@ -29,6 +29,7 @@ pub use control_plane::{
     StatusBarOverride, ToolbarOverride, UiSnapshot, WorkspaceSummary,
 };
 pub mod interface_mod;
+pub mod interface_tweaks;
 pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};
 #[cfg(target_os = "macos")]
 pub mod ease;
@@ -90,6 +91,7 @@ pub mod workspace;
 #[cfg(target_os = "macos")]
 pub use macos::open_editor_tab;
 pub use native::{
+    PanelSlot, click_through,
     composer_passes, front_restoring, restore_arranging, set_front_restoring, window_shown,
 };
 #[cfg(target_os = "macos")]
@@ -115,7 +117,7 @@ pub use native::{
 };
 #[cfg(target_os = "macos")]
 pub use native::{
-    AgentStatus, viewer_preference, set_viewer_preference, motion_reduced, reduce_interface_motion, set_reduce_interface_motion, apply_tabs_mode, editor_window_tabbing, front_window_id,
+    AgentStatus, viewer_preference, set_viewer_preference, motion_reduced, reduce_interface_motion, set_reduce_interface_motion, even_side_panels, set_even_side_panels, apply_tabs_mode, editor_window_tabbing, front_window_id,
     live_window_ids, opens_in_place, project_menu_entries,
     ADD, Command, ExportActivity, FlowchartRow, TaskStatus, Host, MenuEntry, SHAPES, accent_color, agent_menu_windows,
     check_view3d, document_subtitle, flush_typing, history_titles, popover_frame, request_close, resize_from_top,

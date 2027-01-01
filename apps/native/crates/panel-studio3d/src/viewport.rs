@@ -33,6 +33,8 @@ pub struct Item {
     pub is_null: bool,
     /// A flat 3D layer uses the ordinary selection tools through the shot.
     pub is_plane: bool,
+    /// Text accepts clicks between glyphs and opens for editing on double-click.
+    pub is_text: bool,
     pub name: String,
     pub locked: bool,
     /// Evaluated world transform matrix (column-major 4×4).
@@ -100,7 +102,7 @@ pub struct Hit {
     pub normal: Vec3,
     pub distance: f64,
 }
-fn basis(pose: Pose) -> (Vec3, Vec3, Vec3) {
+pub(crate) fn basis(pose: Pose) -> (Vec3, Vec3, Vec3) {
     let f = normalize(sub(pose.target, pose.position));
     let mut r = cross(f, [0., 1., 0.]);
     if length(r) < 1e-6 {
@@ -150,6 +152,27 @@ impl Eye {
             [(x * 0.5 + 0.5) * self.width, (0.5 - y * 0.5) * self.height],
             z,
         ))
+    }
+    /// Local XY on a layer's front face to homogeneous viewer pixels.
+    pub fn front_plane(&self, world: &[f64; 16]) -> [f64; 9] {
+        let (forward, right, up) = basis(self.pose);
+        let focal = self.height * 0.5 / self.half();
+        let mut plane = [0.; 9];
+        for (column, start) in [0, 4, 12].into_iter().enumerate() {
+            let mut v = [world[start], world[start + 1], world[start + 2]];
+            if column == 2 {
+                v = sub(v, self.pose.position);
+            }
+            let w = if self.ortho() {
+                if column == 2 { 1. } else { 0. }
+            } else {
+                dot(v, forward)
+            };
+            plane[column * 3] = self.width * 0.5 * w + focal * dot(v, right);
+            plane[column * 3 + 1] = self.height * 0.5 * w - focal * dot(v, up);
+            plane[column * 3 + 2] = w;
+        }
+        plane
     }
     /// The ray through a composition pixel.
     pub fn ray(&self, px: [f64; 2]) -> Ray {
@@ -750,6 +773,7 @@ fn scene_items(
                     role: Role::Object,
                     is_null: true,
                     is_plane: false,
+                    is_text: false,
                     name: name(),
                     locked: own_lock,
                     world: *world,
@@ -810,6 +834,7 @@ fn scene_items(
                     role: Role::Object,
                     is_null: true,
                     is_plane: true,
+                    is_text: false,
                     name: name(),
                     locked: q.locked(id),
                     world,
@@ -839,7 +864,6 @@ fn scene_items(
             // a 3D plane. The evaluator still owns inherited visibility.
             if outside_layer_span(layer, time)
                 || (!node::truthy(layer.get("threeD")) && !node::truthy(layer.get("group")))
-                || extrusion
                 || matches!(kind, Some("group" | "audio" | "adjustment"))
             {
                 continue;
@@ -869,9 +893,18 @@ fn scene_items(
                 &pm_eval::space3d::translation(0., 0., -position[2]),
             );
             let parent_world = multiply(&bridge, &parent);
+            // Extruded artwork needs a pick volume before it is selected.
+            // Local positive Z runs from the front face into the screen.
+            let depth = if extrusion {
+                q.numeric_property(evaluated_layer, "geo.depth")
+                    .unwrap_or(0.)
+                    .max(0.)
+            } else {
+                0.
+            };
             let local = Bounds {
                 min: [local.x0, local.y0, 0.],
-                max: [local.x1, local.y1, 0.],
+                max: [local.x1, local.y1, depth],
             };
             let Ok(bounds) = pm_scene3d::geometry::transform(local, world) else {
                 continue;
@@ -890,7 +923,8 @@ fn scene_items(
                 id: id.into(),
                 role: Role::Object,
                 is_null: false,
-                is_plane: true,
+                is_plane: !extrusion,
+                is_text: kind == Some("text"),
                 name: name(),
                 locked: q.locked(id),
                 world,
@@ -1000,6 +1034,7 @@ fn scene_items(
                     role,
                     is_null: false,
                     is_plane: false,
+                    is_text: false,
                     name: name(),
                     locked: own_lock,
                     world: *world,
@@ -1038,6 +1073,7 @@ fn scene_items(
                     role,
                     is_null: false,
                     is_plane: false,
+                    is_text: false,
                     name: name(),
                     locked: own_lock,
                     world: *world,
@@ -1387,6 +1423,7 @@ mod tests {
                 role: Role::Object,
                 is_null: false,
                 is_plane: true,
+                is_text: layer.kind == "text",
                 name: layer.name,
                 locked: layer.effectively_locked,
                 world,
@@ -1430,6 +1467,76 @@ mod tests {
             assert!(layers.as_array().unwrap().iter().any(|l| schema::role(l).is_some()));
         }
     }
+    #[test]
+    fn unselected_extruded_text_is_pickable_in_camera_and_free_view() {
+        let project = serde_json::json!({
+            "id":"p", "compId":"c", "w":640, "h":360, "fps":30, "dur":5,
+            "layers":[{
+                "id":"title", "type":"text", "threeD":true, "on":true, "from":0, "dur":2,
+                "p":{"position.x":{"v":320,"kf":[]}, "position.y":{"v":180,"kf":[]}},
+                "d":{"text":"Title","extrusion":{"enabled":true,"p":{"depth":{"v":30,"kf":[]}}}}
+            }]
+        });
+        let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig::default());
+        let kernel = actor.handle();
+        kernel
+            .open(
+                "p",
+                pm_kernel::OpenSource::Untitled(pm_scene3d::to_model(&project)),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        let published = kernel.published("p").unwrap();
+        assert!(published.selection.layers().is_empty());
+        let measured = |id: &str| {
+            assert_eq!(id, "title");
+            Some(pm_kernel::Bounds {
+                x0: -60.,
+                y0: -24.,
+                x1: 60.,
+                y1: 24.,
+                w: 120.,
+                h: 48.,
+                ax: 60.,
+                ay: 24.,
+            })
+        };
+        let scene = scene_with_bounds(&published, 0.5, measured).unwrap();
+        let [title] = scene.items.as_slice() else {
+            panic!("expected one text volume")
+        };
+        assert!(title.is_text && !title.is_plane);
+        assert!(
+            (title.bounds.max[2] - title.bounds.min[2] - 0.5).abs() < 1e-8,
+            "{title:?}"
+        );
+        let free = Pose {
+            position: [5., 1., 3.],
+            target: [0.; 3],
+            ..scene.shot
+        };
+        for eye in [scene.eye(None), scene.eye(Some(free))] {
+            let plane = eye.front_plane(&title.world);
+            let point = transform_aim(&title.world, &[40., 12., 0.]);
+            let [x, y] = eye.project(point).unwrap().0;
+            let (px, py) = pm_eval::space3d::project_point(&plane, 40., 12.);
+            assert!((x - px).hypot(y - py) < 1e-8);
+            let inverse = pm_eval::space3d::inverse_plane(&plane).unwrap();
+            let (u, v) = pm_eval::space3d::project_point(&inverse, x, y);
+            assert!((u - 40.).hypot(v - 12.) < 1e-8);
+            let at = eye.project(title.pivot).unwrap().0;
+            assert_eq!(scene.pick(&eye.ray(at)).unwrap().id, "title");
+            assert!(scene.pick(&eye.ray([1., 1.])).is_none());
+        }
+        assert!(
+            scene_with_bounds(&published, 3., measured)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
+
     #[test]
     fn grouped_25d_scene_keeps_its_editor_camera_outside_the_layers_span() {
         let p = serde_json::json!({
@@ -1605,6 +1712,7 @@ mod tests {
             role: Role::Object,
             is_null: false,
             is_plane: false,
+            is_text: false,
             name: id.into(),
             locked: false,
             bounds: b(z),
@@ -1750,6 +1858,7 @@ mod tests {
             role: Role::Object,
             is_null,
             is_plane: false,
+            is_text: false,
             name: id.into(),
             locked: false,
             bounds: Bounds {

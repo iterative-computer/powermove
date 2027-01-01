@@ -6,6 +6,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RowId {
     Layer(String),
+    Text(String),
+    Animator { layer_id: String, animator: String },
+    Transform(String),
+    /// A group of a layer's rows that opens and closes: `controls`,
+    /// `masks`, `effects`, `audio`, or one mask or effect in them
+    /// (`mask:<id>`, `fx:<id>`).
+    Section { layer_id: String, section: String },
     Effect { layer_id: String, effect: String },
     Path { layer_id: String, path: String },
     Property { layer_id: String, channel: String },
@@ -235,10 +242,77 @@ impl Layer {
                             labels: None,
                         })
                     })
+                    // An untouched sound states no level: it plays at 1,
+                    // with no fades.
+                    .chain(self.audio_paths().iter().filter_map(|path| {
+                        let field = path.strip_prefix("c.")?;
+                        content.get(field).is_none().then(|| Channel {
+                            path: (*path).into(),
+                            value: Node::from_value(
+                                Value::Number(if field.ends_with("ain") { 1. } else { 0. }),
+                                0,
+                            ),
+                            expression: None,
+                            keys: vec![],
+                            labels: None,
+                        })
+                    }))
                     .collect()
             })
             .iter()
             .find(|c| c.path == path)
+    }
+
+    /// The groups a channel's row stands in, outermost first; none for the
+    /// transform and for what the layer lists on its own.
+    pub(crate) fn sections_of(&self, path: &str) -> Vec<String> {
+        if self.audio_paths().contains(&path) {
+            return vec!["audio".into()];
+        }
+        let (head, rest) = path.split_once('.').unwrap_or((path, ""));
+        if matches!(head, "m" | "mp") {
+            // A mask's id may hold dots of its own.
+            return self.masks.iter()
+                .find(|id| rest == id.as_str() || rest.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('.')))
+                .map_or_else(Vec::new, |id| vec!["masks".into(), format!("mask:{id}")]);
+        }
+        self.effects.iter()
+            .find(|(id, _)| path.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('.')))
+            .map_or_else(Vec::new, |(id, _)| vec!["effects".into(), format!("fx:{id}")])
+    }
+
+    /// An effect's own name, else its kind in words.
+    pub(crate) fn effect_name(&self, id: &str) -> String {
+        array(self.raw_node.get("fx")).iter()
+            .find(|fx| string(fx.get("id")).as_deref() == Some(id))
+            .and_then(|fx| string(fx.get("name")).filter(|n| !n.is_empty())
+                .or_else(|| string(fx.get("type")).map(|t| pm_surface::humanize(&t))))
+            .unwrap_or_else(|| id.to_owned())
+    }
+
+    /// The rows of the layer's Audio group: none without a sound of its own.
+    pub(crate) fn audio_paths(&self) -> &'static [&'static str] {
+        match self.kind.as_str() {
+            "audio" => &["c.gain", "c.fadeIn", "c.fadeOut"],
+            "video" if self.embedded_audio && self.detached_audio.is_none() => &["c.audioGain"],
+            "precomp" if self.raw_node.get("d").is_some_and(|d| d.get("audioGain").is_some()) => {
+                &["c.audioGain"]
+            }
+            _ => &[],
+        }
+    }
+
+    /// A mask's own name, else its place in the list (Mask 2).
+    pub(crate) fn mask_name(&self, id: &str) -> String {
+        let masks = array(self.raw_node.get("masks"));
+        let at = masks.iter().position(|m| string(m.get("id")).as_deref() == Some(id));
+        at.and_then(|i| string(masks[i].get("name")))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("Mask {}", at.unwrap_or(0) + 1))
+    }
+
+    pub fn text_animators(&self) -> &[Node] {
+        array(self.raw_node.get("d").and_then(|d| d.get("animators")))
     }
 
     pub fn channels(&self) -> &[Channel] {
@@ -872,7 +946,7 @@ impl TimelineIndex {
                 || string(layer.get("type")).as_deref() == Some("camera")
                 || string(content.and_then(|d| d.get("definition")))
                     .is_some_and(|def| def.starts_with("scene3d.")),
-            motion_blur: boolean(layer.get("mblur")),
+            motion_blur: boolean(layer.get("mblur").map(|v| v.get("v").unwrap_or(v))),
             blend_mode: string(layer.get("blend"))
                 .or_else(|| string(layer.get("blend").and_then(|n| n.get("v"))))
                 .unwrap_or_else(|| "normal".to_owned()),
@@ -892,14 +966,14 @@ impl TimelineIndex {
                 layer.get("collapsed").map(Node::kind),
                 Some(NodeKind::Bool(false))
             ),
-            scale_linked: boolean(layer.get("scaleLinked")),
+            scale_linked: pm_kernel::model::scale_linked(layer),
             scale_unlinked: matches!(
                 layer.get("scaleLinked").map(Node::kind),
                 Some(NodeKind::Bool(false))
             ),
-            separate_dimensions: !matches!(
+            separate_dimensions: matches!(
                 layer.get("separateDimensions").map(Node::kind),
-                Some(NodeKind::Bool(false))
+                Some(NodeKind::Bool(true))
             ),
             position_separated: matches!(
                 layer.get("separateDimensions").map(Node::kind),
@@ -951,6 +1025,12 @@ impl TimelineIndex {
         child.channel(channel).or_else(|| {
             if !channel.starts_with("c.") {
                 return None;
+            }
+            if child.kind == "text" && matches!(channel, "c.text" | "c.size" | "c.tracking" | "c.leading") {
+                return child.static_content(channel);
+            }
+            if child.audio_paths().contains(&channel) {
+                return child.static_content(channel);
             }
             self.ancestors(child).find(|group| {
                 group.smart_group
@@ -1061,6 +1141,17 @@ impl TimelineIndex {
             .root()
             .and_then(|root| model::comp_node(root, self.comp_id.as_deref()));
         array(comp.and_then(|comp| comp.get("layers")))
+    }
+
+    pub fn matte_source(&self, id: &str) -> Option<String> {
+        string(self.source_layers().get(self.source_ordinal(id)?)?.get("matteSource"))
+    }
+
+    pub fn effects_enabled(&self, id: &str) -> bool {
+        let layer = self.source_ordinal(id).and_then(|i| self.source_layers().get(i));
+        array(layer.and_then(|l| l.get("fx"))).iter().any(|fx| {
+            !matches!(fx.get("on").map(Node::kind), Some(NodeKind::Bool(false)))
+        })
     }
 
     pub(crate) fn source_ordinal(&self, id: &str) -> Option<usize> {

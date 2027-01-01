@@ -2,7 +2,7 @@
 //! library (view state, a format upgrade) leaves the row's edit time (`at`)
 //! as it was, so Home does not call a project restored at launch "Edited just
 //! now"; a save after an edit moves it.
-mod common;
+use crate::common;
 use pm_kernel::{
     commands::comps::CompPatch,
     library::LibraryStore,

@@ -152,6 +152,12 @@ fn set_content(
         return Ok(());
     }
     let (_, mut layer) = cx.layer(layer_id)?;
+    // Channel writes above already moved their ranges in set_property.
+    if layer_type == "text" && !patch.contains_key("styles")
+        && let Some(next) = patch.get("text")
+    {
+        super::text::rebase_text(&mut layer, next);
+    }
     let fps = cx.fps(loc.comp_id.as_deref());
     let speed_before = patch
         .contains_key("speed")

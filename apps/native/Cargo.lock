@@ -4263,8 +4263,6 @@ dependencies = [
 [[package]]
 name = "naga"
 version = "30.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a616d2fb8c89516ac2723a581f69d6c18576046bed761bd6b305e5618e6ae130"
 dependencies = [
  "arrayvec",
  "bit-set 0.10.0",
@@ -5758,6 +5756,7 @@ name = "pm-agents"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-dalek",
  "flate2",
  "libc",
  "pm-aero-core",
@@ -5992,6 +5991,7 @@ name = "pm-eval"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "pm-fx-defs",
  "pm-geom3d",
  "pm-model",
  "pm-perf",
@@ -6033,6 +6033,20 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "pm-exports"
+version = "0.1.0"
+dependencies = [
+ "pm-captions",
+ "pm-kernel",
+ "pm-model",
+ "pm-scene3d",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -6187,6 +6201,7 @@ dependencies = [
  "pm-captions",
  "pm-code3d",
  "pm-design",
+ "pm-exports",
  "pm-ext-history",
  "pm-fx-defs",
  "pm-glsl",
@@ -6292,6 +6307,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "foreign-types",
+ "gif",
  "gpui-ce",
  "gpui_ce_apple",
  "gpui_ce_macos",
@@ -6301,6 +6317,7 @@ dependencies = [
  "metal",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
@@ -6316,6 +6333,7 @@ dependencies = [
  "pm-engine-service",
  "pm-eval",
  "pm-export",
+ "pm-exports",
  "pm-expr",
  "pm-ext-history",
  "pm-first-launch",
@@ -6562,10 +6580,12 @@ dependencies = [
  "libc",
  "oxc_allocator",
  "oxc_ast",
+ "oxc_ast_visit",
  "oxc_codegen",
  "oxc_parser",
  "oxc_semantic",
  "oxc_span",
+ "oxc_syntax",
  "oxc_transformer",
  "pm-memory",
  "pm-perf",

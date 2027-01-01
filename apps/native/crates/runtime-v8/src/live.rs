@@ -16,13 +16,42 @@ use std::{
 pub type LiveCheck = Box<dyn Fn(&str) -> Result<Vec<Diagnostic>, String> + Send + Sync>;
 
 /// When a script's time is up. A live one's clock starts at its adoption.
-pub(crate) struct Clock(Mutex<Instant>);
+/// It stands still while the person is asked something ([`Clock::hold`]).
+#[derive(Debug)]
+pub struct Clock(Mutex<Time>);
+#[derive(Debug)]
+struct Time {
+    deadline: Instant,
+    held: Option<Instant>,
+}
 impl Clock {
-    pub(crate) fn new(wall: Duration) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Instant::now() + wall)))
+    pub fn new(wall: Duration) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Time { deadline: Instant::now() + wall, held: None })))
     }
-    pub(crate) fn deadline(&self) -> Instant {
-        *self.0.lock().unwrap()
+    /// Starts it again: `wall` from now.
+    pub(crate) fn restart(&self, wall: Duration) {
+        let mut time = self.0.lock().unwrap();
+        time.deadline = Instant::now() + wall;
+        time.held = time.held.map(|_| Instant::now());
+    }
+    pub fn deadline(&self) -> Instant {
+        let time = self.0.lock().unwrap();
+        time.deadline + time.held.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+    /// Runs `wait` without any of the script's time passing.
+    pub fn hold<T>(&self, wait: impl FnOnce() -> T) -> T {
+        struct Held<'a>(&'a Clock);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                let mut time = self.0.0.lock().unwrap();
+                if let Some(since) = time.held.take() {
+                    time.deadline += since.elapsed();
+                }
+            }
+        }
+        self.0.lock().unwrap().held.get_or_insert_with(Instant::now);
+        let _held = Held(self);
+        wait()
     }
 }
 /// The longest a script may stay unfinished before it is given up.
@@ -113,7 +142,7 @@ impl Live {
         if held.phase != Phase::Arrived {
             return false;
         }
-        *self.clock.0.lock().unwrap() = Instant::now() + wall;
+        self.clock.restart(wall);
         source.clone_into(&mut held.text);
         held.phase = Phase::Adopted;
         self.changed.notify_all();
@@ -129,6 +158,10 @@ impl Live {
     }
     pub fn dropped(&self) -> bool {
         self.text.lock().unwrap().phase == Phase::Dropped
+    }
+    /// The clock its time is counted on.
+    pub fn clock(&self) -> Arc<Clock> {
+        self.clock.clone()
     }
     /// When an adopted script's time is up.
     pub fn deadline(&self) -> Option<Instant> {

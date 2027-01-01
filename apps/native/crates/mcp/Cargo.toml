@@ -16,6 +16,7 @@ pm-code3d = { path = "../code3d" }
 pm-modeling = { path = "../modeling" }
 pm-panel-studio3d = { path = "../panel-studio3d" }
 pm-kernel = { path = "../kernel" }
+pm-exports = { path = "../exports" }
 pm-shell = { path = "../shell" }
 pm-design = { path = "../design" }
 pm-builtins = { path = "../builtins" }

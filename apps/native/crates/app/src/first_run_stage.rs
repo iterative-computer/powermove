@@ -9,7 +9,7 @@ use pm_shell::{
         CueSheet, Stage, StageEvent,
         native_window::{self, OnClose},
     },
-    welcome::{Button, Frame},
+    welcome::{Button, Frame, Page, Scene},
     welcome_view::{OnAction, WelcomeView},
 };
 use std::{
@@ -261,7 +261,7 @@ pub fn replay(cx: &mut gpui::App) {
     let handle = Rc::new(RefCell::new(None::<StageWindow>));
     let close = handle.clone();
     let on_action: OnAction = Rc::new(move |id, cx| {
-        if id == "done"
+        if id == "continue"
             && let Some(stage) = close.borrow().clone()
         {
             stage.hand_off(cx);
@@ -270,11 +270,10 @@ pub fn replay(cx: &mut gpui::App) {
     let frame = Frame {
         surface: "S107-replay".into(),
         animate: true,
-        preview: Some("welcome".into()),
         title: "Welcome to Powermove".into(),
-        centred: true,
-        buttons: vec![Button::new("done", "Done")],
-        default: Some("done".into()),
+        buttons: vec![Button::new("continue", "Done")],
+        default: Some("continue".into()),
+        scene: Some(Scene { page: Page::Done, ..Scene::default() }),
         ..Frame::default()
     };
     match open(

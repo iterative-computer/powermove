@@ -257,18 +257,18 @@ const ROLES: &[(&str, &str)] = &[
     ),
     (
         "colors.labels.blue",
-        "Label: default for text and shape layers",
+        "Label: text and captions",
     ),
     (
         "colors.labels.violet",
-        "Label: adjustment and effect layers",
+        "Label: groups and nested compositions",
     ),
-    ("colors.labels.orange", "Label: generated / solid layers"),
+    ("colors.labels.orange", "Label: shapes, solids, effects and models"),
     ("colors.labels.red", "Label: user colour"),
-    ("colors.labels.yellow", "Label: user colour"),
+    ("colors.labels.yellow", "Label: images"),
     ("colors.labels.green", "Label: audio"),
-    ("colors.labels.teal", "Label: video and image media"),
-    ("colors.labels.gray", "Label: guides, nulls, cameras"),
+    ("colors.labels.teal", "Label: video"),
+    ("colors.labels.gray", "Label: nulls, lights, cameras and adjustments"),
     ("metrics.gap", "Gap between panels and to the window edge"),
     ("metrics.inset", "Content inset inside a panel"),
     ("metrics.panel_radius", "Panel corner radius"),
@@ -313,6 +313,10 @@ const ROLES: &[(&str, &str)] = &[
     (
         "metrics.value_column_most",
         "Most width of a capped inspector row's value column (Effect Controls)",
+    ),
+    (
+        "metrics.timeline_value_column",
+        "Width of a timeline property row's values",
     ),
     (
         "metrics.label_column",
@@ -461,6 +465,10 @@ const ROLES: &[(&str, &str)] = &[
     (
         "metrics.curve_editor",
         "The curve editor's least graph height",
+    ),
+    (
+        "metrics.curve_strip",
+        "The Easing curve's height before its controls are opened",
     ),
     (
         "metrics.curve_editor_max",

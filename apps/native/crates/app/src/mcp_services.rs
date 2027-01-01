@@ -30,7 +30,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -207,6 +210,12 @@ pub(crate) fn connect_engine_with_executable(
     let _ = jobs.app_host.set(Arc::downgrade(&tools.host));
     let mut automation = tools.automation.lock().unwrap();
     automation.export_child = jobs.clone();
+    let _ = tools.exports.set(Arc::new(pm_exports::Service::new(
+        automation.export_jobs.clone(),
+        jobs.clone(),
+        tools.host.clone(),
+        automation.exports.clone(),
+    )));
     automation.media_importer = Some(jobs.clone());
     automation.speech = Some(crate::agent_speech::AgentSpeech::new(
         tools.host.kernel.clone(),
@@ -406,7 +415,11 @@ impl HeadlessRuntime {
         let _ = self.connection.disconnect();
         let drained = if drain_exports {
             let export_jobs = self.tools.automation.lock().unwrap().export_jobs.clone();
-            export_jobs.drain(export_jobs.limit)
+            let drained = export_jobs.drain(export_jobs.limit);
+            for failure in export_jobs.failures() {
+                eprintln!("Powermove host: an export ended without a file: {failure}");
+            }
+            drained
         } else {
             Ok(())
         };
@@ -427,8 +440,17 @@ struct HeadlessHandoff {
     mode: Arc<Mutex<HeadlessMode>>,
     export_jobs: Arc<pm_mcp::export_jobs::ExportJobs>,
 }
+impl HeadlessHandoff {
+    /// The stopped call may have started an export after the others ended.
+    fn cancel_if_stopping(&self) {
+        if crate::headless_input::stopping() {
+            self.export_jobs.cancel_running();
+        }
+    }
+}
 impl pm_mcp::transport::HandoffHandler for HeadlessHandoff {
     fn check(&self) -> Result<()> {
+        self.cancel_if_stopping();
         if self.export_jobs.has_running() {
             return Err(Error::invalid(
                 "Powermove MCP is finishing a background export; try again once it completes.",
@@ -437,8 +459,23 @@ impl pm_mcp::transport::HandoffHandler for HeadlessHandoff {
         Ok(())
     }
 
+    fn stop(&self) {
+        crate::headless_input::stop_hosted_call();
+        self.export_jobs.cancel_running();
+    }
+
     fn release(&self) -> Result<()> {
-        let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        // The call that was finished may have started an export after `check`.
+        // It ends first, and meanwhile the client can ask about it.
+        let mut mode = loop {
+            self.cancel_if_stopping();
+            let drained = self.export_jobs.drain(self.export_jobs.limit);
+            let mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+            if drained.is_err() || !self.export_jobs.has_running() {
+                break mode;
+            }
+        };
+        crate::headless_input::stop_is_over();
         match std::mem::replace(&mut *mode, HeadlessMode::HandedOff) {
             HeadlessMode::Headless(runtime) => runtime.shutdown(false),
             other => {
@@ -462,15 +499,20 @@ fn wait_for_running_host(profile: &Path, timeout: Duration) -> Result<bool> {
     }
 }
 
+/// An outside client's session. An agent run of the app never has one: its
+/// helper ends with the app (`proxy_stdio`).
 struct AdaptiveSession {
     profile: PathBuf,
     exports: PathBuf,
-    agent_run: Option<String>,
     /// The client's name and version (`initialize`), handed to each host
     /// this session attaches to.
     client: Option<(String, String)>,
     fonts: pm_render::text::host::RenderFonts,
     mode: Arc<Mutex<HeadlessMode>>,
+    /// The host that had the client's project is gone, and it opened none since.
+    loss: pm_mcp::transport::HostLoss,
+    /// This process is the host the client last worked with.
+    hosted: bool,
     /// Kept on the stdio thread (never dropped inside a LoopbackServer handoff
     /// thread) so `LoopbackServer::shutdown()` can join cleanly on EOF.
     owned_servers: Vec<pm_mcp::transport::LoopbackServer>,
@@ -480,16 +522,16 @@ impl AdaptiveSession {
     fn new(
         profile: PathBuf,
         exports: PathBuf,
-        agent_run: Option<String>,
         fonts: pm_render::text::host::RenderFonts,
     ) -> Self {
         Self {
             profile,
             exports,
-            agent_run,
             client: None,
             fonts,
             mode: Arc::new(Mutex::new(HeadlessMode::Idle)),
+            loss: Default::default(),
+            hosted: false,
             owned_servers: Vec::new(),
         }
     }
@@ -498,6 +540,9 @@ impl AdaptiveSession {
         &self,
         launch: Option<PathBuf>,
     ) -> anyhow::Result<(HeadlessRuntime, pm_mcp::transport::LoopbackServer)> {
+        // Only a host transcribes: a helper of the running app never needs
+        // the speech models or the Keychain.
+        crate::transcription::install(&self.profile);
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
             journal_root: Some(self.profile.join("journals")),
             backup_root: Some(self.profile.join("backups")),
@@ -546,10 +591,8 @@ impl AdaptiveSession {
         })();
         match init {
             Ok((tools, server)) => {
+                crate::headless_input::serves(server.clients());
                 let mut connection = tools.connect();
-                if let Some(run) = self.agent_run.as_deref() {
-                    pm_mcp::transport::ToolConnection::bind_agent_run(&mut connection, run);
-                }
                 if let Some((name, version)) = &self.client {
                     pm_mcp::transport::ToolConnection::bind_client(&mut connection, name, version);
                 }
@@ -573,19 +616,67 @@ impl AdaptiveSession {
         }
     }
 
-    /// A bridge to the running host, told who the client is.
-    fn introduce(&self, mut bridge: pm_mcp::transport::Bridge) -> pm_mcp::transport::Bridge {
+    /// A bridge to the running host, told who the client is. The host may
+    /// never answer, so a signal ends this process meanwhile.
+    fn join_host(&self) -> Result<pm_mcp::transport::Bridge> {
+        let _proxied = crate::headless_input::proxied_call();
+        let mut bridge =
+            pm_mcp::transport::Bridge::open(&self.profile, None)?;
         if let Some((name, version)) = &self.client {
             pm_mcp::transport::ToolConnection::bind_client(&mut bridge, name, version);
         }
-        bridge
+        Ok(bridge)
     }
 
     fn start_eager(&mut self, launch: Option<PathBuf>) -> anyhow::Result<()> {
         let (runtime, server) = self.start_headless(launch)?;
         self.owned_servers.push(server);
+        self.hosted = true;
         *self.mode.lock().unwrap() = HeadlessMode::Headless(runtime);
         Ok(())
+    }
+
+    /// Notices a host that closed or handed over since the last call.
+    fn notice_loss(&mut self, mode: &mut HeadlessMode) {
+        match mode {
+            HeadlessMode::Proxy(bridge) => {
+                bridge.drop_closed();
+                self.loss.absorb(bridge.loss());
+            }
+            HeadlessMode::HandedOff if std::mem::take(&mut self.hosted) => self.loss.note(),
+            _ => {}
+        }
+    }
+
+    /// `call` on the host this session is attached to, once the client knows
+    /// of any host it lost.
+    fn on_host(
+        &mut self,
+        name: &str,
+        args: Value,
+        call: impl FnOnce(&mut HeadlessMode, Value) -> Result<Value>,
+    ) -> Result<Value> {
+        let mode_arc = self.mode.clone();
+        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.notice_loss(&mut mode);
+        let settles = self.loss.admit(name, &args)?;
+        self.ensure_attached(&mut mode)?;
+        self.hosted = matches!(*mode, HeadlessMode::Headless(_));
+        // The app works on; only this client of it ends with a signal.
+        let _proxied = (!self.hosted).then(crate::headless_input::proxied_call);
+        if self.hosted && let Some(server) = self.owned_servers.last() {
+            server.clients().finishing()?;
+        }
+        // Its own work stops when the client goes, as the app's would.
+        let _hosted = match &*mode {
+            HeadlessMode::Headless(runtime) => Some(crate::headless_input::hosted_call(
+                pm_mcp::transport::ToolConnection::lost_flag(&runtime.connection),
+            )?),
+            _ => None,
+        };
+        let answer = call(&mut mode, args);
+        self.loss.settle(settles, &answer);
+        answer
     }
 
     fn ensure_attached(&mut self, mode: &mut HeadlessMode) -> Result<()> {
@@ -606,8 +697,7 @@ impl AdaptiveSession {
             HeadlessMode::Idle => {}
         }
         if pm_mcp::transport::has_running_host(&self.profile)? {
-            let bridge = pm_mcp::transport::Bridge::open(&self.profile, self.agent_run.clone())?;
-            *mode = HeadlessMode::Proxy(self.introduce(bridge));
+            *mode = HeadlessMode::Proxy(self.join_host()?);
             return Ok(());
         }
         match self.start_headless(None) {
@@ -618,9 +708,7 @@ impl AdaptiveSession {
             }
             Err(error) => {
                 if wait_for_running_host(&self.profile, Duration::from_secs(1))? {
-                    let bridge =
-                        pm_mcp::transport::Bridge::open(&self.profile, self.agent_run.clone())?;
-                    *mode = HeadlessMode::Proxy(self.introduce(bridge));
+                    *mode = HeadlessMode::Proxy(self.join_host()?);
                     return Ok(());
                 }
                 Err(Error::unavailable(error.to_string()))
@@ -634,65 +722,88 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
         self.client = Some((name.to_owned(), version.to_owned()));
         match &mut *self.mode.lock().unwrap_or_else(|e| e.into_inner()) {
             HeadlessMode::Headless(runtime) => runtime.connection.bind_client(name, version),
-            HeadlessMode::Proxy(bridge) => bridge.bind_client(name, version),
+            HeadlessMode::Proxy(bridge) => {
+                let _proxied = crate::headless_input::proxied_call();
+                bridge.bind_client(name, version);
+            }
             HeadlessMode::Idle | HeadlessMode::HandedOff => {}
-        }
-    }
-    fn bind_agent_run(&mut self, token: &str) {
-        self.agent_run = Some(token.to_owned());
-        if let HeadlessMode::Headless(runtime) =
-            &mut *self.mode.lock().unwrap_or_else(|e| e.into_inner())
-        {
-            runtime.connection.bind_agent_run(token);
         }
     }
     fn instructions(&self) -> Option<String> {
         pm_mcp::transport::client_instructions(
-            self.agent_run.is_some(),
+            false,
             self.client.as_ref().map(|(name, _)| name.as_str()),
         )
     }
 
     fn list(&mut self) -> Result<Value> {
         let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        if let HeadlessMode::Proxy(bridge) = &mut *mode {
+            bridge.drop_closed();
+        }
         match &mut *mode {
-            HeadlessMode::Idle | HeadlessMode::HandedOff => Ok(pm_mcp::script::listing()),
-            HeadlessMode::Proxy(bridge) => bridge.list(),
+            HeadlessMode::Proxy(bridge) if bridge.is_connected() => {
+                let _proxied = crate::headless_input::proxied_call();
+                bridge.list()
+            }
+            HeadlessMode::Idle | HeadlessMode::HandedOff | HeadlessMode::Proxy(_) => {
+                Ok(pm_mcp::script::listing())
+            }
             HeadlessMode::Headless(runtime) => runtime.connection.list(),
         }
     }
 
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
-        let mode_arc = self.mode.clone();
-        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_attached(&mut mode)?;
-        match &mut *mode {
+        self.on_host(name, args, |mode, args| match mode {
             HeadlessMode::Proxy(bridge) => bridge.invoke(name, args),
             HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
             HeadlessMode::Idle | HeadlessMode::HandedOff => {
                 Err(Error::unavailable("MCP host failed to attach"))
             }
-        }
+        })
     }
 
     /// A call's progress lines: through the bridge to a running host (the
     /// headless host in this process has no channel back mid-call).
     fn invoke_progress(&mut self, name: &str, args: Value, on: &mut dyn FnMut(Value)) -> Result<Value> {
-        let mode_arc = self.mode.clone();
-        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_attached(&mut mode)?;
-        match &mut *mode {
+        self.on_host(name, args, |mode, args| match mode {
             HeadlessMode::Proxy(bridge) => bridge.invoke_progress(name, args, on),
             HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
             HeadlessMode::Idle | HeadlessMode::HandedOff => {
                 Err(Error::unavailable("MCP host failed to attach"))
             }
-        }
+        })
     }
 
     fn disconnect(&mut self) -> Result<()> {
+        // Another agent's call, or an export, may keep the library a while.
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_asked = stopped.clone();
+        let exports = match &*self.mode.lock().unwrap_or_else(|e| e.into_inner()) {
+            HeadlessMode::Headless(runtime) => {
+                Some(runtime.tools.automation.lock().unwrap().export_jobs.clone())
+            }
+            _ => None,
+        };
+        let _finishing = (!self.owned_servers.is_empty()).then(|| {
+            let exports = exports.clone();
+            let clients: Vec<_> = self.owned_servers.iter().map(|server| server.clients()).collect();
+            pm_mcp::transport::mark_handing_over(&self.profile, move || {
+                stop_asked.store(true, Ordering::SeqCst);
+                clients.iter().for_each(|clients| clients.stop());
+                if let Some(exports) = &exports {
+                    exports.cancel_running();
+                }
+            })
+        });
         for mut server in self.owned_servers.drain(..) {
             server.shutdown();
+        }
+        // A stopped call may have started one more as it ended.
+        if stopped.load(Ordering::SeqCst)
+            && let Some(exports) = &exports
+        {
+            exports.cancel_running();
         }
         let current = {
             let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
@@ -717,7 +828,6 @@ pub fn headless(
     profile: PathBuf,
     exports: PathBuf,
     launch: Option<PathBuf>,
-    agent_run: Option<String>,
     eval: bool,
 ) -> anyhow::Result<()> {
     crate::mcp_extensions::run(move |fonts| -> anyhow::Result<()> {
@@ -772,7 +882,7 @@ pub fn headless(
             actor.shutdown();
             return result.and(drained).and(closed).map_err(Into::into);
         }
-        let mut session = AdaptiveSession::new(profile, exports, agent_run, fonts);
+        let mut session = AdaptiveSession::new(profile, exports, fonts);
         if launch.is_some() {
             session.start_eager(launch)?;
         }
@@ -968,7 +1078,7 @@ impl EngineJobs {
                         rasters: Some(overrides.hooks()),
                         clipboard: None,
                         vars: Some(crate::extensions::vars_source(&self.profile)),
-                        wake: Arc::new(|| {}),
+                        wake: Arc::new(crate::mcp_extensions::host_changed),
                     },
                     pm_compat_runner::host::ProjectScope {
                         excluded,
@@ -1185,6 +1295,56 @@ impl EngineJobs {
         )
     }
 }
+/// A gif's frame rate unless one is asked for.
+const GIF_FPS: f64 = 15.;
+/// The frames in `folder` (PNG files, in name order) as one looping gif at
+/// `out`, a frame at a time. Its delays are whole hundredths of a second: each
+/// is the distance to the next frame's true time, so a long gif keeps time.
+fn write_gif(folder: &std::path::Path, out: &std::path::Path, fps: f64, stop: &dyn Fn() -> bool) -> Result<()> {
+    let mut frames: Vec<PathBuf> = std::fs::read_dir(folder)?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|e| e == "png"))
+        .collect();
+    frames.sort();
+    let mut encoder: Option<gif::Encoder<std::io::BufWriter<std::fs::File>>> = None;
+    for (index, path) in frames.iter().enumerate() {
+        if stop() {
+            return Err(failed("cancelled"));
+        }
+        let picture = image::open(path).map_err(failed)?.to_rgba8();
+        let (width, height) = (
+            u16::try_from(picture.width()).map_err(failed)?,
+            u16::try_from(picture.height()).map_err(failed)?,
+        );
+        let encoder = match &mut encoder {
+            Some(encoder) => encoder,
+            None => {
+                let file = std::io::BufWriter::new(std::fs::File::create(out)?);
+                let mut made = gif::Encoder::new(file, width, height, &[]).map_err(failed)?;
+                made.set_repeat(gif::Repeat::Infinite).map_err(failed)?;
+                encoder.insert(made)
+            }
+        };
+        let mut pixels = picture.into_raw();
+        // A gif's pixel is there or not.
+        let mut clear = false;
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = if pixel[3] < 128 { 0 } else { 255 };
+            clear |= pixel[3] == 0;
+        }
+        let mut frame = gif::Frame::from_rgba_speed(width, height, &mut pixels, 10);
+        let at = |n: usize| (n as f64 * 100. / fps).round();
+        frame.delay = (at(index + 1) - at(index)) as u16;
+        if clear {
+            frame.dispose = gif::DisposalMethod::Background;
+        }
+        encoder.write_frame(&frame).map_err(failed)?;
+    }
+    if encoder.is_none() {
+        return Err(failed("The composition drew no frames"));
+    }
+    Ok(())
+}
 /// An agent's export as the Export sheet's options
 /// ([`pm_builtins::delivery::agent_options`]): the composition's size and
 /// rate, with the sheet's options the agent gave laid over them.
@@ -1196,11 +1356,20 @@ fn sheet_options(
     for (key, value) in [
         // A still of either kind is the sheet's Still Frame (a jpeg is
         // converted once written).
-        ("format", json!(if matches!(agent.format.as_str(), "png" | "jpeg") { "still" } else { agent.format.as_str() })),
+        // A gif is made from the frames of an image sequence.
+        ("format", json!(match agent.format.as_str() {
+            "png" | "jpeg" => "still",
+            "png-sequence" | "gif" => "png",
+            format => format,
+        })),
         ("width", project["w"].clone()),
         ("height", project["h"].clone()),
-        ("fps", project["fps"].clone()),
-        ("range", json!(agent.range)),
+        ("fps", if agent.format == "gif" {
+            json!(project["fps"].as_f64().unwrap_or(30.).min(GIF_FPS))
+        } else {
+            project["fps"].clone()
+        }),
+        ("range", json!(if agent.span.is_some() { "work" } else { agent.range.as_str() })),
         ("mblur", json!(agent.motion_blur)),
         ("audio", json!(agent.audio)),
         ("alpha", json!(agent.alpha)),
@@ -1248,9 +1417,11 @@ impl EngineJobs {
             .as_array()
             .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
             .filter(|(a, b)| b > a);
+        let duration = project["dur"].as_f64().unwrap_or(0.);
         let (start, end) = match (options.range.as_str(), work) {
+            _ if let Some((start, end)) = options.span => (start, end.min(duration)),
             ("work", Some(span)) => span,
-            _ => (0., project["dur"].as_f64().unwrap_or(0.)),
+            _ => (0., duration),
         };
         if end <= start {
             return Err(Error::invalid("The composition is empty: nothing to export."));
@@ -1396,6 +1567,19 @@ impl ExportChild for EngineJobs {
             Some(publication) => publication.clone(),
             None => self.published(frozen)?,
         };
+        // Only part of it: some seconds, or some layers.
+        let published = if request.options.span.is_some() || !request.options.layers.is_empty() {
+            let mut part = published;
+            let snapshot = pm_mcp::automation::export_projection(
+                &part.snapshot,
+                request.options.span,
+                &request.options.layers,
+            )?;
+            Arc::make_mut(&mut part).snapshot = snapshot;
+            part
+        } else {
+            published
+        };
         let project = &frozen.project;
         if pm_mcp::services::AUDIO_FORMATS.contains(&request.options.format.as_str()) {
             return self.audio_export(request, &published);
@@ -1438,7 +1622,8 @@ impl ExportChild for EngineJobs {
             pm_protocol::priority::ExportFormat::H264 => "H.264".to_owned(),
             pm_protocol::priority::ExportFormat::Hevc { ten_bit, .. } => format!("HEVC {}-bit", if *ten_bit { 10 } else { 8 }),
             _ if request.options.format == "jpeg" => "JPEG".to_owned(),
-            _ if request.options.format == "png" => "PNG".to_owned(),
+            _ if request.options.format == "gif" => "GIF".to_owned(),
+            _ if request.options.format.starts_with("png") => "PNG".to_owned(),
             other => format!("{other:?}"),
         };
         // The captions the file should show, read back once it is written
@@ -1494,17 +1679,37 @@ impl ExportChild for EngineJobs {
         let replace = request.options.replace;
         // A jpeg still is written as png beside it, then converted.
         let jpeg = request.options.format == "jpeg";
+        let animation = request.options.format == "gif";
+        let sequence = request.options.format == "png-sequence";
         let shown = pm_mcp::services::export_file_name(
             &request.directory,
             &name,
-            if jpeg { "jpg" } else { options.format.extension() },
+            match request.options.format.as_str() {
+                "jpeg" => "jpg",
+                "gif" => "gif",
+                // A folder of its frames.
+                "png-sequence" => "",
+                _ => options.format.extension(),
+            },
             replace,
         );
-        let destination = request.directory.join(if jpeg {
-            format!(".{}.png", shown.trim_end_matches(".jpg"))
-        } else {
-            shown.clone()
-        });
+        if sequence && request.directory.join(&shown).exists() {
+            return Err(Error::invalid(format!(
+                "“{shown}” is already there, and a folder is never replaced: give the image sequence another name."
+            )));
+        }
+        // A gif's frames are drawn out of sight first.
+        let frames_of_gif = animation
+            .then(|| {
+                std::fs::create_dir_all(self.cache.as_path())?;
+                tempfile::tempdir_in(self.cache.as_path())
+            })
+            .transpose()?;
+        let destination = match &frames_of_gif {
+            Some(folder) => folder.path().join("frame"),
+            None if jpeg => request.directory.join(format!(".{}.png", shown.trim_end_matches(".jpg"))),
+            None => request.directory.join(&shown),
+        };
         // Caption files beside the video, as a person's export writes them.
         let sidecar = match options.captions_sidecar.as_str() {
             "srt" => Some(pm_captions::CaptionFormat::Srt),
@@ -1534,7 +1739,7 @@ impl ExportChild for EngineJobs {
         // Listed in Background Tasks beside the person's exports, where it can
         // be watched and cancelled.
         let task = crate::export_coordinator::AgentExport::start_with_cancel(
-            &name, &frozen.project_id, plan.frames, request.cancel.clone(),
+            &name, &request.by, &frozen.project_id, plan.frames, request.cancel.clone(),
         )
         .map_err(failed)?;
         // Cancel in Background Tasks ends the wait for extensions too.
@@ -1603,6 +1808,17 @@ impl ExportChild for EngineJobs {
         let fps = settings_rate.num as f64 / settings_rate.den as f64;
         let seconds = plan.frames as f64 / fps.max(1e-6);
         let result = finished(handle).and_then(|(path, notes)| {
+            if animation {
+                // Beside its place first: a gif cut off is never left there,
+                // and one it replaces goes to the export archive.
+                let out = request.directory.join(&shown);
+                let overwrite = if replace { pm_export::Overwrite::Replace } else { pm_export::Overwrite::Fail };
+                let output = pm_export::atomic::AtomicOutput::new(&out, overwrite, None).map_err(failed)?;
+                write_gif(&path, output.temp_path(), fps, &|| task.cancelled())
+                    .map_err(|error| if task.cancelled() { cancelled() } else { error })?;
+                output.commit().map_err(failed)?;
+                return Ok((out, notes));
+            }
             if !jpeg {
                 return Ok((path, notes));
             }

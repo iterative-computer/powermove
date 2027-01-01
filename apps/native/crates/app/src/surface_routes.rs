@@ -281,6 +281,9 @@ impl Controller {
             // Settings › General › Interface › Reduce Interface Motion.
             "reduceMotionOn" => crate::interface_motion::set(true, cx),
             "reduceMotionOff" => crate::interface_motion::set(false, cx),
+            // Settings › General › Interface › Split Side Panels Evenly.
+            "evenSidePanelsOn" => crate::interface_motion::split_evenly(true, cx),
+            "evenSidePanelsOff" => crate::interface_motion::split_evenly(false, cx),
             "cloudRememberOn" => crate::cloud::set_remember(true, cx),
             "cloudRememberOff" => crate::cloud::set_remember(false, cx),
             "cloudDeleteAccount" => {
@@ -312,7 +315,7 @@ impl Controller {
     /// Extension `id`'s name as people see it, for the alerts that name it:
     /// as the app knows it, else as its folder's manifest says, never the
     /// bare id while either has one.
-    fn extension_name(&self, id: &str) -> String {
+    pub(crate) fn extension_name(&self, id: &str) -> String {
         let known = self
             .kernel
             .state()
@@ -663,7 +666,7 @@ impl Controller {
                 }
             });
         });
-        let tokens = self.host.borrow().tokens.clone();
+        let tokens = pm_shell::theme::window_tokens(&self.host.borrow().tokens);
         let (port, rx) = match ProjectLibrary::port(self.kernel.clone(), self.profile.clone()) {
             Ok(port) => port,
             Err(error) => {
@@ -955,7 +958,15 @@ impl Controller {
         {
             let _ = wake.try_send(());
         }
+        if shown != self.home_visible && self.tool == "toolComment" {
+            self.sync_comment_layer(cx);
+        }
         self.home_visible = shown;
+        // Close Project can finish while Home is already visible. Retire the
+        // project from the strip even when there is no new appearance.
+        if shown && self.session.is_none() {
+            self.host.borrow().set_home_title();
+        }
         self.host.borrow().set_home(shown);
         if !shown {
             return None;
@@ -998,7 +1009,7 @@ impl Controller {
                 .ok()
             }),
         });
-        let tokens = self.host.borrow().tokens.clone();
+        let tokens = pm_shell::theme::window_tokens(&self.host.borrow().tokens);
         library.update(cx, |v, cx| {
             v.active = active;
             v.set_tokens(tokens, cx);
@@ -1013,10 +1024,6 @@ impl Controller {
         if appeared {
             let focus = library.read(cx).focus_handle();
             window.focus(&focus, cx);
-            // A window with no project is Home (its tab's name too).
-            if self.session.is_none() {
-                self.host.borrow().set_home_title();
-            }
         }
         Some(library.into_any_element())
     }
@@ -1145,7 +1152,7 @@ impl Controller {
             settings,
             0,
         );
-        let tokens = self.host.borrow().tokens.clone();
+        let tokens = pm_shell::theme::window_tokens(&self.host.borrow().tokens);
         let (muted, warning) = (tokens.colors.muted, tokens.colors.warning);
         let open = OpenSheet::present(
             from_surface(&surface, &tokens),

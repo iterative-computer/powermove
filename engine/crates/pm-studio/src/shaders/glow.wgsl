@@ -696,7 +696,7 @@ fn glow_point(r: GlowReceiver, u: vec2f) -> GlowPoint {
 fn glow_surface(r: GlowReceiver, m: Material, w: Lobes, dir: vec3f) -> ReflectionPdf {
   if (all(r.n == vec3f(0.))) {
     let phase = phase_hg(-dot(r.v, dir), glow_air_g);
-    return ReflectionPdf(vec3f(phase), vec3f(phase), phase);
+    return ReflectionPdf(vec3f(phase), vec3f(phase), phase, vec3f(0.));
   }
   if (glass_exit_nee) { return eval_transmit_pdf(m, w, -r.n, glass_exit_v, dir); }
   return eval_reflect_pdf(m, w, r.n, r.v, dir);

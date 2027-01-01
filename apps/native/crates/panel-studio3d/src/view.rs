@@ -369,6 +369,62 @@ fn auto_orient(p: &Published, time: f64, l: &Value, id: &str, off: bool) -> Resu
     ));
     Ok(commands)
 }
+
+/// Recover the layer's Rz · Ry · Rx from the preview's complete frame. Using
+/// only the direction assumes Z is zero, which flips cameras authored with a
+/// half turn on Z. Keep the equivalent Euler angles nearest the existing keys.
+fn shot_rotation(
+    pose: pm_scene3d::navigation::Pose,
+    parent_vec: impl Fn(Vec3) -> Vec3,
+    orientation: Vec3,
+    current: Vec3,
+) -> Result<Vec3> {
+    use pm_eval::space3d::{multiply, rotation};
+    use pm_scene3d::navigation::{cross, length, mul, normalize};
+
+    let (forward, _, up) = crate::viewport::basis(pose);
+    let z = normalize(parent_vec(mul(forward, -1.)));
+    let x = normalize(cross(parent_vec(up), z));
+    if length(x) < 1e-9 {
+        return Err(invalid("The camera has no view direction"));
+    }
+    let y = cross(z, x);
+    let mut m = [
+        x[0], x[1], x[2], 0., y[0], y[1], y[2], 0., z[0], z[1], z[2], 0., 0., 0., 0., 1.,
+    ];
+    // The evaluator applies orientation after rotation. Undo it in reverse
+    // order here so navigating never overwrites the orientation channels.
+    for (axis, angle) in orientation.into_iter().enumerate() {
+        if angle != 0. {
+            m = multiply(&m, &rotation(axis, -angle));
+        }
+    }
+    let cy = m[0].hypot(m[1]);
+    let ry = (-m[2]).atan2(cy).to_degrees();
+    let (rx, rz) = if cy > 1e-9 {
+        (
+            m[6].atan2(m[10]).to_degrees(),
+            m[1].atan2(m[0]).to_degrees(),
+        )
+    } else {
+        // At ±90° yaw only Z ∓ X is determined. Keep X continuous.
+        (
+            current[0],
+            (-m[4]).atan2(m[5]).to_degrees() + ry.signum() * current[0],
+        )
+    };
+    let nearest = |angles: Vec3| -> Vec3 {
+        std::array::from_fn(|i| angles[i] + 360. * ((current[i] - angles[i]) / 360.).round())
+    };
+    let a = nearest([rx, ry, rz]);
+    let b = nearest([rx + 180., 180. - ry, rz + 180.]);
+    Ok(if length(sub(a, current)) <= length(sub(b, current)) {
+        a
+    } else {
+        b
+    })
+}
+
 /// The commands that store a flight (Fly navigation through the shot camera)
 /// on the active camera, as one Undo: the camera lands on `to` directly in
 /// its parent's space (never drifting from a stale `from` pose or non-zero
@@ -402,7 +458,7 @@ pub fn fly_camera(
     let id = l["id"]
         .as_str()
         .ok_or_else(|| invalid("Missing camera ID"))?;
-    let (position, _rotation, _target) = camera_channels(p, time, &l)?;
+    let (position, current, _target) = camera_channels(p, time, &l)?;
     let parent = resolved
         .as_ref()
         .and_then(|r| r.parent_worlds.get(id).copied())
@@ -442,21 +498,21 @@ pub fn fly_camera(
     {
         commands.push(set(path, new_pos[i]));
     }
-    let forward = parent_vec(sub(to.target, to.position));
-    let r = camera_rotation(forward);
-    commands.push(set("rotation.x", r[0]));
-    commands.push(set("rotation.y", r[1]));
     let mut mirror = QueryMirror::new(p);
-    for key in ["orientation.x", "orientation.y"] {
-        let v = mirror
+    let orientation = ["orientation.x", "orientation.y", "orientation.z"].map(|key| {
+        mirror
             .queries()
             .evaluate(None, id, key, time)
             .ok()
             .and_then(|v| from_model(&v).ok())
             .and_then(|v| v.as_f64())
-            .unwrap_or(0.);
-        if v.abs() > 1e-6 {
-            commands.push(set(key, 0.));
+            .unwrap_or(0.)
+    });
+    let angles = shot_rotation(to, parent_vec, orientation, current)?;
+    for (i, key) in ["rotation.x", "rotation.y", "rotation"].iter().enumerate() {
+        // Panning and dollying should not add rotation keyframes.
+        if (angles[i] - current[i]).abs() > 1e-7 {
+            commands.push(set(key, angles[i]));
         }
     }
     if l["d"]["data"]["camera"]["autoOrient"] != "off" {
@@ -573,8 +629,33 @@ pub fn part_control(
     name: &str,
     arg: Value,
 ) -> Result<(String, Vec<Command>)> {
+    part_control_in(&selected(p)?, time, key, field, name, arg)
+}
+
+/// [`part_control`] on `layer`, selected or not.
+pub fn layer_part_control(
+    p: &Published,
+    layer: &str,
+    time: f64,
+    key: &str,
+    field: &str,
+    name: &str,
+    arg: Value,
+) -> Result<(String, Vec<Command>)> {
+    let (_, record) =
+        layer_by_id(composition(p)?, layer).ok_or_else(|| invalid("Model disappeared"))?;
+    part_control_in(&layer_json(record)?, time, key, field, name, arg)
+}
+
+fn part_control_in(
+    record: &Value,
+    time: f64,
+    key: &str,
+    field: &str,
+    name: &str,
+    arg: Value,
+) -> Result<(String, Vec<Command>)> {
     use pm_scene3d::part_material::{TRANSFORM_FIELDS, reset_part};
-    let record = selected(p)?;
     let layer = record["id"]
         .as_str()
         .ok_or_else(|| invalid("Missing layer ID"))?;
@@ -590,7 +671,7 @@ pub fn part_control(
         if !arg.is_null() && arg != true {
             return Err(invalid("Expected a reset"));
         }
-        let commands = reset_part(&record, key)?
+        let commands = reset_part(record, key)?
             .into_iter()
             .map(|data| {
                 Scene3dCommand::SetData {
@@ -616,7 +697,7 @@ pub fn part_control(
     };
     Ok((
         label,
-        part_edits(&record, time, layer, key, name, &json!({(field):arg}))?,
+        part_edits(record, time, layer, key, name, &json!({(field):arg}))?,
     ))
 }
 
@@ -1252,12 +1333,6 @@ pub const SKIES: &[(&str, &str, &str)] = &[
     ("night", "Night", "Dark sky; your own lights lead."),
     ("studio", "Studio", "Soft boxes for metal and glass."),
 ];
-/// Per-composition render presets: id, name, and what each one trades.
-pub const QUALITY: &[(&str, &str, &str)] = &[
-    ("draft", "Draft", "Fast checks: 4–16 samples, no caustics."),
-    ("preview", "Preview", "Clean motion tests: 16–64 samples."),
-    ("final", "Final", "Delivery: clean frames, caustics."),
-];
 pub const NATURE: &[(&str, &str)] = &[
     ("conifer", "Pine Trees"),
     ("broadleaf", "Oak Trees"),
@@ -1298,24 +1373,6 @@ fn scene_commands(
     arg: Value,
 ) -> Result<(String, Vec<Command>)> {
     match id {
-        "quality" => {
-            let name = arg
-                .as_str()
-                .ok_or_else(|| invalid("Choose a quality preset"))?;
-            let label = QUALITY
-                .iter()
-                .find(|(k, _, _)| *k == name)
-                .ok_or_else(|| invalid("Unknown quality preset"))?
-                .1;
-            Ok((
-                format!("3D Quality: {label}"),
-                vec![scene(
-                    p,
-                    time,
-                    json!({"operation":"set_render_quality","preset":name}),
-                )],
-            ))
-        }
         "sky" => {
             let name = arg.as_str().ok_or_else(|| invalid("Choose a sky"))?;
             let world = if name == "none" {
@@ -1575,9 +1632,14 @@ pub fn scene_summary(p: &Published) -> Result<Option<Value>> {
 /// the measured M5 worker timings: tracing
 /// scales with samples and pixels, OIDN adds a fixed cost per frame.
 pub fn estimate_seconds_per_frame(quality: &Value, width: f64, height: f64) -> f64 {
+    let pixels = (width * height / (1920. * 1080.)).max(0.05);
+    // Its limit on rays says little: most pixels stop far below. A phone takes a
+    // third of this, chrome twice as long, and a row of glass balls seven times.
+    if quality["preset"] == pm_scene3d::quality::HIGH {
+        return 15. * pixels + 0.5;
+    }
     let max = quality["maxSamples"].as_f64().unwrap_or(256.);
     let min = quality["minSamples"].as_f64().unwrap_or(32.);
-    let pixels = (width * height / (1920. * 1080.)).max(0.05);
     // Adaptive stopping usually lands between the floor and the ceiling.
     let samples = min + (max - min) * 0.35;
     // Hero at 256 samples traced in ~2.1 s; ~1.3 s OIDN + readback per frame.
@@ -1806,26 +1868,14 @@ pub fn add_layer(
     };
     Ok((format!("Add {label}"), commands, select))
 }
-/// The 3D quality an export renders with, for a composition (`None` without 3D
-/// layers): `choice` is the sheet's per-export override, or `composition` /
-/// absent for the composition's saved preset. Returns the policy and its name.
-pub fn export_quality(comp: &Value, choice: Option<&str>) -> Option<(Value, String)> {
+/// The policy an export of this composition's 3D renders with; `None` without
+/// 3D layers.
+pub fn export_quality(comp: &Value) -> Option<Value> {
     let layers = comp["layers"].as_array()?;
     if !layers.iter().any(|l| schema::role(l).is_some()) {
         return None;
     }
-    let saved = pm_scene3d::quality::get(comp).ok()?;
-    let policy = match choice {
-        Some(name) if name != "composition" => pm_scene3d::quality::preset(name).ok()?,
-        _ => saved,
-    };
-    let name = policy["preset"].as_str().unwrap_or("custom");
-    let label = QUALITY
-        .iter()
-        .find(|(k, _, _)| *k == name)
-        .map_or("Custom", |q| q.1)
-        .to_string();
-    Some((policy, label))
+    pm_scene3d::quality::get(comp).ok()
 }
 /// "About 7 min" style copy for a duration in seconds.
 pub fn about(seconds: f64) -> String {
@@ -2220,10 +2270,12 @@ mod model_part_tests {
         assert_eq!(x(1.), 2.);
     }
 
-    #[test]
-    fn fly_camera_lands_on_exact_pose_despite_stale_from_and_rotation_offset() {
-        use pm_kernel::{Call, Caller, KernelActor, KernelConfig, OpenSource, Reply, Request, WriteBody};
-        use pm_scene3d::navigation::Pose;
+    fn with_camera(
+        run: impl FnOnce(&dyn Fn() -> std::sync::Arc<Published>, &dyn Fn(Vec<Command>)),
+    ) {
+        use pm_kernel::{
+            Call, Caller, KernelActor, KernelConfig, OpenSource, Reply, Request, WriteBody,
+        };
         let actor = KernelActor::spawn(KernelConfig::default());
         let kernel = actor.handle();
         let project = "fly-camera-exact";
@@ -2268,54 +2320,173 @@ mod model_part_tests {
             0.,
             json!({"operation":"add_camera","id":"cam"}),
         )]);
-        // Introduce a non-zero rotation.y (like real user projects) on a two-node
-        // camera, plus pass a completely stale `from` pose to `fly_camera`.
-        let mut set_ry = pm_kernel::commands::properties::SetProperty::new(
-            "cam",
-            "rotation.y",
-            to_model(&json!(0.375)),
-            0.,
-        );
-        set_ry.preserve_hand_edits = false;
-        transact(vec![pm_kernel::PropertyCommand::Set(set_ry).into()]);
+        run(&read, &transact);
+    }
 
-        let stale_from = Pose {
-            position: [99., -42., 18.],
-            target: [-50., 20., 12.],
-            roll: 0.,
+    #[test]
+    fn shot_rotation_respects_a_rotated_parent_and_separate_orientation() {
+        use pm_scene3d::navigation::Pose;
+        let pose = Pose {
+            position: [0.; 3],
+            target: camera_forward([-12., 15., 0.]),
+            roll: 31.,
             zoom: 1.,
             ortho: false,
         };
-        let to = Pose {
-            position: [-0.268, 1.15, 4.82],
-            target: [3.32, 0.45, -1.2],
-            roll: 0.,
-            zoom: 1.,
-            ortho: false,
-        };
-        let (_, cmds) = fly_camera(&read(), 0., stale_from, to).unwrap();
-        transact(cmds);
-
-        let p = read();
-        let resolved = pm_kernel::commands::scene3d::resolve_scene(
-            &p.snapshot,
-            p.snapshot.open_comp().as_deref(),
-            0.,
+        let inverse = pm_eval::space3d::rotation(1, -40.);
+        let angles = shot_rotation(
+            pose,
+            |v| pm_scene3d::render::gltf::math::apply(&inverse, v),
+            [0., 0., 31.],
+            [-10., -25., 0.],
         )
         .unwrap();
-        let pos = resolved.camera_position.unwrap();
-        let target = resolved.targets["cam"];
-        let unit = |a: [f64; 3], b: [f64; 3]| {
-            let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            [d[0] / l, d[1] / l, d[2] / l]
-        };
-        let got_dir = unit(pos, target);
-        let want_dir = unit(to.position, to.target);
-        for i in 0..3 {
-            assert!((pos[i] - to.position[i]).abs() < 1e-6, "pos[{i}]: {pos:?} vs {:?}", to.position);
-            assert!((got_dir[i] - want_dir[i]).abs() < 1e-6, "dir[{i}]: {got_dir:?} vs {want_dir:?}");
+        for (a, b) in angles.into_iter().zip([-12., -25., 0.]) {
+            assert!((a - b).abs() < 1e-6, "{angles:?}");
         }
     }
 
+    #[test]
+    fn shot_rotation_preserves_authored_turns_across_gimbal_lock() {
+        use pm_scene3d::navigation::Pose;
+        for yaw in [89.99_f64, 90., 90.01, -89.99, -90., -90.01, 179., 181.] {
+            let (sin, cos) = yaw.to_radians().sin_cos();
+            let pose = Pose {
+                position: [0.; 3],
+                target: [-sin, 0., -cos],
+                roll: 0.,
+                zoom: 1.,
+                ortho: false,
+            };
+            // A second full turn and a half turn on Z are part of the animation.
+            let current = [-180., 540. - yaw + 0.5, 180.];
+            let angles = shot_rotation(pose, |v| v, [0.; 3], current).unwrap();
+            for (a, b) in angles.into_iter().zip([-180., 540. - yaw, 180.]) {
+                assert!((a - b).abs() < 1e-6, "{yaw}: {angles:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_and_orbit_keep_the_preview_on_a_camera_with_180_degree_z_rotation() {
+        use pm_scene3d::navigation::{dolly, dot, orbit};
+        with_camera(|read, transact| {
+            let mut setup = vec![scene(
+                &read(),
+                0.,
+                json!({"operation":"set_camera","target":"cam","patch":{"autoOrient":"off"}}),
+            )];
+            for (key, value) in [
+                ("rotation.x", -163.643),
+                ("rotation.y", 63.129),
+                ("rotation", 180.),
+            ] {
+                let mut set = pm_kernel::commands::properties::SetProperty::new(
+                    "cam",
+                    key,
+                    to_model(&json!(value)),
+                    0.,
+                );
+                set.preserve_hand_edits = false;
+                setup.push(pm_kernel::PropertyCommand::Set(set).into());
+            }
+            transact(setup);
+            let shot = || {
+                let p = read();
+                let resolved = pm_kernel::commands::scene3d::resolve_scene(
+                    &p.snapshot,
+                    p.snapshot.open_comp().as_deref(),
+                    0.,
+                )
+                .unwrap();
+                crate::viewport::eye_of(&resolved, 1920., 1080.)
+            };
+            let eye = shot();
+            let zoomed = dolly(eye.pose, 110., eye.lens);
+            let turned = orbit(zoomed, 14., -8.);
+            for preview in [zoomed, turned] {
+                let (_, commands) = fly_camera(&read(), 0., shot().pose, preview).unwrap();
+                if preview == zoomed {
+                    assert_eq!(commands.len(), 3, "a dolly should only write position");
+                }
+                transact(commands);
+                let actual = shot().pose;
+                let (forward, _, up) = crate::viewport::basis(actual);
+                let (want_forward, _, want_up) = crate::viewport::basis(preview);
+                assert!(
+                    dot(forward, want_forward) > 0.999999,
+                    "{actual:?} vs {preview:?}"
+                );
+                assert!(dot(up, want_up) > 0.999999, "{actual:?} vs {preview:?}");
+                let p = read();
+                let layer = layer_json(first_camera(composition(&p).unwrap()).unwrap()).unwrap();
+                let (_, angles, _) = camera_channels(&p, 0., &layer).unwrap();
+                for (a, b) in angles.into_iter().zip([-163.643, 63.129, 180.]) {
+                    assert!((a - b).abs() < 10., "rotation jumped to {angles:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn fly_camera_lands_on_exact_pose_despite_stale_from_and_rotation_offset() {
+        use pm_scene3d::navigation::Pose;
+        with_camera(|read, transact| {
+            // Introduce a non-zero rotation.y (like real user projects) on a two-node
+            // camera, plus pass a completely stale `from` pose to `fly_camera`.
+            let mut set_ry = pm_kernel::commands::properties::SetProperty::new(
+                "cam",
+                "rotation.y",
+                to_model(&json!(0.375)),
+                0.,
+            );
+            set_ry.preserve_hand_edits = false;
+            transact(vec![pm_kernel::PropertyCommand::Set(set_ry).into()]);
+
+            let stale_from = Pose {
+                position: [99., -42., 18.],
+                target: [-50., 20., 12.],
+                roll: 0.,
+                zoom: 1.,
+                ortho: false,
+            };
+            let to = Pose {
+                position: [-0.268, 1.15, 4.82],
+                target: [3.32, 0.45, -1.2],
+                roll: 0.,
+                zoom: 1.,
+                ortho: false,
+            };
+            let (_, cmds) = fly_camera(&read(), 0., stale_from, to).unwrap();
+            transact(cmds);
+
+            let p = read();
+            let resolved = pm_kernel::commands::scene3d::resolve_scene(
+                &p.snapshot,
+                p.snapshot.open_comp().as_deref(),
+                0.,
+            )
+            .unwrap();
+            let pos = resolved.camera_position.unwrap();
+            let target = resolved.targets["cam"];
+            let unit = |a: [f64; 3], b: [f64; 3]| {
+                let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                [d[0] / l, d[1] / l, d[2] / l]
+            };
+            let got_dir = unit(pos, target);
+            let want_dir = unit(to.position, to.target);
+            for i in 0..3 {
+                assert!(
+                    (pos[i] - to.position[i]).abs() < 1e-6,
+                    "pos[{i}]: {pos:?} vs {:?}",
+                    to.position
+                );
+                assert!(
+                    (got_dir[i] - want_dir[i]).abs() < 1e-6,
+                    "dir[{i}]: {got_dir:?} vs {want_dir:?}"
+                );
+            }
+        });
+    }
 }

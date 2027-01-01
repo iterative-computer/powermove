@@ -1004,6 +1004,12 @@ pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
     entity.update(cx, |v, cx| {
         v.close_window = Some(window.window_handle());
         cx.observe_window_activation(window, |v, window, cx| {
+            let (this, active) = (cx.entity(), window.is_window_active());
+            cx.defer(move |cx| crate::panel_bridge::interface_window_activated(&this, active, cx));
+            // Another window's threads may have gone on meanwhile.
+            if active && let Some(runtime) = &v.builtins.runtime {
+                runtime.refresh_agent_threads();
+            }
             if !window.is_window_active()
                 && let Some(g) = v.builtins.gizmos.clone()
             {

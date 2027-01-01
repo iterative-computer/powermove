@@ -24,13 +24,13 @@ export async function mount(env: BuiltinEnv): Promise<Mounted> {
   // The list/grid choice is the person's, kept per project by the host.
   const loadViewMode = (): Promise<ViewMode> =>
     platform("project.view").then(
-      (mode) => (mode === "list" ? "list" : "grid"),
-      () => "grid",
+      (mode) => (mode === "grid" ? "grid" : "list"),
+      () => "list",
     );
-  // The panel draws at once as a grid (v1.2.0's view); the project's own
+  // The panel draws at once as a list; the project's own
   // choice follows when the host answers (never waited for: a host that
   // answers late, or not at all, must not hold the panel's first frame).
-  const viewMode: ViewMode = "grid";
+  const viewMode: ViewMode = "list";
   await service.start();
   const r = root();
   await r.render(

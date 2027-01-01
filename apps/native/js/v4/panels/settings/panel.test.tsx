@@ -173,7 +173,7 @@ test("Agents: accounts, then the API; a key is never shown, a check in progress 
   });
   expect(agents.lines).toEqual(
     page(
-      "Agents",
+      "MCP",
       'Group "Subscriptions"',
       'Group "Aerolite"',
       'Group "ChatGPT"',
@@ -239,8 +239,8 @@ test("Project: the composition, the colour depth and the export defaults of the 
 // and only while something is installed.
 const extensionsPage = (installed: boolean, ...rest: string[]) =>
   page(
-    "Mods & Extensions",
-    'TextInput "Search mods & extensions" = ""',
+    "Panels & Effects",
+    'TextInput "Search panels & effects" = ""',
     ...(installed
       ? [
           'RadioGroup "Extension status"',
@@ -305,7 +305,7 @@ test("an extension's page: its switch, what it holds, its files and how to remov
   );
   expect(detail.lines).toEqual(
     page(
-      "Mods & Extensions",
+      "Panels & Effects",
       'Button "Extensions"',
       '"Installed · Effects"',
       'Switch "Fixture 0" on disabled',
@@ -355,7 +355,6 @@ const EXTEND = "Extend Edit to Playhead";
 test("Shortcuts: a changed command, one taking a key, a menu bar key, one with no key, and a key two commands share", async () => {
   const shortcuts = await show("shortcuts", {
     shortcuts: {
-      preset: "premiere-pro",
       changed: true,
       rows: [
         shortcut("rippleTrimIn", TRIM, ["Q"], { changed: true }),
@@ -400,7 +399,6 @@ test("Shortcuts: a changed command, one taking a key, a menu bar key, one with n
 test("Shortcuts: a command given another's key asks before moving it", async () => {
   const shortcuts = await show("shortcuts", {
     shortcuts: {
-      preset: "premiere-pro",
       changed: false,
       rows: [
         shortcut("rippleTrimIn", TRIM, ["Q"]),
@@ -810,7 +808,6 @@ const keys = {
     }),
   ),
   shortcuts: {
-    preset: "premiere-pro" as const,
     changed: true,
     rows: [shortcut("split", "Split", ["S"], { changed: true })],
     conflicts: [],
@@ -922,7 +919,7 @@ test("a search matching hundreds of commands lists a page the host takes: forty 
   model.publish({
     ...model.publication,
     revision: 2,
-    shortcuts: { preset: "after-effects", changed: true, rows, conflicts: [] },
+    shortcuts: { changed: true, rows, conflicts: [] },
   });
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={model} bindings={bindings} />);
@@ -984,7 +981,7 @@ test("every command on Shortcuts arrives in commits the host's 1 MiB argument qu
   model.publish({
     ...model.publication,
     revision: 2,
-    shortcuts: { preset: "premiere-pro", changed: false, rows, conflicts: [] },
+    shortcuts: { changed: false, rows, conflicts: [] },
   });
   model.show("shortcuts");
   const { root, commits } = recorder();
@@ -1028,7 +1025,7 @@ test("opening Shortcuts with 260 commands sends one commit, not five", async () 
   model.publish({
     ...model.publication,
     revision: 2,
-    shortcuts: { preset: "premiere-pro", changed: false, rows, conflicts: [] },
+    shortcuts: { changed: false, rows, conflicts: [] },
   });
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={model} bindings={bindings} />);
@@ -1088,4 +1085,190 @@ test("General lets the user choose GPT Sol on Aero for imported parts", async ()
   read(commits);
   root.dispose();
   f.model.dispose();
+});
+
+test("Mods & Extensions: an interface is chosen by its picture, and where it is used, here", async () => {
+  const card = (patch: object = {}) => ({
+    id: "mod.studio",
+    name: "After Effects",
+    subtitle: "Whole window",
+    detail: "Made in Untitled 13",
+    picture: "/tmp/ae.jpg",
+    kind: "chrome" as const,
+    enabled: true,
+    versions: [{ id: "mod.shelf:spare-3", name: "Today at 1:43 PM" }],
+    ...patch,
+  });
+  const other = card({ id: "mod.shelf:project-61", name: "Mockup Studio", detail: "Made in Phone Ad", enabled: false, versions: [] });
+  const seen = async (mods: object[], press?: string) => {
+    const { model, actions } = fixture();
+    model.show("interface");
+    model.publish({ ...model.publication, revision: 2, interfaceMods: { mods, used: "On in every project." } as never });
+    const { root } = recorder();
+    await root.render(<SettingsPanel model={model} bindings={bindings} />);
+    const nodes = root.inspect().nodes;
+    const meta = (node: SnapshotNode) => (node.props.metadata ?? {}) as { settingsLayout?: string; on?: boolean };
+    const out = {
+      cards: nodes.filter((node) => meta(node).settingsLayout === "interface").map((node) => [node.props.label, meta(node).on]),
+      scope: nodes.some((node) => node.props.id === "settings.interface.used"),
+    };
+    if (press) await event(root, find(root, press).id, "click");
+    root.dispose();
+    model.dispose();
+    return press ? actions.filter((action) => action.type.startsWith("mod.")) : out;
+  };
+  // Powermove's own first, one chosen, and where only while one is on.
+  expect(await seen([card({ everywhere: true }), other])).toEqual({
+    cards: [["Powermove", false], ["After Effects", true], ["Mockup Studio", false]],
+    scope: true,
+  });
+  expect(await seen([card({ enabled: false, everywhere: true }), other])).toEqual({
+    cards: [["Powermove", true], ["After Effects", false], ["Mockup Studio", false]],
+    scope: false,
+  });
+  // With no project open there is nowhere else to use it.
+  expect(await seen([card()])).toMatchObject({ scope: false });
+  // Stock remains visible before the first custom interface.
+  expect(await seen([])).toEqual({ cards: [["Powermove", true]], scope: false });
+  // Another one is used where the one in use was; with none on, the app says.
+  const here = [card({ everywhere: false }), other];
+  expect(await seen(here, "Use Mockup Studio")).toEqual([{ type: "mod.use", id: other.id, everywhere: false }]);
+  expect(await seen(here, "Today at 1:43 PM")).toEqual([{ type: "mod.use", id: "mod.shelf:spare-3", everywhere: false }]);
+  expect(await seen(here, "Use Powermove")).toEqual([{ type: "mod.use", id: "standard" }]);
+  expect(await seen([other], "Use Mockup Studio")).toEqual([{ type: "mod.use", id: other.id }]);
+  expect(await seen([other], "Rename…")).toEqual([{ type: "mod.rename", id: other.id }]);
+  expect(await seen([other], "Delete…")).toEqual([{ type: "mod.delete", id: other.id }]);
+  // One an extension brings is used like the others; its extension manages it.
+  const brought = card({ id: "mod.window:edit-desk", name: "Edit Desk", detail: "From an extension", enabled: false, versions: undefined, installed: true });
+  expect(await seen([brought], "Use Edit Desk")).toEqual([{ type: "mod.use", id: brought.id }]);
+  await expect(seen([brought], "Delete…")).rejects.toThrow();
+  expect(await seen(here, "All Projects")).toEqual([{ type: "mod.everywhere", id: "mod.studio", on: true }]);
+});
+test("Effects follows registry groups, scopes packs once, and keeps switches when a group closes", async () => {
+  const effects = [
+    { id: "tint", label: "Tint", group: "Stylize", order: 1, recent: 1 },
+    { id: "blur", label: "Lens Blur", group: "Blur & Sharpen", order: 0, recent: 2 },
+    { id: "transition:fade", label: "Fade", group: "Transitions", order: 2, recent: 0 },
+  ];
+  const { model, actions } = fixture({
+    extensions: [
+      { ...extension(0), name: "Studio Pack", effects: effects.slice(0, 2), binding: "lease.pack" },
+      { ...extension(1), name: "Focus", effects: [effects[1]!], binding: "lease.focus" },
+      { ...extension(2), name: "Cuts", effects: [effects[2]!], binding: "lease.cuts" },
+      { ...extension(3), type: "Panels" },
+    ],
+  });
+  const { root, commits } = recorder();
+  const render = () => root.render(<SettingsPanel model={model} bindings={bindings} />);
+  model.show("extensions");
+  await render();
+  expect(model.effectSections.map((s) => s.title)).toEqual(["Blur & Sharpen", "Stylize", "Transitions"]);
+  expect(root.inspect().nodes.filter((n) => n.props.id === "settings.extension.fixture-0")).toHaveLength(1);
+  const group = find(root, "Stylize, 1 extension", "push-button");
+  expect(group.props.metadata).toMatchObject({ effectGroup: true, count: 1 });
+  await event(root, group.id, "click");
+  await render();
+  expect(root.inspect().nodes.some((n) => n.props.label === "Details for Studio Pack")).toBe(false);
+  const scope = () => find(root, "Effect category", "pop-up-button");
+  await event(root, scope().id, "change", { value: "group:Blur & Sharpen" });
+  await render();
+  expect(find(root, "Details for Studio Pack")).toBeDefined();
+  expect(find(root, "Details for Focus")).toBeDefined();
+  await event(root, find(root, "Panels, 1 extension", "push-button").id, "click");
+  await render();
+  expect(find(root, "Details for Fixture 3")).toBeDefined();
+  const panel = root.inspect().nodes.find(n => n.props.id === "settings.extension.fixture-3");
+  expect(panel?.props.metadata).toMatchObject({ panelPreview: "fixture-3", panelEnabled: true });
+  await event(root, scope().id, "change", { value: "recent" });
+  await render();
+  expect(model.extensionList(model.effectSections[0]!.key).rows.map((e) => e.name))
+    .toEqual(["Cuts", "Studio Pack", "Focus"]);
+  model.filterExtensions("tint");
+  await render();
+  expect(find(root, "Details for Studio Pack")).toBeDefined();
+  expect(model.extensions.map((e) => e.name)).toEqual(["Studio Pack"]);
+  await event(root, find(root, "Studio Pack", "switch").id, "change", { value: false });
+  expect(actions.at(-1)).toEqual({ type: "extension.enabled", id: "fixture-0", enabled: false });
+  model.filterExtensions("");
+  model.pickEffectScope("all");
+  await render();
+  expect(find(root, "Stylize, 1 extension").props.attr).toEqual({ "aria-expanded": false });
+  read(commits);
+  root.dispose();
+  model.dispose();
+});
+
+test("stock tweak actions stay beside the title, including Delete", async () => {
+  const facts = {
+    revision: 1, activeName: "Powermove", activeSubtitle: "", hasMods: false,
+    accent: "#FFFFFF", windowBg: "#161618", panelBg: "#242428", flatChrome: false,
+    mods: [], keepPanels: true, keepBinding: "test.keep",
+    tweaks: [{
+      id: "rightRail", name: "Quick Edits", subtitle: "Right rail", enabled: true,
+      fields: { toggle: "test.toggle", menu: "test.menu", name: "test.name" },
+    }],
+  };
+  const { model, actions } = fixture({ interfaceMods: facts });
+  const { root, commits } = recorder();
+  const render = () => root.render(<SettingsPanel model={model} bindings={bindings} />);
+  model.show("interface");
+  await render();
+  const menu = () => find(root, "Manage Quick Edits", "pop-up-button");
+  const nodes = root.inspect().nodes;
+  const row = nodes.find(n => n.props.id === "settings.modrow.rightRail")!;
+  expect(nodes.find(n => n.id === row.children[0])!.children).toContain(menu().id);
+  await event(root, menu().id, "change", { value: "rename" });
+  await render();
+  await event(root, find(root, "Tweak name", "text-field").id, "input", { value: " My tools " });
+  await render();
+  await event(root, find(root, "Save", "push-button").id, "click");
+  await render();
+  await event(root, menu().id, "change", { value: "toggle" });
+  await event(root, menu().id, "change", { value: "delete" });
+  model.publish({ ...model.publication, revision: 10, interfaceMods: { ...facts, tweaks: [] } });
+  await render();
+  expect(root.inspect().nodes.some(n => n.props.label === "Manage Quick Edits")).toBe(false);
+  await event(root, find(root, "Keep open extension panels", "switch").id, "change", { value: false });
+  expect(actions).toEqual([
+    { type: "tweak.rename", id: "rightRail", name: "My tools" },
+    { type: "tweak.toggle", id: "rightRail", enabled: false },
+    { type: "tweak.delete", id: "rightRail" },
+    { type: "tweak.keep", enabled: false },
+  ]);
+  read(commits);
+  root.dispose();
+  model.dispose();
+});
+
+test("interface packages stay separate from panel and effect filters", async () => {
+  const { model } = fixture({
+    extensions: [
+      { ...extension(0), type: "Appearance", name: "Moonlight" },
+      { ...extension(1), type: "Built-in Forks" },
+      { ...extension(2), type: "Panels" },
+      extension(3),
+    ],
+  });
+  model.show("extensions");
+  expect(model.extensionCounts.all).toBe(2);
+  model.filterExtensions("Fixture", "Effects");
+  const { root } = recorder();
+  const render = () => root.render(<SettingsPanel model={model} bindings={bindings} />);
+  const groups = () => root.inspect().nodes.filter((n) =>
+    (n.props.metadata as { settingsLayout?: string } | undefined)?.settingsLayout === "disclosureRow");
+  // Browsing shows the interfaces and tweaks alone, no lists to open.
+  model.show("interface");
+  await render();
+  expect(groups()).toEqual([]);
+  expect(root.inspect().nodes.some((n) => n.props.label === "Details for Moonlight")).toBe(false);
+  await model.search("Moonlight");
+  expect(model.visibleSections).toEqual(["interface"]);
+  await render();
+  expect(groups()).toEqual([]);
+  expect(find(root, "Details for Moonlight")).toBeDefined();
+  model.openExtension("fixture-0");
+  expect(model.active).toBe("interface");
+  expect(model.detail?.name).toBe("Moonlight");
+  root.dispose();
+  model.dispose();
 });

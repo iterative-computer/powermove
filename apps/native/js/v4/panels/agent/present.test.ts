@@ -10,7 +10,6 @@ import {
   entries,
   foldedMessage,
   inline,
-  LATEST_STEPS,
   latestWork,
   markdown,
   messages,
@@ -151,7 +150,8 @@ test("a running turn keeps its latest steps in view, and everything said to it s
   ]).snapshot).slice(1);
   const shown = latestWork(items).flatMap((part) =>
     part.kind === "row" && part.row.kind === "tools" ? part.row.details.filter((_, i) => !part.only || part.only.has(i)) : []);
-  expect(shown).toHaveLength(LATEST_STEPS);
+  expect(latestWork(items, 1)).toHaveLength(1);
+  expect(shown).toHaveLength(7);
   expect(latestWork([])).toEqual([]);
 });
 test("Copy takes the reply's words, never its work, an error or what the person said", () => {
@@ -993,4 +993,69 @@ test("a turn's edits, counted or named, are not said again as editing the compos
   const script = { ...edit("s", ""), id: "s" } as Record<string, never>;
   expect(workSummary([edit("a", "Added the warm wash"), edit("b", "Added the end card"), script])).toBe("Made 2 edits");
   expect(workSummary([plain])).toBe("Edited the composition");
+});
+
+test("tool summaries name the 3D check and documentation search without shell arguments", () => {
+  const script = {
+    kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "done",
+    output: JSON.stringify({ ok: true, changed: false, trace: [
+      { label: "list commands" }, { label: "get 3d scene" }, { label: "script.control" },
+    ] }),
+  };
+  const command = {
+    kind: "tool", toolName: "bash", label: "Run", status: "done",
+    detail: 'cd "/private/example/api"; grep -n "selection" . | head',
+  };
+  const row = activity([step("s", script), step("c", command)])[0]!;
+  if (row.kind !== "tools") throw new Error("tools");
+  expect(row.title).toBe("Checked 3D scene · searched API docs");
+  expect(row.details[1]!.call).toBe(command.detail);
+  expect(row.tooltip).not.toContain("/private/");
+});
+
+test("the named edit leads, setup stays secondary and undo notices stay out of the caption", () => {
+  const script = {
+    kind: "tool", toolName: "run_script", label: "Run script", status: "done",
+    output: JSON.stringify({
+      ok: true, changed: true, undo: "Only the interface changed, not the project: no Undo step in it.",
+      trace: [{ label: "Read timeline" }, { op: "publish_extensions", label: "publish extensions" }],
+    }),
+  };
+  const capture = { kind: "tool", toolName: "capture_panel", detail: "window", status: "done" };
+  const group = (detail: string) => {
+    const row = activity([step("c", capture), step("s", { ...script, detail })])[0]!;
+    if (row.kind !== "tools") throw new Error("tools");
+    return row.title;
+  };
+  expect(group("")).toBe("Updated extensions · captured window");
+  expect(group("Fix viewport grid")).toBe("Fix viewport grid · captured window");
+  expect(group("await pm.extensions.publish()")).toBe("Updated extensions · captured window");
+});
+
+test("file names and known commands stay concise, with a safe fallback for opaque commands", () => {
+  const title = (toolName: string, detail: string) => {
+    const row = activity([step("c", { kind: "tool", toolName, detail, status: "done" })])[0]!;
+    if (row.kind !== "tools") throw new Error("tools");
+    return row.title;
+  };
+  expect(title("read_file", "/private/example/view.tsx")).toBe("Read view.tsx");
+  expect(title("bash", "cd /example; sed -n 1,12p v4/builtin.ts")).toBe("Read builtin.ts");
+  expect(title("bash", "sleep 2")).toBe("Waited 2s");
+  expect(title("bash", "npm test")).toBe("Ran tests");
+  expect(title("bash", "unknown --value example")).toBe("Ran 1 command");
+});
+
+test("a folded turn leads with its named task before generic counts", () => {
+  const trace = { id: "t", durationMs: 2000, steering: false };
+  const list = entries(withRows([
+    step("history:u", { role: "user", text: "Fix the viewport" }),
+    step("history:t/step-0:c", { kind: "tool", toolName: "bash", status: "done" }, trace),
+    step("history:t/step-1:s", {
+      kind: "tool", toolName: "run_script", status: "done", detail: "Restore camera view",
+    }, trace),
+    step("history:t/step-2:b", { kind: "text", text: "Done." }, trace),
+  ]).snapshot);
+  const work = list[1]!;
+  if (work.kind !== "work") throw new Error("work");
+  expect(work.summary).toStartWith("Restore camera view · Ran 1 command");
 });

@@ -65,6 +65,7 @@ fn environment(profile: &Path, mode: &str) -> Environment {
         media: None,
         keychain_prefix: String::new(),
         user_mcp: Default::default(),
+        runtime_updates: Default::default(),
     }
 }
 struct Agent {
@@ -565,6 +566,41 @@ fn stop_cancels_a_held_run_through_the_provider() {
     drop(state);
     panel.panels.close();
 }
+/// Onboarding's Edit Request: a request taken back before it goes never
+/// starts, and one at work stops.
+#[test]
+fn an_interface_request_taken_back_never_starts_or_stops() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "hold"));
+    panel.connected(Provider::Chatgpt);
+    let request = |number| crate::InterfaceRequest {
+        prompt: format!("Interface {number}"),
+        provider: "chatgpt".into(),
+        access: "editor".into(),
+        number,
+        ..Default::default()
+    };
+    let archive = |panel: &Agent| {
+        let agent = panel.agent();
+        let state = agent.lock().unwrap();
+        state.panel.raw_archive().to_string()
+    };
+    panel.panels.stop_interface_request(1).unwrap();
+    assert_eq!(panel.panels.send_interface_request(&request(1)), Ok(true));
+    assert!(!archive(&panel).contains("Interface 1"), "it was taken back");
+    assert_eq!(panel.panels.send_interface_request(&request(2)), Ok(true));
+    assert!(archive(&panel).contains("Interface 2"));
+    let working = |state| crate::interface_feed().is_some_and(|f| f.number == 2 && f.state == state);
+    assert!(working(crate::InterfaceState::Working));
+    panel.panels.stop_interface_request(2).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::interface_feed().is_none_or(|f| f.state == crate::InterfaceState::Working) {
+        assert!(Instant::now() < deadline, "the run did not stop");
+        thread::sleep(Duration::from_millis(5));
+    }
+    panel.panels.close();
+}
 #[test]
 fn stop_lands_while_a_stream_republishes_the_panel() {
     let root = tempfile::tempdir().unwrap();
@@ -1033,6 +1069,69 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
             .iter()
             .any(|t| t.id == first)
     );
+    panel.panels.close();
+}
+#[test]
+fn a_thread_of_another_project_is_listed_and_goes_on_here() {
+    use pm_agents::persistence::Store;
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut other = json!({"version":1,"activeId":"t-old","threads":[
+        {"id":"t-old","title":"Copy After Effects","updatedAt":5,"composerDraft":"half a thought","attachments":[],
+         "scope":"workspace","provider":"claude","model":"opus","lastRunId":"run-1","lastRunStatus":"running",
+         "nativeRunRequest":{"prompt":"x"},"conversation":[
+            {"role":"user","text":"Make it 1:1"},{"role":"assistant","text":"Done."},
+            {"role":"user","text":"And the timeline","delivery":"queued"}]},
+        {"id":"t-sub","title":"A helper","updatedAt":9,"parentId":"t-old","composerDraft":"","attachments":[],"conversation":[{"role":"user","text":"x"}]},
+        {"id":"t-blank","title":"New thread","updatedAt":9,"composerDraft":"","attachments":[],"conversation":[]},
+    ]});
+    let mut store = crate::models::KernelStore::new(actor.handle(), false);
+    store.set("agentThreads.Pother", &other).unwrap();
+    // The list reads the files themselves.
+    let folder = root.path().join("Agent Threads/Projects");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(root.path().join("store")).unwrap();
+    std::fs::write(root.path().join("store/projects.json"), r#"[{"id":"Pother","name":"Phone Ad"}]"#).unwrap();
+    std::fs::write(folder.join("Pother.jsonl"), format!("{}\n{{\"Chan", json!({"Snapshot":other}))).unwrap();
+    std::fs::write(folder.join("Pbroken.jsonl"), "nonsense\n").unwrap();
+    // The same thread, when it went on somewhere else before.
+    other["threads"][0]["updatedAt"] = json!(4);
+    std::fs::write(folder.join("Pthird.jsonl"), format!("{}\n", json!({"Snapshot":other}))).unwrap();
+    assert_eq!(
+        pm_kernel::agent_storage::threads_everywhere(root.path()),
+        [json!({"project":"Pother","id":"t-old","title":"Copy After Effects","updatedAt":5})]
+    );
+
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    let agent = panel.agent();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let menu = loop {
+        panel.click("agent-threads");
+        let menu = panel.request("agentMenu");
+        if Agent::labels(&menu).iter().any(|l| l == "Copy After Effects") {
+            break menu;
+        }
+        panel.panels.platform_reply(menu.id, Ok(Value::Null));
+        assert!(Instant::now() < deadline, "{:?}", menu.input["options"]);
+        thread::sleep(Duration::from_millis(20));
+        panel.text();
+    };
+    let row = menu.input["options"].as_array().unwrap().iter().find(|o| o["label"] == "Copy After Effects").unwrap();
+    assert_eq!(row["category"], "Phone Ad");
+    let shown = agent.clone();
+    panel.pick(&menu, "bring:Pother:t-old", move |_| thread_id(&shown) == "t-old");
+    let state = agent.lock().unwrap();
+    assert!(state.runs.is_empty(), "nothing it left waiting is sent");
+    let record = state.panel.raw_archive()["threads"].as_array().unwrap().iter().find(|t| t["id"] == "t-old").unwrap().clone();
+    drop(state);
+    assert_eq!(record["conversation"].as_array().unwrap().len(), 3);
+    assert_eq!(record["conversation"][2]["delivery"], "failed");
+    assert_eq!(record["provider"], "claude");
+    assert_eq!(record["composerDraft"], "");
+    assert!(record["nativeRunRequest"].is_null());
+    // It stays in the project it began in.
+    assert_eq!(store.get("agentThreads.Pother").unwrap().unwrap()["threads"][0]["composerDraft"], "half a thought");
     panel.panels.close();
 }
 #[test]

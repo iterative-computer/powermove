@@ -11,6 +11,7 @@ export const sections = [
   "providers",
   "agents",
   "transcription",
+  "interface",
   "extensions",
   "privacy",
   "about",
@@ -28,8 +29,7 @@ export const sectionCopy: Record<
   },
   shortcuts: {
     title: "Shortcuts",
-    description:
-      "Keys for every command. Start from After Effects, Premiere Pro, Final Cut Pro or DaVinci Resolve, then change any of them.",
+    description: "Customize keyboard shortcuts and check for conflicts.",
     symbol: "keyboard",
   },
   media: {
@@ -56,7 +56,7 @@ export const sectionCopy: Record<
     symbol: "key",
   },
   agents: {
-    title: "Agents",
+    title: "MCP",
     description:
       "Permissions for Powermove’s Agent, and MCP connections for external agent apps.",
     symbol: "sparkles",
@@ -73,9 +73,14 @@ export const sectionCopy: Record<
       "Turn speech into text for captions and your agent, on this Mac.",
     symbol: "waveform.and.mic",
   },
+  interface: {
+    title: "Interface",
+    description: "Manage interface tweaks, themes, and built-in replacements.",
+    symbol: "macwindow",
+  },
   extensions: {
-    title: "Mods & Extensions",
-    description: "Manage live interface mods, built-in forks, and installed extensions.",
+    title: "Panels & Effects",
+    description: "Manage installed panels, effects, and other extensions.",
     symbol: "puzzlepiece.extension",
   },
 };
@@ -242,7 +247,7 @@ export function generalRows(multiWindow: boolean, updates = false): Row[] {
             value: true,
             profileKey: "autoDownloadUpdates",
             detail:
-              "New versions download in the background and install when you quit.",
+              "New versions of Powermove, Claude Code and Codex download in the background. Powermove’s own install when you quit.",
           },
         ]
       : []),
@@ -484,8 +489,8 @@ export function accountRows(): Row[] {
 export const extensionTypes = [
   "All Types",
   "Built-in Forks",
-  "Effects",
   "Panels",
+  "Effects",
   "Appearance",
   "Layer Types",
   "Media",

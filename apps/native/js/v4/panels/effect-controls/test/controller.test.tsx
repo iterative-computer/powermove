@@ -358,3 +358,71 @@ test("a point's pad writes X and Y as one binding, and a gradient's bar its midp
   await f.root.dispose();
   await f.controller.dispose();
 });
+test("a ramp's stops are edited one by one, and as a whole", async () => {
+  const param = (key: string, value: Json, extra = {}) => ({
+    id: `{"layer":"a","path":"f1.${key}"}`,
+    effect: "f1",
+    key,
+    label: key,
+    binding: key,
+    value,
+    control: "opaque" as const,
+    animated: false,
+    keyAtPlayhead: false,
+    mixed: false,
+    readonly: false,
+    ...extra,
+  });
+  const stops = [
+    { position: 0.5, color: [1, 0, 0, 1] },
+    { position: 0, color: [0, 0, 0, 0.5] },
+    { position: 1, color: [1, 1, 1, 1] },
+  ];
+  const p = selected();
+  p.rows = [
+    p.rows[0],
+    {
+      kind: "stops",
+      id: "stops:f1:stops",
+      effect: "f1",
+      group: "stops",
+      label: "Colors",
+      parameters: [param("stops", stops), param("blend", 3)],
+      presets: ["Sunset"],
+      effectLabel: "Gradient Ramp",
+      enabled: true,
+    },
+    p.rows[2],
+  ];
+  const f = await fixture(p);
+  const registered = (f.requests as { type: string; handle?: string }[])
+    .filter((r) => r.type === "binding.register")
+    .map((r) => r.handle);
+  for (const handle of ["stops", "stops#stop:0:color", "stops#stop:2:position"])
+    expect(registered).toContain(handle);
+  const { EffectControls } = await import("../panel");
+  await f.root.render(
+    <EffectControls controller={f.controller} rowHeight={24} />,
+  );
+  const nodes = () => [...f.root.host.nodes.values()].map((n) => n.props);
+  const editor = nodes().find((n) => n["data-pm-component"] === "ramp-editor")!;
+  expect(editor.binding).toBe("stops");
+  expect(editor.value).toEqual(stops);
+  expect(editor.metadata.pmKit).toMatchObject({ blend: 3, picked: 0 });
+  // The first stop made stands second along the ramp.
+  expect(nodes().some((n) => n.label === "Color 2 of 3")).toBe(true);
+  const well = nodes().find((n) => n["data-pm-component"] === "colour-well")!;
+  expect([well.binding, well.value]).toEqual(["stops#stop:0:color", "#FF0000"]);
+  await f.controller.drive({
+    type: "stops",
+    id: param("stops", null).id,
+    action: "remove",
+    index: 0,
+  });
+  // A ramp of one stop is no ramp: the panel keeps what it had.
+  const { projection } = await import("../contract");
+  const broken = structuredClone(p) as any;
+  broken.rows[1].parameters[0].value = stops.slice(0, 1);
+  expect(() => projection(broken)).toThrow("Invalid summary row");
+  await f.root.dispose();
+});

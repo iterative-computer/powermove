@@ -144,6 +144,20 @@ impl StoreWindow {
         self.profile = None;
         self.trail.clear();
     }
+    /// The open profile and those Back leads to.
+    fn profiles(&mut self) -> impl Iterator<Item = &mut ProfilePage> {
+        let left = self.trail.iter_mut().filter_map(|place| match place {
+            Place::Profile(page, _) => Some(&mut **page),
+            Place::Listing(_) => None,
+        });
+        self.profile.iter_mut().chain(left)
+    }
+    /// A profile, open or behind, still has a picture on its way.
+    #[cfg(test)]
+    pub(crate) fn saving_under(&self) -> bool {
+        let behind = |place: &Place| matches!(place, Place::Profile(page, _) if page.saving);
+        self.profile.as_ref().is_some_and(|page| page.saving) || self.trail.iter().any(behind)
+    }
     /// Where Back leads.
     pub(crate) fn back_title(&self) -> String {
         self.trail
@@ -182,6 +196,7 @@ impl StoreWindow {
         // An answer meant for the page being left finds it gone.
         self.generation += 1;
         self.source_generation += 1;
+        self.waiting = None;
         self.owner_forks = None;
         self.fork_changes = None;
         self.just_published = None;
@@ -205,6 +220,9 @@ impl StoreWindow {
                 self.source_paths = place.paths.filter(|p| !matches!(p, Load::Loading));
                 self.source_file = place.file.filter(|_| self.source_paths.is_some());
                 self.source_closed = place.closed;
+                // Files still coming for the listing just left aren't this
+                // one's.
+                self.source_fetching = None;
                 if place.release.is_some() {
                     self.source_release = place.release;
                     self.readme = place.readme;
@@ -274,6 +292,7 @@ impl StoreWindow {
                 releases: vec![],
             });
         self.leave();
+        self.waiting = None;
         self.just_published = None;
         self.message = None;
         self.transitions
@@ -460,7 +479,7 @@ impl StoreWindow {
             .flex_col()
             .gap(px(t.space.xl))
             .child(self.identity(page, mine, cx))
-            .child(self.settling(Skeleton::Profile, loading, shared))
+            .child(self.settling(Skeleton::Profile, loading, shared, cx))
             .opacity(self.transitions.page().1)
     }
 
@@ -836,6 +855,7 @@ impl StoreWindow {
             return;
         };
         page.saving = true;
+        let handle = page.handle.clone();
         self.message = None;
         let saved = self.save_profile(move || {
             let png = match path {
@@ -851,7 +871,8 @@ impl StoreWindow {
         cx.spawn(async move |this, cx| {
             let saved = saved.recv().await.unwrap_or_else(|_| Err(GENERIC.into()));
             let _ = this.update(cx, |v, cx| {
-                if let Some(page) = &mut v.profile {
+                // The page may be under another by now.
+                for page in v.profiles().filter(|page| page.handle == handle) {
                     page.saving = false;
                 }
                 match saved {
@@ -917,11 +938,7 @@ impl StoreWindow {
             listing.owner_name = name.clone();
             listing.avatar_url = picture.clone();
         }
-        let left = self.trail.iter_mut().filter_map(|place| match place {
-            Place::Profile(page, _) => Some(&mut **page),
-            Place::Listing(_) => None,
-        });
-        for page in self.profile.iter_mut().chain(left) {
+        for page in self.profiles() {
             if page.handle == handle
                 && let Load::Ready(Some(profile)) = &mut page.load
             {

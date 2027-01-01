@@ -54,6 +54,18 @@ test("the phase is the turn's: starting, thinking, working, writing, waiting on 
   expect(turnPhase(p.snapshot, p.native, false)).toBe("Stopping…");
 });
 
+test("the status after a direction does not repeat the agent’s last paragraph", () => {
+  const text = "I’m checking the timeline.";
+  const p = running([
+    { ...live("text", { text }), id: "history:t/step-0" },
+    { ...user, id: "history:d", value: { role: "user", text: "Keep going", steering: true } },
+  ], 8_000);
+  p.snapshot.activity = text;
+  expect(turnPhase(p.snapshot, p.native, false)).toBe("Working");
+  p.snapshot.activity = "Checking the last frame";
+  expect(turnPhase(p.snapshot, p.native, false)).toBe("Checking the last frame");
+});
+
 test("one clock: the turn's row counts its elapsed time, never a step's", async () => {
   const { root } = mount();
   await root.render(
@@ -134,7 +146,7 @@ test("a stall becomes an in-flow notice whose buttons keep waiting or restart th
   root.dispose();
 });
 
-test("scrolled away, the one capsule is Latest, working or idle", async () => {
+test("scrolling away shows only the down chevron, working or idle", async () => {
   const { root, commits } = mount();
   const actions: Action[] = [];
   const p = running([live("tool", { status: "running" })], 6_000);
@@ -146,7 +158,11 @@ test("scrolled away, the one capsule is Latest, working or idle", async () => {
   expect(glass(root)).toEqual({ label: "", detail: "", tone: null, lead: null, stacked: false });
   expect(pill(root)?.props.label).toBe("Scroll to latest");
   const latest = byId(root, "agent-pill-latest");
-  expect((latest.props.metadata as any).glassItem).toEqual({ title: "Latest", symbol: "chevron.down" });
+  expect(latest.props.label).toBe("Scroll to latest");
+  expect(latest.props.title).toBe("Scroll to latest");
+  expect((latest.props.metadata as any).glassItem).toEqual({ symbol: "chevron.down" });
+  const children = root.inspect().nodes.filter((n) => latest.children.includes(n.id));
+  expect(children.map((n) => n.props.metadata?.symbol)).toEqual(["chevron.down"]);
   await root.drive(latest.id, "click");
   expect(actions).toEqual([{ type: "loadRows", direction: "latest" }]);
   p.snapshot.runId = null;

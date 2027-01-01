@@ -36,6 +36,12 @@ pub enum Widget {
         midpoint: Option<String>,
         mode: Option<String>,
     },
+    /// A ramp of colour stops as its editor; how it blends, when that is a
+    /// parameter, follows it.
+    Stops {
+        stops: String,
+        blend: Option<String>,
+    },
     /// Two numbers as one control; an advanced one goes under More.
     Point {
         x: String,
@@ -74,6 +80,15 @@ pub fn layout(params: &[Param], authored: Option<&Value>) -> Layout {
                     });
                 }
             }
+            Some("stops") => {
+                if let Some(stops) = text(w, "stops") {
+                    hints.push(Widget::Stops {
+                        stops,
+                        // Artwork saved without it still has its editor.
+                        blend: text(w, "blend").filter(|b| params.iter().any(|p| p.key == *b)),
+                    });
+                }
+            }
             Some("point") => {
                 if let (Some(x), Some(y)) = (text(w, "x"), text(w, "y")) {
                     hints.push(Widget::Point {
@@ -103,6 +118,18 @@ pub fn layout(params: &[Param], authored: Option<&Value>) -> Layout {
                 });
                 break;
             }
+        }
+    }
+    // Every ramp of stops has its editor, hinted or not (an extension's).
+    for p in params.iter().filter(|p| p.kind == "gradientStops") {
+        if !hints
+            .iter()
+            .any(|w| matches!(w, Widget::Stops { stops, .. } if *stops == p.key))
+        {
+            hints.push(Widget::Stops {
+                stops: p.key.clone(),
+                blend: None,
+            });
         }
     }
     for p in params {
@@ -149,6 +176,9 @@ pub fn layout(params: &[Param], authored: Option<&Value>) -> Layout {
                 .flatten()
                 .cloned()
                 .collect(),
+            Widget::Stops { stops, blend } => {
+                [Some(stops), blend.as_ref()].into_iter().flatten().cloned().collect()
+            }
             Widget::Point { x, y, .. } => vec![x.clone(), y.clone()],
         };
         let distinct = keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k));
@@ -171,6 +201,12 @@ pub fn layout(params: &[Param], authored: Option<&Value>) -> Layout {
                         .as_deref()
                         .is_none_or(|m| by(m).is_some_and(|p| p.kind == "toggle"))
             }
+            Widget::Stops { stops, blend } => {
+                by(stops).is_some_and(|p| p.kind == "gradientStops")
+                    && blend
+                        .as_deref()
+                        .is_none_or(|b| by(b).is_some_and(Param::numeric))
+            }
             Widget::Point { x, y, .. } => {
                 by(x).is_some_and(Param::numeric) && by(y).is_some_and(Param::numeric)
             }
@@ -191,6 +227,10 @@ pub fn layout(params: &[Param], authored: Option<&Value>) -> Layout {
                 hidden.extend(midpoint.as_deref());
                 hidden.extend(mode.as_deref());
                 midpoints.extend(midpoint.as_deref());
+            }
+            Widget::Stops { stops, blend } => {
+                hidden.push(stops);
+                hidden.extend(blend.as_deref());
             }
             Widget::Point { x, y, .. } => hidden.extend([x.as_str(), y.as_str()]),
         }
@@ -226,6 +266,26 @@ pub fn layout(params: &[Param], authored: Option<&Value>) -> Layout {
         primary,
         more,
     }
+}
+
+/// The parameters an effect does not read as it is set, from its `unused`
+/// hints: `keys` go while `when` holds the value `is` (a ramp's ends, while
+/// the layer's brightness picks its colours).
+pub fn unused(authored: Option<&Value>, value: impl Fn(&str) -> Option<f64>) -> Vec<String> {
+    authored
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|w| w.get("kind").and_then(Value::as_str) == Some("unused"))
+        .filter(|w| {
+            let is = w.get("is").and_then(Value::as_f64);
+            let when = w.get("when").and_then(Value::as_str);
+            is.is_some() && when.and_then(&value) == is
+        })
+        .filter_map(|w| w.get("keys").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|k| k.as_str().map(str::to_owned))
+        .collect()
 }
 
 #[cfg(test)]
@@ -282,6 +342,35 @@ mod tests {
         // The colours stay rows; Amount comes last; the midpoint is under More.
         assert_eq!(l.primary, ["startColor", "endColor", "amount"]);
         assert_eq!(l.more, ["midpoint"]);
+    }
+    #[test]
+    fn stops_get_their_editor_and_an_unread_parameter_goes() {
+        let params = [
+            p("stops", "gradientStops", None),
+            p("blend", "number", N),
+            p("shape", "number", N),
+        ];
+        let ui = json!([
+            {"kind": "stops", "stops": "stops", "blend": "blend"},
+            {"kind": "unused", "when": "shape", "is": 5, "keys": ["startX"]},
+        ]);
+        let l = layout(&params, Some(&ui));
+        let editor = |blend: Option<&str>| Widget::Stops {
+            stops: "stops".into(),
+            blend: blend.map(str::to_owned),
+        };
+        assert_eq!(l.widgets, [editor(Some("blend"))]);
+        assert_eq!(l.primary, ["shape"]);
+        // So does a ramp saved without its blend.
+        let l = layout(&[params[0].clone(), params[2].clone()], Some(&ui));
+        assert_eq!(l.widgets, [editor(None)]);
+        // An extension's stops have the editor without a hint.
+        let l = layout(&params, None);
+        assert_eq!(l.widgets, [editor(None)]);
+        assert_eq!(l.primary, ["blend", "shape"]);
+        assert_eq!(unused(Some(&ui), |_| Some(5.)), ["startX"]);
+        assert!(unused(Some(&ui), |_| Some(4.)).is_empty());
+        assert!(unused(Some(&ui), |_| None).is_empty());
     }
     #[test]
     fn rarely_used_and_past_the_fifth_go_under_more_unless_amount_or_mix() {

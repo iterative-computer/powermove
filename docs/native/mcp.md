@@ -14,14 +14,25 @@ window (`attach_window`/`bind_window`), and windows never follow one another.
 The key window is MCP's default project; tools reach a project in whichever
 window shows it. `open_project` of a project a window shows makes that window
 MCP's; otherwise it opens in the key window if empty, else in an empty window,
-else replaces the key window's project (v1's one window). Only that window is
-told, and it closes its previous project itself: MCP never closes a project a
-window still shows. A windowless host uses slot 0.
+else the key window is told, keeps its own project and hands the new one over
+(`hand_over`) to a window or tab it opens. Tools find the project on that way
+too. Several can wait for one window, which takes them in order. MCP never
+closes a project a window still shows or has yet to take. A windowless host uses
+slot 0; the first window to open takes over what is there. A window due to
+reopen its own project at launch does that first: the first window that is ready
+takes what waits for the others (`window_ready`). What waits for a window that
+closes waits for another, or for the next to open.
+
+A connection's next session works in the project it last created or opened,
+whichever window is key by then. If that project has closed, `start_session`
+says so once. Sessions after that one start in the key window's project again.
 
 `app/src/mcp_services.rs` holds the production hosts:
 
 - `export_video` and `render_frames` run the same `--engine-job` child as the
-  Export panel. Exports land in `~/Powermove`, or `<profile>/exports` for an
+  Export panel. The jobs, their line and what extensions export (`ctx.exports`)
+  are the `pm-exports` crate, which reads the kernel's publications and holds no
+  agent lock. Exports land in `~/Powermove`, or `<profile>/exports` for an
   explicit `--profile`. Effects need `pm-glsl-compiler` beside the executable;
   `package.py --glsl-compiler` puts it there.
   Windowless projects also own raster wrappers, base layer rasters and the
@@ -121,7 +132,7 @@ row's input schema, description and name match v1.2.0.
 | Name | Schema identical | Body | Backing / remaining adapter |
 |---|---|---|---|
 | `list_projects` | Yes | Implemented | Kernel shell Recent / native library |
-| `create_project` | Yes | Implemented | Kernel shell Open(New), Save; synthetic empty project |
+| `create_project` | Yes | Implemented | Kernel shell Open(Created), which saves it once; synthetic empty project |
 | `open_project` | Yes | Implemented | Kernel shell Open(Library), recovery and locks |
 | `start_session` | Yes | Implemented | Connection state, pinned document identity, isolated workspace |
 | `publish_extensions` | Yes | Pending | V8/Svelte compiler exists; missing complete API pack, source scanner, isolated activation validation and atomic source promotion/reload coordinator |
@@ -839,8 +850,36 @@ completion or Mac/application conformance claim.
   its staged sources; the same connection can start a new run. No old snapshot
   is restored into the replacement. The stdio bridge rereads the descriptor and
   credentials on the next explicit request after a broken connection, creates
-  a new server session, and never replays the failed mutation. Connection
-  teardown runs on error and preserves the original failure over cleanup errors.
+  a new server session, and never replays the failed mutation. A host found
+  closed before a call is sent fails that call and every later one, saying it
+  was not sent, until the client opens or creates a project or starts a session
+  with context "app", because a new session otherwise acts on whichever project
+  the app shows; it refuses again once that session ends. Listing projects,
+  reading the Store and reading what a script can use (`run_script` with only
+  `types`) pass. An agent run of the app works in its thread's project on any
+  host and is told once. The app's own `--powermove-mcp` helpers then go on as
+  the library's host themselves until the app opens again, except those of the
+  app's own agent runs. An app that opens while such a helper is working on a
+  call or an export waits up to 60 s for it, saying so, then reports that the agent
+  is still working and can try again. A helper that exports beside its calls
+  answers `busy` and serves on until the export is done; one that agreed holds
+  `mcp/handoff.lock` until it has let go of the library, which it does after its
+  call and any export that call started. The app never stops such a helper by
+  itself. When the person confirms Stop Agent and Open, it names the helper's
+  PID in `mcp/handoff.stop`: the running script halts and rolls back, exports
+  are cancelled, calls the client sent behind them are refused, and the helper
+  goes on with its client. Clients that joined a helper are treated alike: once
+  it agrees, or its own client leaves, the call each is in is finished and
+  answered, no other begins, and the stop halts theirs too. (A helper that is
+  signalled halts those calls instead, and the app never waits for calls when it
+  quits.) A helper that doesn't answer at all, as a frozen one, is waited for
+  the same way, so it can be stopped too. A
+  helper that hasn't let go 10 s later is ended, and its project then offers
+  recovery, as after a crash. As with every handover, edits
+  of a session the client hasn't finished are undone. A helper whose client
+  is gone (its input ended and nobody reads its output) halts the script it
+  runs, which rolls back, and finishes its exports. Connection teardown runs on
+  error and preserves the original failure over cleanup errors.
 - `validate_effect` now follows main's typed inputs, generated-uniform
   collisions, contextual defaults, sampling, temporal/source/grid/path/LUT
   declarations, revision history and action validation, with direct source

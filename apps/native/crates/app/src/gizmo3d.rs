@@ -22,6 +22,37 @@ use std::{
 #[path = "gizmo_focus.rs"]
 mod focus;
 
+/// Points of a smoothed mouse wheel that make one notch, as the 2D viewer's.
+const NOTCH_POINTS: f32 = 40.;
+/// The scroll being handled comes from a mouse wheel whose driver smooths it
+/// (Logi Options+, many high-resolution wheels). It reports points, as a
+/// trackpad does, but only fingers on a touch surface give a scroll phases.
+/// AppKit keeps its last event: `delta` tells it from a scripted scroll (MCP),
+/// which has none behind it and counts as a trackpad's.
+fn smooth_wheel(delta: Point<Pixels>) -> bool {
+    #[cfg(test)]
+    if let Some(wheel) = SMOOTH_WHEEL.with(Cell::get) {
+        return wheel;
+    }
+    objc2::MainThreadMarker::new()
+        .and_then(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).currentEvent())
+        .is_some_and(|e| from_wheel(&e, delta))
+}
+/// `event` is the scroll of `delta`, and a wheel's rather than a trackpad's.
+pub(crate) fn from_wheel(event: &objc2_app_kit::NSEvent, delta: Point<Pixels>) -> bool {
+    use objc2_app_kit::{NSEventPhase, NSEventType};
+    event.r#type() == NSEventType::ScrollWheel
+        && event.phase() == NSEventPhase::None
+        && event.momentumPhase() == NSEventPhase::None
+        && delta.x == px(event.scrollingDeltaX() as f32)
+        && delta.y == px(event.scrollingDeltaY() as f32)
+}
+#[cfg(test)]
+thread_local! {
+    /// Tests stand in for the mouse (`None`: ask AppKit).
+    pub(crate) static SMOOTH_WHEEL: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
 /// The viewer's 3D tool (UI state `studioTool`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
@@ -147,6 +178,8 @@ struct Drag {
     screen: Point<Pixels>,
     eye: Eye,
     pivot: Vec3,
+    /// The grabbed surface may be closer to the eye than the pivot.
+    grab_units_per_pixel: f64,
     /// World length of one handle (axis length), for scaling deltas.
     length: f64,
     items: Vec<Item>,
@@ -157,6 +190,9 @@ struct Drag {
     offset: Vec3,
     /// The handle axes when the press began (scene or object).
     basis: [Vec3; 3],
+    /// The press, for a click that lands inside the selected object's box: it
+    /// selects what is under it.
+    click: Option<super::Press>,
 }
 struct LightOrbit {
     id: String,
@@ -213,6 +249,14 @@ pub struct State {
     /// sweeping the cursor in Viewport Pick Mode.
     pub(super) hovered_part: Option<pm_scene3d::geometry::PartPlacement>,
     pub(super) hovered_part_seq: u64,
+    /// The layer a click would select, outlined faintly.
+    pub(super) hovered: Option<String>,
+    /// One surface question at a time; the newest place is asked next.
+    hover_asking: bool,
+    hover_next: Option<[f64; 2]>,
+    /// Rises when the pointer leaves or presses: an answer to an older
+    /// question outlines nothing.
+    hover_turn: u64,
     /// When `Some(layer_id)`, single-clicking in the 3D viewport picks a part
     /// of that model and hovers highlight parts under the cursor.
     pub(super) part_pick: Option<String>,
@@ -281,17 +325,9 @@ fn parent_vector(parent_world: [f64; 16], w: Vec3) -> Vec3 {
         w
     }
 }
-/// A scene-space move as the layer's position channels: parent-local scene
-/// units for Studio layers (including 3D nulls and parented objects/lights);
-/// pixels with y and z flipped for extruded text and shapes.
+/// The parent matrix includes the pixel bridge for both flat and extruded artwork.
 fn channel_delta(item: &Item, w: Vec3) -> Vec3 {
-    if item.is_plane {
-        return parent_vector(item.parent_world, w);
-    }
-    match item.pixels {
-        Some(u) if u > 0. => [w[0] / u, -w[1] / u, -w[2] / u],
-        _ => parent_vector(item.parent_world, w),
-    }
+    parent_vector(item.parent_world, w)
 }
 /// The item's oriented world axes (accounting for any rotated parent null).
 fn world_basis(item: &Item) -> [Vec3; 3] {
@@ -379,7 +415,7 @@ impl State {
             scene.editor_lens
         }
     }
-    fn eye(&self) -> Option<Eye> {
+    pub(super) fn eye(&self) -> Option<Eye> {
         let scene = self.scene.as_ref()?;
         let mut eye = scene.eye(self.free_look.then(|| self.view()).flatten());
         if self.editing_camera() {
@@ -924,6 +960,24 @@ impl GizmoSurface {
         self.studio_push_view(cx);
         self.draw(cx);
         cx.notify();
+    }
+    #[cfg(test)]
+    pub fn studio_scene(&self) -> Option<Scene> {
+        self.studio.scene.as_deref().cloned()
+    }
+    /// A place where a press holds the selection by its body, or, with
+    /// `body` off, meets none of its handles.
+    #[cfg(test)]
+    pub fn studio_place(&self, body: bool, cx: &gpui::App) -> Option<[f64; 2]> {
+        let frame = self.host.frame(self.bounds, cx)?;
+        let [w, h] = frame.size;
+        (0..4096)
+            .map(|n| [(n % 64) as f64 / 64. * w, (n / 64) as f64 / 64. * h])
+            .find(|at| self.studio_handle(*at, frame) == body.then_some(Handle::Plane))
+    }
+    #[cfg(test)]
+    pub fn studio_hovered(&self) -> Option<String> {
+        self.studio.hovered.clone()
     }
     /// Whether the composition shows Studio 3D layers (F frames them).
     pub fn studio_active(&self) -> bool {
@@ -1556,25 +1610,36 @@ impl GizmoSurface {
                     }
                 })
             };
-            for (a, c) in [
-                (0, 1),
-                (2, 3),
-                (4, 5),
-                (6, 7),
-                (0, 2),
-                (1, 3),
-                (4, 6),
-                (5, 7),
-                (0, 4),
-                (1, 5),
-                (2, 6),
-                (3, 7),
-            ] {
+            for (a, c) in BOX_EDGES {
                 if let (Some((pa, _)), Some((pb, _))) =
                     (eye.project(corner(a)), eye.project(corner(c)))
                 {
                     push(pa, pb, accent);
                     marks.push(stroke(pa, pb, keyline, 1. + 2. * m.gizmo_keyline, true));
+                }
+            }
+        }
+        // What a click would select, as faint as the 2D hover outline.
+        if drag.is_none()
+            && let Some(item) = self.studio.hovered.as_ref().and_then(|id| {
+                scene.items.iter().find(|i| &i.id == id && i.role == Role::Object)
+            })
+            && !self.studio.selected.contains(&item.id)
+        {
+            let corner = |n: usize| -> Vec3 {
+                item.box_corners.map_or_else(
+                    || std::array::from_fn(|i| {
+                        if n & (1 << i) == 0 { item.bounds.min[i] } else { item.bounds.max[i] }
+                    }),
+                    |corners| corners[n],
+                )
+            };
+            for (a, c) in BOX_EDGES {
+                if let (Some((pa, _)), Some((pb, _))) =
+                    (eye.project(corner(a)), eye.project(corner(c)))
+                {
+                    marks.push(super::hairline(unit(pa), unit(pb), m.gizmo_hover_opacity, t));
+                    push(pa, pb, [0.; 4]);
                 }
             }
         }
@@ -1593,20 +1658,7 @@ impl GizmoSurface {
                     }
                 })
             };
-            for (a, c) in [
-                (0, 1),
-                (2, 3),
-                (4, 5),
-                (6, 7),
-                (0, 2),
-                (1, 3),
-                (4, 6),
-                (5, 7),
-                (0, 4),
-                (1, 5),
-                (2, 6),
-                (3, 7),
-            ] {
+            for (a, c) in BOX_EDGES {
                 if let (Some((pa, _)), Some((pb, _))) =
                     (eye.project(hcorner(a)), eye.project(hcorner(c)))
                 {
@@ -2034,6 +2086,7 @@ impl GizmoSurface {
             let part = (!matches!(handle, Handle::Marker(..) | Handle::Target(_)))
                 .then(|| self.studio.part.clone())
                 .flatten();
+            let on_marker = matches!(handle, Handle::Marker(..) | Handle::Target(_));
             let (handle, items) = match handle {
                 Handle::Marker(index, _) | Handle::Target(index) => {
                     let Some(item) = self
@@ -2062,9 +2115,26 @@ impl GizmoSurface {
                 }
                 h => (h, self.studio.movable()),
             };
+            let click = (handle == Handle::Plane && !on_marker).then(|| super::Press {
+                at,
+                shift: event.modifiers.shift,
+                deep: event.modifiers.platform || event.modifiers.control,
+                time: self.host.time(cx),
+                inside: true,
+            });
             let pivot = State::pivot(&items).unwrap_or([0.; 3]);
             let axis_px = self.tokens.metrics.rotation_stem as f64 * 4. / frame.scale;
+            let grab = if handle == Handle::Plane && part.is_none() {
+                self.studio.scene.as_ref().and_then(|scene| {
+                    scene.pick_where(&eye.ray(at), |item| {
+                        item.pixels.is_some() && items.iter().any(|i| i.id == item.id)
+                    })
+                })
+            } else {
+                None
+            };
             self.studio.drag = Some(Drag {
+                grab_units_per_pixel: eye.units_per_pixel(grab.map_or(pivot, |hit| hit.point)),
                 handle,
                 origin: at,
                 screen: event.position,
@@ -2077,8 +2147,10 @@ impl GizmoSurface {
                 time: self.host.time(cx),
                 offset: [0.; 3],
                 basis: self.studio.basis(),
+                click,
             });
             self.studio.hover = None;
+            self.studio_hover_leave(cx);
             return true;
         }
         false
@@ -2089,21 +2161,61 @@ impl GizmoSurface {
         &mut self,
         press: super::Press,
         frame: ViewFrame,
-        double_click: bool,
+        double_click: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) -> bool {
         let (Some(scene), Some(eye)) = (self.studio.scene.clone(), self.studio.eye()) else {
             return false;
         };
-        let super::Press { at, shift, .. } = press;
+        let super::Press { at, shift, deep, inside, .. } = press;
         let ray = eye.ray(at);
+        // A 3D hit already identifies the layer. Re-picking text through
+        // the shot would miss it after the editor camera has moved.
+        let activate = move |s: &mut Self, id: String, cx: &mut Context<Self>| {
+            if let Some(handle) = double_click.filter(|_| !shift)
+                && let Some(item) = s.studio.scene.as_ref()
+                    .and_then(|sc| sc.items.iter().find(|item| item.id == id))
+            {
+                if item.is_text {
+                    let this = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = this.update(cx, |s, cx| s.edit_text_all(id, window, cx));
+                        });
+                    });
+                    return;
+                }
+                if !item.is_null && item.pixels.is_none() {
+                    s.studio_part(id, eye, at, cx);
+                    return;
+                }
+            }
+            let own = s.studio.selected.contains(&id);
+            let model = s.studio.scene.as_ref().is_some_and(|sc| {
+                sc.items.iter().any(|i| {
+                    i.id == id && i.role == Role::Object && !i.is_null && !i.is_plane && i.pixels.is_none()
+                })
+            });
+            // ⌘ reaches the part under the pointer, as it reaches a layer
+            // inside a group. With a part selected, a click on the same
+            // model selects another of its parts.
+            if !shift && model && (deep || own && s.studio.part.is_some()) {
+                s.studio_part(id, eye, at, cx);
+                return;
+            }
+            // A click on one of several selected objects keeps them all.
+            if inside && own && !shift {
+                return;
+            }
+            s.studio_select(id, shift, cx);
+        };
         let free = self.studio.free_look;
         let plane_hit = free
             .then(|| scene.pick_where(&ray, |i| i.is_plane && !i.locked))
             .flatten();
         if scene.items.iter().all(|i| i.is_plane) {
             if let Some(hit) = plane_hit {
-                self.studio_select(hit.id, shift, cx);
+                activate(self, hit.id, cx);
                 return true;
             }
             return false;
@@ -2136,13 +2248,11 @@ impl GizmoSurface {
             ..(*scene).clone()
         };
         let null_hit = nulls.pick(&eye.ray(at)).filter(|h| !locked(&scene, &h.id));
-        // A double-click on an imported model picks the part under the
-        // pointer (viewer.ts dblclick → scene3d.pickPart).
-        let part = double_click && !shift;
         let uv = [
             (at[0] / frame.size[0]) as f32,
             (at[1] / frame.size[1]) as f32,
         ];
+        let reach = self.tokens.metrics.hit as f64 / 2. / frame.scale;
         if let Some(rx) = self.host.pick_surface(uv, pm_engine_service::SurfaceQueryKind::Click, cx) {
             let fallback = match (null_hit, plane_hit) {
                 (Some(a), Some(b)) => Some(if a.distance <= b.distance { a } else { b }),
@@ -2173,12 +2283,11 @@ impl GizmoSurface {
                             if let Some(hit) = fallback.as_ref()
                                 && hit.distance < dist
                             {
-                                s.studio_select(hit.id.clone(), shift, cx);
+                                activate(s, hit.id.clone(), cx);
                                 return;
                             }
                             match unlocked(layer) {
-                                Some(layer) if part => s.studio_part(layer, eye, at, cx),
-                                Some(layer) => s.studio_select(layer, shift, cx),
+                                Some(layer) => activate(s, layer, cx),
                                 None if !shift => {
                                     s.queue.push_back(Job::Select(None));
                                     s.pump(cx);
@@ -2187,24 +2296,30 @@ impl GizmoSurface {
                             }
                         }
                         Ok(None) => {
-                            if let Some(hit) = fallback {
-                                s.studio_select(hit.id, shift, cx);
+                            // A ray between glyphs misses the rendered triangles.
+                            // Keep the text box clickable in the editor view.
+                            let text = scene.as_ref().and_then(|sc| {
+                                sc.pick_where(&ray, |i| !i.locked && !i.is_plane && i.is_text)
+                            });
+                            let text = text.or_else(|| {
+                                scene.as_ref().and_then(|sc| slight(sc, &eye, at, reach))
+                            });
+                            let hit = fallback.into_iter().chain(text)
+                                .min_by(|a, b| a.distance.total_cmp(&b.distance));
+                            if let Some(hit) = hit {
+                                activate(s, hit.id, cx);
+                            } else if let Some(handle) = double_click {
+                                // Flat text in camera view uses the regular picker.
+                                s.double_click(press, handle, cx);
                             } else {
                                 s.pick(press, cx);
                             }
                         }
                         Err(hit) => {
                             if let Some(id) = hit.and_then(|h| unlocked(h.id)) {
-                                let is_null = scene.as_ref().is_some_and(|sc| {
-                                    sc.items
-                                        .iter()
-                                        .any(|i| i.id == id && (i.is_null || i.is_plane))
-                                });
-                                if part && !is_null {
-                                    s.studio_part(id, eye, at, cx);
-                                } else {
-                                    s.studio_select(id, shift, cx);
-                                }
+                                activate(s, id, cx);
+                            } else if let Some(handle) = double_click {
+                                s.double_click(press, handle, cx);
                             }
                         }
                     }
@@ -2216,16 +2331,80 @@ impl GizmoSurface {
         let Some(hit) = scene.pick_where(&ray, |i| (free || !i.is_plane) && !i.locked) else {
             return false;
         };
-        let is_null = scene
-            .items
-            .iter()
-            .any(|i| i.id == hit.id && (i.is_null || i.is_plane));
-        if part && !is_null {
-            self.studio_part(hit.id, eye, at, cx);
-        } else {
-            self.studio_select(hit.id, shift, cx);
-        }
+        activate(self, hit.id, cx);
         true
+    }
+    /// Outlines the 3D object a click at `at` would select. The rendered
+    /// surface answers, as it does for the click, one question at a time.
+    pub(super) fn studio_hover_ask(&mut self, at: [f64; 2], frame: ViewFrame, cx: &mut Context<Self>) {
+        let (Some(scene), Some(eye)) = (self.studio.scene.clone(), self.studio.eye()) else {
+            return;
+        };
+        if self.studio.hover_asking {
+            self.studio.hover_next = Some(at);
+            return;
+        }
+        let free = self.studio.free_look;
+        let ray = eye.ray(at);
+        let near = scene.pick_where(&ray, |i| {
+            !i.locked && (i.role == Role::Light || i.is_null && (free || !i.is_plane) || free && i.is_plane)
+        });
+        let uv = [
+            (at[0] / frame.size[0]) as f32,
+            (at[1] / frame.size[1]) as f32,
+        ];
+        let Some(rx) = self.host.pick_surface(uv, pm_engine_service::SurfaceQueryKind::Hover, cx) else {
+            let hit = scene.pick_where(&ray, |i| (free || !i.is_plane) && !i.locked);
+            self.studio_hover_layer(hit.map(|h| h.id), cx);
+            return;
+        };
+        let reach = self.tokens.metrics.hit as f64 / 2. / frame.scale;
+        self.studio.hover_asking = true;
+        let turn = self.studio.hover_turn;
+        cx.spawn(async move |this, cx| {
+            let reply = rx.recv().await;
+            let _ = this.update(cx, |s, cx| {
+                s.studio.hover_asking = false;
+                // A frame that changed meanwhile says nothing; the next move
+                // or question does.
+                if let Ok(Ok(reply)) = reply {
+                    let id = match reply.hit {
+                        Some(h) => {
+                            let far = length(sub(h.point.map(f64::from), eye.pose.position));
+                            near.filter(|n| n.distance < far).map(|n| n.id)
+                                .or_else(|| (!locked(&scene, &h.layer)).then_some(h.layer))
+                        }
+                        None => near.or_else(|| slight(&scene, &eye, at, reach)).map(|n| n.id),
+                    };
+                    if s.studio.hover_turn == turn && !s.studio.busy() {
+                        s.studio_hover_layer(id, cx);
+                    }
+                }
+                if let Some(at) = s.studio.hover_next.take()
+                    && let Some(frame) = s.host.frame(s.bounds, cx)
+                {
+                    s.studio_hover_ask(at, frame, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    /// Outlines `layer` in the viewer: under the pointer there, or its row
+    /// under the pointer in the Outliner or the timeline.
+    pub fn studio_hover_layer(&mut self, layer: Option<String>, cx: &mut Context<Self>) {
+        if layer.is_none() {
+            self.studio.hover_next = None;
+        }
+        if self.studio.hovered != layer {
+            self.studio.hovered = layer;
+            // After this update: an Outliner row arrives as a command, while
+            // the controller that `Host::frame` reads is still being updated.
+            self.redraw(cx);
+        }
+    }
+    pub(super) fn studio_hover_leave(&mut self, cx: &mut Context<Self>) {
+        self.studio.hover_turn = self.studio.hover_turn.wrapping_add(1);
+        self.studio_hover_layer(None, cx);
     }
     /// Double-click on a 3D layer: an imported model's part under the
     /// pointer becomes the focus of Properties (its material slot opens and
@@ -2265,8 +2444,9 @@ impl GizmoSurface {
                         return;
                     }
                     s.studio_select_part(id.clone(), &hit.part.key, cx);
-                    s.host
-                        .focus_part(&id, hit.part.material.map(|slot| slot as u64), cx);
+                    // After this update: Properties' facts read these gizmos.
+                    let (host, slot) = (s.host.clone(), hit.part.material.map(|slot| slot as u64));
+                    cx.defer(move |cx| host.focus_part(&id, slot, cx));
                 }
                 None => s.studio_select(id, false, cx),
             });
@@ -2785,7 +2965,7 @@ impl GizmoSurface {
                     offset = w;
                 }
                 (Handle::Plane, _) => {
-                    let upp = eye.units_per_pixel(drag.pivot);
+                    let upp = drag.grab_units_per_pixel;
                     let (r, u) = eye.right_up();
                     let mut w = add(mul(r, d[0] * upp), mul(u, -d[1] * upp));
                     if snap {
@@ -2966,13 +3146,20 @@ impl GizmoSurface {
         if drag.active {
             self.queue.push_back(Job::Finish(commit));
             self.pump(cx);
+        } else if let Some(press) = drag.click.filter(|_| commit)
+            && let Some(frame) = self.host.frame(self.bounds, cx)
+        {
+            // A click, not a move: another object in or in front of the
+            // selected one's box is as easy to select as one beside it.
+            self.studio_pick(press, frame, None, cx);
         }
         self.draw(cx);
         true
     }
     /// Scrolling and pinching in the 3D view, as Blender's defaults:
     /// - a mouse wheel zooms toward the view centre, 1.2× a notch; ⌃+wheel
-    ///   pans sideways and ⇧+wheel up and down;
+    ///   pans sideways and ⇧+wheel up and down, also when the mouse's driver
+    ///   smooths the wheel into points;
     /// - a trackpad's two-finger scroll orbits, ⇧ pans, ⌃ zooms (⌘ and ⌥
     ///   zoom too, as before), and a pinch zooms.
     /// In camera view the camera itself moves, stored once the input pauses.
@@ -3008,7 +3195,17 @@ impl GizmoSurface {
         };
         let height = frame.map_or(1., |f| f.size[1] * f.scale);
         let (right, up) = scene.eye(Some(start)).right_up();
-        let pose = match event.delta {
+        // A smoothed wheel is a wheel: parts of a notch. Its thumb wheel, only
+        // ever sideways, keeps turning the view.
+        let delta = match event.delta {
+            ScrollDelta::Pixels(d)
+                if (d.y != px(0.) || m.control || m.shift) && smooth_wheel(d) =>
+            {
+                ScrollDelta::Lines(d.map(|v| f32::from(v) / NOTCH_POINTS))
+            }
+            delta => delta,
+        };
+        let pose = match delta {
             ScrollDelta::Lines(l) => {
                 let (lx, ly) = (l.x as f64, l.y as f64);
                 if m.control {
@@ -3241,6 +3438,49 @@ impl GizmoSurface {
         })
     }
 }
+/// The corner pairs of a box's twelve edges (bit 0 = +X, 1 = +Y, 2 = +Z).
+const BOX_EDGES: [(usize, usize); 12] = [
+    (0, 1),
+    (2, 3),
+    (4, 5),
+    (6, 7),
+    (0, 2),
+    (1, 3),
+    (4, 6),
+    (5, 7),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+];
+/// An object too small or thin on screen to click exactly, within `reach` of
+/// `at` (composition pixels): the nearest to the eye.
+fn slight(scene: &Scene, eye: &Eye, at: [f64; 2], reach: f64) -> Option<pm_panel_studio3d::viewport::Hit> {
+    scene
+        .items
+        .iter()
+        .filter(|i| i.role == Role::Object && !i.is_plane && !i.locked)
+        .filter_map(|i| {
+            let (mut lo, mut hi, mut depth) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2], f64::INFINITY);
+            for corner in i.box_corners? {
+                let (p, d) = eye.project(corner)?;
+                for k in 0..2 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+                depth = depth.min(d);
+            }
+            let small = (hi[0] - lo[0]).min(hi[1] - lo[1]) <= 2. * reach;
+            let near = (0..2).all(|k| at[k] >= lo[k] - reach && at[k] <= hi[k] + reach);
+            (small && near).then(|| pm_panel_studio3d::viewport::Hit {
+                id: i.id.clone(),
+                point: i.pivot,
+                normal: [0., 0., 1.],
+                distance: depth,
+            })
+        })
+        .min_by(|a, b| a.distance.total_cmp(&b.distance))
+}
 /// A 3D item the viewer must not pick: locked, or not in the scene.
 fn locked(scene: &Scene, id: &str) -> bool {
     scene.items.iter().any(|i| i.id == id && i.locked)
@@ -3316,6 +3556,7 @@ mod light_marker_tests {
             role: super::Role::Object,
             is_null: false,
             is_plane: false,
+            is_text: false,
             name: "Child".into(),
             locked: false,
             bounds: pm_scene3d::navigation::Bounds { min: [-1.; 3], max: [1.; 3] },
@@ -3332,6 +3573,8 @@ mod light_marker_tests {
             parent_world,
             pixels: None,
         };
+        let extrusion = super::Item { pixels: Some(0.01), ..item.clone() };
+        assert_eq!(super::channel_delta(&extrusion, [4., 0., 0.]), local);
         let basis = super::world_basis(&item);
         assert!((basis[0][2] + 1.).abs() < 1e-9, "{basis:?}");
         assert!((basis[1][1] - 1.).abs() < 1e-9, "{basis:?}");

@@ -17,6 +17,8 @@ export interface ViewerModel {
   showControls: boolean;
   empty: boolean;
   selectionCount: number;
+  /** The one selected layer's name. */
+  selectedName?: string;
   /** Present when the composition supports 3D navigation. */
   studio?: {
     /** The composition draws Studio objects or extrusions. */
@@ -198,8 +200,8 @@ export function percent(zoom: number) {
 }
 export function zoomTitle(m: ViewerModel) {
   return m.fit
-    ? `Fit (${percent(m.shownZoom)} %)`
-    : `${percent(m.shownZoom)} %`;
+    ? `Fit (${percent(m.shownZoom)}%)`
+    : `${percent(m.shownZoom)}%`;
 }
 /** Continuous adaptive scales are model facts, not invented menu choices. */
 /** Named steps keep their names; an intermediate adaptive scale (e.g. 0.75)

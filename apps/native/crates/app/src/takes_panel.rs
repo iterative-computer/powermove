@@ -370,21 +370,7 @@ fn render(
     let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
     let height = (bounds.h - m.header).max(0.);
     let busy = v.takes.busy;
-    let save = div()
-        .id("takes-save")
-        .role(Role::Button)
-        .aria_label("Save Take")
-        .flex_none()
-        .h(px(m.control))
-        .px(px(m.inset))
-        .flex()
-        .items_center()
-        .rounded(px(m.control_radius))
-        .bg(rgb(c.field))
-        .when(!busy, |d| d.hover_style(|s| s.bg(rgb(c.hover))))
-        .text_size(px(ty.reading))
-        .text_color(rgb(if busy { c.muted } else { c.text }))
-        .child("Save Take")
+    let save = pm_shell::kit::well_button(&t, "takes-save", "Save Take", !busy)
         .on_click(cx.listener(|v, _, _, cx| v.save_take(cx)));
     let mut body = div()
         .id("takes")

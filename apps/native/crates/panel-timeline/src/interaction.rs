@@ -612,6 +612,8 @@ impl TimelineModel {
                     ..Plan::default()
                 }
             }
+            // Selected masks, effects and properties go, not their layer.
+            "delete" if self.has_row_selection() => self.delete_rows(time).unwrap_or_default(),
             "delete" if self.key_selection_active || !keys.is_empty() => {
                 self.key_selection_active = true;
                 if keys.is_empty() {
@@ -695,6 +697,7 @@ impl TimelineModel {
             "deselect" => {
                 self.edit_tool = crate::EditTool::Selection;
                 self.key_selection_active = false;
+                self.clear_row_selection();
                 Plan {
                     calls: vec![SelectionCall::Clear.user().into()],
                     ..Plan::default()
@@ -1073,6 +1076,7 @@ impl TimelineModel {
             LayerSwitch::Visible => l.visible,
             LayerSwitch::Locked => l.locked,
             LayerSwitch::Solo => l.solo,
+            LayerSwitch::MotionBlur => l.motion_blur,
             LayerSwitch::ThreeD => l.three_d,
             LayerSwitch::Shy => l.shy,
         })
@@ -1080,6 +1084,10 @@ impl TimelineModel {
 
     /// Build a patch setting `switch` to `value`.
     pub fn switch_patch(switch: LayerSwitch, value: bool) -> LayerPatch {
+        Self::switch_patch_at(switch, value, 0.)
+    }
+
+    pub fn switch_patch_at(switch: LayerSwitch, value: bool, time: f64) -> LayerPatch {
         match switch {
             LayerSwitch::Visible => LayerPatch {
                 visible: Some(value),
@@ -1093,8 +1101,14 @@ impl TimelineModel {
                 solo: Some(value),
                 ..Default::default()
             },
+            LayerSwitch::MotionBlur => LayerPatch {
+                motion_blur: Some(value),
+                time,
+                ..Default::default()
+            },
             LayerSwitch::ThreeD => LayerPatch {
                 three_d: Some(value),
+                time,
                 ..Default::default()
             },
             LayerSwitch::Shy => LayerPatch {
@@ -1111,6 +1125,7 @@ impl TimelineModel {
         };
         match switch {
             LayerSwitch::Locked => true,
+            LayerSwitch::MotionBlur => !l.effectively_locked && l.kind != "audio",
             LayerSwitch::ThreeD => !l.effectively_locked && l.can_be_3d(),
             LayerSwitch::Visible | LayerSwitch::Solo | LayerSwitch::Shy => !l.effectively_locked,
         }
@@ -1123,8 +1138,18 @@ impl TimelineModel {
         switch: LayerSwitch,
         value: bool,
     ) -> Result<Plan, ModelError> {
+        self.set_switch_at(layers, switch, value, 0.)
+    }
+
+    fn set_switch_at(
+        &self,
+        layers: &[String],
+        switch: LayerSwitch,
+        value: bool,
+        time: f64,
+    ) -> Result<Plan, ModelError> {
         let multi = layers.len() > 1;
-        let patch = Self::switch_patch(switch, value);
+        let patch = Self::switch_patch_at(switch, value, time);
         let mut commands = Vec::new();
         for id in layers {
             let l = self
@@ -1152,6 +1177,10 @@ impl TimelineModel {
     }
 
     pub fn switch(&self, layer: &str, switch: LayerSwitch) -> Result<Plan, ModelError> {
+        self.switch_at(layer, switch, 0.)
+    }
+
+    pub fn switch_at(&self, layer: &str, switch: LayerSwitch, time: f64) -> Result<Plan, ModelError> {
         let current = self
             .switch_value(layer, switch)
             .ok_or_else(|| ModelError::UnknownId(layer.into()))?;
@@ -1162,7 +1191,7 @@ impl TimelineModel {
         } else {
             vec![layer.to_owned()]
         };
-        self.set_switch(&ids, switch, target)
+        self.set_switch_at(&ids, switch, target, time)
     }
     /// The groups around a layer, from the inside out.
     fn enclosing_groups(&self, id: &str) -> Vec<&str> {
@@ -1255,6 +1284,7 @@ pub enum LayerSwitch {
     Locked,
     Solo,
     ThreeD,
+    MotionBlur,
     Shy,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -1357,7 +1387,7 @@ pub enum DragKind {
     },
     TextStagger {
         band: crate::stagger::Band,
-        end: bool,
+        edge: Option<crate::render::Edge>,
         time: f64,
     },
     QuickOffsetLayers {
@@ -1938,7 +1968,7 @@ impl Drag {
             DragKind::Layers { .. } => "Move Clip".into(),
             DragKind::DuplicateLayers { .. } => "Duplicate Layers".into(),
             DragKind::TrimIn { .. } | DragKind::TrimOut { .. } => "Trim Clip".into(),
-            DragKind::TextStagger { end, .. } => if end {
+            DragKind::TextStagger { edge, .. } => if edge.is_some() {
                 "Stretch Text Animation"
             } else {
                 "Move Text Animation"
@@ -2125,8 +2155,8 @@ impl Drag {
         let delta = self.resolve_time_delta(sample)?;
         let mut out = Vec::new();
         match &self.kind {
-            DragKind::TextStagger { band, end, time } => {
-                out.extend(band.commands(*end, sample.time_delta, self.start.fps, *time))
+            DragKind::TextStagger { band, edge, time } => {
+                out.extend(band.commands(*edge, sample.time_delta, self.start.fps, *time))
             }
             DragKind::QuickOffsetKeys { groups, time } => {
                 let mut model = TimelineModel::default();

@@ -1,7 +1,14 @@
 # Extending Powermove
 
+Make new panels adaptive by default. Use native controls and live theme tokens for colors, spacing and typography. Preserve artwork and user-selected colors. When changing the interface, inspect the workspace and installed extensions first. Keep open user panels accessible and reuse their existing IDs. If a whole-window interface replaces the docks, provide access to those panels within the new interface.
+
+
 You can add a panel or replace a built-in panel by writing and publishing an
 extension. Powermove loads the extension while it runs.
+
+Writing a panel? [PANEL-API.md](PANEL-API.md) is all of it on two pages (also
+`types: ["panel-api"]` in `run_script`). This guide is the reference behind
+it: search it for what you need instead of reading it through.
 
 For composition work, see [Leave the project ready for hand editing](HANDOFF.md).
 
@@ -56,15 +63,15 @@ the extension API that reaches it (`extend`). Use the lightest change:
    - **Tools & creation defaults**: `pm.tools.get()`, `pm.tools.set(tool, opts?)`,
      `pm.tools.getDefaults(kind)`, `pm.tools.setDefaults("text" | "shape" | "pen", defaults)`
      for pre-placement settings. Never tell the user tool creation settings are internal or require a native change.
-   - **Workspaces & presets**: `pm.workspace` (`list`, `get`, `activate`, `create`,
-     `update`, `rename`, `duplicate`, `delete`, `reset`, `exportJson`, `importJson`,
-     `applyPreset("after-effects" | "premiere-pro" | "davinci-resolve" | "powermove")`).
+   - **Workspaces**: `pm.workspace` (`list`, `get`, `activate`, `create`,
+     `update`, `rename`, `duplicate`, `delete`, `reset`, `exportJson`, `importJson`).
+     Build custom interfaces with targeted layout, theme and control edits.
    - **Dock & floating layout**: `pm.layout` (`get`, `set` including `fullWidthBottom`,
      `movePanel`, `tabWith`, `setSizes`, `collapse`, `maximize`, `open`, `close`,
      `popout`, `dockFloating`), or `pm.ui.place("workspace", layout)` / `pm.ui.place(panelId, placement)`.
    - **Theme, chrome & keymap**: `pm.theme` (`get`, `setMode`, `patch`, `applyCss`, `reset`),
      `pm.chrome` (`toolbar`, `panelHeaders`, `statusBar`, `timeline`),
-     `pm.keymap` (`get`, `presets`, `setPreset`, `bind`, `unbind`, `conflicts`, `set`) or `pm.ui.bind("shift+b", commandId)`.
+     `pm.keymap` (`get`, `bind`, `unbind`, `conflicts`, `set`) or `pm.ui.bind("shift+b", commandId)`.
    - **Viewport, timeline UI & fonts**: `pm.viewport.get/set`, `pm.timelineUi.get/set`, `pm.fonts.list()`.
    - **Panels & slots**: `pm.panels` (`listRegistered`, `replace`, `restore`, `slots`, `state`, `interact`, `pointer`).
 2. A new extension beside the surface: `toolbar.contribute({ id, label, icon,
@@ -107,6 +114,8 @@ the shader authoring contract. The Effects browser panel's fork id is `fxbrowser
   radii and rectangles. See **Viewer handles** in `v3/EXTENSIONS.md` for
   bindings and shader-layer examples.
 - `replaces`: built-in ids this extension draws in place of (forks).
+- `contributes`: what it brings, for Settings and the Store. `["window"]` says
+  its view is a whole-window interface: see **Take the whole window**.
 - Credentials never go in source: declare `vars` and read them at runtime.
 
 ## A v4 extension
@@ -134,6 +143,49 @@ forking built-in panels so extensions never need updating when Powermove updates
 Built-in forks (`replaces: [...]`) are also automatically 3-way rebased on app updates
 against `.forked-from/` when upstream changes do not overlap your edits; if a true
 conflict exists, your working fork is preserved untouched.
+
+### Take the whole window
+
+`pm.chrome.window.set({ panel: "<your extension id>" })` draws one extension
+panel as the entire window: no docks, tools or status bar. The person's own
+layout waits untouched. In Settings > Mods & Extensions the person turns yours
+off, on in every project, or on in this one alone (the one place to roll back;
+don't add your own).
+
+Declare it in the manifest with `"contributes": ["window"]`. Wherever the
+extension is installed, Settings then offers it beside the person's other
+interfaces, under the extension's name and without a script; it takes the window
+only when they choose it. An interface that is not declared works as well, but
+only the script that made it can show it first.
+
+```tsx
+import { Viewer } from "powermove/components";
+
+<div style={{ display: "flex", flexGrow: 1, minHeight: 0, paddingTop: 52 }}>
+  <Viewer fit="contain" inset={24} style={{ borderRadius: { token: "metrics.panel_radius" } }} />
+  <div style={{ width: 280 }}>{/* controls that run real commands */}</div>
+</div>
+```
+
+- `Viewer` is the live composition, drawn and played by the engine, with the
+  viewer's handles (`tools={false}` for the picture alone). The panel's
+  background shows around it and children draw over it. `fit="cover"` fills the
+  slot and crops. A window has one picture: the first `Viewer` has it, and in a
+  docked panel only while the built-in viewer is closed.
+- `<Panel id="timeline" style={{ height: 300 }} />` is one of Powermove's own
+  panels (`timeline`, `inspector`, `assets`, `fxbrowser`, `mixer`, `scopes`,
+  `agent`…) or another extension's, wherever you put it and as large: the same
+  one as in the docks, with its keys, menus and drags. `header={false}` leaves
+  its title row out. Each once per window; the timeline wants 700 points or
+  more across. Settings keeps its own window.
+- What you change in an extension that already runs shows when your script
+  ends. A change that does not compile leaves the version before it running.
+- Keep Powermove's style: `powermove/ui`, `powermove/components` and tokens.
+- The top 52 points are the title bar. The app keeps Home and the project's
+  name with its menu at the left, the Agent and Settings at the right. Put
+  the interface's own pages and its one main action between them.
+  `navigation: false` removes Home and the project's name for an interface that
+  draws both itself.
 
 ### Build a whole panel of your own: draw, edit, skim
 
@@ -186,6 +238,11 @@ puts yours in its place). The pieces:
   returns each layer's `ext`, `start`, `end`, `track`, `sourceIn`, `speed`,
   `content.asset` and `effects` (each with `params`: its settings as stored,
   each a value `v` and keyframes `kf`).
+- **Read any value.** `host.values([id, …], { paths?, time? })` gives layers'
+  properties as they are at the playhead, by the paths `set_property` writes,
+  3D ones included (`camera.fov`, `light.intensity`, `position.z`):
+  `{ layers: { id: { path: { value, keyframes? } } } }`. Read again on
+  `events.on("document" | "time", …)` so your sliders show what is true.
 - **Waveforms.** `host.waveform(asset, from, to, count)` gives an asset's
   sound as `count` peaks (0–1) across media seconds `from`–`to` (a clip's
   `sourceIn` to `sourceIn + duration × speed`): draw them as a `path`. It
@@ -281,7 +338,7 @@ the extension's contributions when its realm closes.
 | Timeline | `timeline.toolbar`, `timeline.footer`, `timeline.header`, `timeline.top`, `timeline.bottom` |
 | Properties | `inspector.header`, `inspector.top`, `inspector.bottom`, `inspector.section:<id>` (non-destructive inline section via `slots.inspectorSection`) |
 | Project and effects | `assets.toolbar`, `assets.top`, `assets.bottom`, `effects.top`, `effects.bottom`, `layerEffects.top`, `layerEffects.bottom` |
-| Agent, easing, color, export | `agent.toolbar`, `agent.top`, `agent.bottom`, `easing.top`, `easing.bottom`, `color.top`, `color.bottom`, `export.top`, `export.bottom` |
+| Agent, easing, outliner, color, export | `agent.toolbar`, `agent.top`, `agent.bottom`, `easing.top`, `easing.bottom`, `outliner.top`, `outliner.bottom`, `color.top`, `color.bottom`, `export.top`, `export.bottom` |
 | Windows | `home.header`, `home.top`, `home.bottom`, `panelLibrary.top`, `panelLibrary.bottom`, `welcome.top`, `welcome.bottom`, `store.top`, `store.bottom` |
 
 - **Context menus**. `menus.contribute(location, (ctx) => items)` accepts
@@ -349,7 +406,7 @@ appears when the native renderer for its surface supports it.
 
 ### Events, workspace, dialogs & native OS capabilities (Layers 5–6)
 
-- **Events**: `events.on(event, handler)` for `"selection"`, `"document"`, `"playback"`, `"layout"`, `"tool"`, `"command"`, `"time"`. Returns disposer.
+- **Events**: `events.on(event, handler)` for `"selection"`, `"document"`, `"playback"`, `"layout"`, `"tool"`, `"command"`, `"time"`, `"export"` (with `"exportStart"` and `"exportComplete"`). Returns disposer.
 - **Workspace**. Use `workspace.openPanel(id)`, `workspace.closePanel(id)`,
   `workspace.focusPanel(id)`, or `workspace.togglePanel(id)` to control panels.
   `workspace.getLayout()` reports open and visible panels, contributed panels,
@@ -366,7 +423,11 @@ appears when the native renderer for its surface supports it.
 - **Networking, clipboard, media, shell**:
   - `net.fetch(url, { method?, headers?, body?, timeoutMs? })`
   - `clipboard.readText()`, `clipboard.writeText(text)`
-  - `media.importFiles(paths)` (imports local files into the open project's media pool)
+  - `media.importFiles(paths, { folder?, addToTimeline? })` brings local files into the
+    project and answers once they are in: `{ assets: [{ id, name, kind, duration, width, height }], failed: [{ name, error }] }`.
+    Use `assets[0].id` straight away; never poll the media list for it. It rejects with the
+    reason when nothing came in, so show that. It waits for an agent's running call and
+    for an open drag by itself.
   - `shell.revealInFinder(path)`, `shell.openPath(path)`, `shell.openUrl(url)`, `shell.exec(program, args?, { cwd?, timeoutMs? })`
 
 Example — native File Browser panel using `fs`, `dialogs`, `storage`, `media`, and `shell`:
@@ -385,6 +446,41 @@ export function mount(env: BuiltinEnv) {
 
 State survives a hot-reload publish through `hot` (`hot.dispose` / `hot.data`), and
 persists across restarts through `storage`.
+
+### Exports
+
+`exports` renders anything the project holds to files, with the engine that
+draws the viewer. It is on `ctx` and `env`; in a panel use `useExports()`,
+`startExport(options)` and `cancelExport(id)` from `powermove/live`.
+
+```ts
+const file = await exports.run(
+  { path: "~/Desktop/Teaser.mov", alpha: true, layers: [titleId], start: 2, end: 6 },
+  (job) => draw(job.progress?.fraction ?? 0),
+);
+shell.revealInFinder(file.path);
+```
+
+- `exports.start(options)` answers at once with a job; `exports.run` with the
+  finished file, and throws if it fails. Several started together line up. The
+  project is taken as it is at that moment, so editing can go on.
+- **What**: `mp4`, `prores`, `webm`, `gif`, `png-sequence`, `png`, `jpeg`,
+  `wav`, `m4a` (`stems: true` for a file per track), `srt`, `vtt`, `pmv`. `path`'s
+  ending says it, or `format`. `composition` for another one than the open.
+- **Which part**: `range: "work"`, or `start` and `end`; `at` for a still;
+  `layers: [ids]` for those alone, with `alpha: true` for no background.
+- **How**: `scale` (or `"custom"` with `width`, `height`), `fps`, `quality`,
+  `bitrateKbps`, `targetMegabytes`, `codec`, `profile`, `dynamicRange`, `audio`,
+  `motionBlur`, `captionsBurn`, `captionsSidecar`: the Export sheet's own.
+- **Where**: `path` is a file or a folder; without it, the project's export
+  folder. A taken name gets a number unless `replace: true`.
+- **Follow**: `exports.on((job) => …)` hears every export of the project, the
+  person's and agents' too; `exports.list()`, `status(id)`, `wait(id)`,
+  `cancel(id)`. `workspace.runCommand("export")` opens the standard sheet.
+- **Any other file**: data (a shot list, an EDL, JSON, SVG) is `host.query` and
+  `fs.writeText`. For a format of your own, export a `png-sequence` or a `wav`,
+  read it with `fs.readBytes` and write yours with `fs.writeBytes`, or hand it to
+  a tool on this Mac with `shell.exec`.
 
 ### Permissions, the Store and confinement
 
@@ -416,7 +512,7 @@ or `tally.glow` for the extension `tally`. Any other id is refused.
   nudges, keyframes, new layers, selection, arrange) and your own
   commands. Any other command, another extension's included, needs full
   access.
-- `full-access`: `fs`, `shell`, `dialogs` and `media.importFiles`. A Store
+- `full-access`: `fs`, `shell`, `dialogs`, `exports` and `media.importFiles`. A Store
   extension that declares it does not run confined: it waits until the
   person trusts it, then runs like a local one.
 
@@ -431,6 +527,42 @@ window toolbar), `powermove/runtime`, `powermove/protocol`,
 `powermove/host-api`, `powermove/components`, `powermove/memo`,
 `powermove/renderer` and `powermove/builtin`. There is no DOM, `window`,
 `document` or Node; JSX produces native elements.
+
+A panel of values looks like Properties when it is built from
+`powermove/components`: ruled `Section`s holding `Values`, each a `Value` on the
+panel's grid.
+
+```tsx
+import * as UI from "powermove/components";
+
+<UI.Section
+  label="Shake"
+  open={open}
+  onChange={setOpen}
+  actions={<UI.SectionEye name="Shake" on={on} onActivate={toggle} />}
+>
+  <UI.Values>
+    <UI.Value label="Amount X" mark="x">
+      <UI.NumberField value={x} binding="x" unit="px" onChange={setX} />
+    </UI.Value>
+    <UI.Value label="Amount Y" mark="y">
+      <UI.NumberField value={y} binding="y" unit="px" onChange={setY} />
+    </UI.Value>
+    <UI.Value label="Smoothing">
+      <UI.NumberField value={smooth} binding="smooth" unit="%" onChange={setSmooth} />
+    </UI.Value>
+  </UI.Values>
+</UI.Section>
+```
+
+`Values` places them: two or three to a line with marks, two with names, so
+never size or space them yourself. Give a `mark` only where people read it
+without the name (`UI.MARKS` lists them: axes, width, height, scale, angle,
+opacity, fades, volume, speed, duration…); without one the name stands over the
+well. `bare` is for a value that says what it is (a font, a blend mode), `check`
+for a checkbox, `wide` for one that takes the line. `trailing` holds a
+`KeyMark`. A field takes its label from its `Value`. A section with nothing in
+it yet is `inert`, with a `SectionAction` plus that adds the first thing.
 
 Media pictures: a media asset's poster key (`thumb/…`, from the Project panel's
 data) also names its filmstrip, for browsers that show clips as filmstrips:
@@ -473,3 +605,9 @@ when those eight numeric parameters are percentage corner offsets. The composito
 checks their evaluated values each frame. Concave, crossing, singular or mirrored
 manual quadrilaterals report an effect definition error. Viewer frames bypass
 that instance; deliveries refuse invalid pins.
+
+## Application screens
+
+Read `(await pm.ui.tree()).regions.screens` for the active source and edit routes. Use `pm.controls.mount` with `screen.home`, `screen.recents`, `screen.trash` or `screen.store` to replace, prepend or append a component. Append `.sidebar` or `.content` to target one region. These mounts are saved with the interface.
+
+For a complete redesign fork `home`, `recents`, `trash` or `store` and edit `ScreenView` in `mount.tsx`. The fork README describes live state and actions. Keep the optional native regions for navigation, lists or forms that should stay as they are. A section-specific fork takes priority over Home. Published forks follow the extension lifecycle. Settings and sign-in stay native.

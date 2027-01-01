@@ -15,6 +15,8 @@ use std::{
 
 #[path = "code.rs"]
 mod code;
+#[path = "departed.rs"]
+mod departed;
 #[path = "environment.rs"]
 mod environment;
 #[path = "extrusion.rs"]
@@ -191,12 +193,16 @@ pub struct DocumentSource {
     shared_resources: Option<StudioResourceCache>,
     text: Mutex<pm_render::text::TextContext>,
     capture_id: u64,
-    capture_fonts: Option<pm_render::text::host::RenderFonts>,
+    /// With the registry's generation when this source was made.
+    capture_fonts: Option<(pm_render::text::host::RenderFonts, u64)>,
     capture_definitions: pm_protocol::definitions::DefinitionSetSnapshot,
     capture_bindings: Mutex<Option<material_capture::Bindings>>,
     capture_plans: Mutex<HashMap<(String, String), Arc<material_capture::Plan>>>,
     material_references: Mutex<HashMap<String, Arc<Vec<(String, Value)>>>>,
     extruded: Mutex<Vec<(String, Arc<pm_scene3d::extrusion::Extrusion>)>>,
+    /// The vertex colours of each, and which of its surfaces are white in them:
+    /// a title that stands still needs them again for every frame.
+    extruded_colors: Mutex<Vec<((String, u8), Arc<pm_studio3d_engine::extract::VertexAttributes>)>>,
     snapshot: pm_kernel::Snapshot,
     media: pm_export::render::MediaPaths,
     meshes: Mutex<HashMap<String, Arc<Mesh>>>,
@@ -209,6 +215,7 @@ pub struct DocumentSource {
     // Only frozen export sources set this, including full-size (1.0) jobs.
     export_render_scale: Option<f32>,
     video_sequence: bool,
+    frames: Option<pm_export::schedule::FrameSchedule>,
     camera: super::ViewCamera,
     view_composition: Option<String>,
     environment_maps: Mutex<Vec<(String, Arc<pm_studio3d_engine::environment::EnvironmentMap>)>>,
@@ -218,6 +225,8 @@ pub struct DocumentSource {
         Mutex<HashMap<(usize, usize, bool), Arc<pm_studio3d_engine::extract::VertexAttributes>>>,
     scatter_placements: Mutex<Vec<(String, Arc<Vec<pm_studio3d_engine::scatter::Instance>>)>>,
     timeline_cap_hints: Mutex<HashMap<String, u32>>,
+    /// What each composition's last moving picture showed.
+    shown: Mutex<HashMap<String, departed::Shown>>,
     failures: Mutex<Option<(SceneRequest, Vec<pm_render::LayerFailure>)>>,
     backdrop_owner: Mutex<Option<(SceneRequest, Option<String>)>>,
 }
@@ -377,6 +386,7 @@ impl DocumentSource {
             material_references: Mutex::default(),
             text: Mutex::new(text),
             extruded: Mutex::default(),
+            extruded_colors: Mutex::default(),
             snapshot: pm_kernel::Snapshot {
                 doc_id: 0,
                 revision: document.revision(),
@@ -392,6 +402,7 @@ impl DocumentSource {
             glance: false,
             export_render_scale: None,
             video_sequence: false,
+            frames: None,
             camera: super::ViewCamera::Active,
             view_composition: None,
             environment_maps: Mutex::default(),
@@ -400,6 +411,7 @@ impl DocumentSource {
             vertex_attributes: Mutex::default(),
             scatter_placements: Mutex::default(),
             timeline_cap_hints: Mutex::default(),
+            shown: Mutex::default(),
             failures: Mutex::default(),
             backdrop_owner: Mutex::default(),
         }
@@ -419,6 +431,11 @@ impl DocumentSource {
     }
     pub fn with_video_sequence(mut self, video_sequence: bool) -> Self {
         self.video_sequence = video_sequence;
+        self
+    }
+    /// The frames an export draws in turn.
+    pub fn with_frames(mut self, frames: Option<pm_export::schedule::FrameSchedule>) -> Self {
+        self.frames = frames;
         self
     }
     pub fn with_resource_cache(mut self, cache: StudioResourceCache) -> Self {
@@ -523,7 +540,7 @@ impl DocumentSource {
         self
     }
     pub fn with_native_fonts(mut self, fonts: Option<&pm_render::text::host::RenderFonts>) -> Self {
-        self.capture_fonts = fonts.cloned();
+        self.capture_fonts = fonts.map(|fonts| (fonts.clone(), fonts.generation()));
         if let Some(fonts) = fonts {
             self.with_text_fonts(Box::new(pm_render::text::host::EngineFonts::new(
                 &fonts.broker,
@@ -1027,6 +1044,18 @@ impl pm_studio3d_engine::compositor::Source for DocumentSource {
         }
         Ok(request.clone())
     }
+    fn frames_beside(&self, ticks: i64) -> [Option<i64>; 2] {
+        let Some(frames) = self.frames else { return [None; 2] };
+        let unit = i128::from(frames.rate.den()) * i128::from(pm_protocol::common::TICKS_PER_SECOND);
+        let since = (i128::from(ticks) - i128::from(frames.start)) * i128::from(frames.rate.num());
+        let n = (2 * since + unit).div_euclid(2 * unit) as i64;
+        let count = frames.frames as i64;
+        // Between two frames there is only a sample of one.
+        if !(0..count).contains(&n) || (frames.tick_at(n) - ticks).abs() > 2 {
+            return [None; 2];
+        }
+        [n - 1, n + 1].map(|m| (0..count).contains(&m).then(|| frames.tick_at(m) - frames.tick_at(n)))
+    }
     fn needs_materials(&self, request: &SceneRequest) -> Result<bool, String> {
         Ok(!self.material_references(request)?.is_empty())
     }
@@ -1246,6 +1275,19 @@ impl SceneSource for DocumentSource {
             _ => true,
         }
     }
+    fn layers_on(&self, request: &SceneRequest) -> Vec<String> {
+        let Ok(resolved) = self.resolve(request) else { return vec![] };
+        let list = |key: &str| resolved.scene[key].as_array().into_iter().flatten();
+        let on = |o: &&serde_json::Value| val(&o["p"]["visible"]) != false;
+        let mut layers: Vec<_> = list("objects").filter(on).filter_map(|o| o["id"].as_str().map(str::to_owned)).collect();
+        layers.extend(self.shown_surfaces(request).unwrap_or_default());
+        let Ok(comp) = pm_eval::Comp::resolve(&self.snapshot.document, &request.composition) else { return layers };
+        let order: Vec<_> = comp.layers().iter()
+            .filter_map(|layer| pm_eval::node::string(pm_eval::node::member(Some(layer), "id"))?.as_str())
+            .collect();
+        layers.sort_by_key(|id| order.iter().position(|&other| other == id));
+        layers
+    }
     fn layer_failures(
         &self,
         request: &SceneRequest,
@@ -1295,21 +1337,13 @@ impl SceneSource for DocumentSource {
                     },
             })
             .collect();
-        for layer in resolved.scene["extrusions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if layer["threeD"] == true
-                && layer["extrusion"]["enabled"] == true
-                && !failures.iter().any(|f| layer["id"] == f.layer)
-            {
-                layers.push(pm_studio3d_engine::extract::AuxiliaryLayer {
-                    id: layer["id"].as_str().ok_or("Extrusion has no ID")?.into(),
-                    include_void: false,
-                });
-            }
-        }
+        // A layer with no letters at this tick still gets its transparent output.
+        layers.extend(
+            self.shown_surfaces(request)?
+                .into_iter()
+                .filter(|id| !failures.iter().any(|f| f.layer == *id))
+                .map(|id| pm_studio3d_engine::extract::AuxiliaryLayer { id, include_void: false }),
+        );
         if !layers.iter().any(|l| l.include_void) {
             let owner = self
                 .backdrop_owner
@@ -1363,8 +1397,6 @@ impl SceneSource for DocumentSource {
         let min_samples = q["minSamples"].as_u64().unwrap() as u32;
         let max_samples = q["maxSamples"].as_u64().unwrap() as u32;
         let noise_threshold = q["noiseThreshold"].as_f64().unwrap() as f32;
-        let fast_denoise = q["preset"] == "draft";
-        let explicit_full = q["preset"] == "cinema";
         let custom = q["preset"] == "custom";
         Ok(Some(
             pm_studio3d_engine::extract::FinalQuality {
@@ -1381,23 +1413,23 @@ impl SceneSource for DocumentSource {
                 max_bounces: q["maxBounces"].as_u64().unwrap() as u32,
                 caustics: q["caustics"].as_bool().unwrap(),
                 denoise: q["denoise"].as_bool().unwrap(),
-                fast_denoise,
-                half_resolution_guides: !explicit_full,
+                half_resolution_guides: true,
                 custom,
+                high: q["preset"] == "high",
             }
             .validate()?,
         ))
     }
     fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
-        self.scene_for(request, false)
+        self.scene_for(request, None)
     }
-    fn moving_scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
-        self.scene_for(request, true)
+    fn moving_scene(&self, request: &SceneRequest, held: &[MeshInstance]) -> Result<SceneInput, String> {
+        self.scene_for(request, Some(held))
     }
 }
 impl DocumentSource {
-    /// `moving` is for a picture that will not stay, see `moving_scene`.
-    fn scene_for(&self, request: &SceneRequest, moving: bool) -> Result<SceneInput, String> {
+    /// `held` is for a picture that will not stay, see `moving_scene`.
+    fn scene_for(&self, request: &SceneRequest, held: Option<&[MeshInstance]>) -> Result<SceneInput, String> {
         let r = self.resolve(request)?;
         let c = &r.scene["camera"];
         let cp = &c["p"];
@@ -1508,11 +1540,24 @@ impl DocumentSource {
         let mut materials: Vec<GpuMaterial> = vec![];
         let mut map_layers = vec![];
         let mut map_indices = HashMap::new();
-        for object in r.scene["objects"]
-            .as_array()
-            .ok_or("Studio scene has no objects")?
-        {
+        let objects = r.scene["objects"].as_array().ok_or("Studio scene has no objects")?;
+        let entries: Vec<_> = match held {
+            Some(held) => {
+                let shown = self.shown.lock().map_err(|_| "Studio object list poisoned")?;
+                shown.get(&request.composition).map(|shown| shown.with_departed(&r, held))
+            }
+            None => None,
+        }
+        .unwrap_or_else(|| (0..objects.len()).map(Ok).collect());
+        let mut shown = departed::Shown::default();
+        let mut gone: Vec<&departed::ShownObject> = vec![];
+        for entry in &entries {
+            let (object, owner) = match entry {
+                Ok(index) => (&objects[*index], &*r),
+                Err(left) => (left.object(), left.scene()),
+            };
             let id = object["id"].as_str().ok_or("Studio object has no ID")?;
+            let seconds = entry.as_ref().map_or_else(|left| left.seconds, |_| pose_time(request, id));
             let checkpoint = (
                 instances.len(),
                 materials.len(),
@@ -1546,7 +1591,7 @@ impl DocumentSource {
                     subsurface: n(p, "subsurface", 0.),
                     ..Material::dielectric(color(p, "color", "#C7C4FF"), n(p, "roughness", 0.4))
                 };
-                let world = *r
+                let world = *owner
                     .model_worlds
                     .get(id)
                     .ok_or("Studio object has no evaluated world transform")?;
@@ -1605,7 +1650,7 @@ impl DocumentSource {
                     }
                     let parts = resource
                         .parts_with_overrides(
-                            pose_time(request, id),
+                            seconds,
                             &object["parts"],
                         )
                         .map_err(|e| e.to_string())?;
@@ -1795,7 +1840,7 @@ impl DocumentSource {
                     materials.push(gpu);
                     instances.push(MeshInstance {
                         layer: id.into(),
-                        mesh: if code::is(object) { code::empty() } else { self.object_mesh(&r, object)? },
+                        mesh: if code::is(object) { code::empty() } else { self.object_mesh(owner, object)? },
                         material: materials.len() - 1,
                         material_palette: None,
                         attributes: None,
@@ -1825,12 +1870,31 @@ impl DocumentSource {
                 scene.materials.truncate(checkpoint.2);
                 map_layers.truncate(checkpoint.3);
                 map_indices.retain(|_, index| *index < checkpoint.3);
+                if entry.is_err() {
+                    continue;
+                }
                 failures.push(pm_render::LayerFailure {
                     composition: request.composition.clone(),
                     layer: id.into(),
                     message,
                 });
             }
+            match entry {
+                Ok(index) if held.is_some() => {
+                    shown.note(id, &r, *index, seconds, &instances[checkpoint.0..]);
+                }
+                Ok(_) => {}
+                Err(left) => {
+                    shown.keep(left.clone());
+                    gone.push(left);
+                }
+            }
+        }
+        if held.is_some() {
+            self.shown
+                .lock()
+                .map_err(|_| "Studio object list poisoned")?
+                .insert(request.composition.clone(), shown);
         }
         let fill = code::apply(
             &r,
@@ -1839,17 +1903,19 @@ impl DocumentSource {
             &mut materials,
             &request.composition,
             &mut failures,
-            moving,
+            held.is_some(),
         )?;
+        let left: Vec<_> = gone.iter().map(|left| left.object()).collect();
         scatter::apply(
             self,
             &r,
             &scene,
+            &left,
             &mut instances,
             &request.composition,
             &mut failures,
         )?;
-        material_policy::apply(&r, &mut instances, &mut scene, &mut materials)?;
+        material_policy::apply(&r, &left, &mut instances, &mut scene, &mut materials)?;
         self.add_extrusions(
             request,
             &mut scene,
@@ -1859,13 +1925,14 @@ impl DocumentSource {
             &mut map_indices,
             &mut failures,
         )?;
+        let hidden = departed::hide(&left, &mut instances, &mut scene.materials, &mut materials);
         let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         {
             let mut bounds_cache = self
                 .mesh_bounds
                 .lock()
                 .map_err(|_| "Studio mesh bounds cache poisoned")?;
-            for instance in &instances {
+            for (_, instance) in instances.iter().enumerate().filter(|(i, _)| !hidden.contains(i)) {
                 let ptr = Arc::as_ptr(&instance.mesh) as usize;
                 let (a, z) = if let Some((_, bounds)) = bounds_cache.get(&ptr) {
                     *bounds
@@ -2266,6 +2333,74 @@ mod immutable_mesh_cache_tests {
                 assert_eq!(scene.scene.extra_lights[0].u[1..3], expected, "{kind} at {second}s");
             }
         }
+    }
+
+    /// The models around one that leaves stay loaded while the scene plays, and
+    /// only then. It shows, lights and measures nothing meanwhile.
+    #[test]
+    fn a_departed_object_keeps_its_place_in_a_moving_scene() {
+        use pm_scene3d::{schema::Role, service::new_layer};
+        use serde_json::json;
+        let mut comp = json!({"id":"test","w":640,"h":360,"fps":30,"dur":3,"layers":[]});
+        for (id, primitive, dur) in [("first", "box", 3), ("lamp", "sphere", 1), ("last", "torus", 2), ("late", "box", 1)] {
+            let mut layer = new_layer(
+                &comp, id, id, Role::Object,
+                json!({"object":{"source":{"primitive":primitive},"material":{"p":{"emissive":"#FFFFFF"}}}}),
+                json!({}), true, None, 0.,
+            ).unwrap();
+            // Below the others: it would lower the floor.
+            layer["p"]["position.y"] = json!({"v": if id == "lamp" { -500 } else { 0 }});
+            (layer["from"], layer["dur"]) = (json!(if id == "late" { 2 } else { 0 }), json!(dur));
+            comp["layers"].as_array_mut().unwrap().push(layer);
+        }
+        let doc = pm_kernel::DocumentStore::new_untitled(pm_scene3d::to_model(&json!({
+            "id":"project", "compId":"test", "comps":{"test":comp}
+        }))).snapshot().document;
+        let at = |seconds: f64| SceneRequest {
+            composition: "test".into(), revision: doc.revision(),
+            ticks: (seconds * pm_protocol::common::TICKS_PER_SECOND as f64) as i64,
+            width: 640, height: 360, still: None,
+        };
+        let source = DocumentSource::new(doc.clone(), Default::default());
+        let layers = |scene: &SceneInput| -> Vec<String> {
+            let mut layers: Vec<_> = scene.instances.iter().map(|i| i.layer.clone()).collect();
+            layers.dedup();
+            layers
+        };
+        let size = |i: &MeshInstance| i.world.0[..3].iter().map(|v| v.abs()).sum::<f32>();
+        let all = source.moving_scene(&at(0.5), &[]).unwrap();
+        assert_eq!(all.instances.len(), 3);
+        let order = layers(&all);
+        let lamp = order.iter().position(|id| id == "lamp").unwrap();
+
+        let without = source.scene(&at(1.5)).unwrap();
+        assert_eq!(without.instances.len(), 2);
+        let kept = source.moving_scene(&at(1.5), &all.instances).unwrap();
+        assert_eq!(kept.instances.len(), 3);
+        for (now, before) in kept.instances.iter().zip(&all.instances) {
+            assert!(Arc::ptr_eq(&now.mesh, &before.mesh));
+            assert_eq!(now.material, before.material);
+        }
+        assert_eq!(layers(&kept), layers(&without));
+        assert!(size(&kept.instances[lamp]) < 1e-3 * size(&all.instances[lamp]));
+        kept.instances[lamp].world.validate().unwrap();
+        assert_eq!(kept.materials.as_ref().unwrap()[kept.instances[lamp].material].emit[..3], [0.; 3]);
+        assert_eq!(kept.view.floor_y, without.view.floor_y);
+
+        // It is back, as when a loop starts over.
+        let again = source.moving_scene(&at(0.5), &kept.instances).unwrap();
+        assert_eq!(layers(&again), order);
+        assert!(again.instances.iter().zip(&all.instances).all(|(a, b)| a.world.0 == b.world.0));
+
+        // A service that loaded the scene without it does not load it now.
+        let other = source.moving_scene(&at(1.5), &without.instances).unwrap();
+        assert_eq!(other.instances.len(), 2);
+
+        // Something new comes: everything is loaded anyway.
+        source.moving_scene(&at(0.5), &[]).unwrap();
+        let new = source.moving_scene(&at(2.5), &all.instances).unwrap();
+        assert_eq!(new.instances.len(), 2);
+        assert_eq!(layers(&new).len(), 2);
     }
 
     /// Motion blur on one layer under a moving camera: the rest of the picture

@@ -6505,6 +6505,71 @@ fn older_electron_singleton_is_detected_without_writing_its_profile() {
     assert!(!older_electron_running(&dir.0));
 }
 #[test]
+fn save_as_retires_the_locked_copy_warning_only_after_success() {
+    let dir = common::TempDir::new("copy-save-as");
+    let profile = dir.path("native");
+    let source = dir.path("original.pmv");
+    let target = dir.path("mine.pmv");
+    fs::write(&source, PROJECT).unwrap();
+    let _lock = lock_project(&user_lock_root(), &source).unwrap();
+    let mut k = kernel(&profile);
+    let (session, decision) = open_file(&mut k, &source);
+    assert_eq!(decision, OpenDecision::AsCopy(CopyReason::Locked));
+    edit(&mut k, "P", 20.);
+    assert!(
+        k.prepare_session_save(session.clone(), Some(source.clone()), true)
+            .is_err()
+    );
+    let warning = k
+        .session_metadata("P")
+        .unwrap()
+        .metadata
+        .get("copyOf")
+        .cloned()
+        .unwrap();
+
+    let plan = k
+        .prepare_session_save(session.clone(), Some(target.clone()), false)
+        .unwrap();
+    assert_eq!(
+        k.session_metadata("P").unwrap().metadata.get("copyOf"),
+        Some(&warning)
+    );
+    k.finish_session_save(plan.run()).unwrap();
+    let check_file = |k: &Kernel| {
+        let current = k.session_metadata("P").unwrap();
+        assert!(matches!(current.destination, SessionDestination::File(path) if path == target));
+        assert!(current.metadata.get("copyOf").is_none());
+        assert!(k.state().ui["P"].session.get("copyOf").is_none());
+    };
+    check_file(&k);
+    edit(&mut k, "P", 35.);
+    k.shell(ShellCall::Save(session.clone())).unwrap();
+    k.shell(ShellCall::Close(session)).unwrap();
+    let mut stored = LibraryStore::open(&profile)
+        .read("projectMeta.P")
+        .unwrap()
+        .unwrap();
+    assert!(stored.get("copyOf").is_none());
+    assert_eq!(fs::read_to_string(&source).unwrap(), PROJECT);
+
+    // Reproduce a previous build's file entry with the obsolete warning.
+    drop(k);
+    stored.as_object_mut().unwrap().insert("copyOf", warning);
+    let w = writer(&profile);
+    w.set("projectMeta.P", stored).unwrap();
+    w.flush().unwrap();
+    drop(w);
+    let mut k = kernel(&profile);
+    let (_, decision) = open_file(&mut k, &target);
+    assert_eq!(decision, OpenDecision::Writable);
+    check_file(&k);
+    assert_eq!(
+        common::opacity_of(k.project("P").unwrap().store(), "layer0"),
+        Some(35.)
+    );
+}
+#[test]
 fn a_locked_file_opens_as_a_named_copy_and_never_saves_over_the_source() {
     let dir = common::TempDir::new("locked-copy");
     let file = dir.path("original.pmv");

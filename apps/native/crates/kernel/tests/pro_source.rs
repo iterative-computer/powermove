@@ -1,6 +1,5 @@
-mod common;
-#[path = "pro_fixture.rs"]
-mod fixture;
+use crate::common;
+use crate::pro_fixture as fixture;
 use fixture::*;
 use pm_kernel::commands::pro_edit::TrackTarget;
 use pm_kernel::commands::pro_links::{ProLinkCommand, linked_selection, sync_badges};

@@ -121,7 +121,7 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
             "render_frames" => &["measure"],
             "probe_media" | "media_contact_sheet" => &["path"],
             "media_waveform" => &["path", "spans", "beats", "align"],
-            "export_video" => &["stems", "bitrateKbps", "targetMegabytes", "at"],
+            "export_video" => &["stems", "bitrateKbps", "targetMegabytes", "at", "start", "end", "layers"],
             "export_captions" => &["sentences", "translate", "rules", "path", "replace", "returnCues"],
             _ => &[],
         };
@@ -237,7 +237,7 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
 
 #[test]
 fn export_quality_is_a_separate_validated_job_option() {
-    let args = json!({"studioQuality":{"preset":"final","maxSamples":512}});
+    let args = json!({"studioQuality":{"maxSamples":512}});
     catalog::validate("export_video", &args).unwrap();
     assert_eq!(
         pm_mcp::services::VideoOptions::parse(&args)
@@ -247,7 +247,8 @@ fn export_quality_is_a_separate_validated_job_option() {
     );
     for quality in [
         json!("unknown"),
-        json!("production"),
+        json!("draft"),
+        json!({"preset":"draft"}),
         json!({"maxSamples":4097}),
         json!({"denoise":7}),
         json!({"unknown":true}),
@@ -480,10 +481,10 @@ fn environment_and_quality_ops_reach_the_kernel_and_readback() {
     ));
     ok(session.call(
         "edit_3d",
-        json!({"operation":"set_render_quality","preset":"preview"}),
+        json!({"operation":"set_render_quality","patch":{"maxSamples":256}}),
     ));
     let result = ok(session.call("get_3d_scene", json!({})));
-    assert_eq!(result["scene"]["studioQuality"]["preset"], "preview");
+    assert_eq!(result["scene"]["studioQuality"]["maxSamples"], 256);
     assert!(
         result["channels"]
             .as_array()
@@ -570,6 +571,24 @@ fn video_render_scale_is_explicit_validated_and_defaults_to_full_size() {
         assert!(catalog::validate("export_video",&args).is_err());
         assert!(VideoOptions::parse(&args).is_err());
     }
+}
+
+#[test]
+fn a_high_export_is_asked_for_by_name_and_never_kept_in_the_project() {
+    use pm_mcp::{catalog, services::VideoOptions};
+    let args = json!({"studioRender": "high"});
+    catalog::validate("export_video", &args).unwrap();
+    let quality = VideoOptions::parse(&args).unwrap().studio_quality.unwrap();
+    let standard = pm_scene3d::quality::standard();
+    assert_eq!(pm_scene3d::quality::resolve(&standard, &quality).unwrap(), pm_scene3d::quality::high());
+    for off in [json!({}), json!({"studioRender": "fast"})] {
+        assert_eq!(VideoOptions::parse(&off).unwrap().studio_quality, None);
+    }
+    assert!(VideoOptions::parse(&json!({"studioRender": "high", "studioQuality": {"maxSamples": 64}})).is_err());
+    let f = Fixture::new();
+    let mut s = f.session();
+    let reply = s.call("edit_3d", json!({"operation":"set_render_quality","preset":"high"}));
+    assert!(reply["isError"] == true, "{reply}");
 }
 
 #[test]
@@ -906,4 +925,37 @@ fn procedural_geometry_invalid_color_or_track_cannot_partially_edit_a_scene() {
         "positions":[0,0,0,1,0,0,0,1,0],"colors":[1,0,0]
     }}}});
     assert_eq!(s.call("edit_3d", bad)["isError"], true);
+}
+/// The studio lighting calls `pm.scene3d.edit`'s declaration writes out are
+/// taken as written there.
+#[test]
+fn the_documented_lighting_calls_work() {
+    let f = Fixture::new();
+    let mut s = f.session();
+    let mut edit = |args: Value| ok(s.call("edit_3d", args));
+    edit(json!({"operation":"add_object","id":"model","object":{"source":{"primitive":"sphere"}}}));
+    edit(json!({"operation":"add_camera","id":"cam","camera":{"camera":{"p":{"z":6}}}}));
+    edit(json!({"operation":"set_camera","target":"cam","patch":{"p":{"x":1,"y":2,"z":6,"targetX":0,"targetY":0,"targetZ":0,"fov":30}}}));
+    edit(json!({"operation":"set_world","world":{"mode":"sky","preset":"studio","p":{"visible":false,"intensity":0.5,"rotation":30}}}));
+    for preset in ["clear-noon", "golden-hour", "overcast", "blue-hour", "night"] {
+        edit(json!({"operation":"set_world","world":{"mode":"sky","preset":preset}}));
+    }
+    edit(json!({"operation":"set_world","world":{"mode":"none"}}));
+    edit(json!({"operation":"light_highlight","at":[0,0,1],"normal":[0,0,1],"size":1,"intensity":4,"distance":3,"color":"#FFFFFF","name":"Streak"}));
+    for preset in ["rim_left", "rim_right", "top", "edge_card", "strip"] {
+        edit(json!({"operation":"light_preset","target":"model","preset":preset,"intensity":5,"temperature":5600,"name":preset}));
+    }
+    edit(json!({"operation":"add_light","id":"key","light":{"type":"area","p":{"x":1,"y":2,"z":3,"targetX":0,"targetY":0,"targetZ":0,"width":0.2,"height":2,"intensity":5,"color":"#FFFFFF"}}}));
+    edit(json!({"operation":"aim_light","target":"key","at":[0,1,0]}));
+    edit(json!({"operation":"soften","target":"key","amount":1.5}));
+    for preset in ["anodized", "brushed", "polished", "gold", "glass", "frosted", "lacquer", "soft-touch", "ceramic", "rubber", "screen"] {
+        edit(json!({"operation":"apply_material","target":"model","preset":preset}));
+    }
+    edit(json!({"operation":"auto_studio","target":"model"}));
+    edit(json!({"operation":"set_studio","on":false}));
+    ok(s.call("apply_commands", json!({"commands":[{"type":"set_layer","target":"key","patch":{"parent":"cam"}}]})));
+    let doc = f.read();
+    let key = doc["layers"].as_array().unwrap().iter().find(|l| l["id"] == "key").unwrap();
+    assert_eq!(key["parent"], "cam");
+    assert_eq!(key["d"]["data"]["light"]["p"]["width"]["v"].as_f64().map(|w| (w * 100.).round()), Some(30.));
 }

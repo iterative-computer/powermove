@@ -109,10 +109,10 @@ pub struct Lanes {
 
 /// A layer's swatch as the timeline colours it: its label colour when the
 /// timeline colours clips by label, else its kind's.
-fn swatch(kind: &str, label: Option<&str>, by_label: bool) -> String {
+fn swatch(kind: &str, definition: Option<&str>, label: Option<&str>, by_label: bool) -> String {
     label
         .filter(|label| by_label && pm_design::Labels::NAMES.contains(label))
-        .map_or_else(|| pm_panel_timeline::render::Label::for_kind(kind).name().to_owned(), str::to_owned)
+        .map_or_else(|| pm_panel_timeline::render::Label::for_layer(kind, definition).name().to_owned(), str::to_owned)
 }
 
 pub fn lanes(model: &pm_panel_timeline::TimelineModel) -> Lanes {
@@ -122,7 +122,7 @@ pub fn lanes(model: &pm_panel_timeline::TimelineModel) -> Lanes {
         .index
         .layers
         .iter()
-        .map(|l| (l.id.clone(), swatch(&l.kind, l.label_color.as_deref(), by_label)))
+        .map(|l| (l.id.clone(), swatch(&l.kind, l.definition.as_deref(), l.label_color.as_deref(), by_label)))
         .collect();
     let lanes = layout
         .display_order()
@@ -166,13 +166,6 @@ pub fn card(run: &str, label: &str, layers: &[Value], before: &Before, lanes: &L
         .iter()
         .filter_map(|l| Some((l["id"].as_str()?, l)))
         .collect();
-    let swatch_of = |id: &str, kind: &str| {
-        lanes
-            .labels
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| swatch(kind, None, false))
-    };
     let row = |l: &Value, kind: Kind, lines: Vec<String>| {
         let id = l["id"].as_str().unwrap_or_default();
         let layer_type = l["type"].as_str().unwrap_or("layer").to_owned();
@@ -184,7 +177,9 @@ pub fn card(run: &str, label: &str, layers: &[Value], before: &Before, lanes: &L
                 .filter(|n| !n.trim().is_empty())
                 .map_or_else(|| layer_type.clone(), str::to_owned),
             kind,
-            label: swatch_of(id, &layer_type),
+            label: lanes.labels.get(id).cloned().unwrap_or_else(|| {
+                swatch(&layer_type, l["d"]["definition"].as_str(), None, false)
+            }),
             layer_type,
             lines,
             from,

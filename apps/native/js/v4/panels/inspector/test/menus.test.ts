@@ -221,3 +221,37 @@ test("Text Animator Add menu dispatches chosen property or effect control and re
     false,
   );
 });
+
+test("copy and paste are scoped to the menu's original selection", async () => {
+  const f = menuFixture();
+  await f.session.start();
+  f.session.nativeRequest({
+    type: "row-menu",
+    anchor: 1,
+    row: "opacity",
+    items: rowMenu({ ...f.session.row("opacity")!, copyable: true }),
+  });
+  f.choose("copy-settings");
+  await flush();
+  const request = {
+    type: "section-menu" as const,
+    section: "transform",
+    anchor: 2,
+    items: [{ label: "Paste Settings", action: "paste-settings" as const, enabled: true }],
+  };
+  f.session.nativeRequest(request);
+  f.choose("paste-settings");
+  await flush();
+  f.session.nativeRequest(request);
+  if (f.model.value.target.kind === "layers") f.model.value.target.key = "b";
+  f.publish();
+  await f.session.settled();
+  f.choose("paste-settings");
+  await flush();
+  expect(f.model.intents).toEqual([
+    { type: "copy-settings", property: "opacity", target: "a" },
+    { type: "paste-settings", section: "transform", target: "a" },
+  ]);
+  expect(f.errors).toEqual([]);
+  await f.session.dispose();
+});

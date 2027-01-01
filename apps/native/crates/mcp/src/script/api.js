@@ -213,6 +213,7 @@
     if (!item) return parts.join(" | ");
     const props = item.properties ?? [];
     const effects = item.effects ?? [];
+    const expressed = (p) => `expression ${outlineValue(p.expression)}${p.error ? ` (fails: ${p.error})` : ""}`;
     const keyed = (p) => {
       const keys = p.keyframes ?? [];
       const at = (k) => `${num3(k.compositionTime ?? k.time)}s ${outlineValue(k.value)}`;
@@ -236,14 +237,14 @@
       if (studio && !(p.keyframes ?? []).length && !p.expression && (p.value === OUTLINE_3D[p.path.replace(/^m\./, "")]
         || p.path.startsWith("camera.target") && item.content.data?.camera?.autoOrient === "off")) continue;
       if ((p.keyframes ?? []).length) changed.push(`${p.path} ${keyed(p)}`);
-      else if (p.expression) changed.push(`${p.path} expression ${outlineValue(p.expression)}`);
+      else if (p.expression) changed.push(`${p.path} ${expressed(p)}`);
       else if (p.value !== (OUTLINE_DEFAULTS[p.path] ?? 0) && p.value !== null && p.value !== undefined) changed.push(`${p.path} ${outlineValue(p.value)}`);
     }
     if (changed.length) parts.push(changed.join(", "));
     for (const e of effects) {
       const info = effectInfo(e.type);
       const set = props.filter((p) => p.path.startsWith(`${e.id}.`)).filter((p) => (p.keyframes ?? []).length || p.expression || p.value !== info?.params.find((q) => q.key === p.path.slice(e.id.length + 1))?.default)
-        .map((p) => `${p.path.slice(e.id.length + 1)} ${(p.keyframes ?? []).length ? keyed(p) : p.expression ? `expression ${outlineValue(p.expression)}` : outlineValue(p.value)}`);
+        .map((p) => `${p.path.slice(e.id.length + 1)} ${(p.keyframes ?? []).length ? keyed(p) : p.expression ? expressed(p) : outlineValue(p.value)}`);
       parts.push(`effect ${e.type} (${e.id}${e.enabled === false ? ", off" : ""})${set.length ? `: ${set.join(", ")}` : ""}`);
     }
     for (const edge of ["in", "out"]) if (item.transitions?.[edge]) parts.push(`transition ${edge} ${item.transitions[edge].type ?? ""} ${num3(item.transitions[edge].dur ?? 0)} s`);
@@ -458,11 +459,13 @@
   const control = (op, args = {}) => JSON.parse(raw("script.control", JSON.stringify({ op, args })));
   // Built-ins that ship their source as an extension (fork_builtin_extension).
   // Settings ships source too but is reserved for Powermove.
-  const UI_FORKS = ["timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "agent", "export", "toolbar", "status-bar"];
+  const UI_SCREENS = ["home", "recents", "trash", "store"];
+  const UI_FORKS = [...UI_SCREENS, "panel-header", "timeline", "inspector", "layer-effects", "viewer", "assets", "fxbrowser", "color", "easing", "outliner", "agent", "export", "toolbar", "status-bar"];
   // Native panels with no shipped extension source (pm_shell::layout::PANELS less the forkable ones).
   const UI_NATIVE = ["gradient-controls", "takes", "shader", "perf", "notes", "scopes", "mixer", "captions", "transcript", "workspaces"];
   // The v4 extension API (api/v4/builtin.ts) that reaches each surface without forking it.
   const UI_EXTEND = {
+    ...Object.fromEntries(UI_SCREENS.map(id => [id, `pm.controls.mount on screen.${id}, screen.${id}.sidebar or screen.${id}.content. Fork ${id} to write a complete ScreenView with live state and actions. Recents and Trash override Home.`])),
     timeline: "timeline.chrome({ rowHeight, clipRadius, gutterWidth, rulerHeight, keyframeSize }), timeline.paint(clips => shapes) for clip colour and marks, slots timeline.toolbar|header|top|bottom|footer, menus timeline:context",
     viewer: "overlays.viewer, tools.register (viewer tools and gizmos), slots viewer.hud|top|bottom|controls.left|controls.right, menus viewer:context",
     inspector: "slots inspector.header|top|bottom, menus inspector:context",
@@ -471,6 +474,7 @@
     fxbrowser: "effects.register, transitions.register, slots effects.top|bottom, menus effects:context",
     color: "slots color.top|bottom",
     easing: "slots easing.top|bottom",
+    outliner: "slots outliner.top|bottom",
     agent: "slots agent.toolbar|top|bottom",
     export: "slots export.top|bottom",
     workspace: "workspace.openPanel|closePanel|focusPanel|setLayout in an extension; or pm.ui.place",
@@ -492,6 +496,7 @@
           : c === "shortcuts" ? "keymap"
             : null;
   const UI_CHROME = [
+    ...UI_SCREENS.map(id => [id, "screen", id[0].toUpperCase() + id.slice(1), { read: true, act: false, place: false, fork: true, extend: true }, [UI_EXTEND[id]]]),
     ["workspace", "workspace", "Workspace (dock layout)", { read: true, act: false, place: true, fork: false, extend: true }, ["The layout is data, not code: write it whole with pm.ui.place(\"workspace\", layout)."]],
     ["keymap", "keymap", "Keyboard Shortcuts", { read: true, act: true, place: false, fork: false, extend: true }, ["Keys are data: pm.ui.bind(keys, command). Not a panel to place."]],
     ["commands", "commands", "Commands (menu bar, palette, keys)", { read: true, act: true, place: false, fork: false, extend: true }, ["Commands on the person's view and transport answer ran:false (pm.ui.present on an explicit ask). Add new ones with commands.register in an extension."]],
@@ -500,9 +505,46 @@
     ["statusBar", "statusBar", "Status bar", { read: true, act: false, place: false, fork: true, extend: true }, ["Fork status-bar to edit its source, or use statusBar.contribute / statusBar.modify in an extension."]],
     ["themes", "themes", "Themes and looks", { read: true, act: false, place: false, fork: false, extend: true }, ["A look is an extension: themes.register + themes.activate (reversible on disable); timeline.chrome for timeline geometry."]],
     ["settings", "settings", "Settings", { read: true, act: true, place: false, fork: false, extend: false }, ["Reserved for Powermove: read it as data; the keymap is its writable part (pm.ui.bind). Other settings are the person's to change."]],
-    ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, ["Not a panel itself: place the panels an extension adds by their ids; the Store panel places like any other."]],
+    ["extensions", "extensions", "Extensions", { read: true, act: true, place: false, fork: true, extend: true }, ["Place extension panels by their ids. Customize the Store screen through the store fork or screen.store mounts."]],
   ];
   const uiCommands = (call) => (call("list_commands", {}).commands ?? []);
+  // Writes or edits staged files. Everything that can be done is; what cannot
+  // is one error saying where, so only that is sent again.
+  const extensionFiles = (op, entries) => {
+    const wrong = [], done = [];
+    for (const [path, args] of entries) {
+      const r = control(`extensions.files.${op}`, { path, ...args });
+      done.push(path);
+      for (const f of r.failed ?? []) wrong.push(`${path}, ${f}`);
+      for (const p of r.problems ?? []) wrong.push(`${path} does not parse, ${p}`);
+    }
+    if (wrong.length) fail(`${wrong.join("\n")}\nEverything else was written and stays: mend only this with pm.extensions.edit.`);
+    return done;
+  };
+  // What publishing did, about the extensions it published: the app's other
+  // diagnostics are not this run's to carry.
+  const publishedBriefly = (r, changes) => {
+    const plain = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const ids = changes.filter((c) => c.action !== "removed").map((c) => c.id);
+    const rows = (r.health ?? []).filter((row) => ids.includes(row.id));
+    const live = rows.find((row) => row.nativeDiagnostics)?.nativeDiagnostics;
+    const health = {};
+    for (const row of rows) {
+      const states = Object.values(row.health ?? {}).filter((h) => h && typeof h === "object");
+      const bad = states.filter((h) => h.state !== "ok");
+      health[row.id] = row.enabled === false ? "off" : bad.length ? bad.map((h) => h.error ?? h.message ?? h.state).join("; ") : "ok";
+    }
+    const errors = (live?.errors ?? []).filter((e) => ids.some((id) => ` ${plain(e.source)} ${plain(e.message)} `.includes(` ${plain(id)} `))).map((e) => e.message);
+    return {
+      changeSetId: r.changeSetId ?? null,
+      published: changes.map((c) => `${c.id} ${c.action}`),
+      health,
+      // Each new effect drawn over a reference clip: whether it changed the
+      // picture, or left it black or broken.
+      ...(r.probes ? { probes: r.probes } : {}),
+      ...(errors.length ? { errors: [...new Set(errors)].slice(0, 5) } : {}),
+    };
+  };
   const uiNorm = (k) => String(k).toLowerCase().replace(/\s+/g, "");
 
   const stateCall = (args) => JSON.parse(raw("script.state", JSON.stringify(args)));
@@ -715,7 +757,7 @@
         layer: t.layer ? { ...t.layer, name: t.layer.name ?? "" } : null,
         createdAt: when(t.createdAt), updatedAt: when(t.updatedAt), resolvedBy: t.resolvedBy ?? null,
         drawing: t.drawing === true,
-        files: (t.files ?? []).map((f) => ({ name: f.name ?? "", type: f.type ?? "", path: f.path ?? "", note: f.note ?? null })),
+        files: (t.files ?? []).map((f) => ({ name: f.name ?? "", type: f.type ?? "", path: f.path ?? "", note: f.note ?? null, ...(f.messageId ? { messageId: f.messageId } : {}) })),
         messages: (t.messages ?? []).map((m) => ({ id: m.id, author: m.author === "agent" ? "agent" : "user", name: m.name ?? "", text: m.text ?? "", at: when(m.at) })),
       }));
     };
@@ -1678,7 +1720,7 @@
       return {
         ...layer(s),
         // A list, and each property under its own path too.
-        properties: ((all) => Object.assign(all, Object.fromEntries(all.map((p) => [p.path, p]))))(props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null }))),
+        properties: ((all) => Object.assign(all, Object.fromEntries(all.map((p) => [p.path, p]))))(props.map((p) => ({ path: p.path, value: p.value, keyframes: (p.keyframes ?? []).map((k) => ({ time: k.compositionTime ?? k.time, value: k.value })), expression: p.expression ?? null, ...(p.error ? { error: p.error } : {}) }))),
         // Each effect's parameters as set now (w259: an agent could change
         // a look but not read what it was): keyed ones say so in `animated`.
         effects: (item.effects ?? []).map((e) => {
@@ -9700,7 +9742,12 @@
         get: async (layerId, path) => (await getLayers(layerId)).properties[path] ?? fail(`Layer "${layerId}" has no property "${path}".`),
         set: async (layerId, path, value, o = {}) =>
           void (await one({ type: "set_property", target: layerId, path, value, ...(o.time !== undefined ? { time: o.time } : {}), ...(o.mode ? { mode: o.mode } : {}), ...(o.ease !== undefined ? { ease: ease(o.ease) } : {}), ...(o.hold !== undefined ? { hold: o.hold } : {}), ...(o.preserveHandEdits !== undefined ? { preserveHandEdits: o.preserveHandEdits } : {}) })),
-        expression: async (layerId, path, expression) => void (await one({ type: "set_expression", target: layerId, path, expression })),
+        expression: async (layerId, path, expression) => {
+          await one({ type: "set_expression", target: layerId, path, expression });
+          // One that fails leaves the property as it was: say so, don't pass it off as set.
+          const { error } = (expression && (await getLayers(layerId)).properties[path]) || {};
+          if (error) fail(`The expression ${JSON.stringify(expression)} doesn't work on ${path}, which would keep its old value: ${error}`);
+        },
       },
       keyframes: {
         set: async (layerId, path, keys, o) =>
@@ -10454,9 +10501,9 @@
           const { composition, path, readback, captionRules, ...rest } = o;
           if (path !== undefined) {
             if (typeof path !== "string" || !path.trim()) fail("pm.exports.video({ path }): a file name such as \"Reel 1.mp4\".");
-            const m = /^(.*?)(?:\.(mp4|mov|webm|wav|m4a|mp3|png|jpe?g))?$/i.exec(path.trim().split("/").pop());
+            const m = /^(.*?)(?:\.(mp4|mov|webm|gif|wav|m4a|mp3|png|jpe?g))?$/i.exec(path.trim().split("/").pop());
             if (m[1] && rest.name === undefined) rest.name = m[1].slice(0, 120);
-            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm", wav: "wav", m4a: "m4a", mp3: "mp3", png: "png", jpg: "jpeg", jpeg: "jpeg" }[m[2].toLowerCase()];
+            if (m[2] && rest.format === undefined) rest.format = { mp4: "mp4", mov: "prores", webm: "webm", gif: "gif", wav: "wav", m4a: "m4a", mp3: "mp3", png: "png", jpg: "jpeg", jpeg: "jpeg" }[m[2].toLowerCase()];
           }
           // Caption files re-cut to delivery rules: written beside the file
           // by export_captions once it exists.
@@ -10512,16 +10559,26 @@
         write: async (files) => {
           const entries = Object.entries(files ?? {});
           if (!entries.length) fail("pm.extensions.write takes { \"<extension id>/<file>\": \"its text\" }.");
-          for (const [path, content] of entries) {
-            control("extensions.files.write", { path, text: typeof content === "string" ? content : JSON.stringify(content, null, 2) });
-          }
-          return entries.map(([path]) => path);
+          return extensionFiles("write", entries.map(([path, content]) => [path, { text: typeof content === "string" ? content : JSON.stringify(content, null, 2) }]));
         },
-        read: async (path) => control("extensions.files.read", { path }).text,
+        edit: async (files, edits) => {
+          const entries = typeof files === "string" ? [[files, edits]] : Object.entries(files ?? {});
+          if (!entries.length || entries.some(([, list]) => !list || typeof list !== "object")) fail("pm.extensions.edit takes (path, edits) or { path: edits }, each edit { find, replace }, { part, replace }, { import } or { end }.");
+          return extensionFiles("edit", entries.map(([path, list]) => [path, { edits: Array.isArray(list) ? [...list] : [list] }]));
+        },
+        read: async (path, parts) => control("extensions.files.read", { path, ...(parts === undefined ? {} : { parts: Array.isArray(parts) && !(parts.length === 2 && parts.every((n) => typeof n === "number")) ? [...parts] : [parts] }) }).text,
+        outline: async (path) => control("extensions.files.map", { path }).text,
+        search: async (path, text) => control("extensions.files.search", { path, text }).text,
         files: async (extension) => control("extensions.files.list", extension ? { path: extension } : {}).items.map((f) => f.path),
         validateEffect: (definition) => run("validate_effect", { definition }),
         updateSvg: async (l) => void call("update_svg_from_file", { layerId: l }),
-        publish: (a) => run("publish_extensions", a),
+        publish: async (a) => {
+          const list = a === undefined || a === null ? [] : typeof a === "string" ? [a] : Array.isArray(a) ? [...a] : a.extensions ?? [a];
+          const { changes, drafts } = control("extensions.files.changes", { extensions: list });
+          const waiting = drafts.length ? { drafts } : {};
+          if (!changes.length) return { published: [], ...waiting, note: "Already published with these files: nothing to change." };
+          return { ...publishedBriefly(call("publish_extensions", { extensions: changes }), changes), ...waiting };
+        },
         fork: (a) => run("fork_builtin_extension", a),
         rebase: (a) => run("stage_fork_rebase", a),
         store: {
@@ -10588,7 +10645,6 @@
         importJson: async (json, activate) => control("workspace.importJson", { json, ...(activate !== undefined ? { activate } : {}) }),
         export: async (id) => control("workspace.export", id ? { id } : {}),
         import: async (json, activate) => control("workspace.import", { json, ...(activate !== undefined ? { activate } : {}) }),
-        applyPreset: async (id) => control("workspace.applyPreset", { id }),
       },
       theme: {
         get: async () => control("theme.get", {}),
@@ -10633,6 +10689,21 @@
           set: async (panelId, patch) => control("chrome.panelHeaders.set", { panelId, patch }),
           clear: async (panelId) => control("chrome.panelHeaders.clear", panelId ? { panelId } : {}),
         },
+        name: {
+          set: async (name) => control("chrome.name.set", { name }),
+        },
+        tweaks: {
+          list: async () => control("interfaceMod.tweaks.list", {}),
+          mount: async (name, target, spec) => control("interfaceMod.tweaks.mount", { name, target, spec }),
+        },
+        interfaces: {
+          list: async () => control("interfaceMod.list", {}),
+          use: async (name, options) => control("interfaceMod.use", { ...options, name: name ?? null }),
+        },
+        window: {
+          get: async () => control("chrome.window.get", {}),
+          set: async (patch) => control("chrome.window.set", { patch }),
+        },
         statusBar: {
           get: async () => control("chrome.statusBar.get", {}),
           set: async (patch) => control("chrome.statusBar.set", { patch }),
@@ -10644,8 +10715,6 @@
       },
       keymap: {
         get: async () => control("keymap.get", {}),
-        presets: async () => control("keymap.presets", {}),
-        setPreset: async (id) => control("keymap.setPreset", { id }),
         bind: async (spec) => control("keymap.bind", spec),
         unbind: async (spec) => control("keymap.unbind", spec),
         conflicts: async () => control("keymap.conflicts", {}),
@@ -10668,7 +10737,6 @@
         get: async (target) => control("controls.get", target !== undefined ? { target } : {}),
         set: async (target, style) => control("controls.set", { target, style }),
         setMany: async (styles) => control("controls.setMany", { styles }),
-        preset: async (name) => control("controls.preset", { name }),
         mount: async (target, spec, mode) => control("controls.mount", { target, spec, ...(mode !== undefined ? { mode } : {}) }),
         unmount: async (target) => control("controls.unmount", { target }),
         reset: async (target) => control("controls.reset", target !== undefined ? { target } : {}),
@@ -10695,13 +10763,16 @@
             const fork = UI_FORKS.includes(p.id) ? p.id : null;
             const settings = p.id === "settings";
             const notes = [];
+            const has = l.window === p.id;
+            if (has) notes.push("It has the whole window (pm.chrome.window).");
+            else if (l.window && where) notes.push(`Behind ${l.window}, which has the whole window.`);
             if (settings) notes.push("Settings is reserved for Powermove: it can't be forked, replaced or placed by an agent.");
             else if (!fork) notes.push(UI_NATIVE.includes(p.id)
               ? "A native panel with no shipped extension source: build a replacement panel beside it, or extend it through its slots and header."
               : "An extension panel: change it by editing its extension in the staging folder and publishing it (built-in panels fork; extensions are already yours to edit).");
             return {
               id: p.id, kind: "panel", title: p.title ?? p.id,
-              state: where ? (where.collapsed ? "collapsed" : "shown") : "closed",
+              state: has ? "shown" : where ? (where.collapsed || l.window ? "collapsed" : "shown") : "closed",
               dock: where ? { id: where.id, index: where.index } : null,
               commands: of(p.id),
               can: { read: true, act: true, place: !settings, fork: !!fork, extend: !settings },
@@ -10711,14 +10782,14 @@
           const chrome = UI_CHROME.map(([id, kind, title, can, notes]) => ({
             id, kind, title, state: "live", dock: null,
             commands: id === "commands" || id === "menus" ? [] : of(id),
-            can: { ...can }, fork: id === "toolbar" ? "toolbar" : id === "statusBar" ? "status-bar" : null, extend: UI_EXTEND[id], notes: [...notes],
+            can: { ...can }, fork: kind === "screen" || id === "toolbar" ? id : id === "statusBar" ? "status-bar" : null, extend: UI_EXTEND[id], notes: [...notes],
           }));
           return [...panels, ...chrome];
         };
         const keymap = () => {
           const stored = uiCall({ op: "keymap" });
           const rows = uiCommands(call).filter((c) => (c.keys ?? []).length).map((c) => ({ command: c.command, args: c.args ?? [], label: c.label ?? c.command, keys: c.keys }));
-          return { preset: stored.keymap.preset, presets: stored.presets, own: stored.keymap.bindings ?? [], commands: rows };
+          return { preset: stored.keymap.preset, own: stored.keymap.bindings ?? [], commands: rows };
         };
         const bind = async (keys, command, args) => {
           if (typeof command !== "string" || !command) fail("pm.ui.bind(keys, command): name a command id from pm.ui.read(\"commands\").");
@@ -10802,6 +10873,13 @@
               const look = await call("get_panel_state", { panelId: "themes" });
               return { surface: id, extend: UI_EXTEND[id], themeMode: settings.themeMode ?? null, ...look,
                 note: "Themes live in the extensions that register them: edit their source in the staging folder and publish_extensions; Undo Extension Change reverts." };
+            }
+            case "home":
+            case "recents":
+            case "trash":
+            case "store": {
+              const screen = control("ui.tree", {}).regions.screens.find(s => s.id === id);
+              return { ...screen, surface: id, extend: UI_EXTEND[id] };
             }
             case "toolbar":
             case "statusBar": {

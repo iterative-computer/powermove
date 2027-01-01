@@ -33,7 +33,7 @@ pub fn shape(id: &str) -> Shape {
         "viewer" => Shape::Viewer,
         "timeline" => Shape::Timeline,
         "inspector" | "layer-effects" | "gradient-controls" | "color" => Shape::Fields,
-        "fxbrowser" | "captions" | "takes" => Shape::Search,
+        "fxbrowser" | "outliner" | "captions" | "takes" => Shape::Search,
         "assets" => Shape::Items,
         _ => Shape::Rows,
     }

@@ -85,6 +85,22 @@ pub(super) struct Focus {
 }
 
 impl Focus {
+    pub fn complete(&self) -> bool {
+        self.parts.len() <= MAX_PARTS
+    }
+    pub fn keep(&mut self, old: &Self, was: u32, count: u32, materials: &[u32]) {
+        let start = old.parts.partition_point(|p| p.first < was);
+        for p in old.parts[start..].iter().take_while(|p| p.first < was + count) {
+            self.parts.push(Part {
+                first: self.triangles + p.first - was,
+                material: materials[p.material as usize],
+                slanted: p.slanted.clone(),
+                ..*p
+            });
+        }
+        self.triangles += count;
+    }
+
     pub fn begin_triangles(&mut self, materials: &[GpuMaterial], geometries: &[RtGeometry]) {
         self.focusing = materials.iter().map(GpuMaterial::can_cast_caustics).collect();
         self.parts.clear();
@@ -132,6 +148,23 @@ impl Focus {
         }
     }
 
+    /// The mesh whose first triangle is `first` now has these instead.
+    pub fn replace_mesh(&mut self, first: u32, tris: &[GpuTri], positions: &[[f32; 4]]) {
+        if self.parts.len() > MAX_PARTS {
+            return;
+        }
+        let mut one = Self::default();
+        one.begin_triangles(&[], &[RtGeometry { first_vertex: 0, vertex_count: 3 * tris.len() as u32 }]);
+        one.focusing.clone_from(&self.focusing);
+        one.add_triangles(tris, positions);
+        for p in &mut one.parts {
+            p.first += first;
+        }
+        let from = self.parts.partition_point(|p| p.first < first);
+        let to = self.parts.partition_point(|p| p.first < first + tris.len() as u32);
+        self.parts.splice(from..to, one.parts);
+    }
+
     /// `placements` is empty for a scene in one piece.
     pub fn update(&mut self, materials: &[GpuMaterial], geometries: &[RtGeometry], placements: &[RtPlacement]) {
         self.targets.clear();
@@ -172,6 +205,13 @@ impl Focus {
             gather(&mut self.targets, LIMIT, &mut groups);
             self.targets = groups;
         }
+    }
+
+    /// The box around some triangles of one mesh, in its own space.
+    pub fn bounds(&self, first: u32, count: u32) -> Option<(Vec3, Vec3)> {
+        let start = self.parts.partition_point(|p| p.first < first);
+        let parts = self.parts[start..].iter().take_while(|p| p.first < first + count).filter(|_| self.complete());
+        parts.map(|p| (p.low, p.high)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
     }
 
     pub fn found(&self) -> bool {

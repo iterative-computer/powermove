@@ -54,6 +54,9 @@ pub enum Component {
     /// v1's gradient bar: a gradient's start to end colour, with its
     /// midpoint (one binding) a diamond dragged along the bar.
     GradientBar,
+    /// A ramp of colour stops (one binding): the ramp, and its stops under
+    /// it to place, drag, take off and recolour.
+    RampEditor,
 }
 impl Component {
     /// Original kit catalog, retained for consumers that enumerate its frozen recipes.
@@ -97,6 +100,7 @@ impl Component {
         Self::EaseThumbnail,
         Self::PointPad,
         Self::GradientBar,
+        Self::RampEditor,
     ];
     pub fn catalog() -> impl Iterator<Item = Self> {
         Self::ALL.iter().chain(Self::ADDITIONS).copied()
@@ -157,6 +161,7 @@ impl Component {
                 | Self::EaseCurve
                 | Self::PointPad
                 | Self::GradientBar
+                | Self::RampEditor
         )
     }
     pub fn surface(self) -> Surface {
@@ -207,6 +212,7 @@ pub enum Widget {
     EaseThumbnail,
     PointPad,
     GradientBar,
+    RampEditor,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recipe {
@@ -297,6 +303,7 @@ impl Recipe {
             EaseThumbnail => Widget::EaseThumbnail,
             PointPad => Widget::PointPad,
             GradientBar => Widget::GradientBar,
+            RampEditor => Widget::RampEditor,
         };
         let floating = matches!(
             kind,

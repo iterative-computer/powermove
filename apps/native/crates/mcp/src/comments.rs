@@ -39,7 +39,6 @@ pub fn list(root: &Node) -> Vec<Value> {
                 json!({"id": id, "name": name(node.and_then(|n| n.get("name"))), "deleted": node.is_none()})
             });
             let area = t["box"].as_array().filter(|b| b.len() == 4).cloned().unwrap_or_default();
-            let at = |i: usize| area.get(i).cloned().unwrap_or(json!(0));
             let mut out = Map::new();
             out.insert("id".into(), t["id"].clone());
             out.insert("status".into(), json!(if resolved(&t) { "resolved" } else { "open" }));
@@ -48,9 +47,25 @@ pub fn list(root: &Node) -> Vec<Value> {
                 json!({"id": comp_id, "name": name(comp.get("name").or_else(|| root.get("name")))}),
             );
             out.insert("time".into(), t["t"].clone());
+            let boxed = |b: &[Value]| {
+                let at = |i: usize| b.get(i).cloned().unwrap_or(json!(0));
+                json!({"x": at(0), "y": at(1), "width": at(2), "height": at(3)})
+            };
+            let on = &t["interface"];
+            out.insert("area".into(), if on.is_object() { Value::Null } else { boxed(&area) });
             out.insert(
-                "area".into(),
-                json!({"x": at(0), "y": at(1), "width": at(2), "height": at(3)}),
+                "interface".into(),
+                if on.is_object() {
+                    let size = |i: usize| on["size"].get(i).cloned().unwrap_or(json!(0));
+                    json!({
+                        "panel": on["panel"], "panelName": on["name"],
+                        "control": on["control"], "controlName": on["label"],
+                        "area": boxed(on["box"].as_array().map_or(&[], Vec::as_slice)),
+                        "panelSize": {"width": size(0), "height": size(1)},
+                    })
+                } else {
+                    Value::Null
+                },
             );
             out.insert("layer".into(), layer.unwrap_or(Value::Null));
             out.insert("createdAt".into(), t["createdAt"].clone());

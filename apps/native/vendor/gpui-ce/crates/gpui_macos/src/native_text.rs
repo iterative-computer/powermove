@@ -381,6 +381,26 @@ define_class!(
             }
         }
 
+        // A plain NSTextView disables Paste for an image-only clipboard.
+        // Check advertised types only. Reading the image belongs to the handler.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            if item.action() == Some(objc2::sel!(paste:))
+                && self.isEditable()
+                && self.ivars().borrow().upgrade().is_some_and(|s| s.paste.borrow().is_some())
+                && NSPasteboard::generalPasteboard().types().is_some_and(|types| {
+                    types.iter().any(|kind| unsafe {
+                        &*kind == NSPasteboardTypePNG || &*kind == NSPasteboardTypeTIFF
+                            || &*kind == NSPasteboardTypeFileURL
+                    })
+                })
+            {
+                true
+            } else {
+                unsafe { msg_send![super(self), validateMenuItem: item] }
+            }
+        }
+
         #[unsafe(method(paste:))]
         fn paste(&self, sender: Option<&AnyObject>) {
             let claimed = self.ivars().borrow().upgrade().is_some_and(|s| {
@@ -448,6 +468,41 @@ impl ComposerTextView {
 #[path = "native_text_keyboard.rs"]
 mod composer_keyboard;
 pub(crate) use composer_keyboard::{Asking, composer_takes_keyboard};
+
+// A short Properties text field still has an AppKit scroll view. It must
+// let the panel scroll, including when a longer field reaches either end.
+fn text_can_scroll(top: f64, remaining: f64, dy: f64, pixel: f64) -> bool {
+    (dy > 0. && top > pixel) || (dy < 0. && remaining > pixel)
+}
+
+define_class!(
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMTextFieldScroll"]
+    struct TextFieldScroll;
+
+    impl TextFieldScroll {
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let clip = self.contentView();
+            let visible = clip.bounds();
+            let doc = clip.documentRect();
+            // NSTextView uses flipped coordinates.
+            let top = visible.origin.y - doc.origin.y;
+            let remaining = doc.size.height - visible.size.height - top;
+            let pixel = self.window().map_or(1., |w| 1. / w.backingScaleFactor());
+            if !text_can_scroll(top, remaining, event.scrollingDeltaY(), pixel)
+                && let Some(parent) = unsafe { self.nextResponder() }
+            {
+                parent.scrollWheel(event);
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![super(self), scrollWheel: event];
+            }
+        }
+    }
+);
 
 define_class!(
     /// Holds the canvas editor without taking any pointer event.
@@ -1020,7 +1075,14 @@ impl NativeTextSlot {
             wrapper.addSubview(editor.view());
             None
         } else if let Editor::Multiline(v) = &editor {
-            let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
+            let scroll = if kind == TextKind::Multiline && !standalone {
+                let this = TextFieldScroll::alloc(mtm).set_ivars(());
+                let view: Retained<TextFieldScroll> =
+                    unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+                Retained::into_super(view)
+            } else {
+                NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO)
+            };
             scroll.setHasVerticalScroller(true);
             scroll.setAutohidesScrollers(true);
             // Overlay scrollers take no width: with "always show scroll bars"
@@ -1871,6 +1933,18 @@ fn selection_range(start: usize, end: usize, length: usize) -> NSRange {
 mod tests {
     use super::*;
     use objc2::rc::autoreleasepool;
+
+    #[test]
+    fn short_fields_and_outward_scroll_at_each_edge_belong_to_the_panel() {
+        for dy in [-12., 12.] {
+            assert!(!text_can_scroll(0., 0., dy, 0.5));
+            assert!(text_can_scroll(20., 20., dy, 0.5));
+        }
+        assert!(!text_can_scroll(0.5, 40., 12., 0.5));
+        assert!(text_can_scroll(0., 40., -12., 0.5));
+        assert!(!text_can_scroll(40., 0.5, -12., 0.5));
+        assert!(text_can_scroll(40., 0., 12., 0.5));
+    }
 
     const APPKIT_TEST: &str = "PM_CANVAS_TEXT_APPKIT_TEST";
 

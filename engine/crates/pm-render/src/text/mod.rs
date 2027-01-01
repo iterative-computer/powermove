@@ -814,6 +814,8 @@ impl TextContext {
         let crop=quad.plan.crop;
         let sx=quad.w/f64::from(crop[2]-crop[0]);let sy=quad.h/f64::from(crop[3]-crop[1]);
         let transform=Affine::translate((-quad.ax-f64::from(crop[0])*sx,-quad.ay-f64::from(crop[1])*sy))*Affine::scale_non_uniform(sx,sy);
+        let extruded = layer.get("d").and_then(|d| d.get("extrusion"))
+            .is_some_and(|e| pm_eval::node::truthy(e.get("enabled")));
         let mut outlines=vec![];
         for item in &quad.plan.scene.items {
             if item.opacity<=0. || item.color[3]<=0. {continue;}
@@ -821,8 +823,9 @@ impl TextContext {
             // The geometry has no raster shadow/blur surface.
             if item.blur>0. {continue;}
             let mut color=item.color.map(|x|x as f32);color[3]*=item.opacity as f32;
-            // Extruded text has no outline: it would share the letters' faces.
-            for path in paths.iter().filter(|p| p.style == PathStyle::Fill) {
+            // Flat titles retain the painted outlines. A solid extrusion only
+            // uses the fill, so its side walls do not intersect the stroke.
+            for path in paths.iter().filter(|p| !extruded || p.style == PathStyle::Fill) {
                 for mut shape in pm_text::render::scene::filled_contours(path,transform,tolerance) {
                     if shape.is_empty(){continue;}
                     outlines.push(pm_geom3d::extrusion::Outline{outer:shape.remove(0),holes:shape,color});

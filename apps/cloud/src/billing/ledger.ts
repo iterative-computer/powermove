@@ -65,12 +65,16 @@ export async function extraBalance(db: Db, userId: string, unit: number): Promis
   return { includedNano, usedNano, heldNano, remainingNano: includedNano - usedNano - heldNano };
 }
 
+/** Whole credits left to show: granted less spent, rounded down. What a running request holds is still the
+    account's: a hold is the most the request could cost, often most of a plan, and nearly all of it comes back when
+    the request settles, so counting it would show credits vanish and return. Admission still counts it
+    (`available`). */
+export const creditsLeft = (balance: Balance, unit: number) => Math.max(0, Math.floor((balance.includedNano - balance.usedNano) / unit));
+
 /** Whole credits to show, derived from the exact balance (rounding is display only, never charged): `used` rounds
-    up and `remaining` down, so the two add up to `included` whenever nothing is held, and the account never shows a
-    credit it doesn't have. */
+    up and `remaining` down, so the two add up to `included`. */
 export function displayCredits(balance: Balance, unit: number): Credits {
-  const included = balance.includedNano / unit;
-  return { included, used: Math.ceil(balance.usedNano / unit), remaining: Math.max(0, Math.floor(balance.remainingNano / unit)) };
+  return { included: balance.includedNano / unit, used: Math.ceil(balance.usedNano / unit), remaining: creditsLeft(balance, unit) };
 }
 
 export interface BillingState {
@@ -97,7 +101,7 @@ export async function billingState(db: Db, userId: string, unit: number | null, 
   const plans = PLANS.filter(plan => plan.forSale).map(({ id, name, priceCents, credits }) => ({ id, name, priceCents, credits }));
   const sub = await currentSubscription(db, userId);
   const status = sub ? publicStatus(sub.status) : null;
-  const extraLeft = unit === null ? 0 : Math.max(0, Math.floor((await extraBalance(db, userId, unit)).remainingNano / unit));
+  const extraLeft = unit === null ? 0 : creditsLeft(await extraBalance(db, userId, unit), unit);
   const paused = await extraPaused(db, userId);
   if (!sub || !status || status === 'canceled' || !isPlanId(sub.plan)) {
     return { plan: null, status: status === 'canceled' ? 'canceled' : null, cancelAtPeriodEnd: false, credits: { included: 0, used: 0, remaining: 0 }, period: null, daily: [], plans, extra: { remaining: extraLeft, usable: false, paused }, usage: { inference: 0, transcription: 0 } };

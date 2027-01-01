@@ -374,6 +374,8 @@ pub struct Metrics {
     /// (`valueMostToken`): on a wide panel the label and its control stay
     /// together instead of the control stretching to the far edge.
     pub value_column_most: f32,
+    /// A timeline property row's values: two wells, each with its mark.
+    pub timeline_value_column: f32,
     /// The most a row's label takes before its value; it gives way first
     /// when the panel is too narrow for both.
     pub label_column: f32,
@@ -403,6 +405,8 @@ pub struct Metrics {
     /// The curve editor's least graph height; it grows square with the
     /// panel's width up to `curve_editor_max`.
     pub curve_editor: f32,
+    /// The curve on its own, before its controls are opened.
+    pub curve_strip: f32,
     pub curve_editor_max: f32,
     /// Equal-width columns in each Easing preset family.
     pub easing_preset_columns: f32,
@@ -747,6 +751,12 @@ pub struct Tokens {
     pub welcome: Welcome,
     #[serde(skip)]
     viewer_patched: bool,
+    /// Settings › General › Interface › Split Side Panels Evenly. This Mac's
+    /// choice, not a token: never serialized or themed.
+    #[serde(skip)]
+    pub even_side_panels: bool,
+    #[serde(skip)]
+    aqua: bool,
     /// The theme's control recipes, resolved for these tokens' scope
     /// ([`look`]). Not a token: never serialized, stock by default.
     #[serde(skip)]
@@ -1039,6 +1049,91 @@ impl Tokens {
         m.header + m.control + m.text_padding + 2. * m.border + draft + self.space.xl + m.hit + self.space.md
     }
 
+    /// The editing workspace: its own warm neutrals and materials, denser than
+    /// the app's sheets and windows ([`Tokens::new`]). A panel lies one small
+    /// step above the window, parted by its hairline and no shadow. Defaults
+    /// come before theme overrides and accessibility floors.
+    pub fn editor(scheme: Scheme, accessibility: Accessibility) -> Self {
+        let mut t = Self::new(scheme, accessibility);
+        if scheme == Scheme::Dark {
+            let c = &mut t.colors;
+            c.window = 0x0e0d0c;
+            c.panel_secondary = 0x14110f;
+            c.viewer = c.panel;
+            c.field = 0x211f1e;
+            c.floating = 0x211f1e;
+            c.text = 0xf3f2f1;
+            c.secondary = 0xaaa7a5;
+            c.muted = 0xa39f9d;
+            c.selected_secondary = c.secondary;
+            c.accent_text = 0xff8b4c;
+            c.separator = 0x2a2726;
+            c.selected_fill = 0x2f2d2c;
+            c.hover = 0x272524;
+            c.timeline_selected = c.selected_fill;
+            c.timeline_selected_hover = 0x393736;
+            t.translucency.ground = c.window;
+            t.translucency.hover = 0.09;
+        } else {
+            let c = &mut t.colors;
+            c.panel_secondary = 0xf6f6f8;
+            c.viewer = c.panel;
+            c.field = 0xededf0;
+            c.floating = c.panel;
+            c.text = 0x252525;
+            c.secondary = 0x57565a;
+            c.muted = 0x64605d;
+            c.accent_text = 0xbe490b;
+            c.separator = 0xdcdce0;
+            c.hover = 0xeeeef1;
+            c.selected_fill = 0xd2dff0;
+            c.timeline_selected = c.selected_fill;
+            c.timeline_selected_hover = 0xc6d6eb;
+        }
+        t.aqua = true;
+        t.typography.semibold_weight = 600.;
+        t.typography.timecode = 12.;
+        let m = &mut t.metrics;
+        m.dock_gap = 8.;
+        m.panel_radius = 12.;
+        m.status = 23.;
+        m.group_radius = 9.;
+        m.comp_tab_height = m.hit;
+        m.comp_tab_leading = 9.;
+        m.comp_tab_trailing = 9.;
+        m.comp_tab_gap = t.space.sm;
+        m.layer_column = 380.;
+        m.track_row = 28.;
+        m.property_row = m.track_row;
+        // The ruler's band is a header like every other panel's.
+        m.ruler = m.header;
+        m.media_row_thumb_width = 40.;
+        m.media_row_thumb_height = m.field;
+        t.enforce_accessibility();
+        t.derive_fills();
+        t.derive_composer_radii();
+        t
+    }
+
+    /// A form group's card.
+    pub fn form_card(&self) -> u32 {
+        match (self.aqua(), self.scheme) {
+            (true, Scheme::Dark) => self.colors.field,
+            (true, Scheme::Light) => 0xffffff,
+            _ => self.colors.fill,
+        }
+    }
+
+    /// The editor's dark appearance.
+    pub fn carbon(&self) -> bool {
+        self.scheme == Scheme::Dark && self.aqua()
+    }
+
+    /// The editor's own materials. Increase Contrast draws the plain ones.
+    pub fn aqua(&self) -> bool {
+        self.aqua && !self.accessibility.increase_contrast
+    }
+
     pub fn new(scheme: Scheme, accessibility: Accessibility) -> Self {
         let colors = Colors::of(scheme);
         let ground = colors.window;
@@ -1133,6 +1228,7 @@ impl Tokens {
                 value_column: 128.,
                 align_well: 72.,
                 value_column_most: 240.,
+                timeline_value_column: 152.,
                 label_column: 120.,
                 keyframe: 9.,
                 // v1's row height: the strip is 26 pt, tall enough for its
@@ -1147,10 +1243,11 @@ impl Tokens {
                 grade_pair_max: 2. * 220. + space.sm,
                 grade_field: 72.,
                 curve_editor: 200.,
+                curve_strip: 83.,
                 curve_editor_max: 360.,
                 easing_preset_columns: 3.,
                 curve_editor_wide: 640.,
-                layer_column: 320.,
+                layer_column: 368.,
                 clip_radius: radius.sm,
                 playhead: 1.,
                 symbol_toolbar: 14.,
@@ -1359,6 +1456,8 @@ impl Tokens {
                 }
             },
             viewer_patched: false,
+            even_side_panels: false,
+            aqua: false,
         };
         tokens.enforce_accessibility();
         tokens.derive_fills();
@@ -1429,9 +1528,9 @@ impl Tokens {
     /// Resolves friendly clip-colour aliases to their canonical patchable token name.
     pub fn canonical_token_name(name: &str) -> &str {
         match name {
-            "colors.clip" | "colors.clip_video" | "colors.clipVideo" => "colors.labels.blue",
+            "colors.clip_video" | "colors.clipVideo" => "colors.labels.teal",
             "colors.clip_audio" | "colors.clipAudio" => "colors.labels.green",
-            "colors.clip_text" | "colors.clipText" | "colors.clip_title" => "colors.labels.violet",
+            "colors.clip" | "colors.clip_text" | "colors.clipText" | "colors.clip_title" => "colors.labels.blue",
             other => other,
         }
     }
@@ -1439,10 +1538,10 @@ impl Tokens {
     pub fn resolve_token_targets(name: &str) -> &'static [&'static str] {
         match name {
             "colors.clip" => &["colors.labels.blue", "colors.labels.gray"],
-            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.blue"],
+            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.teal"],
             "colors.clip_audio" | "colors.clipAudio" => &["colors.labels.green"],
             "colors.clip_text" | "colors.clipText" | "colors.clip_title" => {
-                &["colors.labels.violet"]
+                &["colors.labels.blue"]
             }
             _ => &[],
         }
@@ -1466,7 +1565,7 @@ impl Tokens {
         metrics.segment_radius: size,
         metrics.agent_attachment: size, metrics.agent_preview: size, metrics.agent_attachment_sent: size,
         metrics.row: size, metrics.control: size, metrics.field: size,
-        metrics.value_column: size, metrics.border: size, metrics.track_row: size,
+        metrics.timeline_value_column: size, metrics.value_column: size, metrics.border: size, metrics.track_row: size,
         metrics.layer_column: size, metrics.keyframe: size, metrics.toolbar: size,
         metrics.sidebar: size,
         radius.base: size, radius.xs: size, radius.sm: size,
@@ -1532,7 +1631,8 @@ impl Tokens {
     /// (colour, alpha): the canvas's second step, so strips there fade
     /// toward the ground in either appearance. Names are painted over it.
     pub fn work_area_veil(&self) -> (u32, f32) {
-        (self.colors.panel_secondary, 0.3)
+        // The editor's ruler brackets already say where the work area ends.
+        (self.colors.panel_secondary, if self.aqua() { 0.12 } else { 0.3 })
     }
     /// Divider under a panel header, between list columns and above the status line.
     pub fn line(&self) -> (u32, f32) {

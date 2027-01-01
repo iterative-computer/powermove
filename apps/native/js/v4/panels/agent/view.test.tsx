@@ -221,6 +221,12 @@ test("the model's name never gives way in the docked composer's one row; effort,
   expect(label(effort)?.props.style).toMatchObject({ flexShrink: 1, textOverflow: "ellipsis" });
   expect(byId(root, "agent-access").props.style).toMatchObject({ flexShrink: 8 });
   expect(label(effort)?.props.metadata).toBeUndefined();
+  for (const picker of [model, effort]) {
+    const symbols = nodes.filter(n => picker.children.includes(n.id) && n.props.metadata?.symbol);
+    expect(symbols.map(n => n.props.metadata.symbol)).toEqual(["composer.chevron"]);
+    expect(symbols[0].props.metadata.pill).toBeUndefined();
+    expect(label(picker)?.props.style.fontSize).toEqual({ token: "typography.minimum" });
+  }
   // Every control sits in the composer's one row, on its one surface: "+",
   // the model chooser (model and effort), and Approvals.
   const options = byId(root, "agent-options");
@@ -262,12 +268,16 @@ test("the composer is one surface: the draft sits on it with no inset field, its
       },
       borderWidth: { token: "metrics.border" },
       borderColor: { token: "colors.hairline" },
-      background: { token: presentation === "popover" ? "colors.raised" : "colors.floating" },
+      background: { token: presentation === "popover" ? "colors.raised" : "colors.field" },
     });
     expect(root.inspect().nodes.some((n) => n.props.id === "agent-field")).toBe(false);
     // The draft is written on the surface: its field takes the surface's own
     // fill (never the kit's well).
     const text = byId(root, "agent-composer-text");
+    if (presentation === "docked") {
+      expect(byId(root, "agent-chooser").props.metadata?.pill).toBeUndefined();
+      expect(byId(root, "agent-model").props.metadata).toEqual({ menuAnchor: true });
+    }
     expect(composer.children).toContain(text.id);
     expect(text.props.style.background).toEqual(composer.props.style.background);
     // Pickers are quiet on the surface until their menu is open.
@@ -480,8 +490,8 @@ test("provider and model share one menu; effort and approvals each have their ow
   p.native.commenting = true;
   await root.render(<AgentView publication={p} menu={menu} send={(a) => actions.push(a)} />);
   expect(byId(root, "agent-comment").props["aria-pressed"]).toBe(true);
-  expect(style().color).toEqual({ token: "colors.accent_text" });
-  expect(style().background).toEqual({ token: "colors.selected_fill" });
+  expect(style().color).toEqual({ token: "colors.floating" });
+  expect(style().background).toEqual({ token: "colors.accent_text" });
   p.native.commenting = false;
   // Full access highlights the composer's Approvals button in warning ink.
   p.snapshot.settings.access = "full";
@@ -864,6 +874,45 @@ const turn = (): Row[] => [
     },
   },
 ];
+test("agent updates keep their reading style between compact tool summaries", async () => {
+  const { root, commits } = mount();
+  const step = (id: string, value: Row["value"]): Row => ({
+    id: `live:${id}`, commandId: id, chosen: {}, open: false, value: { id, ...value },
+  });
+  const command = { kind: "tool", toolName: "bash", label: "Run", status: "done" };
+  const p = withRows([
+    turn()[0]!,
+    step("note", { kind: "text", text: "I found the timeline." }),
+    step("a", { ...command, detail: "ls" }),
+    step("b", { ...command, detail: "pwd" }),
+    step("reply", { kind: "text", text: "The **cut** is ready." }),
+  ]);
+  p.snapshot.runId = "run";
+  try {
+    await root.render(<AgentView publication={p} send={() => {}} />);
+    const prose = (text: string) => node(root, (n) => n.props.metadata?.quoteText === text);
+    const style = {
+      color: { token: "colors.text" },
+      fontSize: { token: "typography.reading" },
+      lineHeight: { token: "typography.reading_leading" },
+    };
+    expect(prose("I found the timeline.").props.style).toMatchObject(style);
+    expect(prose("The cut is ready.").props.style).toMatchObject(style);
+    const summary = byLabel(root, "Listed files · checked working folder");
+    const title = node(root, (n) => summary.children.includes(n.id) && n.type === "text");
+    expect(title.props.style).toMatchObject({
+      color: { token: "colors.muted" },
+      fontSize: { token: "typography.body" },
+    });
+    expect(has(root, "Tool activity details")).toBe(false);
+    await root.drive(summary.id, "click");
+    expect(has(root, "Tool activity details")).toBe(true);
+    expect(prose("I found the timeline.").props.style).toMatchObject(style);
+    assertWire(commits);
+  } finally {
+    root.dispose();
+  }
+});
 test("a finished turn folds its work behind “Worked for”, and its tool group discloses each call", async () => {
   const { root, commits } = mount();
   await root.render(
@@ -1416,13 +1465,13 @@ test("composer sends direction with a draft during a run", async () => {
   expect(has(root, "Stop current run")).toBe(false);
   expect(byId(root, "agent-send").props.label).toBe("Up next");
   const face = () => node(root, (n) => n.id === byId(root, "agent-send").children[0]).props.metadata;
-  expect(face()).toEqual({ symbol: "text.append" });
+  expect(face()).toEqual({ symbol: "text.append", lit: true });
   await root.drive(byId(root, "agent-send").id, "click");
   expect(actions).toEqual([{ type: "submit", queue: true }]);
   p.native.steering = "live";
   await root.render(<AgentView publication={{ ...p }} send={(a) => actions.push(a)} />);
   expect(byId(root, "agent-send").props.label).toBe("Steer");
-  expect(face()).toEqual({ symbol: "arrow.turn.down.right" });
+  expect(face()).toEqual({ symbol: "arrow.turn.down.right", lit: true });
   await root.drive(byId(root, "agent-send").id, "click");
   expect(actions.at(-1)).toEqual({ type: "submit" });
   // ⌘-click is ⌘Return: after the turn.
@@ -3564,6 +3613,36 @@ test("the thread list puts what's working first, each thread with its subthreads
     ["thread:c", "Working"],
     ["thread:b", "Earlier"],
   ]);
+  root.dispose();
+});
+
+test("threads begun in other projects are listed under them, and go on here", async () => {
+  const { root } = mount();
+  const p = fixture();
+  p.snapshot.threads = [{ id: "a", title: "New thread", busy: false, updatedAt: 9 }];
+  p.snapshot.elsewhere = [
+    { project: "P1", projectName: "Phone Ad", id: "x", title: "Copy After Effects", updatedAt: 8 },
+    { project: "P2", id: "y", title: "Grade it", updatedAt: 7 },
+    { project: "P1", projectName: "Phone Ad", id: "z", title: "Captions", updatedAt: 6 },
+  ];
+  const requests: Parameters<Menu>[0][] = [];
+  const sent: unknown[] = [];
+  await root.render(
+    <AgentView
+      publication={p}
+      menu={async (r) => { requests.push(r); return "bring:P1:x"; }}
+      send={(action) => { sent.push(action); }}
+    />,
+  );
+  await root.drive(byId(root, "agent-threads").id, "click");
+  await Promise.resolve();
+  expect(requests[0]!.options.slice(1).map((o) => [o.label, o.category, o.value])).toEqual([
+    ["New thread", "Earlier", "thread:a"],
+    ["Copy After Effects", "Phone Ad", "bring:P1:x"],
+    ["Captions", "Phone Ad", "bring:P1:z"],
+    ["Grade it", "Other Projects", "bring:P2:y"],
+  ]);
+  expect(sent).toContainEqual({ type: "bringThread", project: "P1", id: "x" });
   root.dispose();
 });
 

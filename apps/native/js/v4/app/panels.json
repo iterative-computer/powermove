@@ -1,4 +1,8 @@
 [
+  { "id": "home", "folder": "screen", "title": "Home", "application": true },
+  { "id": "recents", "folder": "screen", "title": "Recents", "application": true },
+  { "id": "trash", "folder": "screen", "title": "Trash", "application": true },
+  { "id": "store", "folder": "screen", "title": "Store", "application": true },
   { "id": "panel-header", "folder": "panel-header", "title": "Panel Header", "application": true },
   { "id": "status-bar", "folder": "status-bar", "title": "Status Bar", "application": true },
   { "id": "toolbar", "folder": "toolbar", "title": "Window Toolbar", "application": true },
@@ -20,6 +24,7 @@
   { "id": "fxbrowser", "folder": "effects", "title": "Effects", "parks": true },
   { "id": "color", "folder": "color", "title": "Color", "parks": true },
   { "id": "easing", "folder": "easing", "title": "Easing", "parks": true },
+  { "id": "outliner", "folder": "outliner", "title": "Outliner", "parks": true },
   { "id": "agent", "folder": "agent", "title": "Agent", "application": true, "parks": true },
   {
     "id": "settings",

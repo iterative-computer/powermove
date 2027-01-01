@@ -4,6 +4,7 @@ import { median, medianIdentity } from '@mediansh/agent-tools';
 import type { Env } from '../env';
 import { session as sessionTable, user, verification } from '../db/auth-schema';
 import { createAuth } from '../auth';
+import { joinNews } from '../newsletter';
 import { clientIp, enforce, enforceVerify } from '../abuse';
 import { medianConfig } from '../median/config';
 import { base64url } from '../base64url';
@@ -224,7 +225,7 @@ catch(error){say((error&&error.message)||'Couldn’t verify the code. Try again.
 $('send').addEventListener('click',send);$('verify').addEventListener('click',verify);
 $('email').addEventListener('keydown',(e)=>{if(e.key==='Enter')send();});$('code').addEventListener('keydown',(e)=>{if(e.key==='Enter')verify();});
 </script>`,
-      foot: `In Powermove, Help ▸ Contact Support… signs you in for you. <a href="${escapeHtml(site)}">Continue without signing in</a>`,
+      foot: `We’ll email you about updates. Unsubscribe anytime.<br>In Powermove, Help ▸ Contact Support… signs you in for you. <a href="${escapeHtml(site)}">Continue without signing in</a>`,
     }));
   })
   .get('/google', async (c) => {
@@ -252,7 +253,7 @@ $('email').addEventListener('keydown',(e)=>{if(e.key==='Enter')send();});$('code
     if (!email || email.length > 320 || !/^\d{6}$/.test(otp)) return c.json({ error: 'bad_request', detail: "Couldn't verify the code. Try again." }, 400);
     await rateAuth(c);
     await enforceVerify(c, email);
-    const result = await createAuth(c.var.data, c.env).api.signInEmailOTP({ body: { email, otp }, headers: new Headers(), returnHeaders: true }).catch(() => null);
+    const result = await createAuth(c.var.data, c.env, { joined: joinNews(c) }).api.signInEmailOTP({ body: { email, otp }, headers: new Headers(), returnHeaders: true }).catch(() => null);
     if (!result) return c.json({ error: 'bad_request', detail: "Couldn't verify the code. Try again." }, 400);
     for (const cookie of result.headers?.getSetCookie() ?? []) c.header('Set-Cookie', cookie, { append: true });
     return c.json({ ok: true });

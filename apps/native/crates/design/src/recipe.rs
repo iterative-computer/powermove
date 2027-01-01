@@ -161,6 +161,16 @@ impl Tokens {
         let shade = if dark { 0x000000 } else { ink };
         match elevation {
             Elevation::Well => vec![Shadow::inner(ink, edge, 0.5)],
+            Elevation::Raised if self.carbon() => vec![
+                Shadow { y: 1., ..Shadow::highlight(0.075) },
+                Shadow::inner(0xffffff, 0.04, 1.),
+                Shadow::drop(shade, 0.24, 1., 2.),
+            ],
+            Elevation::Raised if self.aqua() => vec![
+                Shadow { y: 1., ..Shadow::highlight(1.) },
+                Shadow::ring(0x1a1a22, 0.15, 0.75),
+                Shadow::drop(0x1a1a22, 0.1, 1., 2.),
+            ],
             Elevation::Raised if dark => vec![
                 Shadow::highlight(0.09),
                 ring,

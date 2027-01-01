@@ -56,7 +56,7 @@ const CARD_GAP: f64 = 8.;
 pub enum Item<'a> {
     Symbol(&'a str, &'a str),
     Text(&'a str),
-    /// A title led by its symbol ("↓ Latest").
+    /// A title led by its symbol.
     Titled(&'a str, &'a str),
 }
 
@@ -106,6 +106,7 @@ pub(crate) struct Capsule {
     tone: Option<u32>,
     /// The buttons stand under the lines, in a card.
     stacked: bool,
+    single_symbol: bool,
     body_size: f64,
 }
 
@@ -122,6 +123,7 @@ impl Capsule {
         // The toolbar's own buttons: its bezel, shown only under the pointer
         // (no track inside the glass), its symbols at its size; titles in
         // its type.
+        let single_symbol = matches!(items, [Item::Symbol(..)]);
         let controls: Retained<NSView> = {
             let row = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
             let mut x = 0.;
@@ -179,7 +181,10 @@ impl Capsule {
                 button.setTag(i as isize);
                 button.sizeToFit();
                 let mut size = button.frame().size;
-                if matches!(item, Item::Symbol(..)) {
+                if single_symbol {
+                    let hit = f64::from(t.metrics.hit);
+                    size = NSSize::new(hit, hit);
+                } else if matches!(item, Item::Symbol(..)) {
                     size.width = size.width.max(SYMBOL_SEGMENT);
                 }
                 button.setFrame(NSRect::new(NSPoint::new(x, 0.), size));
@@ -217,6 +222,7 @@ impl Capsule {
             lead: None,
             tone: None,
             stacked: false,
+            single_symbol,
             body_size: t.typography.body as f64,
         }
     }
@@ -343,6 +349,11 @@ impl Capsule {
             let width = (text_x + room + pad).max(seg.width + 2. * CARD_INSET);
             let height = CARD_PAD + block + CARD_GAP + seg.height + CARD_INSET;
             (width, height, (seg.height / 2. + CARD_INSET).round())
+        } else if self.single_symbol && !two_lines && lead.is_none() && self.label.stringValue().is_empty() {
+            // An empty AppKit text field still has a fitting width. Fit only
+            // the controls so a lone square icon stays centred in a circle.
+            let height = seg.height + 2. * INSET;
+            (seg.width + 2. * INSET, height, height / 2.)
         } else {
             let height = PILL
                 .max(seg.height + 2. * INSET)

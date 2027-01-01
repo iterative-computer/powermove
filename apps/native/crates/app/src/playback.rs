@@ -753,7 +753,10 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         if geometry.is_none() && let Some(p)=&mut playhead { p.hide(); }
                         if let Some((r,y))=geometry {
-                            let foot=bar.max(metrics.inset);
+                            // It runs to the panel's foot, short of it only where
+                            // the panel's own corner curves in.
+                            let corner=offset>(r.w-metrics.inset)as f64;
+                            let foot=bar.max(if corner { metrics.inset } else { metrics.border });
                             let tall=(r.h-y-foot).max(0.) as f64;
                             if let Some(p)=&mut playhead {
                                 if head_shown {
@@ -776,7 +779,17 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         if let Some(m)=&mut audio_meter {
                             if let Some(t)=&v.builtins.timeline {
-                                t.update(cx, |t, _| t.set_native_audio_meter(true));
+                                let covered = geometry.zip(t.read(cx).audio_meter_place()).is_some_and(|((r, y), place)| {
+                                    let area = gpui::Bounds::new(
+                                        gpui::point(gpui::px(r.x + place.x as f32), gpui::px(r.y + y + place.y as f32)),
+                                        gpui::size(gpui::px(place.width as f32), gpui::px(place.height as f32)),
+                                    );
+                                    v.builtins.views.get("timeline").is_some_and(|view| view.read(cx).head_control_over(area))
+                                });
+                                t.update(cx, |t, cx| {
+                                    t.set_native_audio_meter(true);
+                                    t.set_audio_meter_covered(covered, cx);
+                                });
                                 let (meter_rect, reset_gen) = {
                                     let t = t.read(cx);
                                     (t.audio_meter_rect(), t.audio_meter_reset_gen())

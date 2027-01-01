@@ -12,6 +12,7 @@ mod interaction;
 mod marquee;
 pub mod render;
 mod reveal;
+mod row_selection;
 mod session;
 pub mod snap;
 pub mod level;
@@ -34,6 +35,7 @@ pub const SNAPPING_SETTING: &str = "timelineSnapping";
 pub use interaction::*;
 pub use marquee::*;
 pub use reveal::{Disclosure, PropertyFacts, RevealState, RevealTarget};
+pub use row_selection::RowSelection;
 pub use snapshot::{Channel, Key, Layer, Row, RowId, TimelineIndex, Transition, Window};
 
 use std::collections::{HashMap, HashSet};
@@ -155,6 +157,8 @@ pub struct TimelineChrome {
     pub beats: Vec<u64>,
     pub downbeats: Vec<u64>,
     pub label_color_mode: bool,
+    /// Per-kind overrides are independent even when two kinds share a default hue.
+    pub clip_colors: HashMap<String, u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,6 +211,18 @@ impl TimelineChrome {
             toolbar_density,
             columns,
             show_column_headers: matches!(field("showColumnHeaders"), Some(pm_model::Value::Bool(true))),
+            clip_colors: field("clipColors")
+                .and_then(|v| v.as_object())
+                .into_iter()
+                .flatten()
+                .filter_map(|(kind, value)| {
+                    let hex = value.as_str()?.trim().trim_start_matches('#');
+                    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    Some((kind.to_string_lossy(), u32::from_str_radix(hex, 16).ok()?))
+                })
+                .collect(),
             label_color_mode: field("clipColorMode").and_then(|v| v.as_str()) == Some("label"),
         }
     }
@@ -244,9 +260,13 @@ pub struct TimelineModel {
     /// the neutral selection fill, not the accent (PM-367).
     pub panel_blurred: bool,
     pub search: String,
+    /// Optional per-session outline columns. None follows the workspace.
+    pub visible_columns: Option<Vec<String>>,
     /// The transition selected on a clip's edge (its layer is selected
     /// too): Delete removes it. A view choice, not saved.
     pub transition: Option<(String, crate::render::Edge)>,
+    /// The masks, effects, animators and properties selected by their rows.
+    row_selection: RowSelection,
     pub property_labels: HashMap<(String, String), String>,
     pub(crate) anchor: Option<String>,
     rows: Arc<Vec<Row>>,
@@ -383,6 +403,9 @@ impl TimelineModel {
         if self.selection != published.selection {
             self.selection = published.selection.clone();
         }
+        if selection_changed || keys_changed {
+            self.follow_row_selection();
+        }
         let previous = (changed && same_composition).then(|| self.index.clone());
         let agent_edit = changed
             && published.changes.last().is_some_and(|change| {
@@ -425,6 +448,24 @@ impl TimelineModel {
             rows_changed = previous
                 .as_ref()
                 .is_none_or(|old| !self.index.shares_hierarchy(old));
+            // An animator can be added from either the timeline or Properties.
+            // Only reveal it on a layer that the user already has open.
+            if let Some(old) = &previous {
+                for after in self.index.layers.iter().filter(|l| l.kind == "text") {
+                    let id = &after.id;
+                    let Some(before) = old.layer(id) else { continue };
+                    if after.kind != before.kind || std::ptr::eq(before.text_animators(), after.text_animators()) { continue; }
+                    rows_changed = true;
+                    let exists = |l: &Layer, key: &str| l.text_animators().iter().any(|a|
+                        snapshot::string(a.get("id")).as_deref() == Some(key));
+                    self.reveal.open_animators.retain(|(layer, key)| layer != id || exists(after, key));
+                    if let Some(key) = after.text_animators().iter().rev()
+                        .filter_map(|a| snapshot::string(a.get("id"))).find(|key| !exists(before, key)) {
+                        self.reveal.open_text.insert(id.clone());
+                        self.reveal.active_animator = Some((id.clone(), key));
+                    }
+                }
+            }
         }
         // A transition stays selected until a selection leaves out its layer,
         // or the layer no longer has it.
@@ -696,6 +737,7 @@ impl TimelineModel {
         old.three_d != new.three_d
             || old.separate_dimensions != new.separate_dimensions
             || old.effects != new.effects
+            || old.masks != new.masks
             || old.channels().len() != new.channels().len()
             || old.channels().iter().zip(new.channels()).any(|(a, b)| {
                 a.path != b.path
@@ -738,14 +780,28 @@ impl TimelineModel {
                 continue;
             }
             let disclosure = self.reveal.layers.get(&layer.id);
-            let collapsed = disclosure.map(|d| d.collapsed).unwrap_or(layer.collapsed);
+            // A group stored open shows its own rows too, as opening it does.
+            let collapsed = disclosure.map(|d| d.collapsed).unwrap_or(if layer.kind == "group" {
+                layer.group_collapsed
+            } else {
+                layer.collapsed
+            });
             let group_closed = disclosure
                 .map(|d| d.group_collapsed)
                 .unwrap_or(layer.group_collapsed);
             let kids =
                 (!group_closed || !self.search.is_empty()).then(|| self.index.child_ordinals(i));
-            // A closed layer with no search shows its row alone.
-            if collapsed && query.is_empty() {
+            // A closed layer with no search, or one that holds nothing, shows
+            // its row alone.
+            if query.is_empty()
+                && (collapsed
+                    || layer.kind != "text"
+                        && layer.channels().is_empty()
+                        && layer.masks.is_empty()
+                        && layer.effects.is_empty()
+                        && layer.audio_paths().is_empty()
+                        && self.group_controls(layer).next().is_none())
+            {
                 layer_positions[i] = Some(rows.len());
                 rows.push(Row {
                     id: RowId::Layer(layer.id.clone()),
@@ -756,6 +812,7 @@ impl TimelineModel {
                 }
                 continue;
             }
+            let sectioned = query.is_empty() && self.sectioned(layer);
             let name_matches =
                 query.is_empty() || layer.name.to_string_lossy().to_lowercase().contains(&query);
             let controls = self
@@ -770,9 +827,12 @@ impl TimelineModel {
             let first_scale = scale.first().map(|c| c.path.as_str());
             let position = self.track_channels(&layer.id, "position");
             let joined_position = !layer.separate_dimensions && position.len() >= 2;
+            let anchor = self.track_channels(&layer.id, "anchor");
+            let joined_anchor = anchor.len() >= 2;
+            let first_anchor = anchor.first().map(|c| c.path.as_str());
             let first_position = position.first().map(|c| c.path.as_str());
             for channel in layer.channels() {
-                if show_controls || !layer.channel_available(&channel.path) {
+                if (show_controls && !sectioned) || !layer.channel_available(&channel.path) {
                     continue;
                 }
                 if joined_scale
@@ -787,16 +847,27 @@ impl TimelineModel {
                 {
                     continue;
                 }
-                let visible = (joined_position
+                if joined_anchor && channel.path.starts_with("anchor.")
+                    && Some(channel.path.as_str()) != first_anchor
+                {
+                    continue;
+                }
+                let visible = (joined_anchor
+                    && Some(channel.path.as_str()) == first_anchor
+                    && anchor.iter().any(|c| self.property_visible(&layer.id, c)))
+                    || (joined_position
                     && Some(channel.path.as_str()) == first_position
                     && position.iter().any(|c| self.property_visible(&layer.id, c)))
                     || self.property_visible(&layer.id, channel)
+                    || (sectioned && Self::basic_transform(&channel.path))
                     || (joined_scale
                         && Some(channel.path.as_str()) == first_scale
                         && scale.iter().any(|c| self.property_visible(&layer.id, c)));
                 if visible {
                     properties.push(
-                        if joined_position && Some(channel.path.as_str()) == first_position {
+                        if joined_anchor && Some(channel.path.as_str()) == first_anchor {
+                            "anchor".to_owned()
+                        } else if joined_position && Some(channel.path.as_str()) == first_position {
                             "position".to_owned()
                         } else if joined_scale && Some(channel.path.as_str()) == first_scale {
                             "scale".to_owned()
@@ -805,6 +876,22 @@ impl TimelineModel {
                         },
                     );
                 }
+            }
+            // Keep the transform block together without disturbing the order
+            // within an effect, mask, or custom property group.
+            let transform_rank = |path: &str| match path {
+                "anchor" | "anchor.x" | "anchor.y" | "anchor.z" => 0,
+                "position" | "position.x" | "position.y" | "position.z" => 1,
+                "scale" | "scale.x" | "scale.y" | "scale.z" => 2,
+                "orientation" | "orientation.x" | "orientation.y" | "orientation.z" => 3,
+                "rotation.x" | "rotation.y" | "rotation" => 4,
+                "opacity" => 5,
+                _ => 6,
+            };
+            let spatial = (joined_anchor || joined_position || joined_scale)
+                && self.mode == TimelineMode::Layers;
+            if spatial {
+                properties.sort_by_key(|path| transform_rank(path));
             }
             let matching: Vec<_> = properties
                 .iter()
@@ -830,7 +917,32 @@ impl TimelineModel {
                     depth,
                 });
                 if !collapsed || !query.is_empty() {
-                    if show_controls {
+                    let mut add = |id: RowId, depth: usize| {
+                        // A control's row stands under its group only.
+                        if !row_positions.contains_key(&id) {
+                            row_positions.insert(id.clone(), rows.len());
+                            rows.push(Row { id, depth });
+                        }
+                    };
+                    let section = |section: &str| RowId::Section {
+                        layer_id: layer.id.clone(),
+                        section: section.into(),
+                    };
+                    if show_controls && sectioned {
+                        add(section("controls"), depth + 1);
+                        if self.section_open(&layer.id, "controls") {
+                            for (child, path, label) in controls {
+                                let id = RowId::Property {
+                                    layer_id: child.into(),
+                                    channel: path.into(),
+                                };
+                                control_rows
+                                    .entry(id.clone())
+                                    .or_insert_with(|| (layer.id.clone(), label.into()));
+                                add(id, depth + 2);
+                            }
+                        }
+                    } else if show_controls {
                         for (child, path, label) in controls {
                             let id = RowId::Property {
                                 layer_id: child.into(),
@@ -847,6 +959,52 @@ impl TimelineModel {
                             });
                         }
                     }
+                    let group_transforms = spatial && query.is_empty()
+                        && properties.iter().filter(|path| transform_rank(path) < 6).take(2).count() == 2;
+                    // A text layer has its own disclosure above Transform. Property
+                    // shortcuts and search keep their focused, flat results.
+                    let text_open = query.is_empty() && self.reveal.open_text.contains(&layer.id);
+                    if (group_transforms || sectioned || text_open) && layer.kind == "text" {
+                        let id = RowId::Text(layer.id.clone());
+                        row_positions.insert(id.clone(), rows.len());
+                        rows.push(Row { id, depth: depth + 1 });
+                        let content = ["c.text", "c.size", "c.tracking", "c.leading"];
+                        let in_text = |p: &str| content.contains(&p) || p.starts_with("ta.");
+                        properties.retain(|p| !in_text(p));
+                        if self.reveal.open_text.contains(&layer.id) {
+                            if self.index.channel(&layer.id, "c.text").is_some() {
+                                let id = RowId::Property { layer_id: layer.id.clone(), channel: "c.text".into() };
+                                row_positions.insert(id.clone(), rows.len());
+                                rows.push(Row { id, depth: depth + 2 });
+                            }
+                            for node in layer.text_animators() {
+                                let Some(animator) = snapshot::string(node.get("id")) else { continue };
+                                let id = RowId::Animator { layer_id: layer.id.clone(), animator: animator.clone() };
+                                row_positions.insert(id.clone(), rows.len());
+                                rows.push(Row { id, depth: depth + 2 });
+                                if self.reveal.open_animators.contains(&(layer.id.clone(), animator.clone())) {
+                                    let prefix = format!("ta.{animator}.");
+                                    for c in layer.channels().iter().filter(|c| c.path.starts_with(&prefix)) {
+                                        let id = RowId::Property { layer_id: layer.id.clone(), channel: c.path.clone() };
+                                        row_positions.insert(id.clone(), rows.len());
+                                        rows.push(Row { id, depth: depth + 3 });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Masks, Effects, Transform and Audio, in that order,
+                    // under whatever else of the layer has keys.
+                    let mut transforms = Vec::new();
+                    if sectioned {
+                        properties.retain(|path| {
+                            let transform = transform_rank(path) < 6;
+                            if transform && layer.kind != "audio" {
+                                transforms.push(path.clone());
+                            }
+                            !transform && layer.sections_of(path).is_empty()
+                        });
+                    }
                     let mut current_section = None;
                     for path in if !query.is_empty() && !matching.is_empty() {
                         matching
@@ -861,9 +1019,10 @@ impl TimelineModel {
                         {
                             continue;
                         }
-                        let section = self
-                            .index
-                            .channel(&layer.id, &path)
+                        let transform = group_transforms && transform_rank(&path) < 6;
+                        let section = if transform {
+                            Some(RowId::Transform(layer.id.clone()))
+                        } else { self.index.channel(&layer.id, &path)
                             .and_then(|channel| channel.path_group())
                             .map(|group| RowId::Path {
                                 layer_id: layer.id.clone(),
@@ -878,7 +1037,7 @@ impl TimelineModel {
                                         layer_id: layer.id.clone(),
                                         effect: id.clone(),
                                     })
-                            });
+                            }) };
                         if section != current_section
                             && let Some(id) = &section
                         {
@@ -890,6 +1049,9 @@ impl TimelineModel {
                         }
                         let property_depth = depth + if section.is_some() { 2 } else { 1 };
                         current_section = section;
+                        if transform && self.reveal.folded_transforms.contains(&layer.id) {
+                            continue;
+                        }
                         let id = RowId::Property {
                             layer_id: layer.id.clone(),
                             channel: path,
@@ -899,6 +1061,63 @@ impl TimelineModel {
                             id,
                             depth: property_depth,
                         });
+                    }
+                    if sectioned {
+                        let mut add = |id: RowId, depth: usize| {
+                            if !row_positions.contains_key(&id) {
+                                row_positions.insert(id.clone(), rows.len());
+                                rows.push(Row { id, depth });
+                            }
+                        };
+                        let section = |section: &str| RowId::Section {
+                            layer_id: layer.id.clone(),
+                            section: section.into(),
+                        };
+                        let property = |channel: &str| RowId::Property {
+                            layer_id: layer.id.clone(),
+                            channel: channel.into(),
+                        };
+                        for (name, items) in [
+                            ("masks", layer.masks.iter().map(|id| format!("mask:{id}")).collect::<Vec<_>>()),
+                            ("effects", layer.effects.iter().map(|(id, _)| format!("fx:{id}")).collect()),
+                        ] {
+                            if items.is_empty() {
+                                continue;
+                            }
+                            add(section(name), depth + 1);
+                            if !self.section_open(&layer.id, name) {
+                                continue;
+                            }
+                            for item in items {
+                                add(section(&item), depth + 2);
+                                if self.section_open(&layer.id, &item) {
+                                    for c in layer.channels().iter().filter(|c| {
+                                        // A point of a mask's path shows once it moves.
+                                        (!c.vector_path() || !c.keys.is_empty())
+                                            && !c.path.ends_with(".$enabled")
+                                            && layer.sections_of(&c.path).last() == Some(&item)
+                                    }) {
+                                        add(property(&c.path), depth + 3);
+                                    }
+                                }
+                            }
+                        }
+                        if !transforms.is_empty() {
+                            add(RowId::Transform(layer.id.clone()), depth + 1);
+                            if !self.reveal.folded_transforms.contains(&layer.id) {
+                                for path in &transforms {
+                                    add(property(path), depth + 2);
+                                }
+                            }
+                        }
+                        if !layer.audio_paths().is_empty() {
+                            add(section("audio"), depth + 1);
+                            if self.section_open(&layer.id, "audio") {
+                                for path in layer.audio_paths() {
+                                    add(property(path), depth + 2);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -911,6 +1130,7 @@ impl TimelineModel {
         self.layer_positions = Arc::new(layer_positions);
         self.rows = Arc::new(rows);
         self.rebuilds += 1;
+        self.keep_shown_rows();
     }
 
     /// Ordinal virtualisation: O(window), no pixel/row-height choices. Empty/out-of-range safe.
@@ -974,6 +1194,11 @@ impl TimelineModel {
                     && self.index.channel(id, path).is_some()
             })
         })
+    }
+
+    /// The row is one of an open group's own controls, under its own name.
+    pub fn is_control(&self, layer: &str, path: &str) -> bool {
+        self.control_row(layer, path).is_some()
     }
 
     fn control_row(&self, layer: &str, path: &str) -> Option<&(String, String)> {
@@ -1215,6 +1440,7 @@ impl TimelineModel {
             .map(|layer| layer.id.clone())
             .collect();
         self.key_selection_active = false;
+        self.clear_row_selection();
         SelectionCall::Layers { ids, add: false }.user().into()
     }
 
@@ -1277,6 +1503,7 @@ impl TimelineModel {
             }
         };
         self.key_selection_active = false;
+        self.clear_row_selection();
         Ok(vec![
             SelectionCall::Layers {
                 ids: next,
@@ -1307,6 +1534,7 @@ impl TimelineModel {
         {
             return Err(ModelError::UnknownId("key".into()));
         }
+        self.clear_row_selection();
         // Keys by (layer, key): key ids may repeat across layers.
         let hit: Vec<(String, String)> = self
             .expand_scale_keys_on(layer, hit)
@@ -1367,8 +1595,66 @@ impl TimelineModel {
             && self.index.group_has_children(id)
     }
 
+    // Manual disclosure exposes the spatial stack before the first key.
+    // Keyboard reveals can still narrow the list to individual channels.
+    fn basic_transform(path: &str) -> bool {
+        matches!(path, "position.x" | "position.y" | "position.z"
+            | "scale.x" | "scale.y" | "scale.z" | "rotation" | "rotation.x"
+            | "rotation.y" | "opacity" | "anchor.x" | "anchor.y" | "anchor.z")
+    }
+
+    /// The layer is open by its groups: every group of its rows is
+    /// listed, each with its own chevron. A property shortcut (P, S, U) shows
+    /// just the rows it names instead.
+    pub(crate) fn sectioned(&self, layer: &Layer) -> bool {
+        if self.mode != TimelineMode::Layers {
+            return false;
+        }
+        let paths = self.reveal.layers.get(&layer.id).and_then(|d| d.paths.as_ref());
+        let Some(paths) = paths else {
+            return layer.kind == "group";
+        };
+        let shown = |path: &str| paths.iter().any(|p| p == path);
+        if layer.kind == "audio" {
+            return shown("c.gain");
+        }
+        // Opened whole, a layer shows its full transform. U and the property
+        // keys show only what they name, without headings.
+        let mut transforms = 0;
+        layer.channels().iter()
+            .filter(|c| Self::basic_transform(&c.path) && layer.channel_available(&c.path))
+            .all(|c| { transforms += 1; shown(&c.path) }) && transforms > 1
+    }
+
+    pub(crate) fn section_open(&self, layer: &str, section: &str) -> bool {
+        (section == "controls")
+            != self.reveal.toggled_sections.contains(&(layer.to_owned(), section.to_owned()))
+    }
+
+    pub fn set_section_open(&mut self, layer: &str, section: &str, open: bool) -> Result<(), ModelError> {
+        let row = RowId::Section { layer_id: layer.into(), section: section.into() };
+        if self.row_position(&row).is_none() {
+            return Err(ModelError::HiddenRow);
+        }
+        if open != self.section_open(layer, section) {
+            let key = (layer.to_owned(), section.to_owned());
+            if !self.reveal.toggled_sections.remove(&key) {
+                self.reveal.toggled_sections.insert(key);
+            }
+        }
+        // Only a layer with an entry of its own is saved with the view.
+        let l = self.index.layer(layer).ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        let group_collapsed = l.group_collapsed;
+        self.reveal.layers.entry(layer.into()).or_insert(Disclosure {
+            collapsed: false, group_collapsed, paths: None,
+        });
+        self.rebuild_rows();
+        Ok(())
+    }
+
     pub fn layer_disclosable(&self, id: &str) -> bool {
         self.group_has_children(id)
+            || self.index.layer(id).is_some_and(|l| l.kind == "audio")
             || self.index.layer(id).is_some_and(|layer| {
                 let explicitly_open = self
                     .reveal
@@ -1377,7 +1663,8 @@ impl TimelineModel {
                     .is_some_and(|d| !d.collapsed && d.paths.is_some());
                 layer.channels().iter().any(|channel| {
                     layer.channel_available(&channel.path)
-                        && (!channel.keys.is_empty()
+                        && (Self::basic_transform(&channel.path)
+                            || !channel.keys.is_empty()
                             || (explicitly_open
                                 && !channel.vector_live()
                                 && self.property_visible(id, channel)
@@ -1395,6 +1682,10 @@ impl TimelineModel {
             !disclosure.map_or(layer.group_collapsed, |d| d.group_collapsed)
         } else {
             !disclosure.map_or(layer.collapsed, |d| d.collapsed)
+                && (disclosure.is_some() && self.sectioned(layer)
+                    || layer.channels().iter().any(|channel| {
+                        layer.channel_available(&channel.path) && self.property_visible(id, channel)
+                    }))
         }
     }
 
@@ -1404,6 +1695,26 @@ impl TimelineModel {
             .layer(id)
             .ok_or_else(|| ModelError::UnknownId(id.into()))?;
         let group = self.group_has_children(id);
+        // Opening a layer reveals its sections. Revealing a particular
+        // property by shortcut still opens the section that contains it.
+        self.reveal.open_text.remove(id);
+        self.reveal.open_animators.retain(|(layer, _)| layer != id);
+        self.reveal.toggled_sections.retain(|(layer, _)| layer != id);
+        if open {
+            self.reveal.folded_transforms.insert(id.to_owned());
+        } else {
+            self.reveal.folded_transforms.remove(id);
+        }
+        let spatial = layer.channel("anchor.x").is_some() && layer.channel("position.x").is_some();
+        let show_transforms = open && !group && (spatial || !layer.channels().iter().any(|channel| {
+            layer.channel_available(&channel.path) && !channel.keys.is_empty()
+        }));
+        let paths = if open && layer.kind == "audio" {
+            Some(layer.audio_paths().iter().map(|p| (*p).to_owned()).collect())
+        } else { show_transforms.then(|| layer.channels().iter()
+            .filter(|c| (Self::basic_transform(&c.path) || !c.keys.is_empty()) && layer.channel_available(&c.path))
+            .map(|c| c.path.clone()).collect::<Vec<_>>())
+            .filter(|paths| !paths.is_empty()) };
         let d = self
             .reveal
             .layers
@@ -1417,8 +1728,77 @@ impl TimelineModel {
         if group {
             d.group_collapsed = !open;
         }
-        d.paths = None;
+        d.paths = paths;
         Ok(())
+    }
+
+    pub fn select_animator(&mut self, layer: String, animator: String) {
+        self.reveal.active_animator = Some((layer, animator));
+    }
+
+    pub fn set_animator_open(&mut self, layer: &str, animator: &str, open: bool) -> Result<(), ModelError> {
+        let key = (layer.to_owned(), animator.to_owned());
+        if self.row_position(&RowId::Animator { layer_id: key.0.clone(), animator: key.1.clone() }).is_none() {
+            return Err(ModelError::HiddenRow);
+        }
+        if open { self.reveal.open_animators.insert(key.clone()); }
+        else { self.reveal.open_animators.remove(&key); }
+        self.reveal.active_animator = Some(key);
+        self.rebuild_rows();
+        Ok(())
+    }
+
+    pub fn set_text_open(&mut self, layer: &str, open: bool) -> Result<(), ModelError> {
+        if self.row_position(&RowId::Text(layer.into())).is_none() {
+            return Err(ModelError::HiddenRow);
+        }
+        let group_collapsed = self.index.layer(layer).is_some_and(|l| l.group_collapsed);
+        self.reveal.layers.entry(layer.into()).or_insert(Disclosure {
+            collapsed: false, group_collapsed, paths: None,
+        });
+        if open {
+            self.reveal.open_text.insert(layer.into());
+        } else {
+            self.reveal.open_text.remove(layer);
+        }
+        self.rebuild_rows();
+        Ok(())
+    }
+
+    pub fn set_transform_open(&mut self, layer: &str, open: bool) -> Result<(), ModelError> {
+        if self.row_position(&RowId::Transform(layer.into())).is_none() {
+            return Err(ModelError::HiddenRow);
+        }
+        let group_collapsed = self.index.layer(layer).is_some_and(|l| l.group_collapsed);
+        self.reveal.layers.entry(layer.into()).or_insert(Disclosure {
+            collapsed: false, group_collapsed, paths: None,
+        });
+        if open {
+            self.reveal.folded_transforms.remove(layer);
+        } else {
+            self.reveal.folded_transforms.insert(layer.into());
+        }
+        self.rebuild_rows();
+        Ok(())
+    }
+
+    /// Resolve a click against the current outline, including any earlier queued clicks.
+    pub fn toggle_row_disclosure(&mut self, row: &RowId) -> Result<(), ModelError> {
+        match row {
+            RowId::Layer(id) => self.toggle_disclosure(id),
+            RowId::Text(id) => self.set_text_open(id, !self.reveal.open_text.contains(id)),
+            RowId::Transform(id) => {
+                self.set_transform_open(id, self.reveal.folded_transforms.contains(id))
+            }
+            RowId::Section { layer_id, section } => {
+                self.set_section_open(layer_id, section, !self.section_open(layer_id, section))
+            }
+            RowId::Animator { layer_id, animator } => {
+                let key = (layer_id.clone(), animator.clone());
+                self.set_animator_open(layer_id, animator, !self.reveal.open_animators.contains(&key))
+            }
+            _ => Err(ModelError::InvalidGesture),
+        }
     }
 
     pub fn toggle_disclosure(&mut self, id: &str) -> Result<(), ModelError> {
@@ -1539,6 +1919,13 @@ impl TimelineModel {
 /// names Properties uses, else the stored id in words (`blendMode` → `Blend Mode`).
 pub fn property_label(path: &str) -> String {
     match path {
+        "c.text" => "Source Text",
+        "c.size" => "Font Size",
+        "c.tracking" => "Tracking",
+        "c.leading" => "Leading",
+        "c.gain" | "c.audioGain" => "Gain",
+        "c.fadeIn" => "Fade In",
+        "c.fadeOut" => "Fade Out",
         "position" => "Position",
         "position.x" => "Position X",
         "position.y" => "Position Y",

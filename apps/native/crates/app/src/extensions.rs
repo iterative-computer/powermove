@@ -329,8 +329,11 @@ pub struct Extensions {
     /// Compiled graphs of mounted pure-panel v4 extensions so closing them can
     /// park (unmount) their V8 isolate and return them to `deferred_surfaces`.
     pure_panel_graphs: BTreeMap<String, Value>,
+    /// The last background operation for each surface. A quick off/on must
+    /// finish removing the old isolate before the new one claims its id.
+    surface_jobs: BTreeMap<String, async_channel::Receiver<()>>,
     native_loading: usize,
-    native_epoch: Arc<()>,
+    pub(crate) native_epoch: Arc<()>,
     native_seen: bool,
     /// Forks drawing a built-in panel in its place: id to (panel, source).
     pub(crate) forks: BTreeMap<String, (String, String)>,
@@ -462,6 +465,7 @@ impl Default for Extensions {
             surfaces: BTreeMap::new(),
             deferred_surfaces: BTreeMap::new(),
             pure_panel_graphs: BTreeMap::new(),
+            surface_jobs: BTreeMap::new(),
             native_loading: 0,
             native_epoch: Arc::new(()),
             native_seen: false,
@@ -507,6 +511,7 @@ impl Extensions {
     /// A new panel runtime has none of the old runtime's mounted surfaces.
     pub(crate) fn panel_runtime_changed(&mut self) {
         self.surfaces.clear();
+        self.surface_jobs.clear();
         self.deferred_surfaces.clear();
         self.pure_panel_graphs.clear();
         self.forks.clear();
@@ -537,6 +542,23 @@ impl Extensions {
         self.v4_panel_headers.clear();
         self.seen = 0;
         self.native_effects_key = None;
+    }
+    pub(crate) fn surface_job<T: Send + 'static>(
+        &mut self, id: &str, cx: &App, run: impl FnOnce() -> T + Send + 'static,
+    ) -> Task<T> {
+        let (done, wait) = async_channel::bounded(1);
+        let previous = self.surface_jobs.insert(id.to_owned(), wait);
+        cx.background_executor().spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.recv().await;
+            }
+            let result = run();
+            drop(done);
+            result
+        })
+    }
+    fn current_surface_job(&self, panel: &str, job: &async_channel::Receiver<()>) -> bool {
+        self.surface_jobs.get(panel).is_some_and(|latest| latest.same_channel(job))
     }
     fn palette_choices(&self) -> Vec<Choice> {
         self.compat_choices
@@ -1607,13 +1629,13 @@ impl Controller {
     /// (`replaces` a built-in) draws that built-in's panel instead, and the
     /// built-in comes back when the fork goes.
     fn mount_surfaces(&mut self, cx: &mut Context<Self>) {
-        let (Some(host), Some(runtime)) = (&self.extensions.host, self.builtins.runtime.clone())
-        else {
-            return;
-        };
-        let wanted = host.surfaces();
+        let Some(host) = &self.extensions.host else { return };
+        self.apply_surfaces(host.surfaces(), host.is_ready(), cx);
+    }
+
+    pub(crate) fn apply_surfaces(&mut self, wanted: Vec<Value>, ready: bool, cx: &mut Context<Self>) {
+        let Some(runtime) = self.builtins.runtime.clone() else { return };
         self.extensions.native_seen |= !wanted.is_empty();
-        let ready = host.is_ready();
         let source = |surface: &Value| surface["graph"]["hash"].as_str().map(str::to_owned);
         let still = |id: &str, hash: &str| {
             wanted
@@ -1647,11 +1669,7 @@ impl Controller {
                 self.builtins.forget_surface(id);
                 self.extensions.surfaces.remove(id);
                 let (runtime, extension) = (runtime.clone(), id.clone());
-                cx.background_executor()
-                    .spawn(async move {
-                        runtime.unmount_extension(&extension);
-                    })
-                    .detach();
+                self.extensions.surface_job(id, cx, move || runtime.unmount_extension(&extension)).detach();
                 let shell = self.host.borrow();
                 shell.send_command(&format!("panel:remove:{id}"), vec![]);
                 continue;
@@ -1686,12 +1704,12 @@ impl Controller {
                 self.builtins.keep_surface(&builtin);
                 let (runtime, target, fork, graph) =
                     (runtime.clone(), builtin.clone(), id.clone(), graph.clone());
-                let ticket = cx
-                    .background_executor()
-                    .spawn(async move { runtime.replace(&target, &fork, &graph) });
+                let ticket = self.extensions.surface_job(&builtin, cx, move || {
+                    runtime.replace(&target, &fork, &graph)
+                });
                 self.await_panel(builtin, id.clone(), ticket, cx);
             }
-            let ticket = cx.background_executor().spawn(async move {
+            let ticket = self.extensions.surface_job(id, cx, move || {
                 let hot = runtime.hot(&extension).ok().and_then(|ticket| {
                     let deadline = std::time::Instant::now() + HOT_HANDOFF;
                     crate::ticket::answer(ticket, deadline)?
@@ -1727,9 +1745,14 @@ impl Controller {
                 // again and the ordinary panel mounts a fresh view.
                 self.builtins.forget_surface(&panel);
                 let (runtime, built_in) = (runtime.clone(), panel.clone());
-                let ticket = cx
-                    .background_executor()
-                    .spawn(async move { runtime.restore(&built_in) });
+                if pm_builtins::SCREENS.contains(&panel.as_str()) {
+                    self.extensions.surface_job(&panel, cx, move || runtime.restore_screen(&built_in)).detach();
+                    cx.notify();
+                    continue;
+                }
+                let ticket = self.extensions.surface_job(&panel, cx, move || {
+                    runtime.restore(&built_in)
+                });
                 self.await_panel(panel, id, ticket, cx);
             }
         }
@@ -1764,9 +1787,9 @@ impl Controller {
                 self.builtins.forget_surface(panel);
                 let (runtime, fork, graph) =
                     (runtime.clone(), id.clone(), surface["graph"].clone());
-                let ticket = cx
-                    .background_executor()
-                    .spawn(async move { runtime.replace(panel, &fork, &graph) });
+                let ticket = self.extensions.surface_job(panel, cx, move || {
+                    runtime.replace(panel, &fork, &graph)
+                });
                 self.await_panel(panel.into(), id, ticket, cx);
                 continue;
             }
@@ -1794,13 +1817,14 @@ impl Controller {
             }
             let (runtime, extension, graph) =
                 (runtime.clone(), id.clone(), surface["graph"].clone());
-            let ticket = cx
-                .background_executor()
-                .spawn(async move { runtime.mount_extension(&extension, &graph, None) });
+            let ticket = self.extensions.surface_job(&id, cx, move || {
+                runtime.mount_extension(&extension, &graph, None)
+            });
             self.await_panel(id.clone(), id.clone(), ticket, cx);
             // Give a new panel a place without selecting it over the tab
-            // the user is working in.
-            if newly_published && !is_open {
+            // the user is working in. A whole window's interface has none: it
+            // is chosen in Settings.
+            if newly_published && !is_open && !pm_mcp::extensions::is_window_manifest(&surface["manifest"]) {
                 self.host
                     .borrow()
                     .send_command(&format!("panel:restore:{id}"), vec![]);
@@ -1846,6 +1870,7 @@ impl Controller {
         }
         let document = self.extensions.doc_id;
         let epoch = self.extensions.native_epoch.clone();
+        let job = self.extensions.surface_jobs.get(&panel).cloned();
         let toolbar_hash = (panel == "toolbar")
             .then(|| self.extensions.forks.get(&source).map(|(_, hash)| hash.clone()))
             .flatten();
@@ -1861,12 +1886,24 @@ impl Controller {
                 if Arc::ptr_eq(&v.extensions.native_epoch, &epoch) {
                     v.extensions.native_loading = v.extensions.native_loading.saturating_sub(1);
                 }
+                // A first commit can finish after another switch, even when
+                // the same source hash has come back. Ignore both stale
+                // errors and stale successes.
+                if job.is_some_and(|job| !v.extensions.current_surface_job(&panel, &job)) {
+                    v.refresh_native_effects();
+                    return;
+                }
                 let current_toolbar = Arc::ptr_eq(&v.extensions.native_epoch, &epoch)
                     && toolbar_hash.as_ref().is_some_and(|hash| {
                         v.extensions.forks.get(&source).is_some_and(|(id, current)| {
                             id == "toolbar" && current == hash
                         })
                     });
+                if pm_builtins::SCREENS.contains(&panel.as_str())
+                    && !Arc::ptr_eq(&v.extensions.native_epoch, &epoch)
+                {
+                    return;
+                }
                 match mounted {
                     Ok(generation) => {
                         if current_toolbar && let Some(host) = &v.extensions.host {
@@ -3284,8 +3321,8 @@ impl Controller {
     ) {
         *self.extensions.control_styles.borrow_mut() = controls.clone();
         let tokens = self.host.borrow().tokens.clone();
-        let light = pm_shell::theme::tokens(pm_design::Scheme::Light, tokens.accessibility);
-        let dark = pm_shell::theme::tokens(pm_design::Scheme::Dark, tokens.accessibility);
+        let light = pm_shell::theme::editor_tokens(pm_design::Scheme::Light, tokens.accessibility);
+        let dark = pm_shell::theme::editor_tokens(pm_design::Scheme::Dark, tokens.accessibility);
         let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, controls);
         let custom_css = pm_shell::theme::current_override().custom_css;
         for page in self.extensions.views.borrow().values() {
@@ -3463,8 +3500,8 @@ impl Controller {
             }
         };
         let look = self.host.borrow().look.clone();
-        let light = look.tokens(pm_design::Scheme::Light, tokens.accessibility);
-        let dark = look.tokens(pm_design::Scheme::Dark, tokens.accessibility);
+        let light = look.editor_tokens(pm_design::Scheme::Light, tokens.accessibility);
+        let dark = look.editor_tokens(pm_design::Scheme::Dark, tokens.accessibility);
         let spec = PanelSpec {
             id: PAGE_PANEL,
             label: "Extension panels".into(),
@@ -3795,11 +3832,8 @@ impl Controller {
                         .deferred_surfaces
                         .insert(id.clone(), (title, hash, graph));
                     let runtime = runtime.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            runtime.unmount_extension(&id);
-                        })
-                        .detach();
+                    let extension = id.clone();
+                    self.extensions.surface_job(&id, cx, move || runtime.unmount_extension(&extension)).detach();
                 }
             }
         }
@@ -3839,9 +3873,9 @@ impl Controller {
             .pure_panel_graphs
             .insert(id.to_owned(), graph.clone());
         let extension = id.to_owned();
-        let ticket = cx
-            .background_executor()
-            .spawn(async move { runtime.mount_extension(&extension, &graph, None) });
+        let ticket = self.extensions.surface_job(id, cx, move || {
+            runtime.mount_extension(&extension, &graph, None)
+        });
         self.await_panel(id.to_owned(), id.to_owned(), ticket, cx);
     }
     /// The workspace closed a contributed panel: unmount it in the realm.
@@ -3890,11 +3924,8 @@ impl Controller {
                         .deferred_surfaces
                         .insert(id.clone(), (title, hash, graph));
                     let runtime = runtime.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            runtime.unmount_extension(&id);
-                        })
-                        .detach();
+                    let extension = id.clone();
+                    self.extensions.surface_job(&id, cx, move || runtime.unmount_extension(&extension)).detach();
                 }
             }
         }
@@ -4142,6 +4173,26 @@ fn surface_has_background_contributions(surface: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn repeated_surface_switches_run_in_request_order(cx: &mut gpui::TestAppContext) {
+        let mut extensions = super::Extensions::default();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let jobs = cx.update(|cx| {
+            (0..24).map(|n| {
+                let calls = calls.clone();
+                extensions.surface_job("desk", cx, move || calls.lock().unwrap().push(n)).detach();
+                extensions.surface_jobs["desk"].clone()
+            }).collect::<Vec<_>>()
+        });
+        cx.run_until_parked();
+        assert_eq!(*calls.lock().unwrap(), (0..24).collect::<Vec<_>>());
+        for (i, job) in jobs.iter().enumerate() {
+            assert_eq!(extensions.current_surface_job("desk", job), i == 23);
+        }
+        extensions.panel_runtime_changed();
+        assert!(!extensions.current_surface_job("desk", &jobs[23]));
+    }
+
     /// Every key the app has answers before a Store extension bound to the
     /// same one, and a Store extension's key still works where the app has none.
     #[test]

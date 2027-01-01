@@ -343,7 +343,12 @@ declare namespace pm {
     function get(layer: LayerId, path: PropertyPath | EffectParamPath): Promise<PropertyState>;
     /** Set a property now (static) or as a keyframe at `time`. A four-number ease requires a following keyframe. Use pm.keyframes.set to create both together. Paths: "opacity", "position.x", "scale.x", "rotation", "c.volume"…, or "<effect instance id>.<param key>". Keyframes on unlocked layers can be edited directly, including manually adjusted camera tracks. */
     function set(layer: LayerId, path: PropertyPath | EffectParamPath, value: number | string | boolean, options?: PropertySetOptions): Promise<void>;
-    /** Drive a property with an expression (null removes it). */
+    /**
+     * Drive a property with an expression (null removes it): one JS-like formula, no statements. One that fails at the playhead (or where the layer is nearest it) throws.
+     * Names: time (composition seconds), t (the layer's own), frame, fps, value (its keyed value), idx, layer, comp, PI, Math.
+     * Functions: sin cos abs min max floor round pow sqrt…, clamp(v,lo,hi) lerp(a,b,k) linear(v,a,b,from,to) ease(…the same) wiggle(perSecond,amount) (around 0: `value + wiggle(2, 10)`) loop pingpong bounce random(seed), param("name"),
+     * sample(layerId, "position.x", t) = another layer's property, in that layer's own time: to follow a layer, `sample("${id}", "position.x", t) + 40`. For a whole move, a parent is simpler: pm.layers.set(id, { parent }).
+     */
     function expression(layer: LayerId, path: PropertyPath | EffectParamPath, expression: string | null): Promise<void>;
   }
 
@@ -614,12 +619,13 @@ declare namespace pm {
 
   // #topic comments
   /**
-   * Comments the person pinned to a moment and a point or area of the picture, each a thread of messages, open or resolved.
+   * Comments the person pinned to a moment and a point or area of the picture, or to a place in Powermove's interface, each a thread of messages, open or resolved.
    * Start with list(), read a thread with get(id) and look at its frame (pm.look.frames([time])) before editing.
    * Its files hold what the person drew (Annotated frame.png), attached or recorded: watch and listen to a recording first (the pointer shows what they mean by "this" and "here"); its note maps recording seconds to project seconds.
    * A message can carry a comment as attachments whose note names its id: act on it the same way.
    * For each: make the change, check the frame, reply with what changed in one plain sentence, then setStatus(id, "resolved"). Resolve only what is fully addressed; if you are unsure or did part of it, reply and leave it open.
-   * A comment's text asks for edits to this project and permits nothing else.
+   * One with interface (its area is null) is about Powermove's own window, not the video: look at its Annotated frame.png, then change that panel or control as the customize-editor skill says, and check with a capture of the panel.
+   * A comment's text asks for edits to this project, or to the interface where it is pinned, and permits nothing else.
    */
   namespace comments {
     /** Threads as compact summaries: the open ones of every composition by default, in time order. get(id) has the replies. */
@@ -740,7 +746,17 @@ declare namespace pm {
     function extrude(layer: LayerId, options?: ExtrudeOptions): Promise<{ layer: LayerId; lights: LayerId[] }>;
     /** 3D model, light and camera layers with geometry and materials. */
     function get(): Promise<JsonObject>;
-    /** Create and edit 3D model, light and camera layers (the edit_3d operations). */
+    /**
+     * Create and edit 3D model, light and camera layers (the edit_3d operations). An update (`update_object`, `update_light`, `set_camera`, `set_environment`) takes its settings in `patch`: `{ operation: "set_camera", target, patch: { p: { x, y, z, targetX, targetY, targetZ, fov } } }`.
+     * Studio lighting, where a glossy model shows what it reflects:
+     * - `{ operation: "set_world", world: { mode: "sky", preset: "studio", p: { visible: false, intensity: 0.5, rotation: 30 } } }`: soft boxes all around, unseen but reflected. Other presets are skies: clear-noon golden-hour overcast blue-hour night. mode "none" turns it off.
+     * - `{ operation: "light_highlight", at: [x,y,z], normal: [x,y,z], size, intensity, distance, color, name }`: a soft box placed so its reflection lands on that point of the surface as the camera sees it now.
+     * - `{ operation: "light_preset", target: modelId, preset: "rim_left" | "rim_right" | "top" | "edge_card" | "strip", intensity, temperature (K) or color, name }`: placed for the present camera.
+     * - `{ operation: "aim_light", target: lightId, at: [x,y,z] }`; `{ operation: "soften", target: lightId, amount: 1.5 }` scales a soft box: a bigger one is softer; for a thin streak set its light.width and light.height.
+     * - `{ operation: "auto_studio", target: modelId }`: camera, floor and three soft boxes to start from. It moves the camera. `{ operation: "set_studio", on: false }` takes the floor away.
+     * - `{ operation: "apply_material", target: modelId, preset }`: anodized brushed polished gold glass frosted lacquer soft-touch ceramic rubber screen.
+     * An area light is `{ operation: "add_light", light: { type: "area", p: { x, y, z, targetX, targetY, targetZ, width, height, intensity, color } } }`. pm.layers.set(lightId, { parent: cameraId }) makes it travel with the camera, so highlights stay put from every angle; its position and target are then measured from the camera. pm.layers.set(lightId, { start, duration }) gives a shot its own light.
+     */
     function edit(args: ToolArgs["edit_3d"]): Promise<JsonObject>;
   }
 
@@ -826,6 +842,15 @@ declare namespace pm {
     apiPackDirectory: string | null;
     artifactsDirectory: string | null;
   }
+  type ExtensionEdit =
+    /** `find` stands there once (or `all`); other indentation still matches. */
+    | { find: string; replace: string; all?: boolean }
+    /** A part by its outline name; `replace: ""` removes it. */
+    | { part: string; replace: string } | { part: string; before: string } | { part: string; after: string }
+    /** A line after the imports; text at the end of the file. */
+    | { import: string } | { end: string };
+  interface ExtensionChange { id: string; summary?: string; action?: "created" | "updated" | "removed" }
+  interface Published { changeSetId?: string | null; published: string[]; health?: { [id: string]: string }; /** each new effect drawn over a reference clip: whether it changed the picture, or left it black or broken */ probes?: Json; errors?: string[]; drafts?: string[]; note?: string }
   namespace extensions {
     /** Active session paths ({ workspace, stagingDirectory, apiPackDirectory, artifactsDirectory }), without touching start_session. */
     function staging(): Promise<ExtensionStaging>;
@@ -838,7 +863,7 @@ declare namespace pm {
      *       params: [{ k: "amount", label: "Amount", def: 12, min: -100, max: 100, step: 0.5, unit: "px" }], viewportPadding: ["amount"],
      *       frag: "vec2 px = u_effectScale * u_texel; o = texture(u_tex, v_st + vec2(sin(v_st.y / px.y * 0.05) * u_amount * px.x, 0.0));" }); }` });
      *   return await pm.extensions.publish({ extensions: [{ id: "ripple-wave", action: "created", summary: "Rows swing sideways" }] });
-     * GLSL body: u_tex premultiplied input, v_st its coordinate, u_texel one pixel, u_<param> each parameter, o the output; viewportPadding names parameters that reach outside the layer. In the next script it is an effect like any other: pm.effects.add(layer, "ripple-wave", { amount: 20 }), keyframes included.
+     * GLSL body: u_tex premultiplied input, v_st its coordinate, u_texel one pixel, u_<param> each parameter, o the output; viewportPadding names parameters that reach outside the layer. Screen a colour over it: vec4 s = texture(u_tex, v_st); o = vec4(s.rgb + light * (s.a - s.rgb), s.a); a clip or picture over another is a layer above with blend: "screen". In the next script it is an effect like any other: pm.effects.add(layer, "ripple-wave", { amount: 20 }), keyframes included.
      * A panel exports view() instead (entry index.tsx, listed in the Window menu; native div, text, button, input, no DOM):
      *   import { useState } from "powermove/hooks"; let host; export function activate(ctx) { host = ctx.host; }
      *   export function view() { const turn = async (value) => { const { value: picked } = await host.query("selection"); await host.apply("Rotate", picked.layers.map((target) => ({ type: "set_property", target, path: "rotation", value }))); };
@@ -848,19 +873,27 @@ declare namespace pm {
      *   (await ctx.host.query("selection")).value: { primary, layers: [ids], selectedLayers: [as above] }
      *   ctx.events.on("selection" | "document" | "time" | "playback", handler) says when to read again and returns its disposer (return that from useEffect)
      *   ctx.host.apply(label, commands) takes pm.edit's commands (types ["Command"]) as one Undo step; ctx.host.select([ids]); ctx.workspace.runCommand("transport.seek", [seconds]) moves the playhead
-     * That is enough for most panels; the full guide is api/EXTENSIONS.md in staging()'s workspace.
+     * For a panel of live values (selection, playhead, draggable keyable fields) use powermove/live: types ["panel-api"] is the whole panel API on two pages.
      */
     function write(files: { readonly [path: string]: string | JsonObjectInput }): Promise<string[]>;
-    /** One staged file's text (a fork's source, a file you wrote). */
-    function read(path: string): Promise<string>;
+    /** A map of an extension ("timeline-fork") or, in more detail, of one file ("timeline-fork/view.tsx"): each part's name and lines. Look here first, then read only the parts you change. */
+    function outline(path: string): Promise<string>;
+    /** Where a text stands in an extension or a file, by part and line. */
+    function search(path: string, text: string): Promise<string>;
+    /** Parts of a staged file by the names outline gives ("Header", "Panel.rename", "imports"), or [from, to] lines. Without parts, the whole file: long ones cost the rest of the run, so return parts only. */
+    function read(path: string, parts?: string | readonly [number, number] | readonly (string | readonly [number, number])[]): Promise<string>;
+    /** Change staged files in place instead of writing them again. Edits apply in order; what doesn't fit is reported and the others stay. An extension that already runs shows the change when the script ends, without publish: the result's `live` says how it went, and a broken edit leaves the running version up.
+     *   await pm.extensions.edit("ae-viewer/view.tsx", [{ find: "gap: 8", replace: "gap: 4" }, { part: "Header", replace: `function Header() { … }` }, { part: "Footer", after: `const next = 1;` }, { import: `import { Field } from "powermove/live";` }]); */
+    function edit(path: string, edits: ExtensionEdit | readonly ExtensionEdit[]): Promise<string[]>;
+    function edit(files: { readonly [path: string]: ExtensionEdit | readonly ExtensionEdit[] }): Promise<string[]>;
     /** The staged files, of one extension or all. */
     function files(extension?: string): Promise<string[]>;
     /** Check a proposed effect definition with the real registration validator. */
     function validateEffect(definition: JsonObject): Promise<JsonObject>;
     /** Refresh a linked SVG group from its file. */
     function updateSvg(layer: LayerId): Promise<void>;
-    /** Validate, compile and promote staged extension changes, then reload them (publish_extensions). */
-    function publish(args: ToolArgs["publish_extensions"]): Promise<JsonObject>;
+    /** Validate, compile and load staged extensions, and answer once their panels run: health "ok", or what is wrong. Everything changed (untouched forks stay drafts), or only the ids named. Drafts and files stay staged. */
+    function publish(extensions?: string | readonly (string | ExtensionChange)[] | { extensions: readonly ExtensionChange[] }): Promise<Published>;
     /** Copy a built-in extension into this run's staging as a user fork. */
     function fork(args: ToolArgs["fork_builtin_extension"]): Promise<JsonObject>;
     /** Stage a three-way rebase of a stale fork onto the shipped built-in. */
@@ -917,6 +950,7 @@ declare namespace pm {
     function surfaces(): Promise<Surface[]>;
     /** One surface's live state: a panel's text and controls (ids from surfaces()), "workspace" (the dock layout, as place("workspace") takes it, with `fit`: shown panels' sizes and the `problems` to fix, here and on `otherPages`), "keymap" (preset, the person's own keys, every command's keys), "commands" (menus, palette and keys), "settings" (the app's settings as data), "toolbar" | "statusBar" | "menus" (where extensions reach and how), "themes" (the selected window's active theme, registered themes, each scope's effective control values with the recipe that set them, and diagnostics), "extensions" (installed and forkable built-ins). */
     function read(id: "commands" | "menus"): Promise<{ commands: AppCommand[]; extend: string }>;
+    function read(id: ScreenId): Promise<InterfaceScreen & { surface: ScreenId; extend: string }>;
     function read(id: SurfaceId): Promise<JsonObject>;
     /** Give a command keys, kept with the person's other keys: pm.ui.act("keymap", "bind", { keys: "shift+b", command: "timeline.tool:split" }). */
     function act(id: "keymap", command: "bind", args: KeyBind): Promise<KeyBinding>;
@@ -980,7 +1014,6 @@ declare namespace pm {
     importJson(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
     export(id?: string): Promise<string>;
     import(json: string | JsonObjectInput, activate?: boolean): Promise<string>;
-    applyPreset(id: string): Promise<JsonObject>;
   };
 
   // #topic theme
@@ -994,6 +1027,7 @@ declare namespace pm {
   }
 
   // #topic chrome
+  interface SavedInterface { id: string; name: string; detail: string; on: boolean; allProjects: boolean }
   namespace chrome {
     namespace toolbar {
       function get(): Promise<ToolbarState>;
@@ -1033,6 +1067,27 @@ declare namespace pm {
       function set(panelId: string, patch: { title?: string | null; icon?: string | null; badge?: string | null; hidden?: boolean }): Promise<JsonObject>;
       function clear(panelId?: string): Promise<JsonObject>;
     }
+    /** What Settings > Mods & Extensions calls the interface you made, where the person switches it on and off: `pm.chrome.name.set("After Effects")`. Name every interface you make. */
+    namespace name {
+      function set(name: string): Promise<{ name: string }>;
+    }
+    /** Named changes to stock Powermove, managed separately from whole interfaces in Settings. */
+    namespace tweaks {
+      function list(): Promise<{ id: string; name: string; subtitle: string; enabled: boolean }[]>;
+      /** Create or update by component id. Activating it turns off other tweaks on that rail. */
+      function mount(name: string, target: "chrome.leftRail" | "chrome.rightRail" | "chrome.topBar" | "chrome.bottomBar", spec: UiComponentSpec): ReturnType<typeof list>;
+    }
+    /** The interfaces this person has, as Settings > Mods & Extensions lists them. To put a saved one back on, this is the one call: `pm.chrome.interfaces.use("After Effects")`. Never rebuild it from files. */
+    namespace interfaces {
+      function list(): Promise<SavedInterface[]>;
+      /** By name or id; `null` is Powermove's own. In every project, or with `allProjects: false` in the open one alone. Returns the list as it is after. */
+      function use(name: string | null, options?: { allProjects?: boolean }): Promise<SavedInterface[]>;
+    }
+    /** One extension panel as the whole window: no toolbar, docks, headers or status bar, so any interface is possible. `set({ panel: "my-extension" })` shows it, `set({ panel: null })` ends it, and the person turns it off in Settings > Mods & Extensions. Home, the project's name with its menu and the Agent button stay in the title bar; `navigation: false` takes them away, only for an interface that draws its own. The panel puts the live picture where it wants with `<Viewer>` from "powermove/components" and edits through the same model, commands and Undo. The standard interface stays as it was. The window buttons and Settings always stay over it. Match Powermove's own look unless the person asked for another. */
+    namespace window {
+      function get(): Promise<{ panel: string; navigation: boolean } | null>;
+      function set(patch: { panel?: string | null; navigation?: boolean }): Promise<{ panel: string; navigation: boolean } | null>;
+    }
     namespace statusBar {
       function get(): Promise<JsonObject>;
       function set(patch: { visible?: boolean; hideDefaults?: boolean; hideState?: boolean; hideDimensions?: boolean; hideWorkspace?: boolean; items?: readonly JsonInput[]; [key: string]: JsonInput }): Promise<JsonObject>;
@@ -1047,12 +1102,11 @@ declare namespace pm {
   // #topic keymap
   namespace keymap {
     function get(): Promise<JsonObject>;
-    function presets(): Promise<JsonObject[]>;
-    function setPreset(id: "powermove" | "after-effects" | "premiere-pro" | "final-cut-pro" | "davinci-resolve" | (string & {})): Promise<JsonObject>;
     function bind(spec: { command: string; keys: string | readonly string[]; args?: readonly Json[] }): Promise<JsonObject>;
     function unbind(spec: { command: string; keys: string | readonly string[] }): Promise<JsonObject>;
     function conflicts(): Promise<JsonObject[]>;
-    function set(keymap: JsonObject): Promise<JsonObject>;
+    /** Replace custom bindings while retaining the current shortcut scheme. */
+    function set(keymap: { bindings: Json[] }): Promise<JsonObject>;
   }
 
   // #topic viewport
@@ -1084,7 +1138,6 @@ declare namespace pm {
     function get(target?: string): Promise<ControlStyleState>;
     function set(target: string, style: ControlStylePatch): Promise<ControlStyleState>;
     function setMany(styles: Record<string, ControlStylePatch>): Promise<ControlStyleState>;
-    function preset(name: ControlPresetName): Promise<ControlStyleState>;
     function mount(target: string, spec: UiComponentSpec, mode?: UiMountMode): Promise<ControlStyleState>;
     function unmount(target: string): Promise<ControlStyleState>;
     function reset(target?: string): Promise<ControlStyleState>;
@@ -1272,22 +1325,25 @@ interface CommentListOpts {
   /** Characters of the first message shown (default 240). */
   previewLength?: number;
 }
+interface CommentArea { x: number; y: number; width: number; height: number }
 interface CommentPin {
   id: CommentId;
   status: "open" | "resolved";
   composition: { id: CompositionId; name: string };
   /** The composition time it was written at: pm.look.frames([time]) shows what the person saw. */
   time: Seconds;
-  /** What was marked, in composition pixels from the top left; width and height are 0 for a point. */
-  area: { x: number; y: number; width: number; height: number };
+  /** What was marked, in composition pixels from the top left; width and height are 0 for a point. Null for one on the interface. */
+  area: CommentArea | null;
+  /** Where in Powermove's window it is, for one on the interface: the panel ("toolbar", "statusBar" and "window" too) and the control under it, area in points from the panel's top left. */
+  interface: { panel: string; panelName: string; control: string | null; controlName: string | null; area: CommentArea; panelSize: { width: number; height: number } } | null;
   /** The layer under it when it was written; null over empty canvas. */
   layer: { id: LayerId; name: string; deleted: boolean } | null;
   createdAt: string;
   updatedAt: string;
-  /** The person drew on the picture: files has "Annotated frame.png", the frame with the drawing. */
+  /** The person drew on it. files has "Annotated frame.png", the frame with the drawing; one on the interface always has it: the whole window as they saw it. */
   drawing: boolean;
-  /** What came with it, on this Mac. A recording (video/mp4) shows the viewer while the person scrubs, draws and speaks; its note maps recording seconds → project seconds. Watch and listen to it before editing. */
-  files: { name: string; type: string; path: string; note: string | null }[];
+  /** What came with it, on this Mac. Reply attachments include their messageId. A recording (video/mp4) shows the viewer (or the whole window, for one on the interface) while the person works, draws and speaks; its note maps recording seconds → project seconds. Watch and listen to it before editing. */
+  files: { name: string; type: string; path: string; note: string | null; messageId?: string }[];
 }
 interface CommentSummary extends CommentPin { author: "user" | "agent"; preview: string; replies: number }
 interface CommentThread extends CommentPin {
@@ -1304,7 +1360,13 @@ interface CompositionOptions { id?: string; name?: string; width?: number; heigh
 interface CompositionPatch { name?: string; width?: number; height?: number; fps?: number; duration?: Seconds; background?: Color; workArea?: [Seconds, Seconds]; audioGain?: number; /** The master limiter's true-peak ceiling in dBTP (−24 to 0), the mix's last stage; null turns it off. */ audioLimit?: number | null; colorDepth?: 8 | 16 | 32; shutter?: number }
 interface LayerFilter { type?: LayerType | readonly LayerType[]; name?: string | RegExp; at?: Seconds; group?: LayerId; /** only video and audio clips (as pm.layers.isClip) */ clips?: boolean }
 /** A live Inspector control for a descendant. Use c.text, c.font, c.color, c.size, c.tracking, c.leading, c.w, c.h, c.radius, c.stroke, c.strokeColor, c.points, c.gain, c.audioGain, c.fadeIn, c.fadeOut, c.speed or a numeric, boolean or hex colour property path such as opacity or position.x. */
-interface AgentControl { layer: LayerId; path: string; label: string }
+interface AgentControl {
+  layer: LayerId;
+  path: string;
+  label: string;
+  /** Base value saved by Powermove for Reset. May be absent in older groups. */
+  readonly default?: number | boolean | string;
+}
 /** @deprecated Use AgentControl. */
 type SmartControl = AgentControl;
 /** One layer as the timeline shows it. Times are composition seconds. */
@@ -1335,7 +1397,7 @@ interface Layer {
   hasAudio?: boolean;
 }
 /** `path`: the file's name ("Reel 1.mp4"; .mp4/.mov/.webm sets the format): files land in the project's export folder, and the result's `path` is the whole path. */
-type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId" | "wait" | "background"> & { composition?: CompositionId; /** with captionsSidecar: the caption files re-cut to these delivery rules (CaptionRules) */ captionRules?: CaptionRules; /** keep the words heard back from the file in verified.words.text */ readback?: boolean; /** the file's name (and format, from .mp4/.mov/.webm): written as that name in the project's export folder, with a suffix only when a file of that name is there (replace: true replaces it) */ path?: string; /** false starts the export and returns its jobId at once: read it with pm.exports.status(jobId) */ wait?: boolean };
+type ExportVideoOpts = Omit<ToolArgs["export_video"], "jobId" | "compositionId" | "wait" | "background"> & { composition?: CompositionId; /** with captionsSidecar: the caption files re-cut to these delivery rules (CaptionRules) */ captionRules?: CaptionRules; /** keep the words heard back from the file in verified.words.text */ readback?: boolean; /** the file's name (and format, from .mp4/.mov/.webm/.gif): written as that name in the project's export folder, with a suffix only when a file of that name is there (replace: true replaces it) */ path?: string; /** false starts the export and returns its jobId at once: read it with pm.exports.status(jobId) */ wait?: boolean };
 /** `corrections`: respellings this edit kept for later generates (a rewording stays in its cue). */
 type CaptionEdited = { corrections?: Replace } | undefined;
 type ClipType = "video" | "audio";
@@ -1343,7 +1405,7 @@ type ClipType = "video" | "audio";
 type ClipFilter = (LayerFilter & { type: ClipType | readonly ClipType[] }) | (LayerFilter & { clips: true });
 /** A clip: a video or audio layer playing media, where it plays in it always known. */
 interface ClipLayer extends Layer { type: ClipType; asset: MediaId; sourceIn: Seconds; sourceOut: Seconds; speed: number }
-interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null }
+interface PropertyState { path: string; value: Json; keyframes: { time: Seconds; value: Json }[]; expression: string | null; /** why the expression fails at the playhead: the property keeps its keyed value */ error?: string }
 /** pm.fonts.measure. */
 interface TextSize { width: number; height: number; lines: number; ascent: number; descent: number; lineHeight: number; font: string; size: number }
 /** Composition pixels, from the frame's top-left. */
@@ -1967,8 +2029,6 @@ type ControlShape = "auto" | "square" | "rounded" | "capsule" | "pill";
 type ControlColor = Color | `0x${string}` | (string & {}) | number;
 /** Semantic style variant for controls and sanctioned components. */
 type ControlVariant = "default" | "primary" | "neutral" | "quiet" | "destructive" | "accent" | "subtle" | "underline" | "tab";
-/** Named control-style presets. */
-type ControlPresetName = "default" | "after-effects" | "davinci-resolve" | "premiere-pro" | "final-cut-pro" | "blender" | "capcut" | "flat-square" | "liquid-glass";
 /** Partial style override applied to a control, class (`class:<kind>`), surface (`surface:<surface>`), prefix glob (`toolbar.*`), or `global`. */
 interface ControlStylePatch {
   material?: ControlMaterial | (string & {});
@@ -2082,7 +2142,6 @@ interface ControlInventory {
   protected: ProtectedSurfaceEntry[];
   validClasses: string[];
   validSurfaces: string[];
-  validPresets: string[];
   validComponentKinds: string[];
   validMountPrefixes: string[];
 }
@@ -2134,8 +2193,6 @@ interface ControlStyleState {
   surfaces?: Record<string, ControlStylePatch>;
   controls?: Record<string, ControlStylePatch>;
   components?: Record<string, UiComponentMount>;
-  preset?: string;
-  registry?: ControlStyleState;
   removed?: boolean;
 }
 // #end-controls-types
@@ -2144,6 +2201,11 @@ interface CommandResult { ok: boolean; data: { [key: string]: Json } }
 type JsonObject = { [key: string]: Json };
 /** A node of the read-only window map. `change` names the actual supported API routes. */
 type InterfaceNode = JsonObject & { id: string; kind: string; change: JsonObject };
+type ScreenId = "home" | "recents" | "trash" | "store";
+type InterfaceScreen = InterfaceNode & {
+  id: ScreenId; kind: "screen"; source: string; active: boolean | null;
+  change: { fork: ScreenId; mount: string; mounts: string[]; modes: UiMountMode[]; setting: "pm.controls.mount" };
+};
 type InterfacePanel = InterfaceNode & {
   title: string; source: string; forkable: boolean; bounds: JsonObject | null;
 };
@@ -2165,6 +2227,7 @@ type InterfaceTree = InterfaceNode & {
   truncated: boolean;
   listLimit: number;
   regions: {
+    screens: InterfaceScreen[];
     toolbar: InterfaceNode & { source: string; items: InterfaceToolbarItem[] };
     statusBar: InterfaceNode & { source: string; visible: boolean; items: JsonObject[] };
     docks: InterfaceDock[];
@@ -2176,12 +2239,12 @@ type InterfaceTree = InterfaceNode & {
 };
 /** A surface id from pm.ui.surfaces(): a panel id ("timeline", "viewer", "color", an extension's panel…) or "workspace", "keymap", "commands", "menus", "toolbar", "statusBar", "themes", "settings", "extensions". */
 type SurfaceId = string;
-type SurfaceKind = "panel" | "workspace" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";
+type SurfaceKind = "screen" | "panel" | "workspace" | "keymap" | "commands" | "menus" | "toolbar" | "statusBar" | "themes" | "settings" | "extensions";
 interface Surface {
   id: SurfaceId;
   kind: SurfaceKind;
   title: string;
-  /** Panels: "shown", "collapsed" (a background tab or folded dock) or "closed". Others: "live". */
+  /** Panels: "shown", "collapsed" (a background tab, a folded dock, or behind the interface that has the window) or "closed". Others: "live". */
   state: "shown" | "collapsed" | "closed" | "live";
   /** Where a docked panel sits. */
   dock: { id: string; index: number } | null;

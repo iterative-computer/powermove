@@ -50,6 +50,9 @@ pub struct CaretLine {
     pub y: f64,
     pub baseline: f64,
     pub width: f64,
+    /// Native shaping supplies each line's own height for mixed-size runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
     pub boundaries: Vec<Boundary>,
 }
 
@@ -194,6 +197,7 @@ impl<R: FontResolver> Compat<R> {
                     x: start_x,
                     y,
                     baseline: y + size * BASELINE,
+                    height: None,
                     width,
                     boundaries,
                 }

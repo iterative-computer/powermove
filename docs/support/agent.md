@@ -10,6 +10,8 @@ By default, agents create an **Agent Group** for each new timeline element, even
 
 To make your own, select related layers, right-click and choose **Create Agent Group**. For an existing group, choose **Convert to Agent Group**. Right-click a supported property in a child’s Inspector and choose **Add to Agent Group Controls**. To remove it, right-click the exposed control and choose **Remove from Agent Group Controls**. Its value and animation stay on the original layer.
 
+Right-click a property under **Group Controls** and choose **Reset** to restore the base value it had when it was added to the group. If the property was already animated, the base value can differ from what you saw at the playhead. Reset clears keyframes and expressions for that property only. Use **Undo** once to bring them back. For older groups without saved defaults, Powermove remembers each property’s base value just before its first edit in Group Controls.
+
 Drag the group to move everything together. To change the pace, right-click it and choose **Stretch Agent Group**. For example, 150% turns a four-second animation into six seconds. This scales child offsets, key times and caption cues, and adjusts constant-speed media to keep the same source interval. Clips with animated speed or time remapping need separate timing edits.
 
 ## Which agents can I use?
@@ -70,7 +72,7 @@ The composer has an Approvals menu that sets how much the agent may do on its ow
 - **Auto:** Codex and Claude approve routine actions themselves.
 - **Full access:** run commands and edit files anywhere without prompts.
 
-If you're unsure, start with Composition only or Supervised.
+Every new chat starts on Auto. For a tighter limit, choose Composition only or Supervised in that chat.
 
 ## Can I use my own API, Ollama, LM Studio or a local model?
 

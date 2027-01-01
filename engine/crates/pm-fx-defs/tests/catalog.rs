@@ -13,8 +13,8 @@ fn pinned_main_has_every_family_and_full_historical_revisions() {
     // unclipped revisions, Levels and Levels (Individual Controls) with their
     // clip switches off, Duotone and Posterize grading faint pixels,
     // Color Wheels, Color Curves, Color Space Transform, Gradient Ramp's
-    // stop-aware revision 3, Grain's revision 3, Fill, and Noise.
-    assert_eq!(main_catalog().definitions().count(), 69);
+    // stop-aware revision 3 and its revision 4, Grain's revision 3, Fill, and Noise.
+    assert_eq!(main_catalog().definitions().count(), 70);
     assert_eq!(main_catalog().current_definitions().count(), 48);
     assert_eq!(main_effects().blobs.len(), 22);
     let raw: Value = serde_json::from_str(include_str!("../src/main-effects.json")).unwrap();
@@ -105,8 +105,12 @@ fn older_art_keeps_its_shader_and_parameter_schema() {
             assert_ne!(old.frag, current.frag, "{id}");
         }
         // Main's newest is 2; Levels has a revision 3 made here (its clip
-        // switches start off).
-        let newest = if matches!(id, "levels" | "gradient") { 3 } else { 2 };
+        // switches start off), the gradient two.
+        let newest = match id {
+            "gradient" => 4,
+            "levels" => 3,
+            _ => 2,
+        };
         assert_eq!(main_catalog().current(id), main_catalog().get(id, newest));
         assert!(main_catalog().get(id, newest + 1).is_none());
         assert!(
@@ -242,7 +246,7 @@ fn changed_historical_gradient_requires_provenance_instead_of_silent_reinterpret
 fn assembled_programs_are_keyed_by_implementation_revision_and_preserve_raw_sources() {
     use std::collections::BTreeSet;
     let shaders = &main_effects().shaders;
-    assert_eq!(shaders.len(), 69);
+    assert_eq!(shaders.len(), 70);
     let mut keys = BTreeSet::new();
     for shader in shaders {
         assert!(keys.insert((&shader.id, shader.version)));
@@ -388,10 +392,13 @@ fn fill_noise_and_grain_effects_are_registered_without_film_grain_label() {
 #[test]
 fn gradient_stop_revision_retains_two_colour_history() {
  let current=main_catalog().current("gradient").unwrap();
- assert_eq!(current.metadata["version"],json!(3));
+ assert_eq!(current.metadata["version"],json!(4));
  assert!(current.params.iter().any(|p|p.k=="stops" && p.kind.as_deref()==Some("gradientStops")));
  assert_eq!(current.metadata["viewerHandles"][0]["stops"],json!("stops"));
- assert!(current.frag.contains("pm_stops(t)"));
+ assert!(current.frag.contains("pm_ramp("));
+ let three=main_catalog().get("gradient",3).unwrap();
+ assert!(three.frag.contains("pm_stops(t)"));
+ assert!(three.params.iter().all(|p|!matches!(p.k.as_str(),"blend"|"offset"|"repeat")));
  let old=main_catalog().get("gradient",2).unwrap();
  assert!(old.params.iter().any(|p|p.k=="startColor"));
  assert!(!old.frag.contains("pm_stops(t)"));

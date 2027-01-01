@@ -398,6 +398,7 @@ fn group_disclosure_opens_group_properties() {
     assert!(m.row_position(&RowId::Layer("b".into())).is_none());
     m.toggle_disclosure("a").unwrap();
     assert!(m.row_position(&RowId::Layer("b".into())).is_some());
+    m.set_transform_open("a", true).unwrap();
     assert!(
         m.rows()
             .iter()
@@ -2786,8 +2787,8 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
         legacy: false,
     };
     block_on(c.begin_drag(DragKind::TextStagger {
-        band,
-        end: true,
+        band: band.clone(),
+        edge: Some(pm_panel_timeline::render::Edge::Out),
         time: 0.,
     }))
     .unwrap();
@@ -2835,6 +2836,42 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .as_f64(),
         Some(0.1)
     );
+    block_on(c.begin_drag(DragKind::TextStagger {
+        band,
+        edge: Some(pm_panel_timeline::render::Edge::In),
+        time: 0.,
+    })).unwrap();
+    block_on(c.drag(sample(0.7))).unwrap();
+    block_on(c.finish_drag(true)).unwrap();
+    let timing = |model: &TimelineModel| ["delay", "duration", "stagger"].map(|key| {
+        model.index.channel("text", &format!("ta.a.{key}")).unwrap().value.to_value().as_f64().unwrap()
+    });
+    assert_eq!(timing(&c.model), [1.2, 0.5, 0.05]);
+    block_on(c.call(Call::History(HistoryCall::Undo))).unwrap();
+    c.sync().unwrap();
+    assert_eq!(timing(&c.model), [0.5, 1., 0.1]);
+}
+
+#[test]
+fn resizing_a_legacy_timing_strip_creates_missing_controls_in_one_undo() {
+    let document = parse(r#"{"id":"P","compId":"C","w":640,"h":360,"fps":30,"dur":10,"comps":{},"assets":{},"layers":[{"id":"text","type":"text","from":0,"dur":5,"p":{},"d":{"text":"Hello","animators":[{"id":"a","mode":"stagger","p":{"duration":{"v":1,"kf":[]}}}]}}]}"#).unwrap();
+    let (_actor, mut c) = client_with(document);
+    let band = stagger::Band {
+        layer: "text".into(), animator: "a".into(), delay: 0., duration_value: 1.,
+        stagger: 0., start: 0., duration: 1., cascade: 0., end: 1., out: false, legacy: true,
+    };
+    block_on(c.begin_drag(DragKind::TextStagger {
+        band, edge: Some(pm_panel_timeline::render::Edge::In), time: 0.,
+    })).unwrap();
+    block_on(c.drag(sample(0.5))).unwrap();
+    block_on(c.finish_drag(true)).unwrap();
+    for key in ["ta.a.duration", "ta.a.delay"] {
+        assert_eq!(c.model.index.channel("text", key).unwrap().value.to_value().as_f64(), Some(0.5));
+    }
+    block_on(c.call(Call::History(HistoryCall::Undo))).unwrap();
+    c.sync().unwrap();
+    assert!(c.model.index.channel("text", "ta.a.delay").is_none());
+    assert!(c.model.index.channel("text", "ta.a.stagger").is_none());
 }
 
 #[test]
@@ -3543,9 +3580,22 @@ fn default_rows_include_only_keyframed_transforms_and_effect_parameters() {
 }
 
 #[test]
+fn static_transform_is_reachable_before_the_first_key() {
+    let mut m = model(fixture());
+    assert!(m.layer_disclosable("c"));
+    assert!(!m.layer_expanded("c"));
+    m.toggle_disclosure("c").unwrap();
+    assert!(m.layer_expanded("c"));
+    let row = RowId::Property { layer_id: "c".into(), channel: "opacity".into() };
+    assert!(m.row_position(&row).is_some());
+    m.toggle_disclosure("c").unwrap();
+    assert!(m.row_position(&row).is_none());
+}
+
+#[test]
 fn first_and_last_keys_refresh_rows_and_active_value_field_survives() {
     let (_actor, mut c) = client();
-    assert!(!c.model.layer_disclosable("c"));
+    assert!(c.model.layer_disclosable("c"));
     c.model.toggle_disclosure("c").unwrap();
     let property = RowId::Property {
         layer_id: "c".into(),
@@ -3569,7 +3619,7 @@ fn first_and_last_keys_refresh_rows_and_active_value_field_survives() {
         .reveal_property('u', false, 1000, &PropertyFacts::default())
         .unwrap();
     assert!(c.model.row_position(&property).is_none());
-    assert!(!c.model.layer_disclosable("c"));
+    assert!(c.model.layer_disclosable("c"));
 }
 
 #[test]
@@ -3580,7 +3630,8 @@ fn explicit_reveal_can_show_static_properties_until_the_strip_is_closed() {
     assert!(m.layer_disclosable("c"));
     assert!(m.property_visible("c", m.index.channel("c", "opacity").unwrap()));
     m.toggle_disclosure("c").unwrap();
-    assert!(!m.layer_disclosable("c"));
+    assert!(m.layer_disclosable("c"));
+    assert!(!m.layer_expanded("c"));
     assert!(m.layer_disclosable("b"));
     m.toggle_disclosure("b").unwrap(); // Close the explicit reveal.
     m.toggle_disclosure("b").unwrap(); // Open with only keys.
@@ -3591,6 +3642,7 @@ fn explicit_reveal_can_show_static_properties_until_the_strip_is_closed() {
 fn three_d_group_twirl_filters_static_transforms_and_keeps_children_indented() {
     let mut m = model(parse(r#"{"id":"P","compId":"C","layers":[{"id":"g","name":"Synthetic wordmark","type":"group","threeD":true,"collapsed":true,"p":{"anchor.x":{"v":0,"kf":[],"expr":null},"anchor.y":{"v":0,"kf":[],"expr":null},"anchor.z":{"v":0,"kf":[],"expr":null},"opacity":{"v":100,"kf":[],"expr":null},"orientation.x":{"v":0,"kf":[],"expr":null},"orientation.y":{"v":0,"kf":[],"expr":null},"orientation.z":{"v":0,"kf":[],"expr":null},"perspective":{"v":50,"kf":[],"expr":null},"position.x":{"v":100,"kf":[],"expr":null},"position.y":{"v":200,"kf":[{"i":"y","t":0,"v":210},{"i":"y2","t":1,"v":200}],"expr":null},"position.z":{"v":0,"kf":[],"expr":null},"rotation":{"v":0,"kf":[],"expr":null},"rotation.x":{"v":0,"kf":[],"expr":null},"rotation.y":{"v":0,"kf":[],"expr":null},"scale.x":{"v":100,"kf":[{"i":"sx","t":0,"v":100}],"expr":null},"scale.y":{"v":100,"kf":[{"i":"sy","t":0,"v":100}],"expr":null},"scale.z":{"v":100,"kf":[],"expr":null},"skew":{"v":0,"kf":[],"expr":null}}},{"id":"child","type":"shape","group":"g","p":{"opacity":{"v":100,"kf":[]}}}]}"#).unwrap());
     m.toggle_disclosure("g").unwrap();
+    m.set_transform_open("g", true).unwrap();
     let properties: Vec<_> = m
         .rows()
         .iter()
@@ -3599,7 +3651,11 @@ fn three_d_group_twirl_filters_static_transforms_and_keeps_children_indented() {
             _ => None,
         })
         .collect();
-    assert_eq!(properties, ["position.y", "scale"]);
+    // Every transform a 3D group has, keyed or not, under one heading.
+    assert_eq!(
+        properties,
+        ["anchor", "position", "scale", "rotation", "rotation.x", "rotation.y", "opacity"]
+    );
     assert_eq!(m.rows().last().unwrap().id, RowId::Layer("child".into()));
     assert_eq!(m.rows().last().unwrap().depth, 1);
     assert!(m.reveal.layers["g"].paths.is_none());
@@ -4017,34 +4073,88 @@ fn ruler_menu_groups_work_area_and_the_switch() {
 
 /// PM-476: the timeline's view write lands even when another write moved the
 /// project's view state on after it was read (the editor writes it on most
-/// changes): it is made again on the new state, and the other write's change
-/// stays. It never fails with the stale state's error.
+/// changes), and the other write's change stays.
 #[test]
 fn a_view_write_on_state_another_write_moved_on_still_lands() {
-    use pm_kernel::state::{StateOp, StateTransaction, UiState};
-    let (_actor, c) = client();
-    let stale = c.kernel.state();
-    let mut other = stale.ui.get("P").cloned().unwrap_or_default();
+    use pm_kernel::state::{StateOp, StateTransaction};
+    let (_actor, mut c) = client();
+    command(&mut c, "graph", 0.);
+    let mut other = c.kernel.state().ui.get("P").cloned().unwrap_or_default();
     if let Value::Object(viewer) = &mut other.viewer {
         viewer.insert("zoom", Value::from(3.0));
     }
     block_on(c.kernel.state_transaction(StateTransaction {
-        expected_revision: Some(stale.revision),
         ops: vec![StateOp::Ui {
             project: "P".into(),
             next: other,
         }],
+        ..Default::default()
     }))
     .unwrap()
     .unwrap();
-    assert!(c.kernel.state().revision > stale.revision);
-    block_on(c.publish_view_from(stale)).expect("the view write lands on the new state");
-    let ui: UiState = c.kernel.state().ui.get("P").cloned().unwrap();
-    assert_eq!(
-        ui.viewer.get("zoom").and_then(Value::as_f64),
-        Some(3.0),
-        "the other write's change stays"
-    );
+    block_on(c.publish_view()).expect("the view write lands on the new state");
+    let ui = c.kernel.state().ui.get("P").cloned().unwrap();
+    assert_eq!(ui.viewer.get("zoom").and_then(Value::as_f64), Some(3.0));
+    assert_eq!(ui.timeline.get("graph").and_then(Value::as_bool), Some(true));
+}
+
+/// A view written from a client that has not seen another one's Layers |
+/// Tracks choice yet keeps that choice: only what this client changed lands.
+#[test]
+fn a_view_write_keeps_a_mode_chosen_elsewhere() {
+    let (_actor, mut canvas) = client();
+    let mut header =
+        TimelineClient::new(canvas.kernel.clone(), "P", Caller::native()).unwrap();
+    command(&mut header, "timeline.mode:tracks", 0.);
+    block_on(header.publish_view()).unwrap();
+    // The canvas still draws Layers when it writes a change of its own.
+    assert_eq!(canvas.model.mode, TimelineMode::Layers);
+    command(&mut canvas, "graph", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    let ui = canvas.kernel.state().ui.get("P").cloned().unwrap();
+    assert_eq!(ui.timeline.get("mode").and_then(Value::as_str), Some("tracks"));
+    assert_eq!(ui.timeline.get("graph").and_then(Value::as_bool), Some(true));
+    assert_eq!(canvas.model.mode, TimelineMode::Tracks);
+}
+
+/// A mode chosen here and changed back elsewhere before this client looked
+/// again is followed, not kept and written back later.
+#[test]
+fn a_mode_changed_back_elsewhere_is_followed() {
+    let (_actor, mut canvas) = client();
+    let mut header =
+        TimelineClient::new(canvas.kernel.clone(), "P", Caller::native()).unwrap();
+    // A project that already records a mode.
+    for mode in ["timeline.mode:tracks", "timeline.mode:layers"] {
+        command(&mut header, mode, 0.);
+        block_on(header.publish_view()).unwrap();
+    }
+    canvas.sync().unwrap();
+    command(&mut canvas, "timeline.mode:tracks", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    header.sync().unwrap();
+    assert_eq!(header.model.mode, TimelineMode::Tracks);
+    command(&mut header, "timeline.mode:layers", 0.);
+    block_on(header.publish_view()).unwrap();
+    canvas.sync().unwrap();
+    assert_eq!(canvas.model.mode, TimelineMode::Layers);
+}
+
+/// The graph's two stored flags are one choice: a client that still saw the
+/// graph open gets the combined view it asks for, whatever was stored since.
+#[test]
+fn a_graph_view_chosen_on_an_old_view_lands_whole() {
+    let (_actor, mut canvas) = client();
+    command(&mut canvas, "graph", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    let mut header =
+        TimelineClient::new(canvas.kernel.clone(), "P", Caller::native()).unwrap();
+    header.sync().unwrap();
+    command(&mut canvas, "graph", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    command(&mut header, "graph.combined", 0.);
+    block_on(header.publish_view()).unwrap();
+    assert_eq!(header.model.graph_display, GraphDisplay::Combined);
 }
 
 /// No timeline error reaches the status line as a variant or an id.
@@ -5026,7 +5136,7 @@ fn keyframe_reveal_keeps_the_last_removed_keys_row_until_animated_refresh() {
         ],
     );
     assert!(has_property(&c, "c", "opacity"));
-    assert!(!c.model.layer_disclosable("c"));
+    assert!(c.model.layer_disclosable("c"));
     assert_eq!(c.model.reveal_serial, serial);
     select(&mut c, &["c"]);
     c.model
@@ -5374,7 +5484,7 @@ fn adding_a_camera_position_key_preserves_the_open_property_rows() {
             .into()],
         );
         add_reveal_key(&mut c, "cam", "position.x", "x-key", 1.);
-        assert!(has_property(&c, "cam", "position.x"));
+        assert!(has_property(&c, "cam", "position"));
         c.model.toggle_disclosure("cam").unwrap();
         select(&mut c, &["cam"]);
         c.model
@@ -5382,8 +5492,8 @@ fn adding_a_camera_position_key_preserves_the_open_property_rows() {
             .unwrap();
         let paths = c.model.reveal.layers["cam"].paths.clone();
         assert!(paths.is_some());
-        assert!(has_property(&c, "cam", "position.y"));
-        assert!(has_property(&c, "cam", "position.z"));
+        assert!(has_property(&c, "cam", "position"));
+        assert_eq!(c.model.track_channels("cam", "position").len(), 3);
         let property_rows = |c: &TimelineClient| {
             c.model
                 .rows()
@@ -6011,4 +6121,107 @@ fn split_with_nothing_selected_cuts_the_free_layers_of_a_group_with_a_locked_one
     let selected = c.model.selection.layers().to_vec();
     assert_eq!(selected.len(), 1);
     assert_eq!(trim_spans(&c, &[&selected[0]]), [(4., 4.)]);
+}
+
+#[test]
+fn transform_disclosure_groups_axes_and_respects_separate_dimensions() {
+    for separated in [false, true] {
+        let mut document = parse(r#"{"id":"P","compId":"C","layers":[{"id":"t","type":"text","from":0,"dur":5,"collapsed":true,"p":{"opacity":{"kf":[],"v":100},"rotation":{"kf":[],"v":0},"scale.y":{"kf":[],"v":100},"scale.x":{"kf":[],"v":100},"anchor.y":{"kf":[],"v":0},"position.x":{"kf":[],"v":640},"position.y":{"kf":[],"v":360},"anchor.x":{"kf":[],"v":0}}}]}"#).unwrap();
+        if separated { layer_mut(&mut document, 0).insert("separateDimensions", Value::Bool(true)); }
+        let mut m = model(document);
+        m.toggle_disclosure("t").unwrap();
+        let folded = v4::project_window(&m, 0, 20).unwrap();
+        assert_eq!(folded["window"]["rows"][1]["textOpen"], false);
+        assert_eq!(folded["window"]["rows"][2]["transformOpen"], false);
+        assert_eq!(m.rows().len(), 3);
+        m.set_transform_open("t", true).unwrap();
+        let frame = v4::project_window(&m, 0, 20).unwrap();
+        let rows = &frame["window"]["rows"].as_array().unwrap()[1..];
+        assert_eq!(rows[1]["transformOpen"], true);
+        assert_eq!(rows[1]["locked"], false);
+        assert_eq!(rows[1]["label"], "Transform");
+        let labels: Vec<_> = rows[2..].iter().map(|r| r["label"].as_str().unwrap()).collect();
+        if separated {
+            assert_eq!(labels, ["Anchor Point","Position X","Position Y","Scale","Rotation","Opacity"]);
+        } else {
+            assert_eq!(labels, ["Anchor Point","Position","Scale","Rotation","Opacity"]);
+            assert_eq!(rows[3]["channels"], serde_json::json!(["position.x","position.y"]));
+        }
+    }
+}
+
+#[test]
+fn every_layer_opens_into_the_groups_it_has() {
+    let (_actor, mut c) = client_with(parse(r#"{"id":"P","compId":"C","fps":30,"dur":9,"layers":[
+        {"id":"g","type":"group","name":"Card","from":0,"dur":9,"collapsed":true,
+         "smartControls":[{"layer":"s","path":"opacity","label":"Fade"}],
+         "fx":[{"id":"f1","type":"blur","on":true,"p":{"amount":{"v":4,"kf":[]}}}],
+         "p":{"opacity":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]}}},
+        {"id":"s","type":"shape","name":"s","group":"g","from":0,"dur":9,"collapsed":true,
+         "masks":[{"id":"m1","p":{"feather":{"v":2,"kf":[]}}}],
+         "p":{"opacity":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]}}},
+        {"id":"song","type":"audio","name":"Song","from":0,"dur":9,"collapsed":true,"d":{"asset":"x"}}
+    ]}"#).unwrap());
+    let m = &mut c.model;
+    let labels = |m: &TimelineModel| -> Vec<String> {
+        v4::project_window(m, 0, 50).unwrap()["window"]["rows"].as_array().unwrap().iter()
+            .map(|r| format!("{}{}", " ".repeat(r["depth"].as_u64().unwrap() as usize), r["label"].as_str().unwrap()))
+            .collect()
+    };
+    for id in ["g", "s", "song"] {
+        assert!(m.layer_disclosable(id), "{id} has a chevron");
+    }
+    m.toggle_disclosure("g").unwrap();
+    assert_eq!(labels(m), ["Card", " Controls", "  Fade", " Effects", " Transform", " s", "Song"]);
+    m.set_section_open("g", "effects", true).unwrap();
+    m.set_section_open("g", "fx:f1", true).unwrap();
+    m.set_section_open("g", "controls", false).unwrap();
+    m.toggle_disclosure("s").unwrap();
+    m.toggle_disclosure("song").unwrap();
+    assert!(m.layer_expanded("song"));
+    m.set_section_open("song", "audio", true).unwrap();
+    assert_eq!(labels(m), [
+        "Card", " Controls", " Effects", "  Blur", "   Amount", " Transform",
+        " s", "  Masks", "  Transform", "Song", " Audio", "  Gain", "  Fade In", "  Fade Out",
+    ]);
+    // An untouched sound plays at 1: that is what its row shows and keys.
+    assert_eq!(m.index.channel("song", "c.gain").unwrap().value_f64(), Some(1.));
+    // The groups come back as they were left when the view is read again.
+    let saved = m.patch_ui(&Default::default());
+    let mut again = model(m.index.root().unwrap().to_value());
+    again.restore_ui(&saved);
+    assert_eq!(labels(&again), labels(m));
+    m.toggle_disclosure("song").unwrap();
+    assert!(!m.layer_expanded("song"));
+}
+
+#[test]
+fn a_text_animator_shows_in_a_layer_the_document_stored_open() {
+    let project = |animators: &str| parse(&r#"{"id":"P","compId":"C","fps":30,"dur":9,"layers":[
+        {"id":"t","type":"text","from":0,"dur":9,"collapsed":false,"d":{"text":"Hi","animators":[ANIMATORS]},
+         "p":{"opacity":{"v":1,"kf":[{"i":"o","t":0,"v":1}]}}}
+    ]}"#.replace("ANIMATORS", animators)).unwrap();
+    let mut m = model(project(""));
+    assert!(m.layer_expanded("t"));
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let animated = project(r#"{"id":"n","name":"Rise","mode":"stagger","p":{"duration":{"v":1,"kf":[]}}}"#);
+    actor.handle().open("p", OpenSource::Untitled(animated)).wait().unwrap().unwrap();
+    let mut published = (*actor.handle().published("p").unwrap()).clone();
+    published.snapshot.doc_id = m.index.doc_id;
+    published.snapshot.revision += 1;
+    m.sync(&published);
+    assert!(m.row_position(&RowId::Animator { layer_id: "t".into(), animator: "n".into() }).is_some());
+}
+
+#[test]
+fn vector_stopwatch_toggles_all_axes_as_one_history_entry() {
+    let (_actor, mut c) = client();
+    let axes = vec![("a".into(), "scale.x".into()), ("a".into(), "scale.y".into())];
+    for expected in [0, 1] {
+        let edit = c.model.property_stopwatch(&axes, 1.5).unwrap();
+        run(&mut c, edit);
+        for (_, axis) in &axes {
+            assert_eq!(c.model.index.channel("a", axis).unwrap().keys.len(), expected);
+        }
+    }
 }

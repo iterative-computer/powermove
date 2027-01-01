@@ -19,14 +19,12 @@ import {
   profiles,
   dynamicRanges,
   qualities,
+  studioRenders,
   listedRate,
   rateOptions,
   rows,
   shows,
   sidecars,
-  studioQualities,
-  studioPromises,
-  currentStudioQuality,
   guidedDenoiseNote,
   estimateNotes,
   extensions,
@@ -170,25 +168,15 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
     model.set(key, value);
     watch(model.refreshPlan());
   };
-  // The 3D preset this export renders with: the sheet's choice, or the
-  // composition's own.
-  const studioPreset =
-    o.studioQuality && o.studioQuality !== "composition"
-      ? currentStudioQuality(o.studioQuality)
-      : (p.studio?.preset ?? p.studio?.saved.toLowerCase() ?? "final");
   const help = (key: keyof typeof rows) =>
     key === "audio" && !p.hasAudio
       ? "No audio layers in this project."
       : key === "captionsSidecar" && p.captionLayers > 1
         ? "Also write one subtitle file per captions layer beside the video."
-        : key === "studioQuality"
-          ? (studioPromises[studioPreset] ?? rows[key][1]) +
-            (p.studio?.denoiser === "guided" && studioPreset !== "draft"
-              ? ` ${guidedDenoiseNote}`
-              : "")
-          : key === "studioTime"
-            ? estimateNotes[p.studio?.state ?? "guess"]
-            : rows[key][1];
+        : key === "studioTime"
+          ? estimateNotes[p.studio?.state ?? "guess"] +
+            (p.studio?.denoiser === "guided" ? ` ${guidedDenoiseNote}` : "")
+          : rows[key][1];
   const select = (
     key: keyof Options,
     options: UI.Option[],
@@ -216,13 +204,13 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
         value={
           key === "dynamicRange"
             ? (o[key] ?? "sdr")
-            : key === "studioQuality"
-              ? currentStudioQuality(o[key] ?? "composition")
-              : key === "colorTag" || key === "audioCoding"
-                ? (o[key] ?? fieldDefaults[key])
-                : key === "fps"
-                  ? listedRate(o.fps)
-                  : (o[key] ?? null)
+            : key === "studioRender"
+              ? (o[key] ?? "fast")
+            : key === "colorTag" || key === "audioCoding"
+              ? (o[key] ?? fieldDefaults[key])
+              : key === "fps"
+                ? listedRate(o.fps)
+                : (o[key] ?? null)
         }
         options={options}
         disabled={busy}
@@ -634,34 +622,37 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                 : null}
               {shows(o, "scale") && o.scale === "custom" ? (
                 <FormRow name="size">
-                  {(["width", "height"] as const).map((axis, i) => (
-                    <div key={axis}>
-                      {i ? <text style={text}>×</text> : null}
-                      <UI.NumberField
-                        id={`export.${axis}`}
-                        label={axis === "width" ? "Width" : "Height"}
-                        title={rows.size[1]}
-                        value={model.size[axis]}
-                        binding={s.bindings[axis]}
-                        min={16}
-                        max={8192}
-                        step={1}
-                        unit="px"
-                        disabled={busy}
-                        metadata={{ export: { axis } }}
-                        onChange={(e) => {
-                          model.customSize(axis, Number(e.value));
-                          if (!model.error) watch(model.refreshPlan());
-                        }}
-                      />
-                    </div>
-                  ))}
-                  <text metadata={{ export: { symbol: "link" } }} />
-                  {model.error ? (
-                    <text style={{ ...detail, color: token("colors.danger") }}>
-                      {model.error}
-                    </text>
-                  ) : null}
+                  <div style={cluster}>
+                    {(["width", "height"] as const).map((axis) => (
+                      <div key={axis}>
+                        <UI.NumberField
+                          id={`export.${axis}`}
+                          label={axis === "width" ? "Width" : "Height"}
+                          prefix={UI.MARKS[axis]}
+                          quietUnit
+                          title={rows.size[1]}
+                          value={model.size[axis]}
+                          binding={s.bindings[axis]}
+                          min={16}
+                          max={8192}
+                          step={1}
+                          unit="px"
+                          disabled={busy}
+                          metadata={{ export: { axis } }}
+                          onChange={(e) => {
+                            model.customSize(axis, Number(e.value));
+                            if (!model.error) watch(model.refreshPlan());
+                          }}
+                        />
+                      </div>
+                    ))}
+                    <text metadata={{ export: { symbol: "link" } }} />
+                    {model.error ? (
+                      <text style={{ ...detail, color: token("colors.danger") }}>
+                        {model.error}
+                      </text>
+                    ) : null}
+                  </div>
                 </FormRow>
               ) : null}
               {shows(o, "fps") ? select("fps", rateOptions(o.fps)) : null}
@@ -734,12 +725,9 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                   </FormRow>
                 ) : null}
 
-                {p.studio && o.format !== "json"
-                  ? select("studioQuality", studioQualities(p.studio.saved))
-                  : null}
                 {p.studio?.estimate && o.format !== "json" ? (
                   // The estimate is the decision this group exists for: its
-                  // own row, in the text colour, beside the preset it prices.
+                  // own row, in the text colour.
                   <FormRow name="studioTime" help={help("studioTime")}>
                     <text
                       id="export.studioTime"
@@ -760,6 +748,9 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
                     </text>
                   </FormRow>
                 ) : null}
+                {p.studio && o.format !== "json"
+                  ? select("studioRender", studioRenders)
+                  : null}
                 {p.studio && o.format !== "json"
                   ? toggle("studioReducedSize")
                   : null}

@@ -324,6 +324,34 @@ mod tests {
             props.snapshot(&mut model, 1., false).unwrap()["sections"][0]["rows"][0]["animation"],
             "key-at-playhead"
         );
+        // The older file had no stored default. Its first edit captured
+        // the original text, and Reset is one undoable action on the child.
+        let reset = props
+            .intent(
+                &mut model,
+                caller,
+                &json!({"type":"row-action","action":"reset","row":row["id"]}),
+                1.,
+            )
+            .unwrap()
+            .unwrap();
+        model.sync(run(reset));
+        let reset = props.snapshot(&mut model, 1., false).unwrap();
+        let control = &reset["sections"][0]["rows"][0];
+        assert_eq!(control["control"]["value"], "Before");
+        assert_eq!(control["animation"], "static");
+        assert_eq!(model.primary(), Some("g"));
+        model.sync(run(Request::new(caller, pm_kernel::HistoryCall::Undo)));
+        let undone = props.snapshot(&mut model, 1., false).unwrap();
+        assert_eq!(
+            undone["sections"][0]["rows"][0]["control"]["value"],
+            "After"
+        );
+        assert_eq!(
+            undone["sections"][0]["rows"][0]["animation"],
+            "key-at-playhead"
+        );
+
         let toggle =
             |row: &Value| json!({"type":"row-action","action":"toggle-smart-control","row":row});
         let remove = props

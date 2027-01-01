@@ -15,6 +15,7 @@ import * as memo from "../src/memo";
 import * as clock from "../src/clock";
 import * as renderer from "../src/renderer";
 import * as builtin from "../src/builtin";
+import * as live from "../src/live";
 import {
   HostClient,
   type HostIdentity,
@@ -33,6 +34,8 @@ import type {
   Fs,
   Hot,
   Media,
+  ExportJob,
+  Exports,
   MenuBar,
   MenuBarItem,
   Menus,
@@ -79,9 +82,11 @@ import { mount as settings } from "../panels/settings/mount";
 import { mount as exportPanel } from "../panels/export/mount";
 import { mount as color } from "../panels/color/mount";
 import { mount as panelHeader } from "../panels/panel-header/mount";
+import { mount as screen } from "../panels/screen/mount";
 import { mount as statusBar } from "../panels/status-bar/mount";
 import { mount as toolbar } from "../panels/toolbar/mount";
 import { mount as easing } from "../panels/easing/mount";
+import { mount as outliner } from "../panels/outliner/mount";
 declare const runtime: { engine(operation: string, input?: Json): Json };
 const native = (operation: string, input: unknown = null): any =>
   runtime.engine(operation, input as Json);
@@ -130,6 +135,10 @@ const apiInfo: ApiInfo = {
 
 /** Each built-in panel (`panels.json`) to the module that mounts it. */
 const MOUNTS: Record<string, Mount> = {
+  home: screen,
+  recents: screen,
+  trash: screen,
+  store: screen,
   toolbar,
   "layer-effects": layerEffects,
   fxbrowser,
@@ -142,6 +151,7 @@ const MOUNTS: Record<string, Mount> = {
   export: exportPanel,
   color,
   easing,
+  outliner,
   "status-bar": statusBar,
   "panel-header": panelHeader,
 };
@@ -200,6 +210,7 @@ const RUNTIME: Record<string, any> = {
   "preact/hooks": preactHooks,
   "powermove/ui": ui,
   "powermove/hooks": hooks,
+  "powermove/live": live,
   "powermove/jsx-runtime": jsxRuntime,
   "powermove/jsx-dev-runtime": jsxRuntime,
   "powermove/runtime": runtimeModule,
@@ -271,7 +282,14 @@ const publishThemes = () =>
   );
 const themeApi: Themes = {
   register(theme) {
-    const { id, title, tokens = {}, controls, materials, scopes } = theme ?? ({} as never);
+    const {
+      id,
+      title,
+      tokens = {},
+      controls,
+      materials,
+      scopes,
+    } = theme ?? ({} as never);
     if (typeof id !== "string" || !id || typeof title !== "string" || !title)
       throw new Error("A theme needs an id and a title");
     if (!tokens || typeof tokens !== "object" || Array.isArray(tokens))
@@ -279,8 +297,10 @@ const themeApi: Themes = {
     // The native side validates the recipes (pm_design::look) and refuses
     // the whole registration if one is invalid.
     const entry: ThemeEntry = { title, tokens: { ...tokens } };
-    if (controls !== undefined) entry.controls = JSON.parse(JSON.stringify(controls));
-    if (materials !== undefined) entry.materials = JSON.parse(JSON.stringify(materials));
+    if (controls !== undefined)
+      entry.controls = JSON.parse(JSON.stringify(controls));
+    if (materials !== undefined)
+      entry.materials = JSON.parse(JSON.stringify(materials));
     if (scopes !== undefined) entry.scopes = JSON.parse(JSON.stringify(scopes));
     const previous = themes.get(id);
     themes.set(id, entry);
@@ -433,7 +453,12 @@ function lowerToolbarItem({ onClick, menu, ...descriptor }: ToolbarItem) {
   const menuRuns = new Map<string, () => unknown>();
   const lower = ({ run, submenu, ...item }: ToolbarMenuItem): object => {
     let actionKey: string | undefined;
-    if (typeof run === "function" && !descriptor.disabled && !item.disabled && !item.separator) {
+    if (
+      typeof run === "function" &&
+      !descriptor.disabled &&
+      !item.disabled &&
+      !item.separator
+    ) {
       actionKey = `toolbar-menu-${++toolbarMenuSerial}`;
       menuRuns.set(actionKey, run);
     }
@@ -454,7 +479,9 @@ function lowerToolbarItem({ onClick, menu, ...descriptor }: ToolbarItem) {
 }
 
 const toolbarApi: Toolbar = {
-  declare(items) { native("toolbar.declare", items); },
+  declare(items) {
+    native("toolbar.declare", items);
+  },
   contribute(item) {
     if (typeof item?.onClick !== "function" && !Array.isArray(item?.menu))
       throw new Error("A toolbar item needs an onClick handler or a menu");
@@ -466,7 +493,13 @@ const toolbarApi: Toolbar = {
     );
   },
   modify(target, patch) {
-    return modifyChrome(toolbarMods, "toolbar.modify.set", "target", target, patch);
+    return modifyChrome(
+      toolbarMods,
+      "toolbar.modify.set",
+      "target",
+      target,
+      patch,
+    );
   },
   contributeAddItem(item) {
     if (typeof item?.onClick !== "function")
@@ -495,7 +528,13 @@ const statusBarApi: StatusBar = {
     );
   },
   modify(target, patch) {
-    return modifyChrome(statusBarMods, "statusBar.modify.set", "target", target, patch);
+    return modifyChrome(
+      statusBarMods,
+      "statusBar.modify.set",
+      "target",
+      target,
+      patch,
+    );
   },
 };
 
@@ -523,8 +562,15 @@ const panelHeaderApi: PanelHeader = {
   contribute(panelId, action) {
     if (typeof panelId !== "string" || !panelId)
       throw new Error("panelHeader.contribute needs a panelId");
-    if (!action || typeof action.id !== "string" || !action.id || typeof action.onClick !== "function")
-      throw new Error("A panel header action needs an id and an onClick handler");
+    if (
+      !action ||
+      typeof action.id !== "string" ||
+      !action.id ||
+      typeof action.onClick !== "function"
+    )
+      throw new Error(
+        "A panel header action needs an id and an onClick handler",
+      );
     const key = `${panelId}:${action.id}`;
     return contributeChrome(
       panelHeaderItems,
@@ -534,7 +580,13 @@ const panelHeaderApi: PanelHeader = {
     );
   },
   modify(panelId, patch) {
-    return modifyChrome(panelHeaderMods, "panelHeader.modify.set", "panelId", panelId, patch);
+    return modifyChrome(
+      panelHeaderMods,
+      "panelHeader.modify.set",
+      "panelId",
+      panelId,
+      patch,
+    );
   },
 };
 
@@ -571,7 +623,9 @@ const publishMenuBar = () => {
 const menuBarApi: MenuBar = {
   contribute(menuName, items) {
     if (typeof menuName !== "string" || !menuName || !Array.isArray(items))
-      throw new Error("menuBar.contribute needs a menu name and an items array");
+      throw new Error(
+        "menuBar.contribute needs a menu name and an items array",
+      );
     const entry = { menuName, items };
     menuBarContributions.push(entry);
     publishMenuBar();
@@ -602,7 +656,9 @@ async function renderOverlay() {
     const tool = registeredTools.get(toolOverlay.toolId);
     if (tool?.overlay) {
       const ToolOverlay = tool.overlay;
-      await toolOverlay.root.render(<ToolOverlay frame={viewerFrame} active={true} />);
+      await toolOverlay.root.render(
+        <ToolOverlay frame={viewerFrame} active={true} />,
+      );
       await toolOverlay.root.flush();
     }
   }
@@ -680,7 +736,12 @@ function syncToolOverlay() {
 
 const toolsApi: Tools = {
   register(tool) {
-    if (!tool || typeof tool.id !== "string" || !tool.id || typeof tool.title !== "string")
+    if (
+      !tool ||
+      typeof tool.id !== "string" ||
+      !tool.id ||
+      typeof tool.title !== "string"
+    )
       throw new Error("A tool needs an id and a title");
     registeredTools.set(tool.id, tool);
     publishTools();
@@ -782,7 +843,10 @@ const workspaceApi: Workspace = {
   togglePanel: (id) => platform("ext.workspace.togglePanel", { id }),
   getLayout: () => platform("ext.workspace.getLayout", {}),
   setLayout: (layout) =>
-    platform("ext.workspace.runCommand", { name: "workspaceSetLayout", args: [layout] }),
+    platform("ext.workspace.runCommand", {
+      name: "workspaceSetLayout",
+      args: [layout],
+    }),
   runCommand: (name, args = []) =>
     platform("ext.workspace.runCommand", { name, args }),
   notify: (message) => platform("ext.workspace.notify", { message }),
@@ -800,11 +864,15 @@ const dialogsApi: Dialogs = {
 const fsApi: Fs = {
   homeDir: () => platform("ext.fs.homeDir", {}),
   listDir: (path = "~", opts = {}) =>
-    platform("ext.fs.listDir", { path, includeHidden: opts.includeHidden ?? true }),
+    platform("ext.fs.listDir", {
+      path,
+      includeHidden: opts.includeHidden ?? true,
+    }),
   stat: (path) => platform("ext.fs.stat", { path }),
   exists: (path) => platform("ext.fs.exists", { path }),
   readText: (path, opts = {}) => platform("ext.fs.readText", { path, ...opts }),
-  readBytes: (path, opts = {}) => platform("ext.fs.readBytes", { path, ...opts }),
+  readBytes: (path, opts = {}) =>
+    platform("ext.fs.readBytes", { path, ...opts }),
   writeText: (path, content) => platform("ext.fs.writeText", { path, content }),
   writeBytes: (path, base64) => platform("ext.fs.writeBytes", { path, base64 }),
   mkdir: (path) => platform("ext.fs.mkdir", { path }),
@@ -840,7 +908,37 @@ const clipboardApi: Clipboard = {
 
 const mediaApi: Media = {
   importFiles: (paths, opts = {}) =>
-    platform("ext.media.importFiles", { paths, ...opts }),
+    platform("ext.media.importFiles", { paths, ...opts }) as ReturnType<
+      Media["importFiles"]
+    >,
+};
+
+const exportsApi: Exports = {
+  start: (options = {}) =>
+    platform("ext.exports.start", options as Json) as Promise<ExportJob>,
+  async run(options = {}, onProgress) {
+    let id: string | undefined;
+    const stop = onProgress
+      ? exportsApi.on((job) => job.id === id && onProgress(job))
+      : undefined;
+    try {
+      const started = await exportsApi.start(options);
+      id = started.id;
+      onProgress?.(started);
+      const ended = await exportsApi.wait(id);
+      if (ended.status !== "done")
+        throw new Error(ended.error ?? "The export was cancelled.");
+      return ended;
+    } finally {
+      stop?.();
+    }
+  },
+  list: () => platform("ext.exports.list", {}) as Promise<ExportJob[]>,
+  status: (id) => platform("ext.exports.status", { id }) as Promise<ExportJob>,
+  wait: (id) => platform("ext.exports.wait", { id }) as Promise<ExportJob>,
+  cancel: (id) => platform("ext.exports.cancel", { id }) as Promise<ExportJob>,
+  on: (handler) =>
+    eventsApi.on("export", (job) => handler(job as unknown as ExportJob)),
 };
 
 const shellApi: Shell = {
@@ -852,7 +950,8 @@ const shellApi: Shell = {
 };
 
 const messagesApi: Messages = {
-  send: (channel, data = null) => platform("ext.messages.send", { channel, data }),
+  send: (channel, data = null) =>
+    platform("ext.messages.send", { channel, data }),
   on: (channel, handler) =>
     eventsApi.on(`message:${channel}` as EditorEventName, (payload: any) =>
       handler(payload?.data ?? null, String(payload?.from ?? "")),
@@ -861,8 +960,12 @@ const messagesApi: Messages = {
 const viewerApi: Viewer = {
   skim: (time) => platform("ext.viewer.skim", { time: time ?? null }),
   skimming: () =>
-    platform("ext.viewer.skimming", {}) as Promise<{ skimming: boolean; audioSkimming: boolean }>,
-  setSkimming: (state) => platform("ext.viewer.setSkimming", (state ?? {}) as Json),
+    platform("ext.viewer.skimming", {}) as Promise<{
+      skimming: boolean;
+      audioSkimming: boolean;
+    }>,
+  setSkimming: (state) =>
+    platform("ext.viewer.setSkimming", (state ?? {}) as Json),
 };
 
 let clipPainter: ((clips: Json[]) => unknown) | null = null;
@@ -902,6 +1005,12 @@ async function mountExtension(
   };
   const baseEnv = environment(replaces ?? id);
   envRootOptions = baseEnv.rootOptions;
+  live.connectLive({
+    host: baseEnv.host,
+    on: eventsApi.on,
+    platform: baseEnv.platform,
+    report,
+  });
   const overlays = overlaysFor(baseEnv);
   const slots = slotsFor(baseEnv);
   const env: BuiltinEnv = {
@@ -931,6 +1040,7 @@ async function mountExtension(
     net: netApi,
     clipboard: clipboardApi,
     media: mediaApi,
+    exports: exportsApi,
     shell: shellApi,
     viewer: viewerApi,
     messages: messagesApi,
@@ -978,7 +1088,9 @@ async function mountExtension(
     typeof namespace.view !== "function" &&
     typeof namespace.activate !== "function"
   ) {
-    throw new Error("A v4 extension exports view(), mount(env), or activate(ctx)");
+    throw new Error(
+      "A v4 extension exports view(), mount(env), or activate(ctx)",
+    );
   }
   const root = env.root();
   await namespace.activate?.({
@@ -1009,6 +1121,7 @@ async function mountExtension(
     net: netApi,
     clipboard: clipboardApi,
     media: mediaApi,
+    exports: exportsApi,
     shell: shellApi,
     viewer: viewerApi,
     messages: messagesApi,

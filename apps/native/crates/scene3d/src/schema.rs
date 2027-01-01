@@ -926,6 +926,11 @@ pub fn layer_data(r: Role, raw: Value) -> Result<Value> {
         }
     }
 }
+/// The initial scalar, including optional fields omitted from older records.
+pub fn channel_default(group: &str, key: &str) -> Option<Value> {
+    fields(group).into_iter().find(|f| f.name == key).map(|f| f.default)
+}
+
 /// Validate an authored channel without losing keyframe metadata.
 pub fn validate_channel(group: &str, key: &str, mut v: Value) -> Result<Value> {
     if matches!(group,"extrusion"|"surface") && v.is_object() && v.get("kf").is_none(){v["kf"]=json!([]);}

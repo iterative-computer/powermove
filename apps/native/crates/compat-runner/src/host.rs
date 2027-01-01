@@ -139,10 +139,18 @@ fn forget_ops(
 }
 
 /// Every running host's inbox; a closed one drops out on the next send.
+// Projectless application windows have no project inbox. They observe the
+// same invalidations without starting a document or a compatibility realm.
+static RESCAN_REVISION: AtomicU64 = AtomicU64::new(0);
+pub fn rescan_revision() -> u64 {
+    RESCAN_REVISION.load(Ordering::Acquire)
+}
+
 static HOSTS: Mutex<Vec<Sender<Input>>> = Mutex::new(Vec::new());
 /// Extensions changed on disk (an agent published, Undo restored): every
 /// window rescans now instead of at its next disk poll.
 pub fn rescan_all() {
+    RESCAN_REVISION.fetch_add(1, Ordering::Release);
     HOSTS
         .lock()
         .unwrap()
@@ -151,6 +159,7 @@ pub fn rescan_all() {
 
 /// Settings uses the same per-extension recovery as the panel's Reload.
 pub fn reload_all(id: &str) {
+    RESCAN_REVISION.fetch_add(1, Ordering::Release);
     HOSTS.lock().unwrap().retain(|inbox| {
         inbox.send(Input::ReloadExtension(id.to_owned())).is_ok()
     });
@@ -2496,35 +2505,55 @@ impl Owner {
     }
     fn set_enabled(&mut self, id: &str, enabled: bool) {
         self.persist_enabled(id, enabled);
-        let mut confined = false;
-        for record in &mut self.records {
-            if record["id"] == id {
-                record["enabled"] = json!(enabled);
-                confined = record["confined"] == true;
-                // What stopped it may be gone; what it is made of has not changed.
-                let stopped = ["disabled", "runtime-error", "activation-error"]
-                    .contains(&record["health"]["state"].as_str().unwrap_or_default());
-                if enabled && stopped {
-                    record["health"] = json!({"state":"ok"});
+        self.apply_switches(vec![(id.to_owned(), enabled)]);
+    }
+    /// Publish a single kernel change together. V4 surfaces run in their own
+    /// isolates, so switching them must never interrupt the shared realm.
+    fn apply_switches(&mut self, switches: Vec<(String, bool)>) {
+        if switches.is_empty() {
+            return;
+        }
+        let mut stores = false;
+        let mut rebuild = false;
+        let mut activate = Vec::new();
+        for (id, enabled) in switches {
+            let Some(record) = self.records.iter_mut().find(|r| r["id"] == id) else {
+                continue;
+            };
+            record["enabled"] = json!(enabled);
+            let stopped = ["disabled", "runtime-error", "activation-error"]
+                .contains(&record["health"]["state"].as_str().unwrap_or_default());
+            if enabled && stopped {
+                record["health"] = json!({"state":"ok"});
+            }
+            if record["confined"] == true {
+                stores = true;
+            } else if record["surface"] != true {
+                if enabled {
+                    activate.push(id);
+                } else {
+                    rebuild = true;
                 }
             }
         }
-        if confined {
+        if stores {
             self.sync_stores();
             self.publish_store();
-        } else if enabled {
+        }
+        if rebuild {
+            // Off stops timers, listeners and pending work too (PM-435).
+            // The new realm starts all enabled records, including this batch.
+            if let Some(clock) = self.retire_for_rebuild() {
+                self.boot_realm(clock);
+                return;
+            }
+        } else if !activate.is_empty() {
             let records = self.realm_plan();
             self.shared.update(|p| {
                 p.activations += 1;
                 p.ready = false;
             });
-            self.load(&records, "update", &format!(",{},\"enable\"", json!([id])));
-        } else if let Some(clock) = self.retire_for_rebuild() {
-            // Off ends everything it started (its timers, listeners and
-            // pending work), not only what it registered: the realm the
-            // trusted extensions share is rebuilt without it, as a Stop does,
-            // with nobody blamed (PM-435).
-            self.boot_realm(clock);
+            self.load(&records, "update", &format!(",{},\"enable\"", json!(activate)));
         }
         self.publish_records();
     }
@@ -2809,9 +2838,9 @@ impl Owner {
                 (record["enabled"] != enabled).then(|| (id.to_owned(), enabled))
             })
             .collect();
-        for (id, enabled) in toggled {
-            self.set_enabled(&id, enabled);
-        }
+        // This is an observation, not a new preference. Writing it back
+        // could undo a newer switch or persist a temporary runtime stop.
+        self.apply_switches(toggled);
     }
     fn stamp(&self) -> u64 {
         discovery::stamp(&self.scope.roots(&self.config.roots))
@@ -5879,6 +5908,53 @@ mod tests {
     }
 
     #[test]
+    fn switching_window_surfaces_keeps_the_shared_realm_alive() {
+        let root = tempfile::tempdir().unwrap();
+        toggled_extensions(&root.path().join("extensions"));
+        let ids = ["desk", "tools", "inspector"];
+        for id in ids {
+            let dir = root.path().join("extensions").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("manifest.json"),
+                json!({"id":id,"name":id,"version":"1.0.0","apiVersion":4,"entry":"index.tsx"}).to_string()
+            ).unwrap();
+            fs::write(dir.join("index.tsx"), "export const view = () => <text>UI</text>;").unwrap();
+        }
+        let fixture = Fixture::start(root);
+        fixture.until("all surfaces mounted", |host| host.is_ready() && host.surfaces().len() == ids.len());
+        let view = fixture.host.view();
+        for enabled in [false, true, false, true] {
+            let state = fixture.kernel.state();
+            let ops = ids.iter().map(|id| StateOp::Extension(state.extensions[*id].switched(enabled))).collect();
+            fixture.kernel.state_transaction(StateTransaction { ops, ..Default::default() })
+                .wait().unwrap().unwrap();
+            fixture.until("the entire interface follows one switch", |host| {
+                let count = host.surfaces().len();
+                assert!(count == 0 || count == ids.len(), "partially published interface: {count}");
+                host.is_ready() && count == if enabled { ids.len() } else { 0 }
+            });
+            assert_eq!(fixture.host.view(), view, "a surface never runs in the shared realm");
+        }
+        // A switch can also replace trusted contributions. Rebuild the
+        // shared realm once for both removals, then restore both together.
+        for enabled in [false, true] {
+            let state = fixture.kernel.state();
+            let ops = [("toggled", enabled), ("switcher", enabled), ("desk", !enabled)]
+                .map(|(id, on)| StateOp::Extension(state.extensions[id].switched(on)));
+            fixture.kernel.state_transaction(StateTransaction { ops: ops.into(), ..Default::default() })
+                .wait().unwrap().unwrap();
+            fixture.until("trusted and surface extensions switch together", |host| {
+                let now = host.publication();
+                host.is_ready() && now.settled
+                    && toggled_contributes(&now) == enabled
+                    && contributes(&now, "commands", "switcher.on") == enabled
+                    && host.surfaces().iter().any(|s| s["id"] == "desk") != enabled
+            });
+            assert_eq!(fixture.host.view(), view + 1);
+        }
+    }
+
+    #[test]
     fn a_v4_extension_compiles_as_a_surface_and_stays_out_of_the_trusted_realm() {
         let root = tempfile::tempdir().unwrap();
         let extensions = root.path().join("extensions");
@@ -7538,6 +7614,93 @@ mod tests {
             ]),
             "the realm sees its own edits"
         );
+    }
+    /// An extension that keeps one layer in step with another, as an agent
+    /// writes it (told of every change, a pause, then the edit), does not trap
+    /// Undo: one press takes back the person's edit with what followed it,
+    /// nothing puts it back, and Redo returns both. What the person starts in
+    /// the extension stays a step of its own.
+    #[test]
+    fn an_extension_that_follows_the_project_never_undoes_an_undo() {
+        let root = tempfile::tempdir().unwrap();
+        extension(
+            &root.path().join("extensions"),
+            "follower",
+            &[(
+                "index.ts",
+                "export default function(api){
+                   let timer=null; const kinds=[];
+                   const layer=(id)=>api.model.curComp().layers.find(l=>l.id===id);
+                   const sync=()=>{timer=null;const lead=layer('lead'),copy=layer('copy');
+                     if(!lead||!copy||copy.name===lead.name+' copy') return;
+                     api.project.apply([{type:'set_layer',target:'copy',patch:{name:lead.name+' copy'}}],{label:'Sync'})};
+                   api.events.on('project:changed',(e)=>{kinds.push(e.kind);api.storage.set('kinds',[...kinds]);
+                     if(timer) clearTimeout(timer); timer=setTimeout(sync,120)});
+                   api.commands.register({id:'follower.own',label:'Own',run(){
+                     api.project.apply([{type:'set_layer',target:'lead',patch:{name:'own'}}],{label:'Own'})}});
+                 }",
+            )],
+        );
+        let mut document = crate::initial()["document"].clone();
+        let made = |id: &str, name: &str| {
+            json!({"id":id,"type":"shape","name":name,"from":0,"dur":2,"on":true,
+                "p":{"opacity":{"v":100,"kf":[],"expr":null}},"fx":[],"masks":[],"d":{}})
+        };
+        document["layers"] = json!([made("lead", "a"), made("copy", "a copy")]);
+        let fixture = Fixture::start_with(root, document, None);
+        fixture.until("activation", |host| {
+            host.publication().settled && host.is_ready()
+        });
+        let names = || -> Vec<String> {
+            let published = fixture.kernel.published("window").unwrap();
+            let layers = published.snapshot.layers(None);
+            layers.iter().map(|l| l.name.clone()).collect()
+        };
+        let person = |call: pm_kernel::Call| {
+            fixture
+                .kernel
+                .call_blocking("window", Request::new(pm_kernel::Caller::native(), call))
+                .unwrap();
+        };
+        let history = || fixture.kernel.published("window").unwrap().history.clone();
+        for name in ["b", "c"] {
+            person(pm_kernel::Call::Transact {
+                label: Some(format!("Rename {name}")),
+                body: pm_kernel::WriteBody::Commands(vec![pm_kernel::Command::SetLayerName {
+                    layer_id: "lead".into(),
+                    name: name.into(),
+                }]),
+                expected_revision: None,
+            });
+            fixture.until("the extension follows", |_| {
+                names() == [name.to_owned(), format!("{name} copy")]
+            });
+        }
+        assert_eq!(history().entries, 2, "a follow-up is not a step");
+        // Long past the extension's pause: whatever it would write is in.
+        let settle = || thread::sleep(Duration::from_millis(400));
+        person(HistoryCall::Undo.into());
+        settle();
+        assert_eq!(names(), ["b", "b copy"]);
+        assert_eq!(history().redo_label.as_deref(), Some("Rename c"));
+        let kinds = stored(&fixture.kernel, "kinds").unwrap();
+        assert_eq!(kinds.as_array().unwrap().last().unwrap(), "history");
+        assert_eq!(kinds[0], "values");
+        person(HistoryCall::Undo.into());
+        settle();
+        assert_eq!(names(), ["a", "a copy"]);
+        person(HistoryCall::Redo.into());
+        settle();
+        assert_eq!(names(), ["b", "b copy"]);
+        fixture.host.run_command("follower.own", json!([]));
+        fixture.until("its own edit lands and is followed", |_| {
+            names() == ["own", "own copy"]
+        });
+        assert_eq!(history().undo_label.as_deref(), Some("Own"));
+        assert_eq!(history().entries, 2);
+        person(HistoryCall::Undo.into());
+        settle();
+        assert_eq!(names(), ["b", "b copy"]);
     }
     /// Raw `PM.addLayer` called on its own (a command, a panel callback: no
     /// edit open) is one step of the project's history: Undo takes the layer

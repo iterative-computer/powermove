@@ -5,7 +5,7 @@ pub mod clock;
 pub mod color;
 pub mod compat;
 pub mod export_estimate;
-pub use export_estimate::{ExportEstimate, ExportEstimateState, PresetEstimate};
+pub use export_estimate::{ExportEstimate, ExportEstimateState, RenderEstimate};
 mod font_warm;
 pub mod frame_codec;
 mod frame_inputs;
@@ -181,11 +181,10 @@ impl OverlayGeometry {
 /// the render worker against the very document and time used for the picture.
 /// It must never call GPUI, JS, or wait for the main thread.
 /// Runs on the viewer's render thread for each picture presented while not
-/// playing, with its stamp, inside the Core Animation transaction that puts
-/// the picture on screen: layers changed here reach the glass in the same
-/// display frame as the picture, never before it (the viewer's transform box
-/// over a dragged layer).
-pub type PresentSync = Arc<dyn Fn(Stamp) + Send + Sync>;
+/// playing. The stamp and media time identify the picture. Updating the
+/// viewer's transform box in this Core Animation transaction keeps it in
+/// the same display frame as the picture.
+pub type PresentSync = Arc<dyn Fn(Stamp, Ticks) + Send + Sync>;
 pub type LockedOverlayProvider =
     Arc<dyn Fn(&pm_model::Document, &str, Ticks) -> Result<OverlayGeometry> + Send + Sync>;
 #[derive(Clone, Default, PartialEq)]
@@ -709,6 +708,8 @@ struct View {
     audio_control: std::sync::Weak<audio::AudioLink>,
     pause_requested_at: Option<i64>,
     desired_rate: pm_protocol::common::PlaybackRate,
+    /// Whether [`Self::desired_rate`] plays, read without the state lock.
+    playing: Playing,
     status: ViewerStatus,
     phase: Option<(f64, f64)>,
     input: Option<f64>,
@@ -876,6 +877,16 @@ impl View {
             self.dirty = true;
         }
     }
+    /// How large its 3D is drawn while it plays.
+    #[cfg(feature = "kernel")]
+    fn playing_scale(&self, runtime: &Runtime) -> f64 {
+        if self.quality == Quality::Auto {
+            runtime.studio_auto.scale()
+        } else {
+            self.quality.scale(&runtime.auto, Moment::Playing)
+        }
+    }
+
     /// How the renderer draws this viewer's next picture: a `capture` is the
     /// export's, and one that moves keeps 3D interactive.
     fn look(&self, capture: bool, playing: bool, scrubbing: bool) -> render::Look {
@@ -968,6 +979,7 @@ impl View {
             TransportCommand::AudioScrub { enabled } => self.audio_scrub = enabled,
             _ => {}
         }
+        self.playing.follow(self.desired_rate);
         let moved = matches!(
             cmd,
             TransportCommand::Pause
@@ -1122,6 +1134,9 @@ struct Shared {
     /// Test record: the engine's idle release is in effect.
     #[cfg(test)]
     idle_released: std::sync::atomic::AtomicBool,
+    /// Test record: a 3D shot that is not on screen is ready.
+    #[cfg(test)]
+    shot_ready: std::sync::atomic::AtomicBool,
 }
 impl Shared {
     fn supersede(&self) {
@@ -1148,6 +1163,20 @@ pub struct Viewer {
     shared: Arc<Shared>,
     #[cfg(feature = "kernel")]
     audio_preview: GainPreviewSender,
+    playing: Arc<std::sync::atomic::AtomicBool>,
+}
+/// A view's end of [`Viewer::desired_playing`]: a view that goes stops.
+#[derive(Default)]
+struct Playing(Arc<std::sync::atomic::AtomicBool>);
+impl Playing {
+    fn follow(&self, rate: pm_protocol::common::PlaybackRate) {
+        self.0.store(rate.num != 0, std::sync::atomic::Ordering::Release);
+    }
+}
+impl Drop for Playing {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 impl State {
     fn notify(&mut self) {
@@ -1815,12 +1844,9 @@ impl Viewer {
     /// Whether playback is currently desired: flips immediately on Play,
     /// Shuttle, PlayAround, and Pause without lagging behind audio device
     /// warmup or stop drain, and clears when the transport stops at end.
+    /// Every paint asks: it never waits for the worker, whatever that does.
     pub fn desired_playing(&self) -> bool {
-        let state = self.shared.state.lock().unwrap();
-        state
-            .views
-            .get(&self.id)
-            .is_some_and(|v| v.desired_rate.num != 0)
+        self.playing.load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn shuttle(&self, key: transport::ShuttleKey, from_pause: bool) -> Result<bool> {
         let mut consumed = false;
@@ -2140,6 +2166,8 @@ impl EngineService {
             idle_timeouts: Default::default(),
             #[cfg(test)]
             idle_released: Default::default(),
+            #[cfg(test)]
+            shot_ready: Default::default(),
         });
         // A font installed or removed while a project is open: every viewer
         // draws again with fonts of the new generation, and the frame its
@@ -2313,6 +2341,8 @@ impl EngineService {
         let content = state.content;
         #[cfg(feature = "kernel")]
         let audio_preview = GainPreviewSender::default();
+        let playing = Playing::default();
+        let wanted = playing.0.clone();
         let stamp = Stamp {
             generation: 1,
             doc_id: config.snapshot.doc_id,
@@ -2363,6 +2393,7 @@ impl EngineService {
                 audio_control: Default::default(),
                 pause_requested_at: None,
                 desired_rate: pm_protocol::common::PlaybackRate::STOPPED,
+                playing,
                 status: ViewerStatus {
                     proxied,
                     ..Default::default()
@@ -2412,6 +2443,7 @@ impl EngineService {
             shared: self.shared.clone(),
             #[cfg(feature = "kernel")]
             audio_preview,
+            playing: wanted,
         })
     }
 }
@@ -2558,6 +2590,8 @@ struct AheadFlight {
     id: u64,
     time: Ticks,
     scale: f64,
+    /// See [`Flight::studio_epoch`].
+    studio_epoch: Option<u64>,
     submission: render::Submission,
 }
 /// Unfinished frames the GPU may have when another is drawn ahead: the one it
@@ -2601,6 +2635,8 @@ struct Coming {
     pipeline: trace::Pipeline,
     read: render::Readback,
     count_work: bool,
+    /// Of the frame drawn.
+    studio_epoch: Option<u64>,
 }
 /// Frames submitted for one display at most, the one it shows included.
 const MOST_FLIGHTS: usize = 3;
@@ -2687,6 +2723,7 @@ fn draw_ahead(
         r.ready.unready = Some(spec.time);
         return None;
     }
+    let studio_epoch = coming.studio_epoch;
     let spec_at = |turn: &Turn| FrameSpec {
         time: turn.time,
         scale: turn.scale,
@@ -2756,7 +2793,7 @@ fn draw_ahead(
             picture_only: true,
         });
     }
-    drawn
+    drawn.map(|drawn| AheadFlight { studio_epoch, ..drawn })
 }
 #[allow(clippy::too_many_arguments)]
 fn draw_one_ahead(
@@ -2822,6 +2859,7 @@ fn draw_one_ahead(
         id,
         time: spec.time,
         scale: spec.scale,
+        studio_epoch: None,
         submission,
     })
 }
@@ -3755,7 +3793,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if !t.gpu_ok {
                 engine.clear_cache();
             } else if let Some(r) = runtime.get_mut(&f.id) {
-                r.judge_play(&t, f.scale);
+                match f.studio_epoch {
+                    Some(epoch) => {
+                        r.studio_auto.completed(epoch, t.render_submitted.max(t.worker_start), t.completed);
+                    }
+                    None => r.judge_play(&t, f.scale),
+                }
             }
             if let Some(recorder) = &recorder {
                 recorder.record(serde_json::json!({
@@ -4605,6 +4648,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 .is_none_or(|old| old.rate != sample.rate || old.state != sample.state);
             v.status.clock = Some(sample);
             v.desired_rate = r.transport.rate();
+            v.playing.follow(v.desired_rate);
             v.status.audio_fallback = r.transport.fallback;
             changed |= v.status.wants_display != r.transport.running();
             v.status.wants_display = r.transport.running();
@@ -4892,9 +4936,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 },
                 content: v.transient_content.unwrap_or(v.content),
             };
-            // A 3D scene's frame builds on the one shown before it and is
-            // timed as a whole: it is drawn at its turn.
-            if !turn && engine.draws_studio(&scene, time) {
+            // A moving view's 3D is of where the camera is at its turn.
+            if !turn && v.camera_rest_at.is_some() && engine.draws_studio(&scene, time) {
                 r.ready.unready = Some(time);
                 continue;
             }
@@ -4909,8 +4952,9 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             let adaptive = studio_scene && v.quality == Quality::Auto;
             let transport_running = playing || r.transport.running();
             let motion = adaptive && (camera_motion || moment != Moment::Paused || transport_running);
-            let opening = adaptive && !motion && !transport_running && v.status.frame.is_none()
-                && FrameSpec::exact(time, v.config.output).settles(&scene);
+            // Whatever the drawable's size: 3D in Auto always has a finer
+            // picture to follow, also in a viewer larger than the composition.
+            let opening = adaptive && !motion && !transport_running && v.status.frame.is_none();
             if adaptive {
                 r.studio_auto.content = scene.doc.edition();
                 r.studio_auto.transport = transport_running;
@@ -4925,7 +4969,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 r.studio_auto.rest();
             }
             let before = r.studio_scale.take();
-            if motion && let Some((scale, epoch)) = &mut grid {
+            if turn && playing && r.ready.scale(v.stamp, time).is_some() {
+                // This one is there. Which size comes next is seen as it is made.
+                r.studio_scale = before;
+            } else if motion && let Some((scale, epoch)) = &mut grid {
                 // A moving picture keeps its size until the scaler for the next
                 // one is made. Those frames say nothing about the next size.
                 if let Some(before) = before.filter(|before| before != scale) {
@@ -4965,7 +5012,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 !camera_motion && quality == 1. && moment == Moment::Paused && !r.transport.running();
             // Prime the actual interactive MetalFX grid on open. Returning
             // to it after the first full frame can reuse the parked scaler.
-            let warm_grid = grid.filter(|(scale, _)| opening && *scale < full);
+            let warm_grid = grid.filter(|(scale, _)| opening && *scale <= full);
             let studio_still = (adaptive && resting && warm_grid.is_none()).then(|| {
                 if settling && r.quick_for == Some(v.stamp) {
                     StudioStill::Final
@@ -5270,7 +5317,20 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             } else {
                 None
             };
+            // Finishing a picture at rest takes a second in a large scene, and
+            // Play may be pressed meanwhile just before a cut to another 3D
+            // shot: that is made ready beside it.
+            #[cfg(feature = "kernel")]
+            let next_shots = studio_job.and_then(|_| {
+                let r = runtime.get(&id)?;
+                let scale = state.views.get(&id)?.playing_scale(r);
+                Some((FrameSpec { scale, ..FrameSpec::exact(spec.time, spec.output) }, r.transport.turns()))
+            });
             drop(state);
+            #[cfg(feature = "kernel")]
+            if let Some((spec, turns)) = next_shots {
+                engine.expect_studio_shots(&scene, &spec, 1., turns);
+            }
             let trace = Arc::new(Mutex::new(trace::Trace {
                 worker_start: now,
                 target: due.unwrap_or(0.),
@@ -5294,7 +5354,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             // And the output tone of this frame's media as they are now,
             // before the cache's identity takes it.
             engine.sync_tone(&scene);
-            if !ahead && engine.draws_studio(&scene, spec.time) {
+            if !ahead && spec.moment != Moment::Playing && engine.draws_studio(&scene, spec.time) {
                 // Drawn at its turn: it needs no room for frames ahead.
                 engine.playing_frame = None;
             }
@@ -5313,6 +5373,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         render::Readback::None
                     },
                     count_work: recorder.is_some(),
+                    studio_epoch,
                 };
                 if let Some(r) = runtime.get_mut(&id) {
                     drawing.extend(draw_ahead(
@@ -5867,7 +5928,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             if let Some(sync) = present_after
                 && let Some(flight) = flights.back()
             {
-                flight.submission.present_synced(|| sync(stamp));
+                flight.submission.present_synced(|| sync(stamp, flight.spec.time));
             }
             pass.mark("submit");
             if !interrupted()
@@ -5925,7 +5986,15 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         r.prepared_for.replace(stamp) != Some(stamp)
                     });
                     #[cfg(feature = "kernel")]
-                    engine.prepare_studio_ahead(&scene, spec.time, at);
+                    {
+                        let speed = runtime.get(&id).map_or(1., |r| {
+                            let rate = r.transport.rate();
+                            f64::from(rate.num) / f64::from(rate.den)
+                        });
+                        let turns = runtime.get(&id).and_then(|r| r.transport.turns());
+                        engine.expect_studio_shots(&scene, &spec, speed, turns);
+                        engine.prepare_studio_ahead(&scene, spec.time, at);
+                    }
                     if (large_scene || engine.has_visual_media(&scene))
                         && !shared.disk.rendered(&scene, at)
                     {
@@ -6026,7 +6095,33 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 .views
                 .values()
                 .any(|v| !v.surface_queries.is_empty() || !v.picker_samples.is_empty());
+            // The same for a picture at rest that took no drawing.
+            #[cfg(feature = "kernel")]
+            let resting = state.views.iter().find_map(|(id, v)| {
+                if runtime.values().any(|r| r.transport.running()) {
+                    return None;
+                }
+                let r = runtime.get(id)?;
+                let (stamp, time) = r.last?;
+                let still = !v.capture && !v.hidden && !v.dirty && !v.editing && !v.recent_edit
+                    && v.skim.is_none() && !r.scrub
+                    && stamp == v.stamp && v.studio_preview == studio::Preview::Refine;
+                still.then(|| {
+                    let scale = v.playing_scale(r);
+                    let scene = Scene {
+                        doc: v.config.snapshot.document.clone(),
+                        comp: v.config.composition.clone(),
+                        media: v.paths.clone(),
+                        content: v.content,
+                    };
+                    (scene, FrameSpec { scale, ..FrameSpec::exact(time, v.config.output) }, r.transport.turns())
+                })
+            });
             drop(state);
+            #[cfg(feature = "kernel")]
+            if let Some((scene, spec, turns)) = resting {
+                engine.expect_studio_shots(&scene, &spec, 1., turns);
+            }
             let tap = shared.scopes.lock().unwrap().clone();
             let timeout = engine
                 .flush_scopes(tap.as_ref().map(|(_, tap)| tap))
@@ -6055,6 +6150,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             #[cfg(test)]
             shared.idle_released.store(
                 engine.is_idle_released(),
+                std::sync::atomic::Ordering::Release,
+            );
+            #[cfg(test)]
+            shared.shot_ready.store(
+                engine.holds_studio_shots(),
                 std::sync::atomic::Ordering::Release,
             );
             pass.mark("idle release");
@@ -7249,7 +7349,16 @@ mod worker_tests {
         {
             let _busy = service.shared.state.lock().unwrap();
             assert!(viewer.try_playback_tick(tick).is_none());
+            // Every paint asks this: it answers while the worker is busy.
+            assert!(!viewer.desired_playing());
         }
+        viewer.command(TransportCommand::Play { rate: pm_protocol::common::PlaybackRate::NORMAL }).unwrap();
+        {
+            let _busy = service.shared.state.lock().unwrap();
+            assert!(viewer.desired_playing());
+        }
+        viewer.command(TransportCommand::Pause).unwrap();
+        assert!(!viewer.desired_playing());
         viewer.capture_next().unwrap();
         let frame = drawn(&viewer).frame.unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -7287,10 +7396,10 @@ mod worker_tests {
         let config = shapes_config(Some(layer.clone()));
         let base = config.snapshot.clone();
         let v = service.viewer(config).unwrap();
-        let seen = Arc::new(Mutex::new(Vec::<Stamp>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<(Stamp, Ticks)>::new()));
         let record = seen.clone();
         let shared = Arc::downgrade(&service.shared);
-        v.present_sync(Some(Arc::new(move |stamp| {
+        v.present_sync(Some(Arc::new(move |stamp, time| {
             // The UI must still be able to read playback state while a
             // synced present waits on Metal and updates the other layers.
             let shared = shared.upgrade().unwrap();
@@ -7301,7 +7410,7 @@ mod worker_tests {
                 }
                 std::thread::yield_now();
             }
-            record.lock().unwrap().push(stamp);
+            record.lock().unwrap().push((stamp, time));
         })))
         .unwrap();
         for revision in [base.revision + 1, base.revision + 2] {
@@ -7314,7 +7423,7 @@ mod worker_tests {
             let frame = drawn(&v).frame.unwrap();
             assert_eq!(frame.stamp.revision, revision);
             assert!(
-                seen.lock().unwrap().contains(&frame.stamp),
+                seen.lock().unwrap().contains(&(frame.stamp, frame.time)),
                 "{frame:?} was presented without its sync"
             );
             assert!(layer.presents_with_transaction());
@@ -7566,6 +7675,46 @@ mod worker_tests {
             assert!(std::time::Instant::now() < deadline, "{:?}", v.status());
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Paused just before a cut to a large 3D shot, that shot is made ready,
+    /// and it stays so once the worker's idle memory went.
+    #[cfg(feature = "kernel")]
+    #[test]
+    fn a_heavy_3d_shot_is_ready_before_play_is_pressed() {
+        let mut config = shapes_config(None);
+        let comp = config.composition.clone();
+        let mut project =
+            pm_scene3d::from_model(&config.snapshot.document.to_value().unwrap()).unwrap();
+        for (name, code, from) in [
+            ("near", "box(1,1,1)", 0.),
+            ("heavy", "for(i of 0..5){surf((u,v)=>[u*2-1,i+sin(u*9)*.1,v*2-1],{n:[200,200]})}", 2.),
+        ] {
+            let layer = pm_scene3d::service::new_layer(
+                &project["comps"][&comp], name, name, pm_scene3d::schema::Role::Object,
+                serde_json::json!({"object":{"source":{"code":code}}}), serde_json::json!({}),
+                true, None, from,
+            )
+            .unwrap();
+            project["comps"][&comp]["layers"].as_array_mut().unwrap().push(layer);
+        }
+        config.snapshot =
+            pm_kernel::document::DocumentStore::new_untitled(pm_scene3d::to_model(&project)).snapshot();
+        config.composition = config.snapshot.open_comp().unwrap();
+        let service = EngineService::start(pm_gpu::Gpu::new("shot-ready-test").unwrap()).unwrap();
+        let ready = || service.shared.shot_ready.load(std::sync::atomic::Ordering::Acquire);
+        let v = service.viewer(config).unwrap();
+        v.studio_preview(studio::Preview::Refine).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "{:?}", v.status());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(v.status().error, None);
+        idle_released(&service, &v);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(ready(), "it went with the idle memory");
+        v.retire();
     }
 
     /// Released after two seconds at rest, the worker sleeps: no idle wait
@@ -7898,9 +8047,15 @@ mod worker_tests {
         let service = EngineService::start(pm_gpu::Gpu::new("studio-render").unwrap()).unwrap();
         let (hold, resume) = hold_next_completion(&service);
         let v = service.viewer(config).unwrap();
+        // A viewer the composition's own size opens as every other does: the
+        // quick picture first, then the rendered one.
+        hold.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(v.status().studio_render.is_none(), "the opening picture is the quick one");
+        let (hold, render) = hold_next_completion(&service);
+        resume.send(()).unwrap();
         hold.recv_timeout(Duration::from_secs(20)).unwrap();
         let status = v.status();
-        resume.send(()).unwrap();
+        render.send(()).unwrap();
         let job = status.studio_render.expect("submitted 3D frame still on the GPU");
         assert_eq!((job.width, job.height), (160, 90));
         assert!(status.refine_progress.is_none(), "the production path reports no samples");

@@ -79,6 +79,8 @@ export interface Request {
   txid: number;
   method: string;
   args: Data;
+  /** The caller answers a change of the project (see `Request::follows`). */
+  follows?: boolean;
 }
 export interface Continuation {
   handle: string;
