@@ -3593,6 +3593,9 @@ impl GizmoSurface {
             .drawn_step
             .filter(|_| matches!(job, Job::Step(..)) && self.draws_live_outline());
         let lock = step.and_then(|_| self.host.outline_lock(cx));
+        if let Some((step, lock)) = step.zip(lock.as_ref()) {
+            lock.sent(step);
+        }
         let camera_transact = matches!(&job, Job::Transact("Fly Camera" | "Move Camera", ..));
         crate::interaction_work::submit!(cx, async move |this, cx| {
             let (result, point_history) = cx
