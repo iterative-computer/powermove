@@ -457,26 +457,11 @@ fn create_render_target_texture(
     })
 }
 
-/// Makes the device every window draws with on the adapter GPUI chose: see
-/// [`WgpuDeviceRequirements::device`].
-pub type DeviceMaker =
-    Arc<dyn Fn(&wgpu::Adapter) -> anyhow::Result<(wgpu::Device, wgpu::Queue)> + Send + Sync>;
-
 /// Extra wgpu features and limits that an application can request on top of
 /// gpui's baseline.  Pass an instance to the platform via
 /// [`gpui::App::set_gpu_requirements`] *before* opening any windows.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct WgpuDeviceRequirements {
-    /// Makes the device, instead of GPUI: the app's own, with what its engine
-    /// needs, so that a texture the engine draws is painted without a copy
-    /// (P-WGPU-DEVICE). `features` and `limits` then say nothing. Called for
-    /// each adapter GPUI tries, the last being the one it draws with, and
-    /// again when that device is lost.
-    ///
-    /// GPUI sets the device's lost and uncaptured-error callbacks. wgpu keeps
-    /// one of each, so the app must not set its own: it asks
-    /// [`WgpuContextHandle::device_lost`].
-    pub device: Option<DeviceMaker>,
     /// Additional [`wgpu::Features`] to enable.  These are OR-ed with gpui's
     /// own required features.
     pub features: wgpu::Features,
@@ -657,21 +642,6 @@ impl WgpuContext {
         extra_requirements: Option<&WgpuDeviceRequirements>,
     ) -> anyhow::Result<CreatedDevice> {
         let renderer_tier = renderer_tier(adapter);
-        let color_texture_format = Self::select_color_texture_format(adapter)?;
-        if let Some(make) = extra_requirements.and_then(|reqs| reqs.device.as_ref()) {
-            let (device, queue) = make(adapter)?;
-            return Ok(CreatedDevice {
-                dual_source_blending: renderer_tier == RendererTier::Modern
-                    && device
-                        .features()
-                        .contains(wgpu::Features::DUAL_SOURCE_BLENDING),
-                device,
-                queue,
-                color_texture_format,
-                renderer_tier,
-            });
-        }
-
         // Our LCD shader uses storage buffers even when the adapter exposes dual-source
         // blending. Downlevel devices must use grayscale and the data-texture dialect.
         let dual_source_blending = renderer_tier == RendererTier::Modern
@@ -689,6 +659,8 @@ impl WgpuContext {
             );
         }
 
+        let color_texture_format = Self::select_color_texture_format(adapter)?;
+
         let baseline = match renderer_tier {
             RendererTier::Modern => wgpu::Limits::downlevel_defaults(),
             RendererTier::WebGl2 => wgpu::Limits::downlevel_webgl2_defaults(),
@@ -704,6 +676,10 @@ impl WgpuContext {
                 required_limits = required_limits.or_better_values_from(limits);
             }
         }
+
+        // The engine draws on a device of its own and hands its pictures over as
+        // memory (P-WGPU-SHARED).
+        required_features |= adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD;
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -769,9 +745,11 @@ impl WgpuContext {
         // Sort adapters into a single priority order. Tiers (from highest to lowest):
         //
         // 1. ZED_DEVICE_ID match — explicit user override
-        // 2. Compositor GPU match — the GPU the display server is rendering on
-        // 3. Device type (Discrete > Integrated > Other > Virtual > Cpu).
+        // 2. Device type (Discrete > Integrated > Other > Virtual > Cpu).
         //    "Other" ranks above "Virtual" because OpenGL seems to count as "Other".
+        //    Powermove: before the compositor's GPU, because the engine takes the
+        //    fastest card and its pictures only reach a window on the same one.
+        // 3. Compositor GPU match — the GPU the display server is rendering on
         // 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
         adapters.sort_by_key(|adapter| {
             let info = adapter.get_info();
@@ -825,8 +803,8 @@ impl WgpuContext {
 
             (
                 user_override,
-                compositor_match,
                 type_priority,
+                compositor_match,
                 backend_priority,
             )
         });
