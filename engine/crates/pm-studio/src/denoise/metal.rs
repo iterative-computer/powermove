@@ -7,6 +7,10 @@ use std::ffi::{CStr, c_char, c_void};
 
 pub(crate) const BACKEND: crate::oidn::Backend = crate::oidn::Backend::Metal;
 
+pub(crate) fn backend(_: Device) -> crate::oidn::Backend {
+    BACKEND
+}
+
 unsafe extern "C" {
     fn studioNewDenoiseDevice(queue: *const *mut c_void, force_oidn: bool) -> Device;
     fn studioReleaseDenoiseIdle(device: Device);
