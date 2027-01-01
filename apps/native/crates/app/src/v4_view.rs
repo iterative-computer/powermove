@@ -1969,8 +1969,10 @@ impl SurfaceView {
                         );
                     }
                 }
-                // Segmented controls own their Tab stop in the kit.
-                if !view.disabled
+                // Segmented controls own their Tab stop in the kit, and off the
+                // Mac every control does.
+                if cfg!(target_os = "macos")
+                    && !view.disabled
                     && view.tab_index.is_none_or(|t| t >= 0)
                     && !matches!(
                         kind,
