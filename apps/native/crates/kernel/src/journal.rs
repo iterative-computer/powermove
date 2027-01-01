@@ -23,15 +23,19 @@
 //!   before it replies, so a process crash (SIGKILL, abort, OOM) loses no
 //!   acknowledged write: the bytes are in the kernel's page cache.
 //! * **`F_FULLFSYNC` within the interval** (default 200 ms) on a background
-//!   thread bounds loss on power failure or OS crash to < 1 s, and the actor
-//!   never waits on the disk (§3.2: no caller blocks).
+//!   thread bounds loss on power failure or OS crash to < 1 s, and an edit
+//!   doesn't wait on the disk (§3.2: no caller blocks). That thread also
+//!   brings a new segment to the disk, always after the one before it, so
+//!   what is there never has a gap. Only when a whole segment later the last
+//!   new one still isn't there does an edit wait for it.
 //! * **Checkpoints** every 50 revisions or 4 MiB of segment (today's
 //!   `CHECKPOINT_REVISIONS`/`MAX_JOURNAL_BYTES`) rotate to a new segment and
 //!   write `checkpoint-<n>.json` on a background thread (temp file, full
 //!   sync, rename, directory sync). Older segments are deleted only after
-//!   the newer checkpoint is durable, so recovery always has a chain. A large
-//!   document checkpoints by segment size alone: fifty edits are a few
-//!   kilobytes of journal, and rewriting 180 MB for them buys nothing.
+//!   the newer checkpoint and its segment are durable, so recovery always has
+//!   a chain. A large document checkpoints by segment size alone: fifty edits
+//!   are a few kilobytes of journal, and rewriting 180 MB for them buys
+//!   nothing.
 //!
 //! # Entries
 //!
@@ -165,7 +169,12 @@ impl DiskHook {
         Ok(done)
     }
 
-    fn write(hook: &Option<DiskHook>, path: &Path, mut file: &File, bytes: &[u8]) -> io::Result<()> {
+    fn write(
+        hook: &Option<DiskHook>,
+        path: &Path,
+        mut file: &File,
+        bytes: &[u8],
+    ) -> io::Result<()> {
         let mut whole = false;
         let written = Self::step(hook, DiskStep::Write, path, || {
             whole = true;
@@ -219,38 +228,66 @@ struct SyncTarget {
     path: PathBuf,
     file: File,
     dirty: AtomicBool,
-    /// Held while syncing. The segment before this one, until it is on the
-    /// disk: its lines come first, so they get there first.
-    syncing: Mutex<Option<Arc<SyncTarget>>>,
+    /// Held while syncing.
+    syncing: Mutex<Opening>,
+    /// Nothing of [`Opening`] is left to do.
+    opened: AtomicBool,
     disk: Option<DiskHook>,
+}
+
+/// What a new segment's first sync does besides its own lines.
+#[derive(Default)]
+struct Opening {
+    /// The segment before it: its lines come first, so they get to the disk
+    /// first.
+    before: Option<Arc<SyncTarget>>,
+    /// The folder its name is new in.
+    dir: Option<PathBuf>,
 }
 
 impl SyncTarget {
     fn sync(&self) -> io::Result<()> {
         // A second caller must wait even after the flusher claimed `dirty`.
-        let mut before = self.syncing.lock().expect("sync target");
+        let mut opening = self.syncing.lock().expect("sync target");
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        let synced = self.flush(&mut before);
+        let synced = self.flush(&mut opening);
         if synced.is_err() {
             self.dirty.store(true, Ordering::Release);
         }
         synced
     }
 
-    fn flush(&self, before: &mut Option<Arc<SyncTarget>>) -> io::Result<()> {
-        if let Some(segment) = before {
-            segment.sync()?;
-            *before = None;
+    fn flush(&self, opening: &mut Opening) -> io::Result<()> {
+        if let Some(before) = &opening.before {
+            before.sync()?;
+            opening.before = None;
         }
-        DiskHook::step(&self.disk, DiskStep::SyncFile, &self.path, || full_sync(&self.file))
+        DiskHook::step(&self.disk, DiskStep::SyncFile, &self.path, || {
+            full_sync(&self.file)
+        })?;
+        if let Some(dir) = &opening.dir {
+            DiskHook::step(&self.disk, DiskStep::SyncDir, dir, || sync_dir(dir))?;
+            opening.dir = None;
+        }
+        self.opened.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Puts a new segment on the disk if nothing has yet. Whoever needs it
+    /// there waits here.
+    fn open(&self) -> io::Result<()> {
+        if self.opened.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.sync()
     }
 
     /// A checkpoint at this segment's start is on the disk: it stands without
     /// the one before it.
     fn stands_alone(&self) {
-        *self.syncing.lock().expect("sync target") = None;
+        self.syncing.lock().expect("sync target").before = None;
     }
 }
 
@@ -428,6 +465,12 @@ impl Durability {
                                 };
                                 measured.store(bytes, Ordering::Release);
                                 target.stands_alone();
+                                // Recovery needs the segment beside its
+                                // checkpoint: nothing older goes before.
+                                if let Err(e) = target.open() {
+                                    shared.report(&project, e.to_string());
+                                    continue;
+                                }
                                 prune_before(&dir, segment, &disk);
                                 for old in supersedes {
                                     let _ = fs::remove_dir_all(old);
@@ -463,14 +506,15 @@ impl Durability {
         file: &File,
         path: PathBuf,
         project: &str,
-        before: Option<Arc<SyncTarget>>,
+        opening: Option<Opening>,
     ) -> io::Result<Arc<SyncTarget>> {
         let target = Arc::new(SyncTarget {
             project: project.to_owned(),
             path,
             file: file.try_clone()?,
-            dirty: AtomicBool::new(false),
-            syncing: Mutex::new(before),
+            dirty: AtomicBool::new(opening.is_some()),
+            opened: AtomicBool::new(opening.is_none()),
+            syncing: Mutex::new(opening.unwrap_or_default()),
             disk: self.config.disk.clone(),
         });
         self.shared
@@ -479,6 +523,11 @@ impl Durability {
             .expect("targets")
             .push(target.clone());
         Ok(target)
+    }
+
+    /// Starts the next pass of the fsync loop now.
+    fn wake(&self) {
+        self.shared.wake.notify_all();
     }
 
     fn submit(&self, job: Job) {
@@ -1151,7 +1200,11 @@ impl Journal {
         Ok(())
     }
 
+    /// Goes on in a new segment. The fsync loop puts it on the disk, after
+    /// this one; no edit waits for that, unless this one isn't there yet
+    /// itself: a disk that falls behind by a segment, or fails, is waited for.
     fn rotate(&mut self, durability: &Durability, state: CheckpointState) -> io::Result<()> {
+        self.target.open()?;
         let next = self.segment + 1;
         let (file, target, end) = open_segment(
             durability,
@@ -1166,6 +1219,7 @@ impl Journal {
             },
             Some(self.target.clone()),
         )?;
+        durability.wake();
         // The old segment stays registered until its last fsync.
         self.file = file;
         self.target = target;
@@ -1350,6 +1404,11 @@ fn open_segment(
     }: Head,
     before: Option<Arc<SyncTarget>>,
 ) -> io::Result<(File, Arc<SyncTarget>, u64)> {
+    // A session's first segment is on the disk before the session is used.
+    let opening = before.map(|before| Opening {
+        before: Some(before),
+        dir: Some(dir.to_path_buf()),
+    });
     let path = dir.join(segment_name(segment));
     let mut options = OpenOptions::new();
     options.create_new(true).append(true);
@@ -1376,10 +1435,13 @@ fn open_segment(
     head.insert("revision", Value::Number(revision as f64));
     let mut buf = String::new();
     line(&mut buf, &Value::Object(head));
-    let begun = DiskHook::write(disk, &path, &file, buf.as_bytes())
-        .and_then(|()| DiskHook::step(disk, DiskStep::SyncFile, &path, || full_sync(&file)))
-        .and_then(|()| DiskHook::step(disk, DiskStep::SyncDir, dir, || sync_dir(dir)))
-        .and_then(|()| durability.register(&file, path.clone(), project, before));
+    let begun = DiskHook::write(disk, &path, &file, buf.as_bytes()).and_then(|()| {
+        if opening.is_none() {
+            DiskHook::step(disk, DiskStep::SyncFile, &path, || full_sync(&file))?;
+            DiskHook::step(disk, DiskStep::SyncDir, dir, || sync_dir(dir))?;
+        }
+        durability.register(&file, path.clone(), project, opening)
+    });
     match begun {
         Ok(target) => Ok((file, target, buf.len() as u64)),
         Err(e) => {
@@ -1602,8 +1664,7 @@ fn write_checkpoint(
     // two are assembled into the checkpoint's temp file.
     let doc_tmp = dir.join(format!("{}.doc.tmp", checkpoint_name(segment)));
     let digest = {
-        let doc_file =
-            DiskHook::step(disk, DiskStep::Create, &doc_tmp, || File::create(&doc_tmp))?;
+        let doc_file = DiskHook::step(disk, DiskStep::Create, &doc_tmp, || File::create(&doc_tmp))?;
         let mut sink = HashingFile {
             out: BufWriter::with_capacity(64 * 1024, doc_file),
             hasher: sha2::Sha256::new(),
@@ -1639,8 +1700,12 @@ fn write_checkpoint(
     DiskHook::step(disk, DiskStep::SyncFile, &tmp, || full_sync(&file))?;
     let bytes = file.metadata()?.len();
     drop(file);
-    DiskHook::step(disk, DiskStep::Remove, &doc_tmp, || fs::remove_file(&doc_tmp))?;
-    DiskHook::step(disk, DiskStep::Rename, &final_path, || fs::rename(&tmp, &final_path))?;
+    DiskHook::step(disk, DiskStep::Remove, &doc_tmp, || {
+        fs::remove_file(&doc_tmp)
+    })?;
+    DiskHook::step(disk, DiskStep::Rename, &final_path, || {
+        fs::rename(&tmp, &final_path)
+    })?;
     DiskHook::step(disk, DiskStep::SyncDir, dir, || sync_dir(dir))?;
     Ok(bytes)
 }
@@ -1648,8 +1713,12 @@ fn write_checkpoint(
 /// Deletes segments and checkpoints older than `segment` (its checkpoint is
 /// durable now).
 fn prune_before(dir: &Path, segment: u64, disk: &Option<DiskHook>) {
-    let logs = numbered(dir, "journal-", ".log").into_iter().map(|n| (n, segment_name(n)));
-    let states = numbered(dir, "checkpoint-", ".json").into_iter().map(|n| (n, checkpoint_name(n)));
+    let logs = numbered(dir, "journal-", ".log")
+        .into_iter()
+        .map(|n| (n, segment_name(n)));
+    let states = numbered(dir, "checkpoint-", ".json")
+        .into_iter()
+        .map(|n| (n, checkpoint_name(n)));
     for (_, name) in logs.chain(states).filter(|(n, _)| *n < segment) {
         let old = dir.join(name);
         let _ = DiskHook::step(disk, DiskStep::Remove, &old, || fs::remove_file(&old));
@@ -2116,10 +2185,7 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
         let path = session.join(segment_name(n));
         let segment = segment_lines(&path)?;
         let torn = segment.last().is_some_and(Result::is_err);
-        let begins = (n > from)
-            .then(|| segment_head(&path)?.get("revision")?.as_f64())
-            .flatten();
-        lines.push((n, begins, segment));
+        lines.push((n, segment_head(&path), segment));
         if torn {
             break;
         }
@@ -2239,15 +2305,22 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
     };
     let mut bases = loaded.bases;
     let mut truncated = false;
-    for (n, begins, segment) in lines.iter().filter(|(n, ..)| *n >= from) {
+    for (n, head, segment) in lines.iter().filter(|(n, ..)| *n >= from) {
+        let skip = if *n == from { skip } else { 0 };
         // A segment goes on where the one before it ended. When a power loss
         // took that one's end, or this one's header, its lines follow on
         // nothing: what was replayed is all there is, as at a torn line.
-        if *n > from && *begins != Some(r.revision as f64) {
+        let begins = head
+            .as_ref()
+            .map(|head| head.get("revision").and_then(Value::as_f64));
+        let follows = match begins {
+            None => skip > 0,
+            Some(begins) => *n == from || begins == Some(r.revision as f64),
+        };
+        if !follows {
             truncated = true;
             break;
         }
-        let skip = if *n == from { skip } else { 0 };
         for value in segment.iter().skip(skip) {
             let Ok(value) = value else {
                 // The tail of an interrupted write.
@@ -2411,7 +2484,14 @@ mod durability_tests {
     #[test]
     fn barrier_waits_for_a_flush_that_already_claimed_dirty() {
         let d = Arc::new(Durability::new(JournalConfig::default()));
-        let target = d.register(&File::open("/dev/null").unwrap(), "/dev/null".into(), "P", None).unwrap();
+        let target = d
+            .register(
+                &File::open("/dev/null").unwrap(),
+                "/dev/null".into(),
+                "P",
+                None,
+            )
+            .unwrap();
         // Model the flusher between dirty.swap(false) and fsync completion.
         let flushing = target.syncing.lock().unwrap();
         assert!(!target.dirty.load(Ordering::Acquire));
@@ -2448,7 +2528,8 @@ mod durability_tests {
                 project: project.into(),
                 file,
                 dirty: AtomicBool::new(true),
-                syncing: Mutex::new(None),
+                syncing: Mutex::default(),
+                opened: AtomicBool::new(true),
                 path: PathBuf::new(),
                 disk: None,
             })
@@ -2493,7 +2574,8 @@ mod durability_tests {
             project: "P".into(),
             file: File::from(OwnedFd::from(socket)),
             dirty: AtomicBool::new(true),
-            syncing: Mutex::new(None),
+            syncing: Mutex::default(),
+            opened: AtomicBool::new(true),
             path: PathBuf::new(),
             disk: None,
         };
@@ -2520,7 +2602,12 @@ mod durability_tests {
             supersedes: vec![],
             measured: Default::default(),
             target: d
-                .register(&File::open("/dev/null").unwrap(), "/dev/null".into(), "P", None)
+                .register(
+                    &File::open("/dev/null").unwrap(),
+                    "/dev/null".into(),
+                    "P",
+                    None,
+                )
                 .unwrap(),
         });
         let error = d.barrier().unwrap_err();

@@ -10,7 +10,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -242,8 +242,10 @@ struct Machine {
     names: (usize, BTreeSet<String>),
     clock: usize,
     begun: HashMap<ThreadId, (usize, Files)>,
-    /// The edits a barrier confirmed.
+    /// The edits a sync or a barrier confirmed.
     confirmed: u64,
+    /// Segments synced before the one before them was.
+    early: Vec<String>,
     seed: u64,
     /// What a power cut may leave, and the edits that were on the disk.
     left: Vec<(String, Files, u64)>,
@@ -293,6 +295,7 @@ impl Machine {
             DiskStep::SyncFile => {
                 let (_, held) = self.begun.remove(&me).unwrap();
                 self.synced.extend(held);
+                self.in_order(&name);
             }
             DiskStep::SyncDir => {
                 let (began, held) = self.begun.remove(&me).unwrap();
@@ -315,6 +318,28 @@ impl Machine {
             "after {step:?} {}",
             path.file_name().unwrap().display()
         ));
+    }
+
+    /// A segment just synced: the whole one before it is on the disk, or the
+    /// checkpoint that stands for it.
+    fn in_order(&mut self, segment: &str) {
+        let Some(number) = segment.strip_prefix("journal-") else {
+            return;
+        };
+        let checkpoint = format!("checkpoint-{}", number.replace(".log", ".json"));
+        let before = (self.now.range(..segment.to_owned()).next_back())
+            .filter(|(name, _)| name.starts_with("journal-"));
+        if let Some((name, held)) = before
+            && self.synced.get(name) != Some(held)
+            && self
+                .names
+                .1
+                .range(checkpoint..)
+                .all(|n| !n.ends_with(".json"))
+        {
+            self.early
+                .push(format!("{segment} was synced before {name}"));
+        }
     }
 
     /// The power goes now. What was synced is there; of the rest anything may
@@ -416,6 +441,14 @@ fn a_power_cut_after_any_step_loses_nothing_that_was_on_the_disk() {
             let hook = {
                 let machine = machine.clone();
                 DiskHook(Arc::new(move |step, path, after| {
+                    // Some checkpoints take their time.
+                    let at = steps.load(Ordering::Acquire) as u64;
+                    if !after
+                        && step == DiskStep::Create
+                        && path.to_string_lossy().ends_with(".doc.tmp")
+                    {
+                        std::thread::sleep(Duration::from_millis(at * seed % 5 * 8));
+                    }
                     let mut machine = machine.lock().unwrap();
                     let Some(machine) = machine.as_mut() else {
                         return Ok(());
@@ -450,17 +483,28 @@ fn a_power_cut_after_any_step_loses_nothing_that_was_on_the_disk() {
             for n in 1..=7 * SEGMENT + 2 {
                 let sure = edit(&mut k, n);
                 let pause = machine.lock().unwrap().as_mut().unwrap().random(12);
-                match pause {
-                    // An edit the full disk had no room for was told so.
-                    0 if k.durability_barrier().is_ok() && sure => {
-                        machine.lock().unwrap().as_mut().unwrap().confirmed = n;
+                let on_disk = match pause {
+                    0 => k.durability_barrier().is_ok(),
+                    // As Quit Now does, without waiting for checkpoints.
+                    1..=3 => k.journal_sync().unwrap().sync().is_ok(),
+                    _ => {
+                        std::thread::sleep(Duration::from_millis(pause.saturating_sub(7) as u64));
+                        false
                     }
-                    1..=5 => std::thread::sleep(Duration::from_millis(pause as u64)),
-                    _ => {}
+                };
+                // An edit the full disk had no room for was told so.
+                if on_disk && sure {
+                    machine.lock().unwrap().as_mut().unwrap().confirmed = n;
                 }
             }
             let machine = machine.lock().unwrap().take().unwrap();
             drop(k);
+            lost.extend(
+                machine
+                    .early
+                    .iter()
+                    .map(|e| format!("{fault:?} {seed}: {e}")),
+            );
             for (when, files, on_disk) in machine.left {
                 let dir = TempDir::new("rotation-left");
                 let left = dir.0.join("P").join(session.file_name().unwrap());
@@ -485,4 +529,45 @@ fn a_power_cut_after_any_step_loses_nothing_that_was_on_the_disk() {
         lost.join("\n")
     );
     eprintln!("{cuts} power cuts");
+}
+
+/// A disk that stands still: edits go on into one new segment without it,
+/// and wait at the next, rather than run ahead of it further and further.
+#[test]
+fn edits_run_ahead_of_the_disk_by_one_segment_at_most() {
+    let dir = TempDir::new("rotation-behind");
+    let still = Arc::new(Mutex::new(()));
+    let (answered, answers) = mpsc::channel();
+    let (go, gone) = mpsc::channel::<()>();
+    let edits = {
+        let (still, root) = (still.clone(), dir.0.clone());
+        std::thread::spawn(move || {
+            let hook = DiskHook(Arc::new(move |step, _, after| {
+                if !after && matches!(step, DiskStep::SyncFile | DiskStep::SyncDir) {
+                    drop(still.lock().unwrap());
+                }
+                Ok(())
+            }));
+            let mut k = kernel(&root, hook);
+            answered.send(0).unwrap();
+            gone.recv().unwrap();
+            for n in 1..=2 * SEGMENT {
+                assert!(edit(&mut k, n));
+                answered.send(n).unwrap();
+            }
+        })
+    };
+    let wait = Duration::from_secs(10);
+    assert_eq!(answers.recv_timeout(wait), Ok(0));
+    let held = still.lock().unwrap();
+    go.send(()).unwrap();
+    for n in 1..2 * SEGMENT {
+        assert_eq!(answers.recv_timeout(wait), Ok(n), "waited for the disk");
+    }
+    let early = answers.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "ran ahead of the disk: {early:?}");
+    drop(held);
+    assert_eq!(answers.recv_timeout(wait), Ok(2 * SEGMENT));
+    edits.join().unwrap();
+    assert_eq!(recovered(&dir.0), Ok(2 * SEGMENT));
 }
