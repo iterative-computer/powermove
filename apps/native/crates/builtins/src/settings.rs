@@ -451,7 +451,7 @@ impl Backend {
                     row("anthropic-key", ANTHROPIC, "API key"),
                     "providers.anthropic.key",
                     "Add Key…",
-                    format!("Not added. {used}"),
+                    format!("{} {used}", key.detail.as_deref().unwrap_or("Not added.")),
                 ),
             });
         }

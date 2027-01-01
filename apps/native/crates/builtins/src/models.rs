@@ -1466,6 +1466,14 @@ impl Backend {
         // Targets stay here: recorded for this revision, not published.
         let mut targets = serde_json::Map::new();
         for row in shown_rows(&mut publication) {
+            // Written for the Mac; a folder's own name stays as it is.
+            if cfg!(not(target_os = "macos")) && row["id"] != "media.location" {
+                for says in ["label", "detail"] {
+                    if let Some(words) = row[says].as_str().map(|words| pm_kernel::error::local(words).into_owned()) {
+                        row[says] = json!(words);
+                    }
+                }
+            }
             let target = row
                 .as_object_mut()
                 .and_then(|row| row.remove("target"))
