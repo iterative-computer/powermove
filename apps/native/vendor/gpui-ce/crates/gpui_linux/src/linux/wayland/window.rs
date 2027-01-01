@@ -656,7 +656,7 @@ impl WaylandWindowState {
                 .set_max_size(max_texture_size, max_texture_size);
         }
 
-        Ok(Self {
+        let mut window = Self {
             surface_state,
             parent,
             children: FxHashMap::default(),
@@ -699,11 +699,46 @@ impl WaylandWindowState {
             client_inset: None,
             asked_size: Some(options.bounds.size),
             accesskit_adapter: None,
-        })
+        };
+        window.fit_drawable();
+        Ok(window)
     }
 
     pub fn is_transparent(&self) -> bool {
         self.decorations == WindowDecorations::Client || self.background_appearance.is_transparent()
+    }
+
+    /// Whether pictures are drawn in software and a viewport can show a part of
+    /// them, in their own pixels.
+    fn trims_picture(&self) -> bool {
+        self.viewport.is_some()
+            && self.globals.fractional_scale_manager.is_some()
+            && self.renderer.gpu_specs().is_software_emulated
+    }
+
+    /// The size pictures are drawn at. In software their rows lie in memory
+    /// padded to 64 bytes, and Plasma 5.27 reads the first one of each size as
+    /// if they weren't: the window came out slanted. So they are a whole 16
+    /// pixels wide there, and `trim_picture` leaves the rest out.
+    fn fit_drawable(&mut self) {
+        let mut size = self.bounds.to_device_pixels(self.scale).size;
+        if self.trims_picture() {
+            size.width = DevicePixels((size.width.0 + 15) / 16 * 16);
+        }
+        self.renderer.update_drawable_size(size);
+    }
+
+    /// Goes with the picture about to be handed over; `false` takes it back
+    /// when none was, as the one before may be smaller than that.
+    fn trim_picture(&self, drawn: bool) {
+        if let Some(viewport) = self.viewport.as_ref().filter(|_| self.trims_picture()) {
+            let size = self.bounds.to_device_pixels(self.scale).size;
+            if drawn {
+                viewport.set_source(0., 0., size.width.0 as f64, size.height.0 as f64);
+            } else {
+                viewport.set_source(-1., -1., -1., -1.);
+            }
+        }
     }
 
     fn prepare_to_map(&self) {
@@ -1600,8 +1635,7 @@ impl WaylandWindowStatePtr {
             if let Some(scale) = scale {
                 state.scale = scale;
             }
-            let device_bounds = state.bounds.to_device_pixels(state.scale);
-            state.renderer.update_drawable_size(device_bounds.size);
+            state.fit_drawable();
             (state.bounds.size, state.scale)
         };
 
@@ -2226,10 +2260,12 @@ impl PlatformWindow for WaylandWindow {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
+        state.trim_picture(true);
         if state.renderer.draw(scene) {
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
+            state.trim_picture(false);
             state.presentation = state.presentation.failed();
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
         }
