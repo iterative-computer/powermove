@@ -23,6 +23,8 @@ pub mod paint;
 #[cfg(feature = "render")]
 pub mod scene;
 pub mod smoothing;
+#[cfg(all(feature = "render", target_os = "linux"))]
+pub mod solid;
 
 #[cfg(all(target_os = "macos", feature = "canvas2d"))]
 pub(crate) mod canvas2d;
