@@ -769,7 +769,6 @@ export class ExportModel {
       ["export"],
     );
     if (this.disposed) await this.stop();
-    else await this.command("export.queue.list");
   }
   async command(id: string, args: Json = {}) {
     if (this.disposed) throw new Error("Export panel retired");
@@ -783,6 +782,8 @@ export class ExportModel {
   }
   async show() {
     if (!this.current.project || this.disposed) return;
+    // Exports from before a restart, and another window's, are in it too.
+    void this.command("export.queue.list").catch(() => {});
     if (
       isProgress(this.current.run) ||
       this.current.run.phase === "choosingDestination"
