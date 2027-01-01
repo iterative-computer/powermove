@@ -1067,6 +1067,7 @@ pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
             }
             // The key window is where MCP acts.
             if window.is_window_active() {
+                crate::entry::note_active(window.window_handle(), cx);
                 #[cfg(target_os = "linux")]
                 v.linked_sync.activated();
                 v.mcp.activate_window(v.window_key);

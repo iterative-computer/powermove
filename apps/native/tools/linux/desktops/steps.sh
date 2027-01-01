@@ -144,14 +144,17 @@ on() { # <regex> [box]: clicks the words
   click
 }
 pull() { # <x> <y> <dx> <dy>: takes the window there and lets go that much further
-  local i
   point "$1" "$2" only
+  drag "$3" "$4"
+}
+drag() { # <dx> <dy>: from PX PY, where the pointer is
+  local i
   press
   sleep 0.25
   # A window manager takes the window up after a few points, and from there.
-  go $((PX + ($3 > 0) * 6 - ($3 < 0) * 6)) $((PY + ($4 > 0) * 6 - ($4 < 0) * 6))
+  go $((PX + ($1 > 0) * 6 - ($1 < 0) * 6)) $((PY + ($2 > 0) * 6 - ($2 < 0) * 6))
   sleep 0.1
-  for i in 1 2 3 4 5 6 7 8 9 10; do go $((PX + $3 * i / 10)) $((PY + $4 * i / 10)); sleep 0.06; done
+  for i in 1 2 3 4 5 6 7 8 9 10; do go $((PX + $1 * i / 10)) $((PY + $2 * i / 10)); sleep 0.06; done
   sleep 0.5
   release
   sleep 0.5
