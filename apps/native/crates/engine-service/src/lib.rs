@@ -606,6 +606,11 @@ impl ViewerStatus {
         }
         false
     }
+    /// Why this computer's card draws no 3D, where that is what left a layer
+    /// out.
+    pub fn refused_3d(&self) -> Option<&str> {
+        self.layer_failures.iter().find_map(|f| pm_studio3d_engine::allowed::refusal(&f.message))
+    }
 
     /// What the frame on screen leaves out, for the viewer's status line:
     /// the commonest reason and how many layers it hides. `None`: nothing.

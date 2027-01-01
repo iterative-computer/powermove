@@ -328,6 +328,8 @@ impl Stage {
         let line = error
             .or_else(|| prepares.then(|| "Preparing 3D…".into()))
             .or_else(|| self.told.notice.line(status))
+            // The same for each 3D layer: said at once, not layer by layer.
+            .or_else(|| status.refused_3d().map(|why| format!("{why}.")))
             .or_else(|| failures_line(status, v.published.as_deref()))
             .or_else(|| status.notice());
         if line == self.told.line {
