@@ -240,11 +240,11 @@ fn the_lint_catches_what_it_should() {
 const FAMILY_ENTRY_POINTS: &[(&str, &str, &str)] = &[
     ("../shell/src/kit.rs", "pub fn check(", "\n    pub fn "),
     ("../shell/src/kit.rs", "pub fn progress(", "\n    pub fn "),
+    ("../shell/src/kit.rs", "pub fn progress_bar(", "\npub fn "),
     ("../shell/src/kit.rs", "pub fn disclosure(", "\n    pub fn "),
     ("../shell/src/kit.rs", "pub fn row(", "\n    pub fn "),
     ("../app/src/v4_view.rs", "Kit::Check(on) =>", "\n            Kit::"),
     ("../app/src/v4_view.rs", "Kit::ProgressRing(value) =>", "\n            Kit::"),
-    ("../app/src/v4_view.rs", "Kit::Progress(Some(value)) =>", "\n            Kit::"),
     ("../app/src/v4_view.rs", "Kit::Disclosure { open, always_show } =>", "\n            Kit::"),
     ("../app/src/v4_compile.rs", "row family (`row.selected.fill`)", "\n    }"),
 ];
