@@ -596,7 +596,7 @@ impl Pass {
     fn about_to_cut(&self) -> bool {
         self.spare.as_ref().zip(self.drawn).is_some_and(|(spare, (ticks, ..))| {
             spare.shows.composition == self.shows.composition
-                && (1..=ABOUT_TO).contains(&(spare.shows.ticks.start - ticks))
+                && (ticks + 1..=ticks + ABOUT_TO).contains(&spare.shows.ticks.start)
         })
     }
     /// Let go of the shots that are not on screen.
