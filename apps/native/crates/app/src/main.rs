@@ -799,7 +799,7 @@ fn main() -> Result<()> {
         // The interface's own faces, before a window draws a word.
         #[cfg(target_os = "linux")]
         {
-            let fonts = pm_text::registry::BUNDLED_FONTS.iter().map(|f| (*f).into()).collect();
+            let fonts = pm_text::registry::interface_fonts().map(Into::into).collect();
             if let Err(error) = cx.text_system().add_fonts(fonts) {
                 eprintln!("The interface’s fonts couldn’t be read: {error:#}");
             }

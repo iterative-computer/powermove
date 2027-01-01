@@ -469,7 +469,7 @@ fn main() {
         // The font the app ships, as the app adds it.
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(include_bytes!(
-                "../../../../../../../engine/crates/pm-text/fonts/inter/Inter.ttf"
+                "../../../../../../../engine/crates/pm-text/fonts/inter/InterVariable.ttf"
             ))])
             .expect("Inter");
         let options = WindowOptions {
