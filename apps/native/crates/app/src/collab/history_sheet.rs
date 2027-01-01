@@ -2,15 +2,9 @@
 //! when, and going back to one. An extension's versions in this project read
 //! the same way. What is listed, and what going back does, is
 //! [`super::history`]'s; this lays it out and asks before it happens.
-use super::{form::Form, person::At};
+use super::{form::{Form, blank}, person::At};
 use crate::dialogs::sheet_layout::native::Sheet;
 use gpui::App;
-#[cfg(target_os = "macos")]
-use objc2::{MainThreadMarker, MainThreadOnly};
-#[cfg(target_os = "macos")]
-use objc2_app_kit::{NSButton, NSPopUpButton};
-#[cfg(target_os = "macos")]
-use objc2_foundation::{NSRect, NSString};
 use std::rc::Rc;
 
 /// One version as it is read.
@@ -76,26 +70,14 @@ fn meta(entry: &Entry) -> String {
     let parts = [entry.by.as_str(), entry.what.as_str(), current];
     parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
 }
-#[cfg(target_os = "macos")]
-fn button(title: &str, mtm: MainThreadMarker) -> objc2::rc::Retained<objc2_app_kit::NSControl> {
-    let title = NSString::from_str(title);
-    unsafe { NSButton::buttonWithTitle_target_action(&title, None, None, mtm) }.into_super()
-}
-#[cfg(target_os = "macos")]
 fn sheet(listed: &Listed, tokens: &pm_design::Tokens) -> Sheet {
-    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (body, c) = (tokens.typography.body.into(), &tokens.colors);
-    let mut sheet = Sheet::new(&listed.title, tokens, false, mtm);
+    let mut sheet = blank(&listed.title, tokens);
     if !listed.text.is_empty() {
         sheet.line(&listed.text, body, c.secondary);
     }
     if listed.of.len() > 1 {
-        let of = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
-        for name in &listed.of {
-            of.addItemWithTitle(&NSString::from_str(name));
-        }
-        of.selectItemAtIndex(listed.whose as isize);
-        sheet.control("of", "Versions Of", of.into_super().into_super());
+        sheet.popup("of", "Versions Of", listed.of.clone(), listed.whose, true);
     }
     sheet.scroll_from_here();
     let mut under = String::new();
@@ -113,7 +95,7 @@ fn sheet(listed: &Listed, tokens: &pm_design::Tokens) -> Sheet {
         if entry.now {
             sheet.fact(&time, "");
         } else {
-            sheet.control(&format!("version:{}", entry.id), &time, button(listed.back, mtm));
+            sheet.press(&format!("version:{}", entry.id), &time, listed.back);
         }
         let line = meta(entry);
         if entry.at != 0 {
@@ -121,18 +103,14 @@ fn sheet(listed: &Listed, tokens: &pm_design::Tokens) -> Sheet {
         }
     }
     if listed.older {
-        sheet.control("older", "Earlier Versions", button("Show", mtm));
+        sheet.press("older", "Earlier Versions", "Show");
     }
     sheet.button("cancel", "Done", true, true, true);
     sheet.footer(&["cancel"], None);
     sheet
 }
-/// The list isn't drawn off the Mac yet.
-#[cfg(not(target_os = "macos"))]
-pub fn open(_: &Listed, _: &At, _: &mut App, _: impl FnOnce(Chosen, &mut App) + 'static) {}
 /// Shows `listed` on `at`. `chosen` gets what is pressed; the sheet is gone by
 /// then, except for Done, which says nothing.
-#[cfg(target_os = "macos")]
 pub fn open(
     listed: &Listed,
     at: &At,
@@ -166,12 +144,10 @@ pub struct Back {
     /// Extensions that were at another version then.
     pub extensions: Vec<String>,
 }
-#[cfg(target_os = "macos")]
 fn back_sheet(back: &Back, tokens: &pm_design::Tokens) -> Sheet {
-    let mtm = MainThreadMarker::new().expect("sheets are made on the main thread");
     let (body, c) = (tokens.typography.body.into(), &tokens.colors);
     let (time, day) = when(back.at);
-    let mut sheet = Sheet::new("Restore This Version", tokens, false, mtm);
+    let mut sheet = blank("Restore This Version", tokens);
     let text = format!(
         "The project goes back to how it was on {day} at {time}, in one step you can undo. The versions since stay in its history."
     );
@@ -206,12 +182,8 @@ fn back_sheet(back: &Back, tokens: &pm_design::Tokens) -> Sheet {
     sheet.footer(&["cancel", "apply"], None);
     sheet
 }
-/// Nobody can say yes off the Mac yet.
-#[cfg(not(target_os = "macos"))]
-pub fn ask(_: &Back, _: &At, _: &mut App, _: impl FnOnce(bool, &mut App) + 'static) {}
 /// Asks before the project goes back. `yes` gets whether its extensions from
 /// then come too.
-#[cfg(target_os = "macos")]
 pub fn ask(back: &Back, at: &At, cx: &mut App, yes: impl FnOnce(bool, &mut App) + 'static) {
     let parts = (back_sheet(back, &at.tokens), Default::default());
     let mut yes = Some(yes);

@@ -520,6 +520,14 @@ impl Controller {
     /// does what the menu command does, unless it may `only` look: an agent
     /// pushes and pulls through its own calls.
     pub(crate) fn sync_looked(&mut self, only: bool, cx: &mut Context<Self>) {
+        // What would go or come isn't drawn off the Mac yet: the button does
+        // what the menu command does.
+        if cfg!(not(target_os = "macos")) {
+            if !only {
+                self.sync_clicked(cx);
+            }
+            return;
+        }
         if self.host.borrow().versions_open() {
             return self.host.borrow_mut().close_versions();
         }
@@ -561,6 +569,9 @@ impl Controller {
     }
     /// Has what the button would show ready, once nothing changed for a moment.
     pub(crate) fn warm_changes(&mut self, cx: &mut Context<Self>) {
+        if cfg!(not(target_os = "macos")) {
+            return;
+        }
         #[cfg(debug_assertions)]
         if super::fake_project::project().is_some() {
             return;

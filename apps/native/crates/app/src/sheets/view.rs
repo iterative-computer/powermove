@@ -106,6 +106,9 @@ impl SheetView {
                 }
             }
         }
+        if let Some(id) = self.model.write(|m| m.enter.take()) {
+            self.enter(&id, window, cx);
+        }
         cx.notify();
     }
     fn show(&self, id: &str, part: &Part, window: &mut Window, cx: &mut Context<Self>) -> Shows {
@@ -282,7 +285,7 @@ impl SheetView {
                         || matches!(&row.unit, Some(Unit::Button(button)) if button == id)
                 }
                 Item::Editor(editor) => editor == id,
-                Item::Line { .. } => false,
+                Item::Line { .. } | Item::Reader { .. } => false,
             })?;
             Some(if back { place.saturating_sub(1) } else { (place + 1).min(shown.count() - 1) })
         });
@@ -291,6 +294,26 @@ impl SheetView {
         }
     }
     fn wrapped(&self, words: &Words) -> Div {
+        if let Some((before, swatch)) = &words.swatch {
+            let t = &self.tokens;
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(t.space.xs))
+                .text_size(px(words.size))
+                .text_color(rgb(words.rgb))
+                .child(before.trim_end().to_owned())
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(words.size.round()))
+                        .rounded(px(t.radius.xs))
+                        .border_1()
+                        .border_color(rgb(t.colors.hairline))
+                        .bg(rgb(*swatch)),
+                )
+                .child(words.text.clone());
+        }
         // Both lie in one place, so it is as high as the higher of them.
         let hidden = (words.reserve != words.text && !words.reserve.is_empty())
             .then(|| div().invisible().child(words.reserve.clone()));
@@ -391,6 +414,7 @@ impl SheetView {
                 let rule = div().absolute().top_0().left(pad).right(pad).h(px(t.metrics.border));
                 d.child(rule.bg(rgb(t.colors.hairline)))
             })
+            .children(row.picture.as_ref().map(|of| pm_shell::avatar::element(of, l.field as f32)))
             .child(words)
             .when(!own, |d| d.child(controls))
     }
@@ -458,6 +482,29 @@ impl SheetView {
                     let first = !matches!(before, Some(Item::Row(_)));
                     let drawn = self.row(shown, m, unit, width, first, !row(at + 1), cx);
                     drawn.when(first && at > 0, |d| d.mt(px(gap))).into_any_element()
+                }
+                Item::Reader { label, text, lines } => {
+                    let line = (t.typography.label * 1.4).round();
+                    div()
+                        .id(("reader", at))
+                        .role(Role::Group)
+                        .aria_label(label.clone())
+                        .flex_none()
+                        .when(at > 0, |d| d.mt(px(gap)))
+                        .h(px(*lines as f32 * line + 2. * t.space.md))
+                        .overflow_scroll()
+                        .rounded(px(t.metrics.group_radius))
+                        .bg(rgb(t.colors.panel))
+                        .border_1()
+                        .border_color(rgb(t.colors.hairline))
+                        .p(px(t.space.md))
+                        .font_family(pm_design::CODE_FONT)
+                        .text_size(px(t.typography.label))
+                        .line_height(px(line))
+                        .children(text.iter().map(|(text, colour)| {
+                            div().whitespace_nowrap().h(px(line)).text_color(rgb(*colour)).child(text.clone())
+                        }))
+                        .into_any_element()
                 }
                 Item::Editor(id) => {
                     let (Some(part), Some(held)) = (m.parts.get(id), self.held.get(id)) else { continue };

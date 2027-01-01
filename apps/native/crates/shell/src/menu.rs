@@ -410,11 +410,7 @@ const ABSENT: &[&str] = &[
     "review.next",
     "review.previous",
     "review.turn",
-    "reviewLink",
-    "share",
-    "sync",
     "welcomeIntro",
-    "workspaceSettings",
 ];
 /// Whether this system has the part of the app `command` belongs to.
 pub fn is_here(command: &str) -> bool {

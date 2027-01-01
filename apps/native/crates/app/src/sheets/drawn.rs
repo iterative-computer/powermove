@@ -10,6 +10,11 @@ use std::{collections::BTreeMap, rc::Rc};
 
 pub type SheetParts = (Sheet, BTreeMap<String, Label>);
 
+/// Rewrites a line of a sheet, its colour `rgb` as before.
+pub fn retext(label: &Label, text: &str, rgb: u32) {
+    label.set(text, rgb);
+}
+
 /// A presented sheet and its stream of control ids.
 pub struct OpenSheet {
     pub sheet: Sheet,
@@ -133,6 +138,10 @@ impl OpenSheet {
             _ => None,
         })?;
         (self.seeded.get(id) != Some(&Some(now))).then(|| format!("#{now:06X}"))
+    }
+    /// Gives `id` the keyboard.
+    pub fn enter(&self, id: &str) {
+        self.sheet.model.change(|m| m.enter = Some(id.into()));
     }
     pub fn close(&self) {
         layer::leave(self.id);

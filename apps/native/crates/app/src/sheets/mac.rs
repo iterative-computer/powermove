@@ -247,11 +247,21 @@ impl OpenSheet {
         let colour = well_colour(self.sheet.controls.get(id)?)?;
         (self.seeded.get(id) != Some(&colour)).then_some(colour)
     }
+    /// Gives `id` the keyboard.
+    pub fn enter(&self, id: &str) {
+        if let Some(field) = self.sheet.fields.get(id) {
+            self.sheet.window.makeFirstResponder(Some(field));
+        }
+    }
     pub fn close(&self) {
         gpui_macos::child_window::forget_sheet(&self.sheet.window);
         self.owner.endSheet(&self.sheet.window);
         self.sheet.window.orderOut(None);
     }
+}
+/// Rewrites a line of a sheet, in the colour it has.
+pub fn retext(label: &NSTextField, text: &str, _: u32) {
+    label.setStringValue(&NSString::from_str(text));
 }
 fn well_colour(control: &NSControl) -> Option<String> {
     let well = control.downcast_ref::<NSColorWell>()?;

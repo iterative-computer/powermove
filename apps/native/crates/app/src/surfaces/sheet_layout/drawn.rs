@@ -2,6 +2,7 @@
 //! functions, kept as plain data. A view shows them (`sheets::view`), and what
 //! the person changes is written back here before anybody hears of it.
 use super::*;
+use pm_kernel::error::local;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 /// A control by what it is and what it shows. Its look is the kit's.
@@ -53,6 +54,8 @@ pub struct Words {
     pub reserve: String,
     pub size: f32,
     pub rgb: u32,
+    /// A colour named by `text`, and what stands before its swatch.
+    pub swatch: Option<(String, u32)>,
 }
 /// What stands in a sheet's unit column.
 #[derive(Clone, Debug)]
@@ -63,6 +66,8 @@ pub enum Unit {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Row {
+    /// Whose row it is, before the title.
+    pub picture: Option<pm_shell::avatar::Avatar>,
     /// Empty where the control is its own title (a radio).
     pub title: String,
     /// Under the title, by their place in `Model::words`.
@@ -84,6 +89,8 @@ pub enum Item {
     Line { words: usize, heading: bool },
     Row(Row),
     Editor(String),
+    /// Code to read, each line in its colour, so many of them at a time.
+    Reader { label: String, text: Vec<(String, u32)>, lines: usize },
 }
 /// A canvas on a card of its own before the rows, over its proportions.
 #[derive(Clone, Debug)]
@@ -112,6 +119,8 @@ pub struct Model {
     pub editing: bool,
     /// What is wrong with the whole of it, before the buttons.
     pub message: Option<(String, u32)>,
+    /// What the owner gives the keyboard, until it has it.
+    pub enter: Option<String>,
 }
 impl Model {
     /// The button Return presses, or Escape's.
@@ -157,7 +166,7 @@ impl Label {
     pub fn set(&self, text: &str, rgb: u32) {
         self.0.change(|m| {
             let words = &mut m.words[self.1];
-            (words.text, words.rgb) = (text.into(), rgb);
+            (words.text, words.rgb) = (local(text).into(), rgb);
         });
     }
 }
@@ -195,7 +204,7 @@ impl Sheet {
         Self {
             model: Shared(Rc::new((
                 RefCell::new(Model {
-                    title: title.into(),
+                    title: local(title).into(),
                     title_control: None,
                     beside: None,
                     layout: SheetLayout::resolve(tokens, wide),
@@ -206,6 +215,7 @@ impl Sheet {
                     footer: Default::default(),
                     editing: false,
                     message: None,
+                    enter: None,
                 }),
                 RefCell::new(None),
             ))),
@@ -214,7 +224,7 @@ impl Sheet {
     }
     fn say(&self, text: &str, reserve: &str, size: f32, rgb: u32) -> usize {
         self.model.write(|m| {
-            m.words.push(Words { text: text.into(), reserve: reserve.into(), size, rgb });
+            m.words.push(Words { text: local(text).into(), reserve: local(reserve).into(), size, rgb, swatch: None });
             m.words.len() - 1
         })
     }
@@ -262,8 +272,34 @@ impl Sheet {
         });
         Label(self.model.clone(), words)
     }
+    /// A note naming a colour: `before`, a swatch of it, and `name`.
+    pub fn colour_note(&mut self, before: &str, swatch: u32, name: &str, rgb: u32) {
+        let Label(model, at) = self.note(name, name, rgb);
+        model.write(|m| m.words[at].swatch = Some((before.into(), swatch)));
+    }
+    /// Somebody's picture before the last row's title.
+    pub fn picture(&mut self, of: &pm_shell::avatar::Avatar) {
+        self.model.write(|m| {
+            if let Some(Item::Row(row)) = m.items.last_mut() {
+                row.picture = Some(of.clone());
+            }
+        });
+    }
+    /// Code to read, `lines` tall, each line in its colour.
+    pub fn reader(&mut self, _: &str, label: &str, text: &[(String, u32)], lines: usize) {
+        let lines = lines.min(text.len());
+        self.model.write(|m| m.items.push(Item::Reader { label: label.into(), text: text.to_vec(), lines }));
+    }
+    /// The Mac's sheet scrolls what follows; this one all between its title
+    /// and its buttons.
+    pub fn scroll_from_here(&mut self) {}
+    /// A row whose control is a small button.
+    pub fn press(&mut self, id: &str, label: &str, title: &str) {
+        let button = Control::Button { title: local(title).into(), symbol: None, default: false, cancel: false };
+        self.control(id, label, button, true);
+    }
     fn part(&self, id: &str, label: &str, control: Control, enabled: bool) {
-        let part = Part { label: label.into(), control, enabled, placeholder: None, set: 0 };
+        let part = Part { label: local(label).into(), control, enabled, placeholder: None, set: 0 };
         self.model.write(|m| m.parts.insert(id.into(), part));
     }
     fn row(&self, row: Row) {
@@ -271,7 +307,7 @@ impl Sheet {
     }
     /// A row that says something and has no control.
     pub fn fact(&mut self, label: &str, value: &str) {
-        self.row(Row { title: label.into(), fact: Some(value.into()), ..Row::default() });
+        self.row(Row { title: local(label).into(), fact: Some(local(value).into()), ..Row::default() });
     }
     pub fn text(&mut self, id: &str, label: &str, value: &str, secure: bool, enabled: bool) {
         self.control(id, label, Control::Text { value: value.into(), secure }, enabled);
@@ -322,6 +358,10 @@ impl Sheet {
         self.part(id, title, Control::Radio { title: title.into(), on }, enabled);
         self.row(Row { controls: vec![id.into()], ..Row::default() });
     }
+    /// A radio whose title is its own.
+    pub fn radio(&mut self, id: &str, title: &str, on: bool) {
+        self.option(id, title, on, true);
+    }
     /// A yes-or-no row: its title, and the switch at the trailing edge.
     pub fn toggle(&mut self, id: &str, label: &str, on: bool, enabled: bool) {
         self.control(id, label, Control::Switch(on), enabled);
@@ -329,7 +369,7 @@ impl Sheet {
     /// A choice between a few things named in the control itself, none of them
     /// made until one is clicked.
     pub fn choice(&mut self, id: &str, label: &str, options: &[&str]) {
-        let options = options.iter().map(|option| (*option).into()).collect();
+        let options = options.iter().map(|option| local(option).into()).collect();
         self.control(id, label, Control::Segments { options, chosen: None }, true);
     }
     pub fn popup(&mut self, id: &str, label: &str, items: Vec<String>, selected: usize, enabled: bool) {
@@ -337,7 +377,7 @@ impl Sheet {
     }
     fn control(&mut self, id: &str, label: &str, control: Control, enabled: bool) {
         self.part(id, label, control, enabled);
-        self.row(Row { title: label.into(), controls: vec![id.into()], ..Row::default() });
+        self.row(Row { title: local(label).into(), controls: vec![id.into()], ..Row::default() });
     }
     pub fn placeholder(&mut self, id: &str, text: &str) {
         self.model.write(|m| {
@@ -347,7 +387,7 @@ impl Sheet {
         });
     }
     pub fn button(&mut self, id: &str, title: &str, enabled: bool, default: bool, cancel: bool) {
-        let button = Control::Button { title: title.into(), symbol: None, default, cancel };
+        let button = Control::Button { title: local(title).into(), symbol: None, default, cancel };
         self.part(id, title, button, enabled);
         self.buttons.insert(id.into(), Push(self.model.clone(), id.into()));
     }
@@ -377,7 +417,7 @@ impl Sheet {
     /// A message in the buttons' line, before them, or over them where it is
     /// too long for that.
     pub fn set_footer_message(&self, text: &str, rgb: u32) {
-        self.model.change(|m| m.message = (!text.is_empty()).then(|| (text.into(), rgb)));
+        self.model.change(|m| m.message = (!text.is_empty()).then(|| (local(text).into(), rgb)));
     }
 }
 #[cfg(test)]
