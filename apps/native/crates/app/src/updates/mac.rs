@@ -29,7 +29,10 @@ use crate::{
     alert::{Alert, Button},
     session::Controller,
 };
-use super::{AUTO_DOWNLOAD, READY_MESSAGE, RELAUNCH_NOW, RELEASES_PAGE, current_version, storage};
+use super::{
+    READY_MESSAGE, RELAUNCH_NOW, RELEASES_PAGE, auto_download, current_version, development_launch, runtime_updates,
+    runtime_updates_for, shipping_id, storage,
+};
 use gpui::*;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -42,12 +45,10 @@ use pm_services::{
     Result as ServiceResult, ServiceErrorCode,
     surface_backing::maintenance::{Release, ReleaseClaim, ReleaseHost, WhatsNew},
 };
-use pm_agents::approved::{Switch, Updates};
 use serde::Deserialize;
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -128,19 +129,6 @@ pub(crate) fn feed_allowed(feed: &str, has_key: bool, bundle: &str, shipping: bo
     }
     url.scheme() == "https" && shipping && shipping_id && pm_environment::may_update_from(feed)
 }
-/// The first native beta is the shipped app too; staging has one id.
-fn shipping_id(bundle: &str) -> bool {
-    bundle == pm_environment::BUNDLE_ID
-        || (!pm_environment::STAGING && bundle == pm_first_launch::BETA_BUNDLE_ID)
-}
-/// A development, lane or profile launch: never a person's own app.
-fn development_launch() -> bool {
-    cfg!(debug_assertions)
-        || std::env::args().any(|a| a == "--profile")
-        || ["PM_NATIVE_PROFILE", "PM_NATIVE_REQUIRE_PROFILE", "PM_NATIVE_NO_ORIGINAL"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some())
-}
 
 /// Sparkle's standard controller and its delegate, once loaded; main thread
 /// only. The controller holds its delegate weakly, so it is kept here too.
@@ -160,38 +148,6 @@ impl Global for AutoDownload {}
 pub(crate) fn available(cx: &App) -> bool {
     cx.try_global::<Sparkle>()
         .is_some_and(|s| s.controller.is_some())
-}
-
-/// Download Updates Automatically, as the profile says: on unless turned off.
-pub(crate) fn auto_download(state: &StateSnapshot) -> bool {
-    state.settings.get(AUTO_DOWNLOAD) != Some(&pm_model::Value::Bool(false))
-}
-
-/// Whether this app may ask which Claude Code and Codex are approved now
-/// (`pm_agents::approved`): the switch, for every agent environment.
-struct RuntimeUpdates(Arc<Switch>);
-impl Default for RuntimeUpdates {
-    fn default() -> Self {
-        Self(Arc::new(runtime_updates_switch(true)))
-    }
-}
-impl Global for RuntimeUpdates {}
-pub(crate) fn runtime_updates(cx: &mut App) -> Arc<Switch> {
-    cx.default_global::<RuntimeUpdates>().0.clone()
-}
-/// What the app may ask with Download Updates Automatically `on` or off. A
-/// person's own app only, as for Sparkle's public feed. Off, a version in use
-/// can still be withdrawn.
-fn runtime_updates_for(on: bool) -> Updates {
-    let own = shipping_id(&crate::platform::bundle_id().unwrap_or_default()) && !development_launch();
-    match (own, on) {
-        (false, _) => Updates::Never,
-        (true, false) => Updates::Withdrawals,
-        (true, true) => Updates::On,
-    }
-}
-pub(crate) fn runtime_updates_switch(on: bool) -> Switch {
-    Switch::new(runtime_updates_for(on))
 }
 
 /// Applies the profile's Download Updates Automatically if it changed.
@@ -940,27 +896,6 @@ mod tests {
         assert!(!toast_wanted(Some("2.1.0"), Some("2.1.0"), true));
         // A newer update asks again.
         assert!(toast_wanted(Some("2.1.1"), Some("2.1.0"), false));
-    }
-    #[test]
-    fn updates_download_by_themselves_unless_turned_off() {
-        use super::{AUTO_DOWNLOAD, auto_download};
-        use pm_kernel::state::{StateOp, StateSnapshot, StateTransaction};
-        let set = |value: Option<pm_model::Value>| {
-            StateSnapshot::seeded()
-                .stage(StateTransaction {
-                    ops: vec![StateOp::Setting {
-                        key: AUTO_DOWNLOAD.into(),
-                        value,
-                    }],
-                    ..Default::default()
-                })
-                .expect("a profile setting")
-                .0
-        };
-        assert!(auto_download(&StateSnapshot::seeded()), "on by default");
-        assert!(!auto_download(&set(Some(pm_model::Value::Bool(false)))));
-        assert!(auto_download(&set(Some(pm_model::Value::Bool(true)))));
-        assert!(auto_download(&set(None)));
     }
     #[test]
     fn whats_new_after_an_update_reads_the_notes_kept_when_it_was_ready() {

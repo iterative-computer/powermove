@@ -81,6 +81,8 @@ pub struct Pin {
     pub arch: Arch,
     pub version: String,
     pub integrity: String,
+    /// The archive's size in bytes, where whoever pinned it says.
+    pub size: Option<u64>,
 }
 impl Pin {
     pub fn package(&self) -> String {
@@ -309,8 +311,7 @@ pub fn install_with(
         armed: true,
     };
     let archive = target.join("package.tgz");
-    let pinned = pinned_size(&pin.integrity);
-    let total = pinned.or_else(|| registry.length(url)).filter(|&n| n > 0);
+    let total = pin.size.or_else(|| registry.length(url)).filter(|&n| n > 0);
     if !progress(Phase::Downloading { received: 0, total }) {
         return Err(cancelled());
     }
@@ -342,7 +343,7 @@ pub fn install_with(
     if !progress(Phase::Verifying) {
         return Err(cancelled());
     }
-    if n > limit || pinned.is_some_and(|size| size != n) || digest_file(&archive)? != pin.integrity {
+    if n > limit || pin.size.is_some_and(|size| size != n) || digest_file(&archive)? != pin.integrity {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             Unfit("The downloaded runtime didn’t match its published checksum.".into()),
@@ -413,7 +414,7 @@ pub fn candidate_for_pin(root: &Path, pin: &Pin) -> io::Result<Option<PathBuf>> 
 /// The active managed runtime as the pin that installed it.
 pub(crate) fn installed_pin(root: &Path, provider: Runtime, arch: Arch) -> Option<Pin> {
     let (installed, _) = resolve_installed(root, provider).ok()??;
-    Some(Pin { provider, arch, version: installed.version, integrity: installed.integrity? })
+    Some(Pin { provider, arch, version: installed.version, integrity: installed.integrity?, size: None })
 }
 fn resolve_installed(root: &Path, provider: Runtime) -> io::Result<Option<(Installed, PathBuf)>> {
     let link = root.join(provider.name());
@@ -619,15 +620,12 @@ pub fn bundled_pin(provider: Runtime, arch: Arch) -> Pin {
         Runtime::Claude => format!("@anthropic-ai/claude-code-{SYSTEM}-{}", arch.name()),
         Runtime::Codex => format!("@openai/codex-{SYSTEM}-{}", arch.name()),
     };
-    let integrity = pins["pins"]
+    let archive = pins["pins"]
         .as_array()
         .unwrap()
         .iter()
         .find(|p| p["package"] == package)
-        .unwrap()["integrity"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+        .unwrap();
     Pin {
         provider,
         arch,
@@ -637,14 +635,9 @@ pub fn bundled_pin(provider: Runtime, arch: Arch) -> Pin {
             CLAUDE_VERSION
         }
         .into(),
-        integrity,
+        integrity: archive["integrity"].as_str().unwrap().to_owned(),
+        size: archive["size"].as_u64(),
     }
-}
-
-/// The size of the archive pinned by `integrity`, where the pin says.
-fn pinned_size(integrity: &str) -> Option<u64> {
-    let pins: Value = serde_json::from_str(include_str!("../fixtures/runtime-pins.json")).ok()?;
-    pins["pins"].as_array()?.iter().find(|p| p["integrity"] == integrity)?["size"].as_u64()
 }
 
 /// Public npm HTTPS adapter: the system's curl on the Mac, the app's own

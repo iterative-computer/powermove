@@ -5,9 +5,8 @@ Powermove installs exact versions, by their npm SHA-512, and never npm's `latest
 Each build ships with one of each (`runtime-pins.json`). A newer one can take its
 place without an app release once it has been tested and approved here.
 
-On Linux every build runs the versions it ships with: an approval names the Mac's
-packages and their code signatures only. Each Linux pin stands beside the Mac's in
-`runtime-pins.json`, with the archive's size. When a pin moves, move the Linux ones
+An approval is for the Macs and for Linux (x86-64) at once. Each Linux pin stands
+beside the Mac's in `runtime-pins.json`, with the archive's size. When a pin moves, move the Linux ones
 of the same version too, and run `crates/agents/scripts/capture-runtime-layout.py`.
 
 The two are apart: each has its own schedule, signing key, GitHub environment and
@@ -19,11 +18,12 @@ branch, so one can be approved, paused or taken back without the other.
 | Secret | `CLAUDE_APPROVAL_PRIVATE_KEY` | `CODEX_APPROVAL_PRIVATE_KEY` |
 | Public key (`crates/agents/fixtures`) | `claude-approval-key.txt` | `codex-approval-key.txt` |
 | Test (`crates/agents/tests`) | `claude_release.rs` | `codex_release.rs` |
-| Signed by | Anthropic, `Q6L2SF6YDW` | OpenAI, `2DC432GLL2` |
+| Signed by, on the Mac | Anthropic, `Q6L2SF6YDW` | OpenAI, `2DC432GLL2` |
+| Signed by, on Linux | Anthropic's release key, over the checksums | OpenAI's release workflow, over the same files as a package |
 
 ## What happens each weekday
 
-`.github/workflows/runtime-updates.yml` runs once for each, as three jobs:
+`.github/workflows/runtime-updates.yml` runs once for each, as four jobs:
 
 1. **candidate** takes the newest release that has been on npm for a day, checks
    both archives against npm's SHA-512 and their maker's code signature, and lists
@@ -35,14 +35,18 @@ branch, so one can be approved, paused or taken back without the other.
    each access with a Powermove tool, the reply schema and the sandbox. It tests
    with `main` and with the latest released Powermove, if that has the test. It
    holds no secret.
-3. **approve** never runs the program. It asks npm for the checksums again, signs
+3. **linux** does the same with the release's Linux archive. A Linux program carries no
+   signature, so this first checks what its maker signed beside it: Anthropic's list of
+   checksums, with the key named in `runtime_updates.py`, or OpenAI's package of the
+   same files, with Cosign. It tests with `main` only.
+4. **approve** never runs the program. It asks npm for the checksums again, signs
    exactly what was tested and pushes `approved.json` to the runtime's branch.
 
-A failed test approves nothing. Everyone stays on the version they have, and GitHub
-emails whoever last changed the schedule.
+A failed test, on either system, approves nothing for both. Everyone stays on the
+version they have, and GitHub emails whoever last changed the schedule.
 
-Only the Apple silicon programs are run, because Powermove ships only for Apple
-silicon. The Intel ones get the checksum and signature checks alone.
+Of the Mac's programs only the Apple silicon ones are run, because Powermove ships
+only for Apple silicon. The Intel ones get the checksum and signature checks alone.
 
 The tests have no account. They don't cover a finished sign-in or a real model's
 answers. A signed-in Codex also gets its model list from OpenAI, which can add a
@@ -58,8 +62,10 @@ menu is read again.
 - Only the runtime's own signing key in the build is believed, and only a newer
   approval than the last one.
 - An approval never goes below the version the build shipped with.
-- The download must match the approved SHA-512, and its maker must have signed the
-  program and every helper beside it.
+- The download must match the approved SHA-512. On the Mac its maker must also have
+  signed the program and every helper beside it. On Linux that was checked before the
+  approval was signed.
+- On Linux an approval without a Linux archive changes nothing.
 - A version that is itself wrong (its checksum, signature or reported version) is
   left alone for a week. After a local failure, such as a full disk, it is tried again.
 - With Settings › General › Download Updates Automatically off, nothing newer comes.
