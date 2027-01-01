@@ -42,7 +42,7 @@ def media(dest, ffmpeg):
     folder = ENGINE / "third_party/ffmpeg"
     sources = []
     for lock, components in [
-        (folder / "sources.lock", ("ffmpeg", "zlib", "libvpx", "opus", "dav1d")),
+        (folder / "sources.lock", ("ffmpeg", "zlib", "libvpx", "opus", "dav1d", "zimg")),
         (ENGINE / "crates/pm-media/native/sources.lock", ("libjpeg-turbo", "openexr", "imath")),
         (ENGINE / "tools/linux/sources.lock", ("nv-codec-headers", "vulkan-headers", "openh264")),
     ]:
