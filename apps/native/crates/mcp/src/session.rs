@@ -3758,7 +3758,7 @@ fn attach_workspace_metadata(
         result["stagingDirectory"] = json!(staging);
         result["apiPackDirectory"] = json!(root.join("api"));
         result["extensionGuide"] = json!(if has_extensions {
-            "Before authoring a new panel, call panel_begin with its title, placement and planned controls. Say where you put it. Send panel_build plan/commit events as you commit controls; after publishing send ready with the registered panelId, or cancel/error on failure. To change the app itself, read api/EXTENSIONS.md, write extensions only in stagingDirectory (folder name = manifest id) and call publish_extensions: it validates, compiles and loads them into the running app."
+            "Use native controls and live theme tokens for new panels by default. Preserve open user panels across interface changes. Before authoring a new panel, call panel_begin with its title, placement and planned controls. Say where you put it. Send panel_build plan/commit events as you commit controls; after publishing send ready with the registered panelId, or cancel/error on failure. To change the app itself, read api/EXTENSIONS.md, write extensions only in stagingDirectory (folder name = manifest id) and call publish_extensions: it validates, compiles and loads them into the running app."
         } else {
             "Extension staging is inert: nothing here activates."
         });

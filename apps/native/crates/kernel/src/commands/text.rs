@@ -7,6 +7,10 @@
 //! kernel), and the structured text channels (`ta.` animators, `ts.` style
 //! ranges) of `legacy/core/text-animation.ts`.
 
+mod selection;
+pub use selection::selection_value;
+pub(super) use selection::rebase_text;
+
 use pm_model::{Map, Value};
 
 use super::content::ContentCommand;
@@ -77,6 +81,13 @@ pub enum TextCommand {
         animator_id: String,
         key: String,
     },
+    /// Apply one type property to a nonempty UTF-16 selection.
+    StyleSelection {
+        layer_id: String,
+        range: std::ops::Range<usize>,
+        field: String,
+        value: Value,
+    },
     /// Add, replace or (`None`) remove a style range in `d.styles`
     /// (`ts.<id>`: start, end, and overrides).
     SetStyleRange {
@@ -96,7 +107,7 @@ impl TextCommand {
             TextCommand::RemoveAnimator { .. } => "Remove Text Animator",
             TextCommand::AddAnimatorProperty { .. } => "Add Animator Property",
             TextCommand::RemoveAnimatorProperty { .. } => "Remove Animator Property",
-            TextCommand::SetStyleRange { .. } => "Style Text",
+            TextCommand::StyleSelection { .. } | TextCommand::SetStyleRange { .. } => "Style Text",
         }
         .to_owned()
     }
@@ -260,6 +271,12 @@ impl TextCommand {
                     Ok(())
                 })
             }
+            TextCommand::StyleSelection {
+                layer_id,
+                range,
+                field,
+                value,
+            } => selection::apply(cx, layer_id, range.clone(), field, value),
             TextCommand::SetStyleRange {
                 layer_id,
                 style_id,

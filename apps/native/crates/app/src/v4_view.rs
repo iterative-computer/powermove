@@ -266,6 +266,43 @@ impl Outline {
         }
         false
     }
+    /// A row inside a layer clicked by its name: it is selected, and a double
+    /// click also opens or closes it. True when nothing is left to do.
+    fn select_row(&self, id: &str, detail: &EventDetail, cx: &mut App) -> bool {
+        use pm_panel_timeline::{RowId, v4::parse_row};
+
+        let Some(key) = id.strip_prefix("timeline:heading:").or_else(|| id.strip_prefix("timeline:row:")) else {
+            return false;
+        };
+        let Ok(row) = parse_row(key) else { return false };
+        if matches!(row, RowId::Layer(_)) {
+            return false;
+        }
+        let Some(surface) = self.surface.borrow().as_ref().and_then(WeakEntity::upgrade) else {
+            return false;
+        };
+        let modifiers = Modifiers {
+            shift: detail.shift_key == Some(true),
+            alt: detail.alt_key == Some(true),
+            platform: detail.meta_key == Some(true),
+            control: detail.ctrl_key == Some(true),
+            ..Default::default()
+        };
+        // The panel's own model also follows a plain click on a property.
+        let property = matches!(row, RowId::Property { .. }) && id.starts_with("timeline:row:");
+        let folds = matches!(
+            row,
+            RowId::Text(_) | RowId::Transform(_) | RowId::Animator { .. } | RowId::Section { .. }
+        );
+        surface.update(cx, |s, cx| {
+            if folds && detail.click_count == Some(2) {
+                s.toggle_disclosure(row, cx);
+            } else {
+                s.select_row(row, modifiers, cx);
+            }
+        });
+        !property || modifiers.shift || modifiers.platform || modifiers.control
+    }
     /// A layer name pressed: the surface may lift it into a reorder (the
     /// row still takes the click).
     fn press_layer(&self, layer: &str, at: Point<Pixels>, cx: &mut App) {
@@ -3893,6 +3930,17 @@ impl SurfaceView {
         self.scrub_pump(cx);
     }
     fn open_colour(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_colour_of(id, None, window, cx);
+    }
+    /// The picker on `id`, for its own colour or for `part`: another binding
+    /// it edits (one stop of a ramp), and the colour that holds.
+    fn open_colour_of(
+        &mut self,
+        id: Id,
+        part: Option<(SharedString, crate::colour_model::Color)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.colour.is_some() || self.scrub.is_some() || self.scrub_busy {
             return;
         }
@@ -3916,11 +3964,17 @@ impl SurfaceView {
             .and_then(Value::as_str)
             .and_then(|text|Color::parse_draft(text,"Hex",1.))
             .unwrap_or(Color([0.5, 0.5, 0.5, 1.]));
+        let (binding, color) = match part {
+            Some((binding, color)) => (Some(binding), color),
+            None => (binding, color),
+        };
+        // A stop holds four channels: it takes them unrounded.
+        let channels = binding.as_ref().is_some_and(|b| b.contains("#stop:"));
         let tokens = self.table.tokens.clone();
         let source = self.natives.sample_color.borrow().clone();
         let picker = cx.new(|cx| Picker::new(color, tokens, window, source, cx));
         let bound_edit = Cell::new(false);
-        let subscription = cx.subscribe(&picker, move |v, _, edit, cx| match edit {
+        let subscription = cx.subscribe(&picker, move |v, picker, edit, cx| match edit {
             Edit::Begin if binding.is_some() => {
                 bound_edit.set(true);
                 let name = v.undo_name(id);
@@ -3929,8 +3983,13 @@ impl SurfaceView {
             }
             Edit::Value(color) => {
                 if let Some(binding) = &binding {
+                    let value = if channels {
+                        json!(picker.read(cx).color.0)
+                    } else {
+                        json!(color)
+                    };
                     v.scrub_ops
-                        .push_back(ScrubOp::Value(binding.clone(), json!(color)));
+                        .push_back(ScrubOp::Value(binding.clone(), value));
                     v.scrub_pump(cx);
                 } else {
                     v.change_sample(id, json!(color), cx);
@@ -4040,7 +4099,8 @@ impl SurfaceView {
         }
         if self.prepared.panel.timeline_outline
             && let Some(semantic) = self.prepared.node(id).and_then(|node| node.semantic.as_deref())
-            && self.natives.outline.toggle_disclosure(semantic, cx)
+            && (self.natives.outline.toggle_disclosure(semantic, cx)
+                || self.natives.outline.select_row(semantic, &detail, cx))
         {
             return;
         }
@@ -8048,7 +8108,8 @@ impl SurfaceView {
             | Kit::Curve { .. }
             | Kit::Ease { .. }
             | Kit::Pad { .. }
-            | Kit::Ramp { .. } => {}
+            | Kit::Ramp { .. }
+            | Kit::Stops(_) => {}
             Kit::Disclosure { open, always_show } => {
                 let open = self
                     .disclosures

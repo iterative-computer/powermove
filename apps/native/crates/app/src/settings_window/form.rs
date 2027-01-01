@@ -5,6 +5,7 @@ mod agent_app_icons;
 mod credits;
 mod interfaces;
 mod previews;
+mod panel_previews;
 mod ring;
 
 use crate::{session::Controller, v4_compile::number_facts};
@@ -2376,6 +2377,7 @@ impl DirectRow {
 }
 
 struct IconCopyRow {
+    preview: Option<panel_previews::Preview>,
     body: Pile,
     line: Pile,
     title_line: Option<(Pile, Retained<NSView>)>,
@@ -2418,9 +2420,12 @@ impl Row {
     fn new(
         mtm: objc2::MainThreadMarker,
         leading: Option<Retained<NSView>>,
+        panel: bool,
         extension_badge: Option<(&str, &str, bool, Option<&str>)>,
     ) -> Self {
-        let (padding, gap, line_height) = if let Some((_, _, hero, _)) = extension_badge {
+        let (padding, gap, line_height) = if panel {
+            (space().md as f64, space().md as f64, panel_previews::HEIGHT)
+        } else if let Some((_, _, hero, _)) = extension_badge {
             let space = pm_shell::scale().space;
             if hero {
                 (row_inset(), space.md as f64, 32.)
@@ -2453,7 +2458,12 @@ impl Row {
             .heightAnchor()
             .constraintGreaterThanOrEqualToConstant(line_height)
             .setActive(true);
-        let leading_container = if let Some((letter, category, hero, art)) = extension_badge {
+        let mut preview = None;
+        let leading_container = if panel {
+            let (container, image) = panel_previews::Preview::new(mtm, &body.stack);
+            preview = Some(image);
+            container
+        } else if let Some((letter, category, hero, art)) = extension_badge {
             extension_badge_container(mtm, letter, category, hero, art, &body.stack, row_inset())
         } else {
             agent_app_icons::LeadingIcon::new(
@@ -2465,6 +2475,7 @@ impl Row {
             .container
         };
         Self::IconCopy(IconCopyRow {
+            preview,
             body,
             line,
             title_line: None,
@@ -3211,7 +3222,7 @@ impl Render<'_, '_> {
                                 let help_part = self
                                     .surface
                                     .node(part)
-                                    .is_some_and(|n| self::layout(n) == "help");
+                                    .is_some_and(|n| matches!(self::layout(n), "help" | "tweakMenu"));
                                 let Some(view) = self.node(part) else {
                                     continue;
                                 };
@@ -3532,7 +3543,8 @@ impl Render<'_, '_> {
                     let image = pm_shell::avatar::image(&[avatar], agent_app_icons::size());
                     Some(view(agent_app_icons::leading(mtm, Some(&image))))
                 };
-                Widget::Row(Row::new(mtm, app.map(view).or_else(person), badge))
+                let panel = meta["panelPreview"].is_string() && !meta["extensionArt"].is_string();
+                Widget::Row(Row::new(mtm, app.map(view).or_else(person), panel, badge))
             }
             "backBar" => {
                 let body = Pile::new(mtm, false, 0., 0., 0.);
@@ -3677,6 +3689,37 @@ impl Render<'_, '_> {
             button.setRefusesFirstResponder(true);
             // A name, not a dimmed control: the row's title in label ink.
             button.setContentTintColor(Some(&NSColor::labelColor()));
+        }
+        if layout(node) == "tweakMenu"
+            && let Some(menu) = view.downcast_ref::<NSPopUpButton>()
+        {
+            menu.setBordered(false);
+            if let Some(cell) = menu.cell().and_then(|cell| cell.downcast::<NSPopUpButtonCell>().ok()) {
+                cell.setArrowPosition(NSPopUpArrowPosition::NoArrow);
+            }
+            menu.setToolTip(Some(&NSString::from_str(name)));
+            menu.setControlSize(NSControlSize::Small);
+            menu.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            if let Some(face) = menu.itemAtIndex(0)
+                && let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str("ellipsis"),
+                    Some(&NSString::from_str(name)),
+                )
+            {
+                let cfg = unsafe {
+                    NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
+                        text_size().xs as f64,
+                        NSFontWeightSemibold,
+                        NSImageSymbolScale::Small,
+                    )
+                };
+                face.setImage(image.imageWithSymbolConfiguration(&cfg).as_deref());
+                menu.setImagePosition(NSCellImagePosition::ImageOnly);
+            }
+            constraints(&[
+                menu.widthAnchor().constraintEqualToConstant(20.),
+                menu.heightAnchor().constraintEqualToConstant(20.),
+            ]);
         }
         if layout(node) == "detailChevron"
             && let Some(button) = view.downcast_ref::<NSButton>()
@@ -3969,7 +4012,17 @@ fn settings_image(
         return (container, image_view);
     }
 
-    // Poster thumbnail inside the Project header card: concentric rounded frame
+    framed_image(mtm, image_view, image, 100., 56.)
+}
+
+fn framed_image(
+    mtm: objc2::MainThreadMarker,
+    image_view: Retained<NSImageView>,
+    image: Option<Retained<NSImage>>,
+    width: f64,
+    height: f64,
+) -> (Retained<NSView>, Retained<NSImageView>) {
+    // Shared frame for project posters and installed panels
     // (`Outer R = Inner R + Padding` via `Radii::nested`), dynamic hairline
     // border via `SettingsCard`, and a clean placeholder glyph until loaded.
     let radius = pm_shell::scale()
@@ -3998,8 +4051,8 @@ fn settings_image(
 
     frame.addSubview(&image_view);
     constraints(&[
-        frame.widthAnchor().constraintEqualToConstant(100.),
-        frame.heightAnchor().constraintEqualToConstant(56.),
+        frame.widthAnchor().constraintEqualToConstant(width),
+        frame.heightAnchor().constraintEqualToConstant(height),
         image_view
             .leadingAnchor()
             .constraintEqualToAnchor_constant(&frame.leadingAnchor(), 0.5),
@@ -4553,13 +4606,13 @@ impl Render<'_, '_> {
     }
 }
 
-/// A filter field fits its whole placeholder: "Search mods & extensions"
+/// A filter field fits its whole placeholder: "Search panels & effects"
 /// was cut to "Search mods" at the old fixed least width.
 #[cfg(test)]
 #[::core::prelude::v1::test]
 fn a_search_field_fits_its_placeholder() {
     let font = NSFont::systemFontOfSize(NSFont::systemFontSize());
-    let long = placeholder_least("Search mods & extensions", &font);
+    let long = placeholder_least("Search panels & effects", &font);
     assert!(long > 180., "{long}");
     assert!(long > placeholder_least("Search", &font));
     assert_eq!(placeholder_least("", &font), FILTER_LEAST);

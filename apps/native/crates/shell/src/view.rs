@@ -285,6 +285,9 @@ pub struct Editor {
     split_focus: Option<Divider>,
     /// Session window id; 0 until the window is registered (tests, smoke).
     pub window_id: u64,
+    tweaks: crate::interface_tweaks::Preferences,
+    // The same decision as the selected card, cached for the rail render path.
+    stock_selected: std::cell::Cell<bool>,
     session_path: Option<PathBuf>,
     session_pending: bool,
     tool: String,
@@ -497,6 +500,8 @@ impl Editor {
             project,
             split_focus: None,
             window_id: 0,
+            stock_selected: std::cell::Cell::new(true),
+            tweaks: crate::interface_tweaks::Preferences::load(session_path.as_deref()),
             session_path,
             session_pending: false,
             tool: "toolSelect".into(),
@@ -536,6 +541,7 @@ impl Editor {
             deferred_panel_commands: Vec::new(),
         };
         this.hydrate_interface_mod();
+        this.interface_mods_fact();
         this
     }
 
@@ -723,7 +729,60 @@ impl Editor {
             }
             card["place"] = crate::interface_mod::place::of(self.interface_project.as_deref()).into();
         }
+        self.stock_selected.set(fact["hasMods"] == false);
+        fact["tweaks"] = self.tweaks.items();
+        fact["keepPanels"] = (!self.tweaks.close_panels).into();
         fact
+    }
+
+    pub fn edit_tweak(&self, op: &str, id: &str, value: &serde_json::Value) -> Result<crate::interface_tweaks::Preferences,String> {
+        if op == "tweak.mount" && self.interface_mods_fact()["hasMods"] != false {
+            return Err("Switch to Powermove before creating a stock interface tweak".into());
+        }
+        let mut prefs = self.tweaks.clone();
+        prefs.edit(op, id, value)?;
+        Ok(prefs)
+    }
+
+    pub fn tweak_preferences(&self) -> &crate::interface_tweaks::Preferences {
+        &self.tweaks
+    }
+
+    pub fn save_tweaks(&self, prefs: &crate::interface_tweaks::Preferences) -> Result<(), String> {
+        prefs.save(self.session_path.as_deref())
+    }
+
+    pub fn show_tweaks(&mut self, prefs: crate::interface_tweaks::Preferences, cx: &mut Context<Self>) {
+        self.tweaks = prefs;
+        self.interface_mod_revision.set(self.interface_mod_revision.get().wrapping_add(1));
+        self.chrome_rail_sizes.borrow_mut().clear();
+        self.sync_hidden_panel_headers_from_chrome();
+        cx.notify();
+    }
+
+    fn stock_interface(&self) -> bool {
+        self.stock_selected.get() && self.chrome.window.is_none()
+    }
+
+    pub fn displayed_timeline(&self) -> crate::control_plane::TimelineChromeOverride {
+        let mut timeline = self.chrome.timeline.clone();
+        if self.tweaks.enabled("timeline") && self.stock_interface() {
+            timeline.row_height = Some(22.);
+        }
+        timeline
+    }
+
+    fn tweak_headers(&self, hidden: &mut std::collections::HashSet<String>) {
+        if self.tweaks.enabled("headers") && self.stock_interface() {
+            for id in ["assets","inspector","fxbrowser","timeline"] {
+                hidden.insert(id.into());
+                if let Some(alias) = panel_header_alias(id) { hidden.insert(alias.into()); }
+            }
+        }
+    }
+
+    fn rail_mount(&self, target: &str) -> Option<&pm_design::UiComponentMount> {
+        self.controls.components.get(target).or_else(|| self.tweaks.rail(target).filter(|_| self.stock_interface()))
     }
 
     /// Toggles one interface mod card ON or OFF from Settings › Mods & Extensions.
@@ -1189,6 +1248,7 @@ impl Editor {
             .unwrap_or_else(|| (crate::theme::current_override(), crate::keymap::active_keymap()));
         crate::control_plane::EditorControlPlane {
             layout: self.kept_layout().clone(),
+            close_extension_panels: self.tweaks.close_panels,
             maximized_panel: self.maximized_panel.clone(),
             active_tool: self.tool.clone(),
             active_shape_variant: "rect".into(),
@@ -1232,7 +1292,9 @@ impl Editor {
                 .is_none_or(|until| std::time::Instant::now() >= until)
     }
     /// A project is coming in: what it brings shows at once, never re-inked.
-    fn quiet_ink_for_open(&mut self) {
+    /// Said again at each step that brings something, since a heavy project
+    /// takes longer to open than one quiet spell.
+    pub fn quiet_ink_for_open(&mut self) {
         const OPENING: std::time::Duration = std::time::Duration::from_secs(4);
         self.ink_quiet_until = Some(std::time::Instant::now() + OPENING);
     }
@@ -1248,6 +1310,21 @@ impl Editor {
         plane: &crate::control_plane::EditorControlPlane,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        // A whole-window extension owns the frame outside the dock filters.
+        // Its host can go away immediately. Waiting for the docks to break
+        // into dots would keep drawing the outgoing panel as it shuts down.
+        if self.chrome.window != plane.chrome.window {
+            plane.validate()?;
+            let now = std::time::Instant::now();
+            if self.ink.swapping() {
+                // This plane supersedes any queued layout for the old owner.
+                self.ink.swapped(now);
+            }
+            if plane.chrome.window.is_none() && self.ink_enabled() {
+                self.ink.reveal(crate::ui_ink::Regions::All, now);
+            }
+            return self.apply_control_plane_now(plane, cx);
+        }
         if !self.ink_enabled() {
             return self.apply_control_plane_now(plane, cx);
         }
@@ -1853,6 +1930,7 @@ impl Editor {
         }
         if self.binding && self.workspaces.project_id == integration.project_id(cx) {
             self.binding = false;
+            self.quiet_ink_for_open();
         }
         if self.opened_for.is_none() || self.opened_for != self.workspaces.project_id {
             // While it opens the store names no project yet, only its workspace.
@@ -2218,6 +2296,7 @@ impl Editor {
                 }
             }
         }
+        self.tweak_headers(&mut hidden);
         self.hidden_panel_headers = hidden;
     }
     fn dock_visible(&self, id: &str) -> bool {
@@ -5398,6 +5477,7 @@ impl Editor {
                 }
             }
         }
+        self.tweak_headers(&mut hidden_headers);
         self.hidden_panel_headers = hidden_headers;
         let status_bar_style =
             self.controls.resolve(&t, "banner", "statusBar", "chrome.statusBar");
@@ -9779,14 +9859,22 @@ mod tests {
         let show = |id: Option<&str>, ready, cx: &mut gpui::VisualTestContext| {
             kernel.window_ready.set(ready);
             view.update(cx, |e, cx| {
-                e.chrome.window = id.map(request);
-                cx.notify();
+                let mut plane = e.control_plane();
+                plane.chrome.window = id.map(request);
+                e.apply_control_plane(&plane, cx).unwrap();
+                assert!(!e.ink.swapping());
+                assert_eq!(e.control_plane().chrome.window, plane.chrome.window);
             });
             cx.run_until_parked();
             check(id, ready, cx);
         };
         show(Some("desk"), true, cx);
         show(Some("cut"), false, cx);
+        // Leaving while an older layout is waiting must retire that layout
+        // too, even if the extension still offers its panel.
+        view.update(cx, |e, _| {
+            e.ink.edit(e.control_plane(), crate::ui_ink::Regions::All, std::time::Instant::now());
+        });
         show(None, true, cx);
         show(Some("cut"), false, cx);
         cx.executor().advance_clock(std::time::Duration::from_secs(4));
@@ -10030,7 +10118,10 @@ mod tests {
                     project_id: Some("new".into()),
                     ..home.clone()
                 });
+                // However long that took, what it brings shows at once.
+                v.ink_quiet_until = None;
                 v.sync_workspaces(cx);
+                assert!(v.ink_quiet_until.is_some());
                 // It takes the person's layout as saved, none of the resizing above.
                 let saved = home.get("wsedited").unwrap().clone();
                 assert_eq!(v.workspace_record(), &saved);
@@ -13707,9 +13798,7 @@ impl Editor {
         window_drag: bool,
         t: &Tokens,
     ) -> Option<ChromeRailPlan> {
-        if !self.controls.components.contains_key(target) {
-            return None;
-        }
+        self.rail_mount(target)?;
         let style = self.controls.resolve(t, "card", "panelHeader", target);
         if style.hidden {
             return None;
@@ -13777,7 +13866,7 @@ impl Editor {
         component_state: &serde_json::Value,
         component_interaction: &crate::kit::ComponentInteraction,
     ) -> Stateful<Div> {
-        let mount = &self.controls.components[plan.target];
+        let mount = self.rail_mount(plan.target).expect("resolved rail");
         let c = &t.colors;
         let style = &plan.style;
         let outer_radius = if style.explicit_radius { style.radius.max(0.) } else { 0. };
@@ -14048,6 +14137,30 @@ mod chrome_rail_tests {
                 component: comp,
             },
         );
+    }
+
+    #[gpui::test]
+    fn quick_edits_returns_when_the_interface_change_is_reverted(cx: &mut TestAppContext) {
+        let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut editor = Editor::new(tokens.clone(), None, cx);
+            let prefs = editor.edit_tweak("tweak.toggle", "rightRail", &serde_json::json!(true)).unwrap();
+            editor.show_tweaks(prefs, cx);
+            editor.interface_baseline = Some(crate::interface_mod::InterfaceBaseline::new(
+                editor.control_plane(), serde_json::Value::Null, None,
+            ));
+            editor.chrome.toolbar.visible = Some(false);
+            assert_eq!(editor.interface_mods_fact()["hasMods"], true);
+            assert!(editor.rail_mount(CHROME_RIGHT_RAIL).is_none());
+            editor.chrome.toolbar.visible = None;
+            assert_eq!(editor.interface_mods_fact()["hasMods"], false);
+            editor
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |editor, _| {
+            assert!(editor.chrome_rail_rects.contains_key(CHROME_RIGHT_RAIL));
+            assert!(!editor.control_plane().controls.components.contains_key(CHROME_RIGHT_RAIL));
+        });
     }
 
     #[gpui::test]

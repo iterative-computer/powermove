@@ -11,7 +11,6 @@ import {
   colorNote,
   colorNoteRec709,
   colorTags,
-  currentStudioQuality,
   depths,
   dynamicRanges,
   estimateNotes,
@@ -28,8 +27,7 @@ import {
   rows,
   shows,
   sidecars,
-  studioPromises,
-  studioQualities,
+  studioRenders,
 } from "./spec";
 type Watch = (job: Promise<unknown>) => void;
 type Name = keyof typeof rows;
@@ -224,12 +222,6 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
     model.set(key, value);
     watch(model.refreshPlan());
   };
-  // The 3D preset this export renders with: the sheet's choice, or the
-  // composition's own.
-  const studioPreset =
-    o.studioQuality && o.studioQuality !== "composition"
-      ? currentStudioQuality(o.studioQuality)
-      : (p.studio?.preset ?? p.studio?.saved.toLowerCase() ?? "final");
   const help = (key: Name) =>
     key === "audio" && !p.hasAudio
       ? "No audio layers in this project."
@@ -253,8 +245,8 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
           more.value ??
           (key === "dynamicRange"
             ? (o[key] ?? "sdr")
-            : key === "studioQuality"
-              ? currentStudioQuality(o[key] ?? "composition")
+            : key === "studioRender"
+              ? (o[key] ?? "fast")
               : key === "colorTag" || key === "audioCoding"
                 ? (o[key] ?? fieldDefaults[key])
                 : key === "fps"
@@ -506,21 +498,14 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
           {shows(o, "range")
             ? select("range", rangeChoices(p, o.range))
             : null}
-          {/* Someone else renders with the composition’s own 3D quality. */}
-          {p.studio && !asking
-            ? select("studioQuality", studioQualities(p.studio.saved), {
-                note:
-                  (studioPromises[studioPreset] ?? rows.studioQuality[1]) +
-                  (p.studio.denoiser === "guided" && studioPreset !== "draft"
-                    ? ` ${guidedDenoiseNote}`
-                    : ""),
-              })
-            : null}
           {p.studio?.estimate && !asking ? (
             <Field
               key="studioTime"
               name="studioTime"
-              note={estimateNotes[p.studio.state ?? "guess"]}
+              note={
+                estimateNotes[p.studio.state ?? "guess"] +
+                (p.studio.denoiser === "guided" ? ` ${guidedDenoiseNote}` : "")
+              }
             >
               <text
                 id="export.studioTime"
@@ -532,6 +517,10 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
               </text>
             </Field>
           ) : null}
+          {/* Someone else renders with the composition’s own 3D quality. */}
+          {p.studio && !asking
+            ? select("studioRender", [...studioRenders], { note: rows.studioRender[1] })
+            : null}
           {shows(o, "audio") ? toggle("audio") : null}
           {shows(o, "alpha") ? toggle("alpha") : null}
           {p.captionLayers ? toggle("captionsBurn") : null}

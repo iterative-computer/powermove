@@ -330,9 +330,6 @@ pub async fn dispatch(
                     .ok_or(Error::InvalidIntent("modifiers"))?,
             )?;
             let calls = match row {
-                RowId::Animator { .. } | RowId::Text(_) | RowId::Transform(_) | RowId::Section { .. } | RowId::Effect { .. } | RowId::Path { .. } => {
-                    return Err(Error::InvalidIntent("section row"));
-                }
                 RowId::Layer(id) => {
                     if client.model.mode == TimelineMode::Tracks {
                         client.model.select_track_layer(&id, m)?.0
@@ -340,26 +337,7 @@ pub async fn dispatch(
                         client.model.select_layer(&id, m)?
                     }
                 }
-                RowId::Property { layer_id, channel } => {
-                    client.model.key_selection_active = false;
-                    client.model.graph_focus = Some((layer_id.clone(), channel.clone()));
-                    vec![
-                        pm_kernel::SelectionCall::Batch(vec![
-                            pm_kernel::SelectionCall::Layers {
-                                ids: vec![
-                                    client
-                                        .model
-                                        .control_row(&layer_id, &channel)
-                                        .map_or(layer_id, |(group, _)| group.clone()),
-                                ],
-                                add: m.command() || m.shift,
-                            },
-                            pm_kernel::SelectionCall::Channel(Some(channel)),
-                        ])
-                        .user()
-                        .into(),
-                    ]
-                }
+                row => client.model.select_row(&row, m)?,
             };
             Plan {
                 calls,
@@ -831,7 +809,7 @@ pub fn project_window(
                     value = json!({
                         "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
                         "layer": layer_id, "label": crate::snapshot::string(a.get("name")).unwrap_or_else(|| "Animator".into()),
-                        "selected": false, "locked": layer.effectively_locked, "animator": animator,
+                        "selected": model.row_selected(&row.id), "locked": layer.effectively_locked, "animator": animator,
                         "animatorOpen": model.reveal.open_animators.contains(&key),
                         "activeAnimator": model.reveal.active_animator.as_ref() == Some(&key),
                         "duration": duration, "mode": crate::snapshot::string(a.get("mode")),
@@ -840,7 +818,7 @@ pub fn project_window(
                 RowId::Text(layer) => {
                     value = json!({
                         "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
-                        "layer": layer, "label": "Text", "selected": false,
+                        "layer": layer, "label": "Text", "selected": model.row_selected(&row.id),
                         "locked": model.index.layer(layer).is_some_and(|l| l.effectively_locked),
                         "textOpen": model.reveal.open_text.contains(layer),
                     });
@@ -848,7 +826,7 @@ pub fn project_window(
                 RowId::Transform(layer) => {
                     value = json!({
                         "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
-                        "layer": layer, "label": "Transform", "selected": false,
+                        "layer": layer, "label": "Transform", "selected": model.row_selected(&row.id),
                         "locked": model.index.layer(layer).is_some_and(|l| l.effectively_locked),
                         "transformOpen": !model.reveal.folded_transforms.contains(layer),
                     });
@@ -862,7 +840,7 @@ pub fn project_window(
                     };
                     value = json!({
                         "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
-                        "layer": layer_id, "label": label, "selected": false,
+                        "layer": layer_id, "label": label, "selected": model.row_selected(&row.id),
                         "locked": layer.effectively_locked, "section": section,
                         "sectionOpen": model.section_open(layer_id, section),
                     });
@@ -884,7 +862,7 @@ pub fn project_window(
                             .map(|(_, label)| label.as_str())
                             .unwrap_or(effect)
                     );
-                    value["selected"] = json!(false);
+                    value["selected"] = json!(model.row_selected(&row.id));
                 }
                 RowId::Layer(id) => {
                     let layer = model
@@ -954,7 +932,7 @@ pub fn project_window(
                             .ok_or_else(|| ModelError::UnknownId(layer_id.clone()))?
                             .effectively_locked
                     );
-                    value["selected"] = json!(false);
+                    value["selected"] = json!(model.row_selected(&row.id));
                     if channel == "scale" {
                         value["scaleLinked"] =
                             json!(model.index.layer(layer_id).unwrap().scale_linked);
@@ -986,7 +964,7 @@ fn path_heading(
         .ok_or_else(|| ModelError::UnknownId(layer_id.to_owned()))?;
     Ok(json!({
         "id": row_id(&row.id), "depth": row.depth, "kind": "heading",
-        "layer": layer_id, "locked": layer.effectively_locked, "selected": false,
+        "layer": layer_id, "locked": layer.effectively_locked, "selected": model.row_selected(&row.id),
         "label": layer.path_name(path),
     }))
 }
@@ -1000,7 +978,7 @@ fn live_heading(
     json!({
         "id": row_id(&row.id), "depth": row.depth, "kind": "heading", "layer": layer_id,
         "locked": model.index.layer(layer_id).is_none_or(|layer| layer.effectively_locked),
-        "selected": false, "label": model.channel_label(layer_id, channel),
+        "selected": model.row_selected(&row.id), "label": model.channel_label(layer_id, channel),
     })
 }
 #[derive(Debug)]
@@ -1237,7 +1215,7 @@ fn track_window(
                         live_heading(model, row, layer_id, channel),
                     RowId::Property { layer_id, channel } => json!({
                         "id": row_id(&row.id), "depth": row.depth, "kind": "property",
-                        "layer": layer_id, "path": channel, "selected": false,
+                        "layer": layer_id, "path": channel, "selected": model.row_selected(&row.id),
                         "label": model.channel_label(layer_id, channel),
                         "locked": model.index.layer(layer_id).is_none_or(|l| l.effectively_locked),
                         "channels": model.track_channels(layer_id, channel).iter()

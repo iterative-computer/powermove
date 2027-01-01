@@ -353,6 +353,7 @@ impl Backend {
         let playing = self.native.facts["playing"].as_bool().unwrap_or(false);
         self.native.properties.project_fonts = self.kernel.project_fonts().cloned();
         self.native.properties.failures = self.native.facts["layerFailures"].clone();
+        self.native.properties.text_selection(&self.native.facts["textSelection"]);
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();
         self.native
@@ -418,6 +419,10 @@ impl Backend {
                     .as_mut()
                     .ok_or("timeline action in flight")?;
                 client.model.sync(&p);
+                // Rows are selected on the canvas's own model.
+                if let Some(canvas) = outline.as_deref().filter(|m| m.index.doc_id == client.model.index.doc_id) {
+                    client.model.adopt_row_selection(canvas);
+                }
                 if client.model.editing_property != editing {
                     client.model.editing_property = editing;
                     client.model.rebuild_rows();
@@ -1277,7 +1282,7 @@ impl Backend {
                     .collect();
                 json!({"id":e.id,"name":name.unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
                     // A D11 Stop turns it off for this run, not in the saved choice.
-                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,
+                    "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":friendly,"contributes":includes,
                     "isFork":is_fork,"replaces":replaces,
                     // From the Store: its row shows the Store's picture of it.
                     "store":slot_manifest.is_some(),
@@ -1338,8 +1343,12 @@ impl Backend {
                     "includes": [], "shortcuts": [], "files": [], "variables": [], "canArchive": false}));
             }
         }
+        let mut effects = installed_effects(&state, &self.identity.project);
         for e in &mut extensions {
             let Some(id) = e["id"].as_str().map(str::to_owned) else { continue };
+            if let Some(items) = effects.remove(&id) {
+                e["effects"] = Value::Array(items);
+            }
             // The Store's own are in none.
             if let Some(places) = shared["places"].get(&id).filter(|_| e["store"] != true) {
                 e["places"] = places.clone();
@@ -1844,6 +1853,11 @@ impl Backend {
         let p = self.published().ok_or("closed")?;
         self.native.ensure_timeline()?;
         let mut client = self.native.timeline.take().ok_or("Timeline closed")?;
+        if let Some(canvas) = self.native.timeline_outline.shared().as_deref()
+            .filter(|m| m.index.doc_id == client.model.index.doc_id)
+        {
+            client.model.adopt_row_selection(canvas);
+        }
         let time = self.time();
         self.native.timeline_job = Some(Box::pin(async move {
             if intent["type"] == "easingLibrary" {
@@ -2373,7 +2387,7 @@ impl Backend {
                 "depth",
                 "dynamicRange",
                 "useProxies",
-                "studioQuality",
+                "studioRender",
                 "studioReducedSize",
                 "colorTag",
                 "timecode",
@@ -2518,11 +2532,9 @@ impl Backend {
             }
             Value::Object(stub)
         });
-        if let Some((_, label)) = comp_stub
-            .as_ref()
-            .and_then(|c| pm_panel_studio3d::properties::export_quality(c, None))
-        {
-            self.native.export["project"]["studio"] = json!({ "saved": label });
+        let policy = comp_stub.as_ref().and_then(pm_panel_studio3d::properties::export_quality);
+        if policy.is_some() {
+            self.native.export["project"]["studio"] = json!({});
             // Which filter cleans the frames: a build without Open Image
             // Denoise uses the engine's own, and the sheet says so.
             if let Some(d) = self.native.facts["studioDenoiser"].as_str() {
@@ -2532,13 +2544,7 @@ impl Backend {
         // The viewer measures this export's 3D cost on its idle worker; the
         // sheet asks when the size, length or scene changes and shows the
         // measured range once it's ready (Sol's export-estimate state).
-        let choice = options.opaque.get("studioQuality").and_then(Value::as_str);
-        if let (Some(settings), Some((policy, label))) = (
-            plan.settings.as_ref(),
-            comp_stub
-                .as_ref()
-                .and_then(|c| pm_panel_studio3d::properties::export_quality(c, choice)),
-        ) {
+        if let (Some(settings), Some(policy)) = (plan.settings.as_ref(), policy) {
             let (w, h, frames) = (
                 settings.size.width,
                 settings.size.height,
@@ -2554,7 +2560,8 @@ impl Backend {
             } else {
                 1.
             };
-            let key = format!("{w}x{h}x{frames}@{}:{render_scale}", p.revision());
+            let high = crate::delivery::high(&options);
+            let key = format!("{w}x{h}x{frames}@{}:{render_scale}:{high}", p.revision());
             let status = self.native.facts["studioExportEstimate"]["status"]
                 .as_str()
                 .unwrap_or("idle")
@@ -2575,37 +2582,27 @@ impl Backend {
                 self.native.export_estimate_key = Some(key);
                 self.native.platform.push((
                     "export.estimate".into(),
-                    json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale}),
+                    json!({"width":w,"height":h,"frames":frames,"renderScale":render_scale,"high":high}),
                 ));
             }
-            let preset = policy["preset"].as_str().unwrap_or("final");
+            // It measures the usual quality and High; numbers a project set itself
+            // keep the static guess.
+            let state = if !high && policy["preset"] == "custom" {
+                Value::Null
+            } else {
+                self.native.facts["studioExportEstimate"].clone()
+            };
             // Asked just now: say so until the viewer's state catches up,
             // rather than flash the static guess before the measured range.
-            let asked =
-                ((changed || superseded) && !exporting).then(|| format!("3D {label}, measuring…"));
-            let from_viewer = asked.is_some()
-                || crate::delivery::measured_estimate_scaled(
-                    &self.native.facts["studioExportEstimate"],
-                    preset,
-                    &label,
-                    w,
-                    h,
-                    frames,
-                    render_scale,
-                )
-                .is_some();
-            if let Some(note) = asked.or_else(|| {
-                crate::delivery::measured_estimate_scaled(
-                    &self.native.facts["studioExportEstimate"],
-                    preset,
-                    &label,
-                    w,
-                    h,
-                    frames,
-                    render_scale,
-                )
-            }) {
-                let base = plan.summary.split(" · 3D ").next().unwrap_or("").to_owned();
+            let asked = ((changed || superseded) && !exporting && !state.is_null())
+                .then(|| format!("{}measuring…", crate::delivery::ESTIMATE));
+            let note = asked.or_else(|| {
+                crate::delivery::measured_estimate_scaled(&state, w, h, frames, render_scale, high)
+            });
+            let from_viewer = note.is_some();
+            let intro = format!(" · {}", crate::delivery::ESTIMATE);
+            if let Some(note) = note {
+                let base = plan.summary.split(&intro).next().unwrap_or("").to_owned();
                 self.native.export["project"]["summary"] = json!(format!("{base} · {note}"));
             }
             // The estimate on its own, for the sheet's Render Time row: the
@@ -2613,11 +2610,7 @@ impl Backend {
             let summary = self.native.export["project"]["summary"]
                 .as_str()
                 .unwrap_or("");
-            if let Some((_, time)) = summary
-                .split(" · 3D ")
-                .nth(1)
-                .and_then(|tail| tail.split_once(", "))
-            {
+            if let Some((_, time)) = summary.split_once(&intro) {
                 let measuring = time.ends_with("measuring…");
                 let measured = !measuring && from_viewer;
                 self.native.export["project"]["studio"]["estimate"] = json!(time);
@@ -2628,7 +2621,6 @@ impl Backend {
                 } else {
                     "guess"
                 });
-                self.native.export["project"]["studio"]["preset"] = json!(preset);
             }
         }
         self.native.export["presets"] = self.export_presets();
@@ -2995,6 +2987,7 @@ impl Backend {
         gesture: Option<u64>,
     ) -> Result<Request, String> {
         let time = self.time();
+        self.native.properties.text_selection(&self.native.facts["textSelection"]);
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         if self.native.fields.contains_key(handle) {
             return Err("Local controls must dispatch their authored change listener".into());
@@ -3057,6 +3050,7 @@ impl Backend {
         }
         let value = match command {
             "panel.inspector" => {
+                self.native.properties.text_selection(&self.native.facts["textSelection"]);
                 self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
                 self.ensure_model()?;
                 let request = self.native.properties.intent(
@@ -3989,6 +3983,44 @@ fn prose_rows(message: &Value) -> Vec<&Value> {
         Some(steps) if message["role"] == "trace" => steps.iter().collect(),
         _ => vec![message],
     }
+}
+
+/// Publish only display metadata, never effect parameters or shader source.
+/// Each pack keeps one Settings switch even if it contributes several effects.
+fn installed_effects(state: &state::StateSnapshot, project: &str) -> BTreeMap<String, Vec<Value>> {
+    let recent: Vec<_> = state.settings.get(&crate::data::panel_storage("fxbrowser"))
+        .and_then(|v| v.get("pm.fx.recent"))
+        .and_then(pm_model::Value::as_array)
+        .into_iter().flatten().filter_map(pm_model::Value::as_str).take(8).collect();
+    let mut groups = BTreeMap::new();
+    let mut by_owner: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for registry in ["effects", "transitions"] {
+        for entry in state.registries.get(registry).into_iter().flatten()
+            .filter(|entry| entry.visible_to(project))
+        {
+            let group = if registry == "transitions" {
+                "Transitions"
+            } else {
+                entry.definition.get("group").and_then(pm_model::Value::as_str).unwrap_or("").trim()
+            };
+            let index = groups.len();
+            let order = *groups.entry(group).or_insert(index);
+            let text = |key: &str| entry.definition.get(key).and_then(pm_model::Value::as_str);
+            let Some(owner) = text("owner") else { continue };
+            if !state.extensions.contains_key(owner) { continue; }
+            let id = if registry == "transitions" {
+                format!("transition:{}", entry.id)
+            } else {
+                entry.id.clone()
+            };
+            let rank = recent.iter().position(|&item| item == id);
+            by_owner.entry(owner.to_owned()).or_default().push(json!({
+                "id": id, "label": text("label").unwrap_or(&entry.id),
+                "group": group, "order": order, "recent": rank,
+            }));
+        }
+    }
+    by_owner
 }
 
 /// The Mods records (S105) of the extensions the kernel knows: built-ins and

@@ -1059,6 +1059,9 @@ impl Controller {
             if shown && std::mem::take(&mut self.workspace_after_open) {
                 self.host.borrow().send_command("bringWorkspace", vec![]);
             }
+            if shown && std::mem::take(&mut self.interface_after_open) {
+                self.host.borrow().send_command("firstRunInterface", vec![]);
+            }
             // Compact one-time startup/open garbage across V8 isolates and
             // return fragmented open-phase malloc magazines once settled.
             if let Some(runtime) = &self.builtins.runtime {
@@ -1381,6 +1384,10 @@ impl Controller {
         facts["look"] = flip::fact(self);
         facts["agentStarters"] = self.builtins.interface_mods["agentStarters"].clone();
         facts["agentChanges"] = self.agent_changes.fact();
+        facts["textSelection"] = self.builtins.gizmos.as_ref()
+            .and_then(|gizmo| gizmo.read(cx).text_selection())
+            .map(|(layer, start, end)| json!({ "layer": layer, "start": start, "end": end }))
+            .unwrap_or(Value::Null);
         facts["vectorEdit"] = vector_edit;
         facts["vectorGhosts"] = vector_ghosts;
         (facts, io)
@@ -2163,6 +2170,9 @@ impl Controller {
             if crate::first_run::take_workspace_request() {
                 self.host.borrow().send_command("firstRunWorkspace", vec![]);
             }
+            if crate::first_run_request::request_waits() && !self.interface_after_open {
+                self.host.borrow().send_command("firstRunInterface", vec![]);
+            }
         }
         // Background restored tabs wait for the front tab's first frame.
         if self.restore_waiting() {
@@ -2911,6 +2921,9 @@ impl Controller {
                 &crate::settings_window::base_tokens(&self.host.borrow().tokens),
                 cx,
             );
+        }
+        if let Some(form) = &self.builtins.settings_form {
+            form.refresh_panel_previews(self, cx);
         }
     }
 
@@ -3900,6 +3913,61 @@ impl Controller {
             });
         })
         .detach();
+    }
+    /// Onboarding's prompt box: the Agent panel opens here and a thread in it
+    /// takes the request. While the steps are up this window works unseen
+    /// behind them, and they keep the front and the keys.
+    pub(crate) fn send_interface_request(
+        &mut self,
+        request: pm_builtins::InterfaceRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::first_run_request::note_editor(crate::first_run_request::Editor {
+            window: window.window_handle(),
+            controller: cx.entity().downgrade(),
+        });
+        if !crate::first_run_request::onboarding_up() {
+            window.activate();
+        }
+        self.open_agent_from_launcher(window, cx);
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        // The panel's backing opens with its window: wait for it off the
+        // main thread, then start the thread there too (it saves).
+        let started = cx.background_executor().spawn(async move {
+            Self::retry_agent_panel(|| runtime.send_interface_request(&request))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = started.await;
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        v.message =
+                            "Connect your agent, then send the request in the Agent panel".into()
+                    }
+                    Err(error) => v.message = error,
+                }
+                v.drain_builtins(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Onboarding's Edit Request: the agent stops where it is.
+    pub(crate) fn stop_interface_request(&mut self, number: u64, cx: &mut Context<Self>) {
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = runtime.stop_interface_request(number) {
+                    eprintln!("The interface request could not be stopped: {error}");
+                }
+            })
+            .detach();
     }
     /// A panel's button asks the Agent (`agent.ask`): the Agent panel shows
     /// and a new thread in it sends `prompt` (or holds it in the composer
@@ -4976,6 +5044,7 @@ impl Controller {
                             pm_protocol::common::Size::new(n("width") as u32, n("height") as u32),
                             n("frames").max(1),
                             request.input["renderScale"].as_f64().unwrap_or(1.) as f32,
+                            request.input["high"] == true,
                         ) {
                             eprintln!("Studio export estimate not started: {error}");
                         }
@@ -6503,13 +6572,13 @@ impl Controller {
         shell: &Entity<pm_shell::view::Editor>,
         cx: &mut Context<Self>,
     ) {
-        let (tokens, controls, timeline_chrome, interface_mods, hidden_panel_headers) =
+        let (tokens, controls, interface_mods, timeline_chrome, hidden_panel_headers) =
             shell.read_with(cx, |editor, _| {
                 (
                     editor.tokens.clone(),
                     editor.controls.clone(),
-                    editor.chrome.timeline.clone(),
                     editor.interface_mods_fact(),
+                    editor.displayed_timeline(),
                     editor.hidden_panel_headers(),
                 )
             });
@@ -7431,6 +7500,12 @@ impl crate::gizmo::Host for ControllerDelegate {
     }
     fn command(&self, name: &str, cx: &mut App) {
         crate::timeline_surface::Delegate::command(self, name, cx);
+    }
+    fn text_selection_changed(&self, cx: &mut App) {
+        let controller = self.0.clone();
+        cx.defer(move |cx| {
+            let _ = controller.update(cx, |v, cx| v.update_view_builtins(cx));
+        });
     }
     fn vector_changed(&self, cx: &mut App) {
         let controller = self.0.clone();

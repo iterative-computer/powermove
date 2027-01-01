@@ -17,7 +17,7 @@ Try these, in order:
 
 ## 3D layers are slow
 
-In the 3D view, Fast Preview is the quickest. Rendered Preview and Quality Preview look better but take more work. For exports, a lower 3D Quality setting is faster.
+In the 3D view, Fast Preview is the quickest. Rendered Preview and Quality Preview look better but take more work. For exports, Render at 75% Size is faster.
 
 ## Powermove uses a lot of disk space
 

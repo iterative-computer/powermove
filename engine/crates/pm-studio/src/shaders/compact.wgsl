@@ -37,6 +37,79 @@ fn world_on() -> bool {
 fn world_row(i: u32) -> vec4f { return sdata[world_base() + i]; }
 fn film_data() -> bool { return arrayLength(&ebuf) >= 2u * P.dims.x * P.dims.y + 256u; }
 
+// How much the finished picture changes with the light here.
+fn shown_slope(mean: f32) -> f32 {
+  let light = max(mean * P.env_zenith.w, 0.002);
+  return 0.4545 * pow(light, -0.5455) / (1. + light * light) * P.env_zenith.w;
+}
+fn mean_light(idx: u32) -> f32 {
+  return dot(accum[idx].xyz + ebuf[idx].xyz + bgsum[idx].xyz, vec3f(0.2126, 0.7152, 0.0722)) / max(accum[idx].w, 1.);
+}
+// How much one ray more or less moves the finished picture here, squared. Go by
+// all three colours: what stands before something else as bright still has an
+// outline. The backdrop's shade is not on the display curve, but a share of it.
+fn ray_variance(idx: u32) -> f32 {
+  let n = accum[idx].w;
+  if (n < 2. || !film_data()) { return 0.; }
+  let mean = (accum[idx].xyz + ebuf[idx].xyz + bgsum[idx].xyz) / n;
+  let light = max(mean * P.env_zenith.w, vec3f(.002));
+  let curve = .4545 * pow(light, vec3f(-.5455)) / (1. + light * light) * P.env_zenith.w;
+  let whole = max(P.backdrop.xyz, vec3f(1e-4));
+  let floor = pow(min(whole * P.env_zenith.w, vec3f(1.)), vec3f(.4545)) / whole;
+  let slope = mix(curve, floor, saturate(bgsum[idx].xyz / max(mean * n, vec3f(1e-6))));
+  let spread = max(ebuf[P.dims.x * P.dims.y + idx].xyz - n * mean * mean, vec3f(0.)) / (n - 1.);
+  return min(dot(spread * slope * slope, vec3f(1. / 3.)), 1.);
+}
+// How much of a line's contrast the frames beside this one may have wrong.
+const LINE_DOUBT = .04;
+// How much of its own unevenness a place may have wrong, squared, and how much of
+// its grain quiet() in traced.wgsl leaves.
+const DETAIL_DOUBT = .1;
+const GRAIN_LEFT = .08;
+// Frames that show what their rays found: rays go where they help the most, by
+// how far they are apart. Ask everything around a pixel. Its own rays alone
+// would let it stop just when they happen to agree, which leaves it too dark.
+fn has_its_share(idx: u32) -> bool {
+  let n = accum[idx].w;
+  if (n < P.iris.y) { return true; }
+  if (n < P.iris.z) { return false; }
+  let at = vec2i(vec2u(idx % P.dims.x, idx / P.dims.x));
+  var sum = 0.;
+  var close = 0.;
+  var least = 1e20;
+  var most = 0.;
+  var light = 0.;
+  var squares = 0.;
+  for (var i = 0; i < 25; i++) {
+    let q = clamp(at + vec2i(i % 5, i / 5) - 2, vec2i(0), vec2i(P.dims.xy) - 1);
+    let j = u32(q.y) * P.dims.x + u32(q.x);
+    let there = ray_variance(j);
+    sum += there;
+    if (max(abs(i % 5 - 2), abs(i / 5 - 2)) < 2) {
+      close += there / 9.;
+      let mean = mean_light(j);
+      least = min(least, mean);
+      most = max(most, mean);
+      light += mean / 9.;
+      squares += mean * mean / 9.;
+    }
+  }
+  // An outline is thinner than all of that.
+  let variance = max(sum / 25., close);
+  let slope = shown_slope(mean_light(idx));
+  // The frames beside this one add their rays to its own, but not on lines
+  // (settles() in window.wgsl). Those have to do with what they get here.
+  let line = LINE_DOUBT * min((most - least) * slope, 1.);
+  // A still has none.
+  let helped = select(0., variance / max(variance + n * line * line, 1e-12), P.iris.w > 0.);
+  let frames = 1. + 8. * helped;
+  // Where there is nothing but grain, few rays do.
+  let grain = variance / n;
+  let detail = DETAIL_DOUBT * max((squares - light * light) * slope * slope - 1.5 * close / n, 0.);
+  let left = (detail + GRAIN_LEFT * grain) / max(detail + grain, 1e-12);
+  return n >= P.iris.x * sqrt(variance * left * 9. / frames) * 255.;
+}
+
 fn settled(idx: u32) -> bool {
   if (P.counts.z != 0u) { return false; }
   let w = P.dims.x;
@@ -184,6 +257,7 @@ fn stray(idx: u32) -> bool {
 }
 
 fn is_converged(idx: u32) -> bool {
+  if ((P.opts.y & 2097152u) != 0u) { return P.counts.z == 0u && has_its_share(idx); }
   if (!settled(idx)) { return false; }
   if (accum[idx].w >= 64. || !film_data()) { return true; }
   return (u32(ebuf[P.dims.x * P.dims.y + idx].w) >> 1u) < 16u || !stray(idx);

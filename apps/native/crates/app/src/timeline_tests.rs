@@ -6143,6 +6143,121 @@ fn text_animator_and_transform_headings_toggle_in_the_mounted_timeline(cx: &mut 
     assert_eq!(s.rig.kernel.published(PROJECT).unwrap().selection.layers(), ["l0"]);
 }
 
+/// A text layer with a mask, two effects and keyed opacity, named as the
+/// timeline names them.
+fn masked_title() -> String {
+    let mut project: serde_json::Value =
+        serde_json::from_str(&crate::v4_view_tests::project_json(2)).unwrap();
+    let layer = &mut project["layers"][0];
+    layer["name"] = "Powermove".into();
+    layer["collapsed"] = true.into();
+    layer["type"] = "text".into();
+    layer["p"] = serde_json::json!({
+        "anchor.x":{"v":0,"kf":[]}, "anchor.y":{"v":0,"kf":[]},
+        "position.x":{"v":960,"kf":[]}, "position.y":{"v":540,"kf":[]},
+        "scale.x":{"v":100,"kf":[]}, "scale.y":{"v":100,"kf":[]},
+        "rotation":{"v":0,"kf":[]}, "opacity":{"v":100,"kf":[]}
+    });
+    layer["d"] = serde_json::json!({"text": "Powermove", "size": 72});
+    layer["masks"] = serde_json::json!([{"id":"m1","name":"Reveal","shape":"rect","mode":"add","on":true,
+        "p":{"feather":{"v":0,"kf":[]},"x":{"v":363.5,"kf":[]},"y":{"v":71,"kf":[]}}}]);
+    layer["fx"] = serde_json::json!([
+        {"id":"f1","type":"blur","on":true,"p":{"amount":{"v":3,"kf":[]}}},
+        {"id":"f2","type":"glow","on":true,"p":{"radius":{"v":9,"kf":[]}}}]);
+    project.to_string()
+}
+
+#[gpui::test]
+fn a_mask_or_effect_is_selected_by_its_name_and_delete_removes_it(cx: &mut TestAppContext) {
+    use pm_panel_timeline::RowId;
+
+    let mut s = stage_with(cx, masked_title(), true);
+    s.idle(cx);
+    let press = |s: &mut Stage, cx: &mut TestAppContext, id: &str, keys: Modifiers| {
+        let at = bounds(&mut s.vcx, id).center();
+        s.vcx.simulate_mouse_move(at, None, Modifiers::none());
+        s.idle(cx);
+        s.vcx.simulate_click(at, keys);
+        s.idle(cx);
+    };
+    let section = |name: &str| RowId::Section { layer_id: "l0".into(), section: name.into() };
+    let picked = |s: &Stage, name: &str| s.surface.read_with(&s.vcx, |t, _| t.model().row_selected(&section(name)));
+    let holds = |s: &Stage| s.surface.read_with(&s.vcx, |t, _| {
+        let model = t.model();
+        let layer = model.index.layer("l0").expect("the layer stays");
+        (layer.masks.len(), layer.effects.len())
+    });
+    let delete = |s: &mut Stage, cx: &mut TestAppContext| {
+        s.surface.update(&mut s.vcx, |t, cx| t.command("delete", 0., None, false, cx));
+        s.idle(cx);
+    };
+    press(&mut s, cx, r#"timeline:row:["layer","l0"]"#, Modifiers::none());
+    press(&mut s, cx, r#"timeline:disclosure:["layer","l0"]"#, Modifiers::none());
+    press(&mut s, cx, r#"timeline:section:["section","l0","masks"]"#, Modifiers::none());
+    press(&mut s, cx, r#"timeline:section:["section","l0","effects"]"#, Modifiers::none());
+    let mask = r#"timeline:heading:["section","l0","mask:m1"]"#;
+    press(&mut s, cx, mask, Modifiers::none());
+    assert!(picked(&s, "mask:m1"));
+    assert_eq!(s.rig.kernel.published(PROJECT).unwrap().selection.layers(), ["l0"]);
+    // The name selects without opening the mask; its chevron opens it.
+    let feather = r#"timeline:row:["property","l0","m.m1.feather"]"#;
+    assert!(s.vcx.debug_bounds(feather).is_none());
+    press(&mut s, cx, r#"timeline:section:["section","l0","mask:m1"]"#, Modifiers::none());
+    assert!(s.vcx.debug_bounds(feather).is_some());
+    assert!(picked(&s, "mask:m1"), "opening it keeps it selected");
+    // The outline shows what Delete will take.
+    let row = pm_panel_timeline::v4::row_id(&section("mask:m1"));
+    s.surface.read_with(&s.vcx, |t, _| {
+        assert!(t.frame().unwrap().ops.iter().any(|op| op.id == format!("row:{row}")));
+    });
+    delete(&mut s, cx);
+    assert_eq!(holds(&s), (0, 2));
+    delete(&mut s, cx);
+    assert_eq!(holds(&s), (0, 2), "a second Delete leaves the layer");
+    s.undo(cx);
+    assert_eq!(holds(&s), (1, 2));
+
+    let effect = |id: &str| format!(r#"timeline:heading:["section","l0","fx:{id}"]"#);
+    press(&mut s, cx, &effect("f1"), Modifiers::none());
+    press(&mut s, cx, &effect("f2"), Modifiers { platform: true, ..Modifiers::none() });
+    delete(&mut s, cx);
+    assert_eq!(holds(&s), (1, 0));
+    s.undo(cx);
+
+    // A transition selected before on the same layer is not what Delete takes.
+    s.surface.update(&mut s.vcx, |t, cx| t.set_transition_selection(Some(("l0".into(), "in".into())), cx));
+    s.idle(cx);
+    press(&mut s, cx, &effect("f1"), Modifiers::none());
+    s.recorder.runs.borrow_mut().clear();
+    delete(&mut s, cx);
+    assert!(s.recorder.runs.borrow().is_empty(), "{:?}", s.recorder.runs.borrow());
+    assert_eq!(holds(&s), (1, 1));
+    s.undo(cx);
+
+    // The layer's own menu, and its clip, hand Delete to the layer.
+    for button in [MouseButton::Right, MouseButton::Left] {
+        press(&mut s, cx, &effect("f1"), Modifiers::none());
+        assert!(picked(&s, "fx:f1"));
+        let at = s.at(0, 1.);
+        s.vcx.simulate_mouse_down(at, button, Modifiers::none());
+        s.vcx.simulate_mouse_up(at, button, Modifiers::none());
+        s.idle(cx);
+        assert!(!picked(&s, "fx:f1"), "{button:?}");
+    }
+
+    // Back on the layer's own row, or in another panel, Delete is the layer's.
+    press(&mut s, cx, &effect("f1"), Modifiers::none());
+    s.surface.update(&mut s.vcx, |t, cx| { t.set_focused(true, cx); t.set_focused(false, cx); });
+    s.idle(cx);
+    assert!(!picked(&s, "fx:f1"));
+    press(&mut s, cx, &effect("f1"), Modifiers::none());
+    press(&mut s, cx, r#"timeline:row:["layer","l0"]"#, Modifiers::none());
+    assert!(!picked(&s, "fx:f1"));
+    delete(&mut s, cx);
+    assert!(s.surface.read_with(&s.vcx, |t, _| t.model().index.layer("l0").is_none()));
+    assert!(s.recorder.reports.borrow().is_empty(), "{:?}", s.recorder.reports.borrow());
+}
+
 #[gpui::test]
 fn vector_live_animator_heading_paints_in_the_retained_outline(cx: &mut TestAppContext) {
     let mut project: serde_json::Value =

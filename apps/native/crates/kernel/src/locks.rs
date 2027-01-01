@@ -41,10 +41,24 @@ pub fn pid_alive(pid: u32) -> bool {
         return false;
     }
     // EPERM means alive, owned by another user.
-    unsafe {
+    let exists = unsafe {
         libc::kill(pid as i32, 0) == 0
             || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
+    };
+    exists && !uncollected(pid)
+}
+/// Whether `pid` ended and only its parent hasn't noticed, which it may never
+/// do: it still answers a signal, and holds nothing.
+#[cfg(target_os = "macos")]
+fn uncollected(pid: u32) -> bool {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: proc_pidpath writes at most the buffer's length.
+    let n = unsafe { libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
+    n <= 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+#[cfg(not(target_os = "macos"))]
+fn uncollected(_: u32) -> bool {
+    false
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CopyReason {
@@ -609,6 +623,43 @@ mod record_tests {
             "/Users/someone/Library/CloudStorage/OneDrive-Personal/cut.pmv"
         )));
         assert!(!is_synced(&std::env::temp_dir().join("job/cut.pmv")));
+    }
+
+    /// An owner that ended counts as gone before its parent collects it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_owner_that_ended_uncollected_keeps_no_lock() {
+        let dir = std::env::temp_dir().join(crate::new_id("lock-uncollected"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.lock");
+        let mut owner = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let recorded = || {
+            fs::write(
+                &path,
+                format!("{{\"pid\":{},\"heartbeat\":{}}}", owner.id(), now_ms()),
+            )
+            .unwrap();
+        };
+        recorded();
+        let running = FileLock::acquire_on(&path, true).is_err();
+        // SAFETY: a child of this test, collected only at its end.
+        unsafe { libc::kill(owner.id() as i32, libc::SIGKILL) };
+        let ended = std::time::Instant::now();
+        while pid_alive(owner.id()) && ended.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let exists = unsafe { libc::kill(owner.id() as i32, 0) } == 0;
+        recorded();
+        let taken = FileLock::acquire_on(&path, true).map(drop);
+        owner.wait().unwrap();
+        assert!(running, "a running owner keeps its lock");
+        assert!(exists, "it was collected already");
+        taken.unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// With the flock held, an empty, torn or malformed record is stale on a

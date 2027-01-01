@@ -61,6 +61,7 @@ mod extensions;
 mod figma_paste;
 mod file_coordination;
 mod first_run;
+mod first_run_request;
 mod star_nudge;
 mod fork_auto_rebase;
 mod library_sync;
@@ -221,6 +222,7 @@ mod v4_control;
 mod v4_draw;
 mod v4_native;
 mod v4_quote;
+mod v4_ramp;
 mod v4_view;
 #[cfg(test)]
 mod v4_view_tests;
@@ -518,7 +520,7 @@ fn main() -> Result<()> {
     #[cfg(debug_assertions)]
     if args.first().is_some_and(|a| a == "--stage-capture") {
         let out = args.get(1).context(
-            "Usage: powermove-native --stage-capture <folder> [stills|reduced|pacing|window|offer]",
+            "Usage: powermove-native --stage-capture <folder> [stills|reduced|pacing|window]",
         )?;
         return match args.get(2).and_then(|a| a.to_str()) {
             Some("pacing") => stage_capture::pacing(std::path::Path::new(out)),
@@ -527,7 +529,6 @@ fn main() -> Result<()> {
                 metal::Device::system_default().context("no Metal device")?,
             ),
             Some("reduced") => stage_capture::run(PathBuf::from(out), true, true),
-            Some("offer") => stage_capture::offer_stills(PathBuf::from(out)),
             mode => stage_capture::run(PathBuf::from(out), mode == Some("stills"), false),
         };
     }
@@ -622,7 +623,7 @@ fn main() -> Result<()> {
         transcription::install(&profile);
         cloud::headless_account(profile.clone());
         pm_agents::skills::install(&profile);
-        return mcp_services::headless(profile, exports, launch, None, true);
+        return mcp_services::headless(profile, exports, launch, true);
     }
     // A person's app is never started with a profile or a lane flag.
     let development = args.iter().any(|a| a == "--profile")
@@ -658,11 +659,20 @@ fn main() -> Result<()> {
     );
     let exports = export_folder(&profile, std::env::var_os("HOME"));
     if mcp_mode {
-        if pm_mcp::transport::has_running_host(&profile)? {
-            anyhow::ensure!(
-                launch.is_none(),
-                "Open projects in the running app before attaching MCP"
-            );
+        let running = pm_mcp::transport::has_running_host(&profile)?;
+        anyhow::ensure!(
+            !running || launch.is_none(),
+            "Open projects in the running app before attaching MCP"
+        );
+        let migrating = plan.launch == pm_first_launch::Launch::Migrate;
+        // The app's own runs end with it, and a library still being copied is
+        // the app's alone: neither helper may ever become the host. Any other
+        // works through the app while it is open and by itself afterwards.
+        anyhow::ensure!(
+            running || agent_run.is_none(),
+            "The Powermove that started this agent run has closed"
+        );
+        if running && (agent_run.is_some() || migrating) {
             return std::thread::spawn(move || pm_mcp::transport::proxy_stdio(&profile, agent_run))
                 .join()
                 .map_err(|_| anyhow::anyhow!("MCP proxy panicked"))?
@@ -670,11 +680,10 @@ fn main() -> Result<()> {
         }
         // A library made here would stop the first launch copy from ever running.
         anyhow::ensure!(
-            plan.launch != pm_first_launch::Launch::Migrate,
+            !migrating,
             "Open Powermove once to finish copying your library"
         );
-        transcription::install(&profile);
-        return mcp_services::headless(profile, exports, launch, agent_run, false);
+        return mcp_services::headless(profile, exports, launch, false);
     }
     std::fs::create_dir_all(&profile)?;
     transcription::install(&profile);

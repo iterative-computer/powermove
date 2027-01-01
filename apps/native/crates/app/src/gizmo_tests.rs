@@ -59,6 +59,8 @@ struct Recorder {
     /// Model geometry a part pick loads, and the parts it focused.
     assets: RefCell<Option<Arc<dyn pm_scene3d::geometry::AssetGeometry>>>,
     parts: RefCell<Vec<(String, Option<u64>)>>,
+    /// The gizmos `focus_part` reads, as Properties' facts read the app's.
+    handles: RefCell<Option<Entity<GizmoSurface>>>,
     /// An entity `frame` reads, as the app's host reads its controller.
     lease: RefCell<Option<Entity<u8>>>,
     /// Files dropped on the viewer.
@@ -305,7 +307,10 @@ impl Host for Recording {
     fn scene3d_assets(&self, _: &App) -> Option<Arc<dyn pm_scene3d::geometry::AssetGeometry>> {
         self.0.assets.borrow().clone()
     }
-    fn focus_part(&self, layer: &str, slot: Option<u64>, _: &mut App) {
+    fn focus_part(&self, layer: &str, slot: Option<u64>, cx: &mut App) {
+        if let Some(handles) = self.0.handles.borrow().as_ref() {
+            let _ = handles.read(cx).vector_facts(false);
+        }
         self.0.parts.borrow_mut().push((layer.into(), slot));
     }
     fn studio_shape(&self, free: bool, _: &mut App) {
@@ -2098,6 +2103,95 @@ fn return_edits_the_selected_text_and_undo_reverts_it(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn text_edit_survives_pause_settling_and_return_resumes_the_highlight(cx: &mut TestAppContext) {
+    let mut stage = unposed(
+        cx,
+        &project_of("text").replace(
+            r#""d":{"w":100,"h":100}"#,
+            r#""d":{"text":{"v":"Hello","kf":[],"expr":null}}"#,
+        ),
+    );
+    stage.recorder.playing.set(true);
+    let surface = stage.surface.clone();
+    stage.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(surface, window, cx))
+    });
+    let recorder = stage.recorder.clone();
+    settle(cx, move |_| recorder.input.borrow().is_some());
+    let input = stage.recorder.input.borrow().clone().unwrap();
+    assert_eq!(input.value(), "Hello");
+    stage.recorder.playing.set(false);
+    stage.recorder.time.set(Some(0.5 + 1. / 30.));
+    stage.surface.update(cx, |g, cx| g.refresh(cx));
+    let kernel = stage.rig.kernel.clone();
+    settle(cx, move |_| kernel.published(PROJECT).unwrap().entry.is_some());
+    input.set_selection(1, 4);
+    input.send(TextEvent::Selection { start: 1, end: 4 });
+    input.focused.set(false);
+    input.send(TextEvent::Blurred);
+    let surface = stage.surface.clone();
+    let kernel = stage.rig.kernel.clone();
+    settle(cx, move |cx| {
+        surface.read_with(cx, |g, _| g.text_selection() == Some(("l0", 1, 4)))
+            && kernel.published(PROJECT).unwrap().entry.is_none()
+    });
+    let surface = stage.surface.clone();
+    stage.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(surface, window, cx))
+    });
+    let resumed = input.clone();
+    settle(cx, move |_| resumed.focused());
+    assert_eq!(input.selection(), (1, 4));
+    stage.surface.update(cx, |g, cx| assert!(g.finish_text(false, cx)));
+}
+
+#[gpui::test]
+fn text_character_shortcuts_keep_the_range_on_blur_and_undo_together(cx: &mut TestAppContext) {
+    let mut stage = unposed(
+        cx,
+        &project_of("text").replace(
+            r#""d":{"w":100,"h":100}"#,
+            r#""d":{"text":"A😀BC","weight":400,"size":36,"italic":false}"#,
+        ),
+    );
+    let surface = stage.surface.clone();
+    stage.vcx.update(|window, cx| {
+        assert!(crate::gizmo::text::edit_selected_text_after(surface, window, cx))
+    });
+    let recorder = stage.recorder.clone();
+    settle(cx, move |_| recorder.input.borrow().is_some());
+    let input = stage.recorder.input.borrow().clone().unwrap();
+    input.set_selection(1, 3);
+    input.send(TextEvent::Selection { start: 1, end: 3 });
+    for key in ["larger", "larger10", "bold", "italic", "italic"] {
+        input.key(key);
+    }
+    input.focused.set(false);
+    input.send(TextEvent::Blurred);
+    let kernel = stage.rig.kernel.clone();
+    settle(cx, move |_| {
+        kernel.published(PROJECT).unwrap().entry.is_none()
+            && layer_value(&kernel, "l0").is_some_and(|l| l.get("d").unwrap().get("styles").is_some())
+    });
+    stage.surface.read_with(cx, |g, _| assert_eq!(g.text_selection(), Some(("l0", 1, 3))));
+    let layer = layer_value(&stage.rig.kernel, "l0").unwrap();
+    let d = layer.get("d").unwrap();
+    assert_eq!(d.get("size").unwrap().as_f64(), Some(36.));
+    let styles = d.get("styles").unwrap().as_array().unwrap();
+    assert_eq!(styles.len(), 1);
+    let value = |field| styles[0].get("p").unwrap().get(field).unwrap().get("v").unwrap();
+    assert_eq!(value("size").as_f64(), Some(47.));
+    assert_eq!(value("weight").as_f64(), Some(700.));
+    assert_eq!(value("italic").as_bool(), Some(false));
+    stage.surface.update(cx, |g, cx| assert!(g.finish_text(false, cx)));
+    let undo = Request::new(Caller::native(), HistoryCall::Undo);
+    stage.rig.kernel.call(PROJECT, undo).wait().unwrap().unwrap();
+    let layer = layer_value(&stage.rig.kernel, "l0").unwrap();
+    assert!(layer.get("d").unwrap().get("styles").is_none());
+    assert!(layer.get("compat").is_none());
+}
+
 fn pen_geometry(path: &pm_model::Value) -> Option<&pm_model::Value> {
     path.get("p")?.get("path")?.get("v")
 }
@@ -3342,6 +3436,7 @@ fn a_double_click_on_an_imported_model_focuses_the_part_under_the_pointer(cx: &m
     settle(cx, move |cx| {
         surface.read_with(cx, |g, _| g.studio_active())
     });
+    s.recorder.handles.replace(Some(s.surface.clone()));
     // The first click selects the model, the second picks its part.
     click(&mut s, cx, [320., 180.], Modifiers::none(), 1);
     click(&mut s, cx, [320., 180.], Modifiers::none(), 2);
@@ -3369,6 +3464,7 @@ fn a_double_click_on_an_imported_model_focuses_the_part_under_the_pointer(cx: &m
         s.recorder.parts.borrow().last(),
         Some(&("model".to_string(), Some(1)))
     );
+    s.recorder.handles.take();
     let _ = std::fs::remove_dir_all(dir);
 }
 /// The stage with a camera, a softbox and a box added as Studio 3D layers.
@@ -3608,6 +3704,26 @@ fn the_object_under_the_pointer_is_outlined(cx: &mut TestAppContext) {
     settle(cx, |_| hovered(&s).is_none());
     s.surface.update(&mut s.vcx, |g, cx| g.studio_hover_layer(Some("box".into()), cx));
     assert_eq!(hovered(&s).as_deref(), Some("box"));
+}
+
+/// An Outliner row's highlight is a command: it comes while the controller
+/// the host reads is being updated, which used to end the app.
+#[gpui::test]
+fn an_outliner_row_highlights_while_the_controller_is_updating(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    select_ids(&mut s, cx, &[]);
+    refresh_3d(&mut s, cx);
+    let controller = s.vcx.new(|_| 0u8);
+    s.recorder.lease.replace(Some(controller.clone()));
+    let surface = s.surface.clone();
+    for layer in [Some("box"), None] {
+        let drawn = s.recorder.placements.borrow().len();
+        controller.update(&mut s.vcx, |_, cx| {
+            surface.update(cx, |g, cx| g.studio_hover_layer(layer.map(str::to_owned), cx));
+        });
+        assert_eq!(surface.read_with(&s.vcx, |g, _| g.studio_hovered()).as_deref(), layer);
+        assert!(s.recorder.placements.borrow().len() > drawn, "the outline is redrawn");
+    }
 }
 
 #[gpui::test]
@@ -4562,6 +4678,63 @@ fn the_mouse_wheel_zooms_in_blenders_steps_and_pans_with_ctrl_or_shift(cx: &mut 
     assert!(d.target[1] != c.target[1], "⇧: up and down");
     // The shot never moved.
     assert_eq!(applied(&s), h);
+}
+/// The real AppKit events behind it: a smoothed wheel has no scroll phases, a
+/// trackpad has, and a scripted scroll isn't the event AppKit handled last.
+#[test]
+fn appkit_tells_a_smoothed_wheel_from_a_trackpad() {
+    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+    let event = |field: Option<CGEventField>| {
+        let e = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, -12, 3, 0)
+            .unwrap();
+        if let Some(field) = field {
+            CGEvent::set_integer_value_field(Some(&e), field, 2);
+        }
+        let e = objc2_app_kit::NSEvent::eventWithCGEvent(&e).unwrap();
+        assert!(e.hasPreciseScrollingDeltas());
+        e
+    };
+    let from = crate::gizmo::studio3d::from_wheel;
+    let wheel = event(None);
+    let delta = point(px(wheel.scrollingDeltaX() as f32), px(wheel.scrollingDeltaY() as f32));
+    assert_eq!(delta.y, px(-12.));
+    assert!(from(&wheel, delta), "a smoothed wheel");
+    assert!(!from(&event(Some(CGEventField::ScrollWheelEventScrollPhase)), delta), "a trackpad");
+    assert!(!from(&event(Some(CGEventField::ScrollWheelEventMomentumPhase)), delta), "its glide");
+    assert!(!from(&wheel, point(px(0.), px(-300.))), "a scripted scroll");
+}
+/// A mouse wheel its driver smooths (Logi Options+) reports points, as a
+/// trackpad does: it still zooms, out toward the hand and in away from it.
+#[gpui::test]
+fn a_smoothed_mouse_wheel_zooms_instead_of_orbiting(cx: &mut TestAppContext) {
+    let mut s = studio_stage(cx);
+    in_3d(&mut s, cx);
+    let h = applied(&s);
+    let points = |x: f32, y: f32| gpui::ScrollDelta::Pixels(point(px(x), px(y)));
+    let heading = |p: pm_scene3d::navigation::Pose| {
+        pm_scene3d::navigation::normalize(pm_scene3d::navigation::sub(p.position, p.target))
+    };
+    let same = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6);
+    crate::gizmo::studio3d::SMOOTH_WHEEL.with(|w| w.set(Some(true)));
+    let a = view(&s);
+    for _ in 0..4 {
+        scroll(&mut s, cx, points(0., -10.), Modifiers::none());
+    }
+    let b = view(&s);
+    assert!((reach(b) / reach(a) - 1.2).abs() < 1e-6, "a notch out: {} {}", reach(a), reach(b));
+    assert!(b.target == a.target && same(heading(a), heading(b)), "no orbit");
+    scroll(&mut s, cx, points(0., 40.), Modifiers::none());
+    assert!((reach(view(&s)) - reach(a)).abs() < 1e-6, "and back in");
+    // macOS turns ⇧+wheel sideways; it pans up and down, as a stepped wheel.
+    let c = view(&s);
+    scroll(&mut s, cx, points(40., 0.), Modifiers::shift());
+    let d = view(&s);
+    assert!(d.target[1] != c.target[1] && (reach(d) - reach(c)).abs() < 1e-6, "⇧ pans");
+    // The thumb wheel turns the view.
+    scroll(&mut s, cx, points(40., 0.), Modifiers::none());
+    assert!(!same(heading(view(&s)), heading(d)), "the thumb wheel orbits");
+    crate::gizmo::studio3d::SMOOTH_WHEEL.with(|w| w.set(None));
+    assert_eq!(applied(&s), h, "the 3D view writes nothing");
 }
 /// A trackpad's two-finger scroll orbits, ⇧ pans, ⌃ zooms; a pinch zooms.
 #[gpui::test]

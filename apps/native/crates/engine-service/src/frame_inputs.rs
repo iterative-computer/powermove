@@ -539,8 +539,8 @@ pub(crate) struct StudioActivity {
     requested: Vec<String>,
     #[cfg(feature = "kernel")]
     lifetime: std::sync::Arc<()>,
-    /// When models with much to load first appear, in order: the frames that
-    /// need everything about them at once.
+    /// When models with much to load first appear, and any 3D where there was
+    /// none, in order: the frames that need everything about them at once.
     #[cfg(feature = "kernel")]
     shots: Vec<ShotEntry>,
     #[cfg(feature = "kernel")]
@@ -590,6 +590,8 @@ impl StudioActivity {
             ..Self::default()
         };
         let mut nested = HashMap::new();
+        #[cfg(feature = "kernel")]
+        let mut opens: Vec<(f64, f64)> = Vec::new();
         #[cfg(feature = "kernel")]
         let peers = std::cell::OnceCell::new();
         #[cfg(feature = "kernel")]
@@ -650,8 +652,12 @@ impl StudioActivity {
                     activity.spans.push(span);
                 }
                 #[cfg(feature = "kernel")]
-                if !paired && truthy(on) && loads_model(layer) {
-                    activity.shots.push(ShotEntry { at: from, nested: None });
+                if !paired && truthy(on) {
+                    if loads_model(layer) {
+                        activity.shots.push(ShotEntry { at: from, nested: None });
+                    } else if parents.len() == 1 && child.is_none() {
+                        opens.push((from, span.0));
+                    }
                 }
                 #[cfg(feature = "kernel")]
                 if child.is_some() || Role3d::of(layer) == Some(Role3d::Object) {
@@ -711,6 +717,15 @@ impl StudioActivity {
         #[cfg(feature = "kernel")]
         if parents.is_empty() {
             activity.index_model_entries();
+            // The first 3D after none, however little it is, needs pipelines
+            // and letters made solid.
+            for (at, opens) in opens {
+                let before = opens - 1. / level_fps;
+                let flat = !activity.spans.iter().any(|&(from, to)| from <= before && before <= to);
+                if flat && !activity.shots.iter().any(|shot| shot.at == at) {
+                    activity.shots.push(ShotEntry { at, nested: None });
+                }
+            }
             activity.shots.sort_by(|a, b| a.at.total_cmp(&b.at));
         }
         activity
@@ -823,6 +838,35 @@ impl StudioActivity {
             }
         }
         shots
+    }
+
+    /// [`Self::next_shots`] of a playhead that goes from the end of `turns` back
+    /// to its start: a shot past the end never comes, and the one at the start
+    /// comes again if another took its place.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn shots_in_play(&self, now: i64, ahead: i64, turns: Option<pm_protocol::common::TickRange>) -> Vec<NextShot> {
+        let Some((start, last)) = turns
+            .map(|r| (r.start.get(), r.end.get() - 1))
+            .filter(|&(start, last)| start <= now && now <= last)
+        else {
+            return self.next_shots(now, ahead);
+        };
+        let mut shots = self.next_shots(now, ahead.min(last));
+        if ahead > last && !self.next_shots(start, last).is_empty() {
+            if self.may_draw(start) {
+                shots.push(NextShot { nested: None, ticks: start });
+            }
+            shots.extend(self.next_shots(start, (start + ahead - last - 1).min(now)));
+            shots.truncate(8);
+        }
+        shots
+    }
+
+    /// Whether a frame within `seconds` of this one may draw 3D.
+    #[cfg(feature = "kernel")]
+    pub(crate) fn near(&self, ticks: i64, seconds: f64) -> bool {
+        let time = self.seconds(ticks);
+        self.dynamic || self.spans.iter().any(|&(from, to)| from <= time + seconds && time - seconds <= to)
     }
 
     pub(crate) fn may_draw(&self, ticks: i64) -> bool {
@@ -1171,6 +1215,16 @@ mod tests {
         assert_eq!(activity.next_shots(0, 2 * t - 1), [own(t + frame)]);
         assert_eq!(activity.next_shots(t + frame, 3 * t), [own(2 * t)]);
         assert!(activity.next_shots(2 * t, 9 * t).is_empty());
+        // Around in a loop, those past its end never come.
+        let turns = |start, end| Some(pm_protocol::common::TickRange {
+            start: pm_protocol::common::Ticks::new(start).unwrap(),
+            end: pm_protocol::common::Ticks::new(end).unwrap(),
+        });
+        assert!(activity.shots_in_play(0, 9 * t, turns(0, t)).is_empty());
+        assert_eq!(activity.shots_in_play(0, 9 * t, turns(9 * t, 10 * t)), activity.next_shots(0, 9 * t));
+        // And the one it starts with is wanted again after a cut inside it.
+        assert_eq!(activity.shots_in_play(t + 2 * frame, 9 * t, turns(t + frame, 2 * t + frame)), [own(2 * t), own(t + frame)]);
+        assert_eq!(activity.shots_in_play(2 * t, 2 * t + frame / 2, turns(t + frame, 2 * t + frame)), []);
     }
 
     #[cfg(feature = "kernel")]

@@ -1409,6 +1409,39 @@ export function GradientBar(props: GradientBarProps) {
     { flexGrow: 1, minWidth: token("metrics.hit") },
   );
 }
+/** A colour stop: its place along the ramp (0 to 1), and red, green, blue
+ * and opacity (0 to 1 each). */
+export type RampStop = {
+  position: number;
+  color: [number, number, number, number];
+};
+export interface RampEditorProps extends SurfaceProps {
+  label: string;
+  /** The binding that holds every stop. Each stop's own colour is
+   * `<binding>#stop:<index>:color`. */
+  binding: string;
+  value: RampStop[];
+  /** 0 perceptual, 1 RGB, 2 smooth, 3 steps. */
+  blend?: number;
+  /** The picked stop. A press sends the stop it lands on as `input`. */
+  picked: number;
+}
+/** A colour ramp (drawn by the host): the ramp as it renders, its stops
+ * under it. A press places a stop, a drag moves one (Shift snaps, Option is
+ * fine), a drag away takes it off, a double-click opens its colour. */
+export function RampEditor(props: RampEditorProps) {
+  const { blend = 0, picked, ...rest } = props;
+  return kit(
+    "ramp-editor",
+    "div",
+    {
+      ...rest,
+      control: "ramp-editor",
+      metadata: kitMetadata(props, { blend, picked }),
+    },
+    { flexGrow: 1, minWidth: token("metrics.hit") },
+  );
+}
 export interface CurveEditorProps extends SurfaceProps {
   label: string;
   /** A grouped binding over the curve's point count and every point. */

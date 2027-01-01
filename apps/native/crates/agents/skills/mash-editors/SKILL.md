@@ -9,7 +9,7 @@ Make Powermove feel like home to the person: go by what they've told you about w
 
 Everything is open to you:
 - Layout, pages, chrome, native controls, keys, themes and control styles: the `customize-editor` skill, `pm.help("control")`, and run_script with types ["overview"].
-- A whole window of your own (`build-extensions`, Whole-window interfaces), the way to another editor's interface.
+- A whole window of your own (`build-extensions`, Whole-window interfaces), the way to another editor's interface: follow its steps under Another editor's window.
 - New panels, and replacements for built-in ones, with the project's data, undoable edits, timeline painters, viewer tools, commands, menus and slots: `EXTENSIONS.md` (`pm.extensions.staging()`, `pm.panels.begin`, `pm.extensions.fork({ id })`, `pm.panels.replace`).
 - Seeing and using what you made: `capture_panel("window")`, `computer_use_panel` (click, drag, scroll and press keys in a panel, as the person would), and `pm.ui.read`.
 

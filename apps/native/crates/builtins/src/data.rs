@@ -106,11 +106,18 @@ fn layer_values(snapshot: &pm_kernel::Snapshot, args: &Value, time: f64) -> Resu
 /// points): its channels are those rows' ids, every row editable, and its
 /// handle is their own bindings joined by `+`, so the projection alone says
 /// which groups exist.
+///
+/// One stop of a ramp is written through its ramp's row, by `stop_binding`.
 pub(crate) fn effect_binding_rows<'a>(
     projection: &'a Value,
     handle: &str,
     channels: &[String],
 ) -> Option<Vec<&'a Value>> {
+    if let Some((ramp, index, _)) = stop_binding(handle) {
+        let rows = effect_binding_rows(projection, ramp, channels)?;
+        let there = rows.len() == 1 && rows[0]["value"].as_array().is_some_and(|s| index < s.len());
+        return there.then_some(rows);
+    }
     // Every editable parameter the panel shows: its own rows, and those a
     // summary row edits (Effect Controls' wheel master) or a point row does
     // (its X and Y).
@@ -119,7 +126,7 @@ pub(crate) fn effect_binding_rows<'a>(
         .iter()
         .flat_map(|r| match r["kind"].as_str() {
             Some("parameter") => vec![&r["parameter"]],
-            Some("summary" | "point" | "ramp") => r["parameters"]
+            Some("summary" | "point" | "ramp" | "stops") => r["parameters"]
                 .as_array()
                 .map(|list| list.iter().collect())
                 .unwrap_or_default(),
@@ -143,6 +150,31 @@ pub(crate) fn effect_binding_rows<'a>(
         == channels.len();
     (distinct && handles.join("+") == handle && found.iter().all(|p| p["effect"] == *effect))
         .then_some(found)
+}
+/// A handle on one stop of a ramp: `<the ramp's binding>#stop:<index>:<field>`,
+/// its field `color` (a hex colour, or its four channels) or `position` (a
+/// percentage). The rest of the ramp stays as it is.
+fn stop_binding(handle: &str) -> Option<(&str, usize, &str)> {
+    let (ramp, stop) = handle.rsplit_once("#stop:")?;
+    let (index, field) = stop.split_once(':')?;
+    matches!(field, "color" | "position").then_some((ramp, index.parse().ok()?, field))
+}
+/// `ramp` with one stop's field set.
+fn write_stop(ramp: &Value, index: usize, field: &str, value: &Value) -> Result<Value, String> {
+    let mut stops = pm_fx_defs::handles::validate_stops(ramp)?;
+    let stop = stops.get_mut(index).ok_or("No such color stop")?;
+    if field == "position" {
+        let percent = value.as_f64().filter(|v| v.is_finite()).ok_or("A stop's position is a number")?;
+        stop.position = (percent / 100.).clamp(0., 1.);
+    } else {
+        stop.color = match value.as_str() {
+            Some(hex) => pm_fx_defs::ramp::parse_hex(hex).ok_or("A stop's color is #RRGGBB or #RRGGBBAA")?,
+            None => serde_json::from_value::<[f64; 4]>(value.clone())
+                .map_err(|e| e.to_string())?
+                .map(|v| v.clamp(0., 1.)),
+        };
+    }
+    serde_json::to_value(stops).map_err(|e| e.to_string())
 }
 pub(crate) fn model(value: &Value) -> Result<pm_model::Value, String> {
     pm_model::json::parse(&value.to_string()).map_err(|e| format!("{e:?}"))
@@ -885,7 +917,9 @@ impl Backend {
             .ok_or("Effect binding no longer editable")?;
         // One row takes the value; a group (a wheel's red, green and blue,
         // a curve's points) takes one value per row, in one batch.
-        let values = if rows.len() == 1 {
+        let values = if let Some((_, index, field)) = stop_binding(handle) {
+            vec![model(&write_stop(&rows[0]["value"], index, field, value)?)?]
+        } else if rows.len() == 1 {
             vec![model(value)?]
         } else {
             let values = value.as_array().ok_or("A grouped binding takes a list")?;

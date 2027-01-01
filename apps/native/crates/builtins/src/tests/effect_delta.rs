@@ -1196,6 +1196,187 @@ fn effect_controls_lays_out_points_the_gradient_bar_and_more_as_v1() {
     );
 }
 
+/// The current Gradient Ramp's stops are one editor: each stop is written by
+/// its own binding with the rest of the ramp left alone, the whole ramp turns
+/// round, spaces out, loses a stop or takes a preset, and
+/// the ramp's ends go while the layer's brightness picks its colours.
+#[test]
+fn a_ramp_of_stops_is_edited_in_the_panel() {
+    use pm_surface::host_api::{HOST_API_VERSION, HostOperation, HostRequest};
+    use pm_surface::host_data::KernelData;
+    let (actor, mut backend) = setup();
+    let kernel = actor.handle();
+    let definition = pm_fx_defs::catalog::main_catalog().current("gradient").unwrap();
+    kernel
+        .state_transaction(pm_kernel::state::StateTransaction {
+            expected_revision: None,
+            ops: vec![pm_kernel::state::StateOp::Register {
+                registry: "effects".into(),
+                entry: pm_kernel::state::Registration {
+                    project: None,
+                    token: "test-current-gradient".into(),
+                    owner: Caller::native().writer,
+                    id: "gradient".into(),
+                    definition: data::model(&serde_json::to_value(definition).unwrap()).unwrap(),
+                },
+            }],
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
+    backend.sync().unwrap();
+    let request = backend
+        .model
+        .as_mut()
+        .unwrap()
+        .add_effect_at(Caller::native(), "a", "gradient", 0.)
+        .unwrap();
+    kernel.call("synthetic", request).wait().unwrap().unwrap();
+    backend.sync().unwrap();
+    let identity = backend.identity.clone();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(backend));
+    let mut service = data::Data(shared.clone());
+    let mut request_id = 0;
+    let mut send = |operation: HostOperation| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        request_id += 1;
+        shared.lock().unwrap().sync().unwrap();
+        service
+            .enqueue(
+                HostRequest {
+                    version: HOST_API_VERSION,
+                    realm: identity.realm.clone(),
+                    generation: identity.generation,
+                    project: identity.project.clone(),
+                    request_id,
+                    expected_revision: kernel.published("synthetic").unwrap().revision(),
+                    expected_state_revision: None,
+                    operation,
+                },
+                tx,
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            shared.lock().unwrap().tick().unwrap();
+            if let Ok(ack) = rx.try_recv() {
+                return ack;
+            }
+            assert!(std::time::Instant::now() < deadline, "no answer");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let projection = || {
+        let mut backend = shared.lock().unwrap();
+        backend.sync().unwrap();
+        backend.projection().unwrap()
+    };
+    let row = |p: &Value| {
+        p["rows"].as_array().unwrap().iter().find(|r| r["kind"] == "stops").unwrap().clone()
+    };
+    let keys = |p: &Value| -> Vec<String> {
+        p["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| match r["kind"].as_str().unwrap() {
+                "parameter" => r["parameter"]["key"].as_str().unwrap().to_owned(),
+                "point" => format!("point {}", r["label"].as_str().unwrap()),
+                kind => kind.to_owned(),
+            })
+            .collect()
+    };
+    let stops = || -> Vec<(f64, String)> {
+        pm_fx_defs::handles::validate_stops(&row(&projection())["parameters"][0]["value"])
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let hex: String =
+                    s.color.iter().map(|v| format!("{:02X}", (v * 255.).round() as u8)).collect();
+                (s.position, hex)
+            })
+            .collect()
+    };
+    let first = projection();
+    let editor = row(&first);
+    assert_eq!(editor["label"], "Colors");
+    assert_eq!(editor["parameters"][0]["readonly"], false);
+    assert!(editor["presets"].as_array().unwrap().contains(&json!("Sunset")));
+    let all = keys(&first);
+    assert!(all.contains(&"point Start".into()) && all.contains(&"blend".into()), "{all:?}");
+    let (id, binding) = (
+        editor["parameters"][0]["id"].as_str().unwrap().to_owned(),
+        editor["parameters"][0]["binding"].as_str().unwrap().to_owned(),
+    );
+    let mut write = |handle: &str, value: Value| -> std::result::Result<(), String> {
+        let ack = send(HostOperation::RegisterBinding {
+            handle: handle.into(),
+            channels: vec![id.clone()],
+        });
+        if !ack.accepted {
+            return Err(ack.error.unwrap());
+        }
+        let request = shared.lock().unwrap().parameter_write(handle, &value, 0.)?;
+        kernel.call("synthetic", request).wait().unwrap().unwrap();
+        Ok(())
+    };
+    write(&format!("{binding}#stop:1:color"), json!("#FF800080")).unwrap();
+    write(&format!("{binding}#stop:1:position"), json!(40)).unwrap();
+    write(&format!("{binding}#stop:0:color"), json!([0., 0., 1., 1.])).unwrap();
+    assert_eq!(stops(), [(0., "0000FFFF".into()), (0.4, "FF800080".into())]);
+    assert!(write(&format!("{binding}#stop:2:color"), json!("#FFFFFF")).is_err(), "no such stop");
+    assert!(write(&format!("{binding}#stop:0:name"), json!("#FFFFFF")).is_err(), "no such field");
+    assert!(write(&format!("{binding}#stop:0:color"), json!("blue")).is_err(), "no colour");
+    let mut act = |intent: Value| {
+        let p = projection();
+        send(HostOperation::Command {
+            command: "panel.effect-controls".into(),
+            args: json!({"documentId":p["documentId"],"revision":p["revision"],"layer":"a","intent":intent}),
+        })
+    };
+    let intent = |action: &str| json!({"type":"stops","id":id,"action":action});
+    assert!(act(intent("reverse")).accepted);
+    assert_eq!(stops(), [(1., "0000FFFF".into()), (0.6, "FF800080".into())]);
+    assert!(act(intent("distribute")).accepted);
+    assert_eq!(stops(), [(1., "0000FFFF".into()), (0., "FF800080".into())]);
+    let mut remove = intent("remove");
+    remove["index"] = json!(0);
+    assert!(!act(remove.clone()).accepted, "a ramp keeps two");
+    let mut preset = intent("preset");
+    preset["preset"] = json!("Sunset");
+    assert!(act(preset.clone()).accepted);
+    assert_eq!(stops().len(), 4);
+    preset["preset"] = json!("Nothing");
+    assert!(!act(preset).accepted);
+    assert!(act(remove).accepted);
+    assert_eq!(stops().len(), 3);
+    // The layer's brightness needs no ends.
+    let shape = {
+        let mut backend = shared.lock().unwrap();
+        backend.sync().unwrap();
+        let effect = effect(&kernel)["id"].as_str().unwrap().to_owned();
+        backend
+            .model
+            .as_mut()
+            .unwrap()
+            .set(
+                Caller::native(),
+                pm_panel_inspector::Binding::Property(pm_panel_inspector::PropertyId::new(
+                    "a",
+                    format!("{effect}.rampShape"),
+                )),
+                pm_model::Value::Number(5.),
+                0.,
+            )
+            .unwrap()
+    };
+    kernel.call("synthetic", shape).wait().unwrap().unwrap();
+    let all = keys(&projection());
+    assert!(!all.iter().any(|k| k.starts_with("point ")), "{all:?}");
+    assert!(all.contains(&"stops".into()) && all.contains(&"rampShape".into()));
+    actor.shutdown();
+}
+
 /// What the kernel need not run (collapsing an effect, opening its More) is
 /// answered with the projection it changed: the panel adopts only an
 /// acknowledged projection, so a bare reply left Effect Controls unchanged.

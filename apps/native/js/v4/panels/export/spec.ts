@@ -179,32 +179,18 @@ export const dynamicRanges = [
   { v: "pq", label: "HDR · PQ" },
   { v: "hlg", label: "HDR · HLG" },
 ];
+/** How an export renders 3D: see `studioRender`. */
+export const studioRenders = [
+  { v: "fast", label: "Fast" },
+  { v: "high", label: "High" },
+] as const;
 export const qualities = [
   { v: "draft", label: "Draft · 4 Mbps" },
   { v: "social", label: "Social · 8 Mbps" },
   { v: "high", label: "High · 16 Mbps" },
   { v: "max", label: "Max · 40 Mbps" },
 ];
-/** Per-export 3D quality; the first row is the composition's own preset. */
-export const studioQualities = (saved: string) => [
-  { v: "composition", label: `Composition · ${saved}` },
-  { v: "draft", label: "Draft", detail: "Check motion and timing" },
-  { v: "preview", label: "Preview", detail: "A quicker look for review" },
-  { v: "final", label: "Final", detail: "Clean frames for delivery" },
-];
-/** Export settings saved while Production existed mean Final now. */
-export const currentStudioQuality = (saved: string) =>
-  saved === "production" ? "final" : saved;
-/** What each 3D quality promises (owner decision 2026-11-11): the row's
- * second line names the chosen one's speed and look in plain words. */
-export const studioPromises: Record<string, string> = {
-  draft:
-    "A quick check of motion and timing, about 1 s a frame. It can look soft.",
-  preview: "A quicker, cleaner look for review. Not for delivery.",
-  final: "The finished picture, for delivery.",
-  custom: "The composition's own sampling settings.",
-};
-/** Added to the Quality row when this build has no Open Image Denoise. */
+/** Added to the Render Time row when this build has no Open Image Denoise. */
 export const guidedDenoiseNote =
   "This build has no Open Image Denoise, so the built-in filter cleans the frames.";
 /** The Render Time row's second line, by where the estimate comes from. */
@@ -245,11 +231,11 @@ export const rows = {
   range: ["Range", "Export the work area or the whole composition."],
   quality: ["Quality", "Video bitrate used for video exports."],
   mblur: ["Motion Blur", "Render motion blur for moving layers."],
-  studioQuality: [
-    "3D Quality",
-    "Cleaner 3D takes longer per frame.",
-  ],
   studioTime: ["Render Time", "Measured on this Mac for this scene and size."],
+  studioRender: [
+    "3D Quality",
+    "Fast suits most videos. High shows finer texture, reflections and outlines, and takes longer.",
+  ],
   studioReducedSize: [
     "Render at 75% Size",
     "Faster, slightly softer. Full size is always the default.",

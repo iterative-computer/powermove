@@ -1,6 +1,43 @@
 # Onboarding
 
-Rows S107 S108 S109 S110. Grammar: [README](README.md) §1–5. Sources:
+Rows S107 S108 S109 S110. Grammar: [README](README.md) §1–5.
+
+## Onboarding now
+
+The person sees Powermove first and asks for the interface they want; setup goes on
+while the agent builds it. Every page is `S107`, so one `WelcomeView` moves between
+them (`shell/src/welcome_view/scene.rs`). `Onboard` in
+`services/src/surface_backing/onboarding.rs` holds the order, and `step_frame` in
+`app/src/first_run.rs` holds the words.
+
+| Page | What it has |
+|---|---|
+| Intro | `This is Powermove` over the editor. Then the prompt box alone, as dot rings cross the window once. Then the two together |
+| Ask | `Make the interface you want`, the Agent's prompt box, `Keep It As It Is`. A subscription connects from the box's model menu; Send with none connected opens that menu, and the request goes once one is. A sign-in out in the browser opens its page again from its row |
+| Building | the sent words break into dots, and the dots form the editor. `Continue`, `Edit Request`. Skipped with nothing asked for. If the library can't open yet, as while an agent works in it: `Building Starts After Setup`, and the request goes once setup ends |
+| Account | `Create Your Account`: Google, or an email and its code. Skipped if signed in from the prompt box |
+| Speech | `Local` lists the models, the recommended one picked. `Cloud` needs Aerolite. Optional: `Not Now` downloads nothing |
+| Done | `Welcome to Powermove`, `Open Powermove` |
+| Yours | over any page, once the editor is ready and the person presses View: the new editor, live, with the prompt box, `Undo` and `Continue` |
+
+- Every page is dark, whatever the system appearance.
+- Navigation buttons are the system's Liquid Glass (`native_control::glass_capsule`,
+  `glass_circle`); the main one is tinted with the accent.
+  The way past it (`Keep It As It Is`, `Edit Request`, `Not Now`) is words alone.
+- The main button stands in one place and Back in another, and neither moves as the
+  pages change. The rest of a page fades out where it is, then the next fades in.
+- A pill at the top says how the build stands on the pages after Building.
+- The effects play once. Nothing loops while the agent works. Reduce Motion shows
+  their last frame.
+- The app's own window opens behind the steps, off every display, and the agent works
+  in it (`gpui_macos::hold_windows`; `P-HELD-FRAMES` in the vendored GPUI). It comes
+  forward as the steps end. Its sheets wait until then.
+- Nothing is sent before the person presses Send.
+
+## Before this
+
+The rest of this page is the v1.2.0 specification the first native version was built
+from, kept for the workspace handoff and for reference. Sources:
 `M/onboarding.ts`, `R/onboarding/{welcome.ts,TimelineStep,AgentStep,TranscriptionStep,
 WorkspaceStep}.svelte`, `R/onboarding/{workspace-import.ts,SuitcaseTowers.svelte}`,
 `apps/desktop/src/renderer/onboarding/welcome.html`.

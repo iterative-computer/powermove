@@ -1680,10 +1680,18 @@ pub fn run_child() -> Result<()> {
                 && !matches!(settings.format, pm_protocol::priority::ExportFormat::PngStill { .. })
         };
         #[cfg(feature = "kernel")]
-        crate::studio::attach_with_export_options(
+        // A cache is filled in whatever order its frames are missing.
+        let frames = (is_video_sequence && fill.is_none())
+            .then(|| {
+                let rate = pm_time::Rate::new(i64::from(settings.frame_rate.num), i64::from(settings.frame_rate.den)).ok()?;
+                pm_export::schedule::FrameSchedule::new(settings.range.start.get(), settings.range.end.get(), rate).ok()
+            })
+            .flatten();
+        #[cfg(feature = "kernel")]
+        crate::studio::attach_frames(
             &mut renderer,Arc::new(doc.clone()),&media,composition.as_str(),
             request.studio_quality,request.studio_render_scale.unwrap_or(1.),Some(&fonts),
-            is_video_sequence,
+            is_video_sequence,frames,
         ).map_err(anyhow::Error::msg)?;
         fonts.sync(&mut renderer, &mut None);
         if let Some(fill) = fill {

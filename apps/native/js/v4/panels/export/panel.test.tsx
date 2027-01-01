@@ -673,31 +673,37 @@ test("offline refusal offers Export Without Them; only the person's click sends 
   ).toBe(false);
   await g.root.dispose();
 });
-test("a 3D export states its preset's promise, its render time and the 75% option", async () => {
+test("a 3D export states its render time and offers High 3D quality and 75% size, with no old list of qualities", async () => {
   const s = initial();
   const project = s.project!;
   project.studio = {
-    saved: "Final",
-    preset: "final",
     estimate: "12–60 min",
     state: "measured",
   };
-  project.summary = "300 frames · 10 s · 1920×1080 · 3D Final, 12–60 min";
-  s.bindings.studioQuality = "fixture:export:studioQuality";
+  project.summary = "300 frames · 10 s · 1920×1080 · 3D render: 12–60 min";
+  s.bindings.studioRender = "fixture:export:studioRender";
   s.bindings.studioReducedSize = "fixture:export:studioReducedSize";
-  // Saved while Production existed: the sheet shows what it means now.
-  s.options.studioQuality = "production";
+  // Saved while there were presets: the settings still open.
+  Object.assign(s.options, { studioQuality: "production" });
   const f = await mounted(s);
-  expect(named(f.root, "export.studioQuality").props.value).toBe("final");
-  // The row's second line is the chosen preset's promise in plain words.
-  const texts = [...f.root.host.nodes.values()].map((n) => n.textContent);
-  expect(texts.some((t) => t.includes("for delivery"))).toBe(true);
+  expect(
+    [...f.root.host.nodes.values()].some(
+      (n) => n.props.id === "export.studioQuality",
+    ),
+  ).toBe(false);
   // The measured time has its own row and closes the footer line.
   expect(named(f.root, "export.studioTime").props.label).toBe(
     "Render time 12–60 min",
   );
   expect(named(f.root, "export.summary").props.label).toBe(project.summary);
-  // Render at 75% Size is offered, and off unless chosen.
+  // High and Render at 75% Size are offered, and off unless chosen.
+  const quality = named(f.root, "export.studioRender").props;
+  expect(quality.label).toBe("3D Quality");
+  expect(quality.value).toBe("fast");
+  expect(quality.options).toEqual([
+    { v: "fast", label: "Fast" },
+    { v: "high", label: "High" },
+  ]);
   f.model.showMore(true);
   await f.root.flush();
   expect(named(f.root, "export.studioReducedSize").props.value).toBe(false);

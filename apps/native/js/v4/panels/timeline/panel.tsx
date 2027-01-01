@@ -1119,9 +1119,18 @@ const TimelineRow = memo(
       const caption = (
         <text
           style={{
-            color: t(published.activeAnimator ? "colors.accent" : open === undefined ? "colors.muted" : "colors.text"),
+            color: t(
+              published.selected && focused
+                ? "colors.accent_text"
+                : published.activeAnimator
+                  ? "colors.accent"
+                  : open === undefined && !published.selected
+                    ? "colors.muted"
+                    : "colors.text",
+            ),
             fontSize: t("typography.body"),
             fontWeight: t("typography.medium_weight"),
+            flexShrink: 1,
             overflow: "hidden",
             textOverflow: "ellipsis",
             whiteSpace: "nowrap",
@@ -1135,9 +1144,26 @@ const TimelineRow = memo(
           id={`timeline:heading:${published.id}`}
           role="row"
           label={published.label}
-          metadata={{ nativeRow: published.id, ruled: "group" }}
+          aria-selected={published.selected}
+          metadata={{
+            nativeRow: published.id,
+            ruled: "group",
+            hoverGroup: true,
+            ...(published.selected && !focused
+              ? {}
+              : { hoverStyle: { background: t(published.selected ? "colors.timeline_selected_hover" : "colors.hover") } }),
+          }}
+          // The name selects the group, for Delete; its chevron opens it.
+          onClick={(event: SurfaceEvent) => {
+            event.stopPropagation();
+            send({ type: "selectRow", id: published.id, modifiers: modifiers(event) });
+          }}
           style={{
-            ...(published.activeAnimator ? { background: t("colors.hover") } : {}),
+            ...(published.selected
+              ? { background: t(focused ? "colors.timeline_selected" : "colors.selected_fill") }
+              : published.activeAnimator
+                ? { background: t("colors.hover") }
+                : {}),
             ...line,
             height: t("metrics.property_row"),
             paddingLeft: t("metrics.gap"),
@@ -1145,7 +1171,7 @@ const TimelineRow = memo(
         >
           <Steps count={3} />
           <Steps count={published.depth} />
-          {open === undefined ? caption : (
+          {open !== undefined && (
             <UI.ToolbarItem
               id={`timeline:${kind}:${published.id}`}
               label={`${open ? "Collapse" : "Expand"} ${published.label}`}
@@ -1155,9 +1181,8 @@ const TimelineRow = memo(
                 ...line,
                 height: t("metrics.hit"),
                 paddingLeft: t("space.hair"),
-                paddingRight: t("metrics.gap"),
-                flexShrink: 1,
-                overflow: "hidden",
+                paddingRight: t("space.hair"),
+                flexShrink: 0,
               }}
               onClick={action(
                 send,
@@ -1179,9 +1204,9 @@ const TimelineRow = memo(
                   color: t("colors.muted"),
                 }}
               />
-              {caption}
             </UI.ToolbarItem>
           )}
+          {caption}
           <div role="presentation" style={{ flexGrow: 1 }} />
           {kind === "animator" ? (
             <text style={{ ...headingNote, paddingRight: t("space.md") }}>

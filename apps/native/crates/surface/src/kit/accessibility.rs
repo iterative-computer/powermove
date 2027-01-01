@@ -40,7 +40,7 @@ fn role(node: &Node) -> Role {
         Some(PushButton | ViewerGizmo) => Role::Button,
         Some(Slider) => Role::Slider,
         // Adjusted with the pointer; its values read as text ("Red 0.03…").
-        Some(ColorWheel | CurveEditor | EaseCurve | EaseThumbnail | PointPad | GradientBar) => {
+        Some(ColorWheel | CurveEditor | EaseCurve | EaseThumbnail | PointPad | GradientBar | RampEditor) => {
             Role::Group
         }
         Some(FormGroup | FormRow | ViewerOverlay) => Role::Group,
