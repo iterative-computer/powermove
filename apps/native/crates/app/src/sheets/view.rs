@@ -4,9 +4,10 @@
 use super::layer::Card;
 use crate::dialogs::sheet_layout::native::*;
 use gpui::{prelude::*, *};
-use pm_design::{Elevation, Text, Tokens};
+use pm_design::{Elevation, Text, Tokens, motion::Preset};
 use pm_shell::{
     kit::Recipes,
+    motion::{Motion, animate},
     native_control::{ControlSpec, Kind, NativeControl},
     text::{TextEvent, TextField, TextKind},
 };
@@ -30,6 +31,7 @@ pub struct SheetView {
     held: BTreeMap<String, Held>,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    motion: Motion<u64>,
     send: Rc<dyn Fn(String)>,
 }
 impl SheetView {
@@ -57,6 +59,7 @@ impl SheetView {
             held: BTreeMap::new(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            motion: Motion::default(),
             send,
         };
         view.sync(window, cx);
@@ -239,7 +242,7 @@ impl SheetView {
     /// The parts that take the keyboard, in reading order.
     fn order(&self) -> Vec<String> {
         self.model.read(|m| {
-            let mut order = Vec::new();
+            let mut order = Vec::from_iter(m.title_control.clone());
             for item in &m.items {
                 match item {
                     Item::Row(row) if !row.hidden => {
@@ -391,14 +394,44 @@ impl SheetView {
             .child(words)
             .when(!own, |d| d.child(controls))
     }
+    /// The card before the rows, as tall as they are.
+    fn beside(&self, beside: &Beside) -> Div {
+        let t = &self.tokens;
+        let [w, h] = [0, 1].map(|side: usize| {
+            animate(&self.motion.values, side as u64, beside.canvas[side], t.spring(Preset::Layout))
+        });
+        div()
+            .flex_none()
+            .w(px(beside.width as f32))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(t.space.sm))
+            .rounded(px(t.metrics.group_radius))
+            .bg(rgb(t.colors.panel))
+            .border_1()
+            .border_color(rgb(t.colors.hairline))
+            .child(
+                div()
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded(px(t.radius.xs))
+                    .border_1()
+                    .border_color(rgb(t.colors.hairline))
+                    .when_some(beside.rgb, |d, fill| d.bg(rgb(fill))),
+            )
+            .child(
+                div()
+                    .text_size(px(t.typography.label))
+                    .text_color(rgb(t.colors.secondary))
+                    .child(beside.words.clone()),
+            )
+    }
     fn body(&self, m: &Model, width: f32, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (t, l) = (&self.tokens, &m.layout);
         let (gap, pad) = (l.gap as f32, l.pad as f32);
-        let measure = |text: &str| {
-            let run = window.text_style().to_run(text.len());
-            let line = window.text_system().shape_line(text.to_owned().into(), px(t.typography.body), &[run]);
-            f32::from(line.width).ceil()
-        };
+        let measure = |text: &str| wide(text, t.typography.body, window);
         let shown: Vec<&Item> =
             m.items.iter().filter(|item| !matches!(item, Item::Row(row) if row.hidden)).collect();
         // One unit column for the sheet, as wide as its widest unit.
@@ -447,27 +480,56 @@ impl SheetView {
         }
         out
     }
-    fn footer(&self, m: &Model, cx: &mut Context<Self>) -> Div {
-        let t = &self.tokens;
-        let least = 2. * m.layout.row as f32;
-        let buttons = |ids: &[String], least: f32, cx: &mut Context<Self>| {
-            let mut row = div().flex().gap(px(t.space.md));
+    /// The buttons of a sheet `width` wide, and what it says before them:
+    /// in their line, or over it where that has no room for the words.
+    fn footer(&self, m: &Model, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
+        let (t, l) = (&self.tokens, &m.layout);
+        let (inset, pad) = (l.inset as f32, l.pad as f32);
+        let least = 2. * l.row as f32;
+        let mut room = width - 2. * inset - 2. * pad;
+        let mut buttons = |ids: &[String], least: f32, cx: &mut Context<Self>| {
+            let mut row = div().flex_none().flex().gap(px(t.space.md));
             for id in ids {
                 if let Some(Shows::Control(button)) = self.held.get(id).map(|held| &held.view) {
-                    button.update(cx, |button, _| button.large(least));
+                    room -= button.update(cx, |button, _| button.large(least)) + t.space.md;
                     row = row.child(button.clone());
                 }
             }
             row
         };
+        let (leading, trailing) = (buttons(&m.footer.1, 0., cx), buttons(&m.footer.0, least, cx));
+        let message = m.message.as_ref().map(|(text, colour)| {
+            let words = div()
+                .text_size(px(t.typography.label))
+                .text_color(rgb(*colour))
+                .child(text.clone());
+            (words, wide(text, t.typography.label, window) <= room)
+        });
+        let (beside, over) = match message {
+            Some((words, true)) => (Some(words), None),
+            Some((words, false)) => (None, Some(words)),
+            None => (None, None),
+        };
         div()
             .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(buttons(&m.footer.1, 0., cx))
-            .child(buttons(&m.footer.0, least, cx))
+            .px(px(inset))
+            .children(over.map(|words| words.px(px(pad)).pt(px(pad))))
+            .child(
+                div()
+                    .pt(px(t.space.xl))
+                    .flex()
+                    .items_center()
+                    .child(leading)
+                    .child(div().flex_1().children(beside.map(|words| words.pl(px(pad)))))
+                    .child(trailing),
+            )
     }
+}
+/// How wide `text` is on one line at `size`.
+fn wide(text: &str, size: f32, window: &Window) -> f32 {
+    let run = window.text_style().to_run(text.len());
+    let line = window.text_system().shape_line(text.to_owned().into(), px(size), &[run]);
+    f32::from(line.width).ceil()
 }
 impl Held {
     fn focus(&self, cx: &App) -> FocusHandle {
@@ -561,6 +623,7 @@ impl Card for SheetView {
 }
 impl Render for SheetView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.motion.frame(window);
         let model = self.model.clone();
         let t = self.tokens.clone();
         model.read(|m| {
@@ -568,7 +631,12 @@ impl Render for SheetView {
             let (inset, pad) = (l.inset as f32, l.pad as f32);
             let view = window.viewport_size();
             let width = (l.width as f32).min(f32::from(view.width) - 2. * t.space.lg);
-            let body = self.body(m, width - 2. * (inset + pad), window, cx);
+            let body = self.body(m, width - l.beside as f32 - 2. * (inset + pad), window, cx);
+            let choice = m.title_control.as_ref().and_then(|id| self.held.get(id));
+            let choice = choice.and_then(|held| match &held.view {
+                Shows::Control(control) => Some(control.clone()),
+                Shows::Field(_) => None,
+            });
             div()
                 .id("sheet")
                 .track_focus(&self.focus)
@@ -580,7 +648,7 @@ impl Render for SheetView {
                 .flex()
                 .flex_col()
                 .corner(&t, t.radius.xl)
-                .bg(rgb(t.colors.panel_secondary))
+                .bg(rgb(pm_shell::settings_window::page_colour(t.scheme)))
                 .elevated(&t, Elevation::Sheet)
                 .text_role(&t, Text::Body)
                 .text_color(rgb(t.colors.text))
@@ -588,35 +656,37 @@ impl Render for SheetView {
                 .child(
                     div()
                         .flex_none()
-                        .px(px(inset + pad))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pl(px(inset + pad))
+                        .pr(px(inset))
                         .pb(px(pad))
                         .text_role(&t, Text::Heading)
-                        .child(m.title.clone()),
+                        .child(m.title.clone())
+                        .children(choice),
                 )
                 .child(
                     div()
-                        .id("sheet-body")
-                        .flex()
-                        .flex_col()
                         .min_h_0()
+                        .flex()
+                        .gap(px(pad))
                         .px(px(inset))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE))
-                        .children(body),
+                        .children(m.beside.as_ref().map(|beside| self.beside(beside)))
+                        .child(
+                            div()
+                                .id("sheet-body")
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE))
+                                .children(body),
+                        ),
                 )
-                .when_some(m.message.as_ref(), |d, (text, colour)| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px(px(inset + pad))
-                            .pt(px(pad))
-                            .text_size(px(t.typography.label))
-                            .text_color(rgb(*colour))
-                            .child(text.clone()),
-                    )
-                })
-                .child(self.footer(m, cx).px(px(inset)).pt(px(t.space.xl)))
+                .child(self.footer(m, width, window, cx))
         })
     }
 }

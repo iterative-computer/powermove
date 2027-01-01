@@ -85,10 +85,22 @@ pub enum Item {
     Row(Row),
     Editor(String),
 }
+/// A canvas on a card of its own before the rows, over its proportions.
+#[derive(Clone, Debug)]
+pub struct Beside {
+    /// The card's.
+    pub width: f64,
+    pub canvas: [f32; 2],
+    pub rgb: Option<u32>,
+    pub words: String,
+}
 /// All a sheet says and holds.
 #[derive(Clone, Debug)]
 pub struct Model {
     pub title: String,
+    /// At the trailing end of the title's line (`title_choice`).
+    pub title_control: Option<String>,
+    pub beside: Option<Beside>,
     pub layout: SheetLayout,
     pub tokens: Tokens,
     pub items: Vec<Item>,
@@ -98,7 +110,7 @@ pub struct Model {
     pub footer: (Vec<String>, Vec<String>),
     /// Return is a new line in an editor: its sheet applies on Ctrl+Return.
     pub editing: bool,
-    /// What is wrong with the whole of it, over the buttons.
+    /// What is wrong with the whole of it, before the buttons.
     pub message: Option<(String, u32)>,
 }
 impl Model {
@@ -153,6 +165,13 @@ impl Label {
 #[derive(Clone)]
 pub struct Push(Shared, String);
 impl Push {
+    pub fn enable(&self, enabled: bool) {
+        self.0.change(|m| {
+            if let Some(part) = m.parts.get_mut(&self.1) {
+                part.enabled = enabled;
+            }
+        });
+    }
     /// Its symbol, whether it stands on, and what it says it does.
     pub fn show(&self, symbol: &'static str, on: bool, label: &str) {
         self.0.change(|m| {
@@ -177,6 +196,8 @@ impl Sheet {
             model: Shared(Rc::new((
                 RefCell::new(Model {
                     title: title.into(),
+                    title_control: None,
+                    beside: None,
                     layout: SheetLayout::resolve(tokens, wide),
                     tokens: tokens.clone(),
                     items: Vec::new(),
@@ -196,6 +217,22 @@ impl Sheet {
             m.words.push(Words { text: text.into(), reserve: reserve.into(), size, rgb });
             m.words.len() - 1
         })
+    }
+    /// A choice at the trailing end of the title's line, where the sheet's
+    /// whole form turns on it.
+    pub fn title_choice(&mut self, id: &str, label: &str, options: &[&str], enabled: bool) {
+        let options = options.iter().map(|option| (*option).into()).collect();
+        self.part(id, label, Control::Segments { options, chosen: None }, enabled);
+        self.model.write(|m| m.title_control = Some(id.into()));
+    }
+    /// A card before the cards of rows and as tall as they stand, wide enough
+    /// for a canvas of `side`.
+    pub fn beside(&mut self, side: f64) {
+        self.model.write(|m| {
+            let width = side + 2. * m.layout.pad;
+            m.layout.beside = width + m.layout.pad;
+            m.beside = Some(Beside { width, canvas: [0.; 2], rgb: None, words: String::new() });
+        });
     }
     /// A line on the text column, outside the cards.
     pub fn line(&mut self, text: &str, size: f64, rgb: u32) -> Label {
@@ -337,8 +374,8 @@ impl Sheet {
             }
         });
     }
-    /// A validation message between the rows and the buttons, using space
-    /// only while there is one.
+    /// A message in the buttons' line, before them, or over them where it is
+    /// too long for that.
     pub fn set_footer_message(&self, text: &str, rgb: u32) {
         self.model.change(|m| m.message = (!text.is_empty()).then(|| (text.into(), rgb)));
     }
