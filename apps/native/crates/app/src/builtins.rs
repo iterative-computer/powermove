@@ -2393,11 +2393,7 @@ impl Controller {
                         .is_some_and(|w| w.update(cx, |_, _, _| ()).is_ok())
             } else if panel.window {
                 self.builtins.opening_windows.contains(id)
-                    || self
-                        .builtins
-                        .windows
-                        .get(id)
-                        .is_some_and(|w| w.update(cx, |_, _, _| ()).is_ok())
+                    || self.builtins.windows.get(id).is_some_and(|w| window_stands(w, cx))
             } else {
                 open.contains(&id)
             };
@@ -2501,11 +2497,7 @@ impl Controller {
         self.builtins.generations.insert(id.clone(), generation);
         // Restore the open popover/sheet after a project change or a memory
         // restart, including the Settings page that was showing.
-        let live = self
-            .builtins
-            .windows
-            .get(&id)
-            .is_some_and(|handle| handle.update(cx, |_, _, _| ()).is_ok());
+        let live = self.builtins.windows.get(&id).is_some_and(|handle| window_stands(handle, cx));
         if live {
             let _ = match self.builtins.settings_history.current() {
                 Some(page) if id == "settings" => runtime.show_section(&id, &page),
@@ -4223,7 +4215,7 @@ impl Controller {
             return;
         }
         if let Some(existing) = self.builtins.windows.get(id).copied()
-            && existing.update(cx, |_, w, _| w.activate()).is_ok()
+            && (existing.update(cx, |_, w, _| w.activate()).is_ok() || window_stands(&existing, cx))
         {
             return;
         }
@@ -8599,6 +8591,13 @@ fn project_names(
     let mut listed = std::collections::HashSet::new();
     names.retain(|entry| !entry.1.trim().is_empty() && listed.insert(entry.clone()));
     names
+}
+/// Whether a panel's window is there. Off the Mac the Export sheet's is the
+/// editor's own, and that may be the one being updated now, which can't be
+/// updated again.
+fn window_stands(window: &AnyWindowHandle, cx: &mut App) -> bool {
+    window.update(cx, |_, _, _| ()).is_ok()
+        || cfg!(not(target_os = "macos")) && cx.windows().contains(window)
 }
 
 /// The files Quick Look shows for Space on `pressed`: the whole selection
