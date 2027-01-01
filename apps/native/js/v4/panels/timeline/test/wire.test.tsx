@@ -950,7 +950,7 @@ test("Text and Animate target their own layer independently of Transform", async
   await root.dispose();
 });
 
-test("Transform uses one button for its chevron and label, nested under the layer", async () => {
+test("Transform's chevron is its own button, nested under the layer", async () => {
   const { root, commits } = recorder();
   const actions: Intent[] = [];
   for (const open of [false, true]) {
@@ -966,7 +966,7 @@ test("Transform uses one button for its chevron and label, nested under the laye
     );
     const button = byId(root, "timeline:transform:transform");
     expect(button.props["aria-expanded"]).toBe(open);
-    expect(button.children.length).toBe(2);
+    expect(button.children.length).toBe(1);
     await drive(root, "timeline:transform:transform");
     expect(actions.at(-1)).toEqual({ type: "transformDisclosure", layer: "headline", open: !open });
     await drive(root, "timeline:reset:transform");
@@ -1015,10 +1015,10 @@ test("a layer's groups open from their own headings, each with what it does to t
     ["transform", "transform", true],
     ["section", "masks", false],
   ] as const) {
-    // One button is the chevron and the name.
+    // The button is the chevron alone; the name beside it selects.
     const button = byId(root, `timeline:${kind}:${id}`);
     expect(button.props["aria-expanded"]).toBe(open);
-    expect(button.children.length).toBe(2);
+    expect(button.children.length).toBe(1);
     await drive(root, `timeline:${kind}:${id}`);
   }
   await drive(root, "timeline:animate:text");
@@ -1031,6 +1031,43 @@ test("a layer's groups open from their own headings, each with what it does to t
     { type: "textAnimatorMenu", layer: "headline" },
     { type: "resetTransform", layer: "headline" },
   ]);
+  for (const result of replay(commits)) {
+    expect(result.accepted).toBe(true);
+    expect(result.diagnostics).toEqual([]);
+  }
+  await root.dispose();
+});
+
+test("a group's name selects it, lit as a selected layer is", async () => {
+  const { root, commits } = recorder();
+  const actions: Intent[] = [];
+  const mask = {
+    ...layer(), kind: "heading" as const, id: "mask", label: "Reveal", depth: 2,
+    section: "mask:m1", sectionOpen: false,
+  };
+  const show = (selected: boolean, focused: boolean) =>
+    root.render(
+      <TimelinePanel
+        frame={frame({ focused, window: { total: 2, first: 0, rows: [layer(), { ...mask, selected }] } })}
+        send={(intent) => actions.push(intent)}
+      />,
+    );
+  await show(false, true);
+  const heading = () => byId(root, "timeline:heading:mask");
+  expect(heading().props["aria-selected"]).toBe(false);
+  await drive(root, "timeline:heading:mask", "click", { metaKey: true });
+  expect(actions).toEqual([
+    {
+      type: "selectRow",
+      id: "mask",
+      modifiers: { shiftKey: false, altKey: false, metaKey: true, ctrlKey: false },
+    },
+  ]);
+  await show(true, true);
+  expect(heading().props["aria-selected"]).toBe(true);
+  const lit = heading().props.style.background;
+  await show(true, false);
+  expect(heading().props.style.background).not.toEqual(lit);
   for (const result of replay(commits)) {
     expect(result.accepted).toBe(true);
     expect(result.diagnostics).toEqual([]);
