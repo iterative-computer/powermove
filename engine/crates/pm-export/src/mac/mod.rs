@@ -2,6 +2,7 @@
 
 mod alpha;
 mod cf;
+#[cfg(feature = "engine")]
 pub mod cutout;
 pub mod pixbuf;
 pub mod reader;

@@ -3,15 +3,14 @@
 //!
 //! The mask comes from the system (Vision), frame by frame. Colour samples are
 //! the source's own, so the cutout sits exactly over the clip it came from.
-//! Times are the source's too: outside the range asked for, one empty frame is
-//! held, so a layer that plays the source plays the cutout with nothing but
-//! its media changed. A still is cut out into a PNG ([`cut_out_still`]).
+//! Times are the clip's that plays the source ([`played`]): outside the range
+//! asked for, one empty frame is held, so a layer that plays the source plays
+//! the cutout with nothing but its media changed. A still is cut out into a PNG ([`cut_out_still`]).
 
 #![allow(deprecated)]
 
-#[cfg(feature = "engine")]
+mod played;
 mod still;
-#[cfg(feature = "engine")]
 pub use still::cut_out_still;
 
 use std::path::{Path, PathBuf};
@@ -23,13 +22,15 @@ use objc2::rc::{Allocated, Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_av_foundation::*;
 use objc2_core_foundation::{CFRetained, CGAffineTransform};
-use objc2_core_media::{CMFormatDescription, CMSampleBuffer, CMTime, CMTimeRange};
+use objc2_core_media::{CMFormatDescription, CMSampleBuffer, CMTime, CMTimeRange, kCMTimePositiveInfinity};
 use objc2_core_video::*;
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSIndexSet, NSString, NSURL};
 use objc2_video_toolbox::*;
+use pm_media::interpret::Interpretation;
 
 use super::cf::{self, Dict};
 use super::pixbuf::{self, PixelBuffer, Pool};
+use played::Played;
 use crate::Error;
 use crate::settings::InputFormat;
 
@@ -55,6 +56,16 @@ pub struct Cutout {
     pub subject: Subject,
     /// The share of the picture the subject fills, on average.
     pub coverage: f64,
+    pub reading: Reading,
+}
+
+/// Where the source's Interpret Footage choices don't fit its cutout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// The `interpret` members the cutout must not take over.
+    pub dropped: &'static [&'static str],
+    /// The `fieldOrder` the source's file states, which the cutout's doesn't.
+    pub field_order: Option<&'static str>,
 }
 
 /// A mask value at or above this counts as the subject.
@@ -320,8 +331,14 @@ fn read_mask(mask: &PixelBuffer) -> Result<Mask, Error> {
 }
 
 /// `frame` with `mask` for its alpha, in a buffer from `pool`; no mask makes
-/// an empty frame.
-fn masked(frame: &PixelBuffer, mask: Option<&Mask>, deep: bool, pool: &Pool) -> Result<PixelBuffer, Error> {
+/// an empty frame. What is transparent in `frame` already stays so.
+fn masked(
+    frame: &PixelBuffer,
+    mask: Option<&Mask>,
+    deep: bool,
+    played: &Played,
+    pool: &Pool,
+) -> Result<PixelBuffer, Error> {
     let out = pool.buffer()?;
     let (w, h) = (frame.width(), frame.height());
     let alpha = mask.map(|m| m.scaled(w, h));
@@ -338,7 +355,8 @@ fn masked(frame: &PixelBuffer, mask: Option<&Mask>, deep: bool, pool: &Pool) -> 
                         let row = std::slice::from_raw_parts_mut(d.add(y * to).cast::<u16>(), w * 4);
                         row.copy_from_slice(std::slice::from_raw_parts(s.add(y * from).cast::<u16>(), w * 4));
                         for (x, px) in row.chunks_exact_mut(4).enumerate() {
-                            px[0] = alpha.as_ref().map_or(0, |a| u16::from(a[y * w + x]) * 257);
+                            let own = if played.alpha { u32::from(px[0]) } else { 65535 };
+                            px[0] = alpha.as_ref().map_or(0, |a| (own * u32::from(a[y * w + x]) / 255) as u16);
                         }
                     }
                     return Ok(());
@@ -355,6 +373,13 @@ fn masked(frame: &PixelBuffer, mask: Option<&Mask>, deep: bool, pool: &Pool) -> 
                 for y in 0..h {
                     let row = std::slice::from_raw_parts_mut(d.add(y * to), w);
                     match &alpha {
+                        Some(a) if played.alpha => {
+                            let (s, from, _) = PixelBuffer::geometry(src, true, 2);
+                            let own = std::slice::from_raw_parts(s.add(y * from), w);
+                            for ((to, &a), &own) in row.iter_mut().zip(&a[y * w..]).zip(own) {
+                                *to = (u32::from(a) * u32::from(own) / 255) as u8;
+                            }
+                        }
                         Some(a) => row.copy_from_slice(&a[y * w..][..w]),
                         None => row.fill(0),
                     }
@@ -364,6 +389,7 @@ fn masked(frame: &PixelBuffer, mask: Option<&Mask>, deep: bool, pool: &Pool) -> 
         })
     })?;
     CVBufferPropagateAttachments(&frame.0, &out.0);
+    played.tag(&out);
     out.straight_alpha();
     Ok(out)
 }
@@ -442,7 +468,15 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(path: &Path, w: u32, h: u32, deep: bool, transform: CGAffineTransform) -> Result<Self, Error> {
+    /// `ticks` a second are the source's own, so its times are kept exactly.
+    fn new(
+        path: &Path,
+        (w, h): (u32, u32),
+        deep: bool,
+        transform: CGAffineTransform,
+        ticks: i32,
+        played: &Played,
+    ) -> Result<Self, Error> {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
         let writer = unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, av(AVFileTypeQuickTimeMovie)) }
             .map_err(|e| fail("writing the cutout", e.localizedDescription()))?;
@@ -469,7 +503,7 @@ impl Writer {
             };
             settings = settings.obj(av(unsafe { AVVideoCompressionPropertiesKey }), &compression);
         }
-        let settings = settings.build();
+        let settings = played.shape(settings).build();
         cf::objc_try("AVAssetWriterInput", || unsafe {
             let input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
                 av(AVMediaTypeVideo),
@@ -477,6 +511,7 @@ impl Writer {
             );
             input.setExpectsMediaDataInRealTime(false);
             input.setTransform(transform);
+            input.setMediaTimeScale(ticks);
             let adaptor =
                 AVAssetWriterInputPixelBufferAdaptor::assetWriterInputPixelBufferAdaptorWithAssetWriterInput_sourcePixelBufferAttributes(
                     &input, None,
@@ -539,18 +574,20 @@ impl Writer {
     }
 }
 
-/// Cuts the subject out of `source` from `range.0` to `range.1` seconds and
-/// writes it to `out`, a `.mov` that must not exist yet. `progress` hears how
-/// far it is, 0 to 1. A failed or cancelled cutout leaves no file.
+/// Cuts the subject out of `source` from `range.0` to `range.1` seconds of the
+/// clip that plays it as `interp` says, and writes it to `out`, a `.mov` that
+/// must not exist yet. `progress` hears how far it is, 0 to 1. A failed or
+/// cancelled cutout leaves no file.
 pub fn cut_out(
     source: &Path,
     out: &Path,
     range: (f64, f64),
     subject: Subject,
+    interp: &Interpretation,
     progress: &dyn Fn(f64),
     stop: &dyn Fn() -> bool,
 ) -> Result<Cutout, Error> {
-    let done = write(source, out, range, subject, progress, stop);
+    let done = write(source, out, range, subject, interp, progress, stop);
     if done.is_err() {
         let _ = std::fs::remove_file(out);
     }
@@ -558,9 +595,8 @@ pub fn cut_out(
 }
 
 /// Which of the `tail` times get an empty frame: those after the last picture,
-/// `drawn`, and before the video's end, each after the one before. A picture
-/// that is the video's last gets none; a second sample at its time, or an
-/// earlier one, fails the whole movie.
+/// `drawn`, and before the video's end, each after the one before. A second
+/// sample at a picture's time, or an earlier one, fails the whole movie.
 fn empties<T>(tail: [(T, f64); 2], drawn: f64, length: f64) -> impl Iterator<Item = T> {
     let mut after = drawn;
     tail.into_iter().filter_map(move |(at, seconds)| {
@@ -572,49 +608,75 @@ fn empties<T>(tail: [(T, f64); 2], drawn: f64, length: f64) -> impl Iterator<Ite
     })
 }
 
+/// A multiple of the source's `ticks` a second fine enough for a clip whose 0
+/// is a time of its sound.
+fn fine(ticks: i32) -> i32 {
+    let ticks = ticks.max(1);
+    ticks.saturating_mul((48_000 / ticks).max(1))
+}
+
 fn write(
     source: &Path,
     out: &Path,
     range: (f64, f64),
     subject: Subject,
+    interp: &Interpretation,
     progress: &dyn Fn(f64),
     stop: &dyn Fn() -> bool,
 ) -> Result<Cutout, Error> {
     let (asset, track) = super::reader::video_track(source)
         .map_err(|_| Error::InvalidSpec("this video’s format can’t be read by macOS".into()))?;
-    let whole = unsafe { asset.duration() };
-    let length = unsafe { whole.seconds() };
+    let played = Played::of(source, interp)?;
+    let whole = played.end;
+    let length = played.rate.map_or(unsafe { whole.seconds() }, |rate| played.frames as f64 / rate);
     let (from, to) = (range.0.max(0.0), range.1.min(length));
     if from >= to {
         return Err(Error::InvalidSpec("nothing of the video is in that range".into()));
     }
     let time = |s: f64| unsafe { CMTime::with_seconds(s, 90_000) };
-    let span = |from: f64, to: f64| CMTimeRange { start: time(from), duration: time(to - from) };
+    // The file's times from a clip's, to its end when the last picture is in.
+    let span = |from: f64, to: f64| unsafe {
+        let duration = if to >= played.pictures - 1e-3 { kCMTimePositiveInfinity } else { time(to - from) };
+        let start = played.origin.add(time(from));
+        CMTimeRange { start: start.maximum(played.first), duration }
+    };
     let transform = unsafe { track.preferredTransform() };
     let turned = orientation(transform);
     let deep = is_deep(&track);
     let (read_as, write_as) = if deep {
         (InputFormat::Y416.code(), InputFormat::Y416.code())
+    } else if played.alpha {
+        (kCVPixelFormatType_420YpCbCr8VideoRange_8A_TriPlanar, kCVPixelFormatType_420YpCbCr8VideoRange_8A_TriPlanar)
     } else {
         (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8VideoRange_8A_TriPlanar)
     };
 
     let subject = match subject {
         Subject::Auto => {
-            let middle = (from + to) / 2.0;
-            let frame = Reader::new(&asset, &track, read_as, span(middle, to))?.next()?;
+            // At another rate than the file's, as far into the file.
+            let stretch = played.rate.map_or(1.0, |_| played.pictures / length);
+            let middle = (from + to) / 2.0 * stretch;
+            let frame = Reader::new(&asset, &track, read_as, span(middle, to * stretch))?.next()?;
             match frame {
-                Some((frame, ..)) if shows_people(&frame, turned)? => Subject::Person,
+                // A face on a poster is no one to cut out.
+                Some((frame, ..))
+                    if shows_people(&frame, turned)?
+                        && Finder::new(Subject::Person, turned)?.mask(&frame)?.coverage() >= NOTHING =>
+                {
+                    Subject::Person
+                }
                 _ => Subject::Object,
             }
         }
         known => known,
     };
     let finder = Finder::new(subject, turned)?;
-    let reader = Reader::new(&asset, &track, read_as, span(from, to))?;
+    let all = unsafe { CMTimeRange { start: played.first, duration: kCMTimePositiveInfinity } };
+    let reader = Reader::new(&asset, &track, read_as, if played.rate.is_some() { all } else { span(from, to) })?;
 
     let mut target: Option<(Pool, Writer)> = None;
-    let (mut frames, mut found, mut covered) = (0u64, 0u64, 0.0);
+    let (mut read, mut frames, mut found, mut covered) = (0u64, 0u64, 0u64, 0.0);
+    let mut origin = played.origin;
     // When the last picture stops, by how far apart the last two are: decoded
     // samples don't say how long they last.
     let (mut gap, mut end) = (whole, whole);
@@ -625,6 +687,7 @@ fn write(
     // waiting for the next one's.
     let mut seen: Option<Mask> = None;
     let mut waiting: Option<(PixelBuffer, CMTime)> = None;
+    let masked = |frame: &PixelBuffer, mask: Option<&Mask>, pool: &Pool| masked(frame, mask, deep, &played, pool);
     loop {
         if stop() {
             return Err(Error::Cancelled);
@@ -632,22 +695,45 @@ fn write(
         let more = autoreleasepool(|_| -> Result<bool, Error> {
             let Some((frame, at)) = reader.next()? else {
                 if let (Some((frame, at)), Some((pool, writer)), Some(mask)) = (waiting.take(), &target, &seen) {
-                    writer.append(&masked(&frame, Some(mask), deep, pool)?, at, stop)?;
+                    writer.append(&masked(&frame, Some(mask), pool)?, at, stop)?;
                 }
                 return Ok(false);
             };
-            let (w, h) = (frame.width() as u32, frame.height() as u32);
+            let number = read as f64;
+            read += 1;
+            if played.rate.is_some() && number == 0.0 {
+                origin = at;
+            }
+            let mut at = unsafe { at.subtract(origin) };
+            // One the clip never shows.
+            if unsafe { at.seconds() } < -1e-4 {
+                return Ok(true);
+            }
             if target.is_none() {
-                let pool = Pool::of(write_as, w, h)?;
-                let writer = Writer::new(out, w, h, deep, transform)?;
-                if unsafe { at.seconds() } > 0.0 {
-                    writer.append(&masked(&frame, None, deep, &pool)?, time(0.0), stop)?;
+                let size = (frame.width() as u32, frame.height() as u32);
+                let pool = Pool::of(write_as, size.0, size.1)?;
+                let writer = Writer::new(out, size, deep, transform, fine(unsafe { track.naturalTimeScale() }), &played)?;
+                if unsafe { at.seconds() } > 1e-4 {
+                    if played.holds_first && from <= 0.0 {
+                        at = time(0.0);
+                    } else {
+                        writer.append(&masked(&frame, None, &pool)?, time(0.0), stop)?;
+                    }
                 }
                 target = Some((pool, writer));
             }
             let (pool, writer) = target.as_ref().expect("made above");
-            if rate > FAST && waiting.is_none() && seen.is_some() {
+            // Frames told apart by their number are all there, empty or not.
+            let inside = played.rate.is_none_or(|rate| (number + 1.0) / rate > from && number / rate <= to);
+            if !inside {
+                if let (Some((frame, at)), Some(mask)) = (waiting.take(), seen.take()) {
+                    writer.append(&masked(&frame, Some(&mask), pool)?, at, stop)?;
+                }
+                seen = None;
+                writer.append(&masked(&frame, None, pool)?, at, stop)?;
+            } else if rate > FAST && waiting.is_none() && seen.is_some() {
                 waiting = Some((frame.clone(), at));
+                frames += 1;
             } else {
                 let mask = finder.mask(&frame)?;
                 if let (Some((frame, at)), Some(seen)) = (waiting.take(), &seen) {
@@ -655,19 +741,23 @@ fn write(
                         Some(mask) => mask,
                         None => finder.mask(&frame)?,
                     };
-                    writer.append(&masked(&frame, Some(&mask), deep, pool)?, at, stop)?;
+                    writer.append(&masked(&frame, Some(&mask), pool)?, at, stop)?;
                 }
-                writer.append(&masked(&frame, Some(&mask), deep, pool)?, at, stop)?;
+                writer.append(&masked(&frame, Some(&mask), pool)?, at, stop)?;
                 covered += mask.coverage();
                 found += 1;
+                frames += 1;
                 seen = Some(mask);
             }
-            frames += 1;
             gap = before.map_or(time(1.0 / rate), |b| unsafe { at.subtract(b) });
             end = unsafe { at.add(gap) };
             before = Some(at);
             last = Some(frame);
-            progress(((unsafe { end.seconds() } - from) / (to - from)).clamp(0.0, 1.0));
+            let done = match played.rate {
+                Some(_) => read as f64 / played.frames.max(1) as f64,
+                None => (unsafe { end.seconds() } - from) / (to - from),
+            };
+            progress(done.clamp(0.0, 1.0));
             Ok(true)
         })?;
         if !more {
@@ -677,18 +767,25 @@ fn write(
     let (Some((pool, writer)), Some(last)) = (target, last) else {
         return Err(Error::InvalidSpec("the video has no pictures in that range".into()));
     };
-    let coverage = covered / found as f64;
+    let coverage = covered / found.max(1) as f64;
     if coverage < NOTHING {
         return Err(nothing_found("shot"));
     }
-    // Two, as a movie ends a frame after its last sample.
-    let tail = [end, unsafe { whole.subtract(gap) }];
-    let drawn = before.map_or(0.0, |at| unsafe { at.seconds() });
-    for at in empties(tail.map(|at| (at, unsafe { at.seconds() })), drawn, length) {
-        writer.append(&masked(&last, None, deep, &pool)?, at, stop)?;
+    // The clip holds its last picture for as long as it lasts, and so does
+    // the cutout when it has that picture.
+    if played.rate.is_none() && to < played.pictures - 1e-3 {
+        // Two, as a movie ends a frame after its last sample.
+        let tail = [end, unsafe { whole.subtract(gap) }];
+        let drawn = before.map_or(0.0, |at| unsafe { at.seconds() });
+        for at in empties(tail.map(|at| (at, unsafe { at.seconds() })), drawn, unsafe { whole.seconds() }) {
+            writer.append(&masked(&last, None, &pool)?, at, stop)?;
+        }
+    }
+    if stop() {
+        return Err(Error::Cancelled);
     }
     writer.finish(whole)?;
-    Ok(Cutout { path: out.to_path_buf(), frames, subject, coverage })
+    Ok(Cutout { path: out.to_path_buf(), frames, subject, coverage, reading: played.reading })
 }
 
 #[cfg(test)]
@@ -706,19 +803,27 @@ mod tests {
         let times = |tail: [f64; 2], drawn, length| empties(tail.map(|t| (t, t)), drawn, length).collect::<Vec<_>>();
         // Cut out in the middle of a 10 s video at 10 fps.
         assert_eq!(times([5.0, 9.9], 4.9, 10.0), [5.0, 9.9]);
-        // Up to its last frame: nothing comes after.
+        // Almost up to its last frame: nothing fits after.
         assert!(times([10.0, 9.9], 9.9, 10.0).is_empty());
-        // The sound goes on a little longer than the picture.
-        assert_eq!(times([10.0, 9.95], 9.9, 10.05), [10.0]);
     }
 
-    /// Cut out a real video: `PM_CUTOUT_IN=clip.mov PM_CUTOUT_OUT=new.mov`.
+    /// Cut out a real video: `PM_CUTOUT_IN=clip.mov PM_CUTOUT_OUT=new.mov`,
+    /// with `PM_CUTOUT_RANGE=2,4` and an `interpret` in `PM_CUTOUT_AS`.
     #[test]
     #[ignore = "needs a video"]
     fn cuts_out_a_video() {
         let path = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+        let text = |name| std::env::var(name).ok();
+        let range = text("PM_CUTOUT_RANGE").map_or((0.0, f64::INFINITY), |r| {
+            let (from, to) = r.split_once(',').unwrap();
+            (from.parse().unwrap(), to.parse().unwrap())
+        });
+        let mut interp = text("PM_CUTOUT_AS")
+            .map(|i| Interpretation::from_json(&serde_json::from_str(&i).unwrap()).0)
+            .unwrap_or_default();
+        interp.clip = pm_media::clip::ClipTiming::of_asset(text("PM_CUTOUT_LEGACY").is_none().then_some(2.0));
         let made = cut_out(
-            &path("PM_CUTOUT_IN"), &path("PM_CUTOUT_OUT"), (0.0, f64::INFINITY), Subject::Auto, &|_| {}, &|| false,
+            &path("PM_CUTOUT_IN"), &path("PM_CUTOUT_OUT"), range, Subject::Auto, &interp, &|_| {}, &|| false,
         );
         println!("{made:?}");
         made.unwrap();

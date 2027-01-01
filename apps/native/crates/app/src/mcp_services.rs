@@ -2676,6 +2676,9 @@ impl MediaImporter for EngineJobs {
                 video.and_then(|v| pm_media::interpret::camera_log_record(&v.color)),
             );
         }
+        if let Some(source) = &request.cut_out_of {
+            pm_builtins::media_import::read_as_source(&mut metadata, source);
+        }
         let (layer, place, report) = placement(&id)?
             .map_or((None, vec![], None), |(layer, command, report)| {
                 (Some(layer), vec![command], report)
@@ -3564,15 +3567,19 @@ impl EngineHook for EngineJobs {
         };
         let source = self.original(request)?;
         let stop = || stop.now();
-        let made = match request.asset.as_ref().filter(|a| a["kind"] == "image") {
-            Some(still) => cut_out_still(&source, out, subject, crate::cutout::rendition(still), &stop),
-            None => cut_out(&source, out, range, subject, progress, &stop),
+        let record = request.asset.clone().unwrap_or_default();
+        let interp = crate::cutout::interpretation(&record);
+        let made = if record["kind"] == "image" {
+            cut_out_still(&source, out, subject, &interp, &stop)
+        } else {
+            cut_out(&source, out, range, subject, &interp, progress, &stop)
         }
         .map_err(|e| Error::invalid(format!("Couldn’t cut out the subject. {}", reason(&e))))?;
         Ok(pm_mcp::services::Cutout {
             person: made.subject == Subject::Person,
             coverage: made.coverage,
             frames: made.frames,
+            source: crate::cutout::source_record(&record, &made.reading),
         })
     }
     fn probe(&self, request: &MediaRequest, _: &MediaSource) -> Result<Probe> {
@@ -5670,6 +5677,7 @@ mod relink_tests {
                 expected_fingerprint: None,
                 writer: 1,
                 sequence: None,
+                cut_out_of: None,
                 svg: None,
             })
         };
@@ -5771,6 +5779,7 @@ mod relink_tests {
                 expected_fingerprint: None,
                 writer: 1,
                 sequence: None,
+                cut_out_of: None,
                 svg: None,
             })
             .unwrap()

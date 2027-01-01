@@ -67,7 +67,10 @@ impl McpSession {
         };
         // Work the person did meanwhile is where the project is now.
         self.dispatch("get_timeline", &json!({"limit":1}))?;
-        let added = self.dispatch("import_media", &json!({"path":file}))?;
+        self.cut_out_of = Some(made.source);
+        let added = self.dispatch("import_media", &json!({"path":file}));
+        self.cut_out_of = None;
+        let added = added?;
         Ok(json!({
             "assetId": added["assetId"],
             "subject": if made.person { "person" } else { "object" },

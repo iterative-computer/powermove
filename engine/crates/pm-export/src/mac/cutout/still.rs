@@ -6,11 +6,13 @@ use std::path::Path;
 
 use objc2_core_video::kCVPixelFormatType_32BGRA;
 use pm_media::frame::Layout;
-use pm_media::image::{self, ImageColor, Rendition, StillImage, imageio};
+use pm_media::image::icc::IccClass;
+use pm_media::image::{self, ImageColor, StillImage, imageio};
+use pm_media::interpret::{AlphaChoice, Interpretation};
 use pm_media::pool::FramePool;
 use pm_protocol::color::{AlphaMode, Transfer};
 
-use super::{Cutout, Finder, NOTHING, Subject, fail};
+use super::{Cutout, Finder, NOTHING, Reading, Subject, fail};
 use crate::Error;
 use crate::mac::pixbuf::{PixelBuffer, Pool};
 
@@ -18,18 +20,25 @@ use crate::mac::pixbuf::{PixelBuffer, Pool};
 const GAMMA: f32 = 0.45455;
 /// Linear light this far above white still counts as white.
 const WHITE: f32 = 1.001;
+/// Linear Rec.709 to BT.2020, and BT.2020's chromaticities with D65: wide
+/// enough for the inks and Lab colours that sRGB leaves out.
+const TO_2020: [[f32; 3]; 3] =
+    [[0.627_404, 0.329_283, 0.043_313], [0.069_097, 0.919_540, 0.011_362], [0.016_391, 0.088_013, 0.895_595]];
+const BT2020: [f32; 8] = [0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329];
 
 /// Cuts the subject out of the picture at `source` and writes it to `out`, a
 /// `.png` that must not exist yet. [`Subject::Auto`] is what the system's own
-/// Copy Subject takes, people or not. A failed cutout leaves no file.
+/// Copy Subject takes, people or not. The picture is read as `interp` says,
+/// its alpha and gain map for good: the cutout has neither choice left. A
+/// failed cutout leaves no file.
 pub fn cut_out_still(
     source: &Path,
     out: &Path,
     subject: Subject,
-    rendition: Rendition,
+    interp: &Interpretation,
     stop: &dyn Fn() -> bool,
 ) -> Result<Cutout, Error> {
-    let picture = Picture::read(source, rendition)?;
+    let picture = Picture::read(source, interp)?;
     let frame = picture.frame()?;
     let tried: &[Subject] = match subject {
         Subject::Auto => &[Subject::Object, Subject::Person],
@@ -53,7 +62,7 @@ pub fn cut_out_still(
             let _ = std::fs::remove_file(out);
         }
         written?;
-        return Ok(Cutout { path: out.to_path_buf(), frames: 1, subject, coverage });
+        return Ok(Cutout { path: out.to_path_buf(), frames: 1, subject, coverage, reading: Reading::default() });
     }
     Err(super::nothing_found("picture"))
 }
@@ -69,36 +78,70 @@ struct Picture {
 }
 
 impl Picture {
-    fn read(source: &Path, rendition: Rendition) -> Result<Self, Error> {
+    fn read(source: &Path, interp: &Interpretation) -> Result<Self, Error> {
         let unread = |e| fail("reading the image", e);
         let pool = FramePool::new(0);
-        let mut still = image::read_with(source, &pool, rendition).map_err(unread)?;
+        let mut still = image::read_with(source, &pool, interp.gain_map.unwrap_or_default()).map_err(unread)?;
         if still.frame.format.layout != Layout::Rgba {
             still = imageio::read_still(source, &pool, still.format, false).map_err(unread)?;
         }
-        Self::of(&still)
+        Self::of(&still, interp)
     }
 
-    fn of(still: &StillImage) -> Result<Self, Error> {
+    fn of(still: &StillImage, interp: &Interpretation) -> Result<Self, Error> {
         let mut rgba = imageio::rgba_unit(&still.frame).map_err(|e| fail("reading the image", e))?;
         let (mut w, mut h) = (still.frame.format.width, still.frame.format.height);
         if !still.oriented {
             (rgba, w, h) = image::orient(&rgba, w, h, 4, still.orientation);
         }
+        // A picture without alpha is opaque whatever was chosen for it.
+        let alpha = match interp.alpha.filter(|_| still.color.alpha != AlphaMode::Opaque) {
+            None => still.color.alpha,
+            Some(AlphaChoice::Ignore) => AlphaMode::Opaque,
+            Some(AlphaChoice::Straight) => AlphaMode::Straight,
+            Some(AlphaChoice::Premultiplied) => AlphaMode::Premultiplied,
+            Some(AlphaChoice::PremultipliedWithColor) => {
+                AlphaMode::PremultipliedWithColor { matte: interp.alpha_matte }
+            }
+        };
+        let matte = match alpha {
+            AlphaMode::PremultipliedWithColor { matte } => matte.map(|v| v as f32),
+            _ => [0.0; 3],
+        };
         for px in rgba.chunks_exact_mut(4) {
-            match still.color.alpha {
+            match alpha {
                 AlphaMode::Opaque => px[3] = 1.0,
                 AlphaMode::Straight => {}
                 _ if px[3] > 0.0 => {
                     let a = px[3];
-                    px[..3].iter_mut().for_each(|v| *v /= a);
+                    px[..3].iter_mut().zip(matte).for_each(|(v, m)| *v = (*v - m * (1.0 - a)) / a);
                 }
                 _ => {}
             }
         }
         let mut color = still.color.clone();
-        if color.transfer == Transfer::Linear && color.icc.is_none() && color.cicp.is_none() {
-            if rgba.chunks_exact(4).any(|px| px[3] > 0.0 && px[..3].iter().any(|&v| v > WHITE)) {
+        // Converted to linear light as it was read; the profile is spent.
+        let converted = color.icc_class == Some(IccClass::ConvertedToSrgb);
+        if converted {
+            (color.icc, color.icc_class) = (None, None);
+            if interp.primaries.is_none() && interp.transfer.is_none() {
+                for px in rgba.chunks_exact_mut(4) {
+                    let light = [px[0], px[1], px[2]];
+                    for (to, row) in px.iter_mut().zip(TO_2020) {
+                        *to = row.iter().zip(light).map(|(m, v)| m * v).sum();
+                    }
+                }
+                color.chromaticities = Some(BT2020);
+            }
+        }
+        // A curve chosen for the samples is read into them as they are.
+        if color.transfer == Transfer::Linear
+            && color.icc.is_none()
+            && color.cicp.is_none()
+            && interp.transfer.is_none()
+        {
+            if !converted
+                && rgba.chunks_exact(4).any(|px| px[3] > 0.0 && px[..3].iter().any(|&v| v > WHITE)) {
                 return Err(Error::InvalidSpec(
                     "this image is brighter than white in places, which a cutout can’t keep".into(),
                 ));
@@ -208,7 +251,7 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("pm-cutout-{}-{n}.png", std::process::id()));
-        Picture::of(still).unwrap().write(&path, mask).unwrap();
+        Picture::of(still, &Interpretation::default()).unwrap().write(&path, mask).unwrap();
         let read = image::read(&path, &FramePool::new(0)).unwrap();
         std::fs::remove_file(&path).unwrap();
         let px = imageio::rgba_unit(&read.frame).unwrap();
@@ -249,7 +292,49 @@ mod tests {
             assert!((v.powf(1.0 / gamma) - was).abs() < 1e-4, "{v} {was}");
         }
         let bright = [4.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        assert!(Picture::of(&still(Rgba::F32(&bright), 32, true, color(AlphaMode::Opaque))).is_err());
+        assert!(Picture::of(&still(Rgba::F32(&bright), 32, true, color(AlphaMode::Opaque)), &Interpretation::default()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reading {
+    use super::*;
+    use pm_media::image::Rgba;
+
+    fn picture(px: [f32; 4], alpha: AlphaMode, class: Option<IccClass>, interpret: serde_json::Value) -> Picture {
+        let color = ImageColor {
+            icc: class.map(|_| vec![0; 128]),
+            icc_class: class,
+            ..ImageColor::plain(Transfer::Linear, alpha)
+        };
+        let still = StillImage {
+            frame: image::pool_rgba(&FramePool::new(0), 1, 1, Rgba::F32(&px), false, 32, "test".into()).unwrap(),
+            format: image::ImageFormat::Tiff,
+            backend: image::ImageBackend::ImageCrate,
+            bit_depth: 32,
+            float: true,
+            color,
+            orientation: 1,
+            oriented: true,
+        };
+        Picture::of(&still, &Interpretation::from_json(&interpret).0).unwrap()
+    }
+
+    #[test]
+    fn a_picture_converted_from_inks_drops_its_profile_and_keeps_its_light() {
+        let gray = [0.2, 0.2, 0.2, 1.0];
+        let made = picture(gray, AlphaMode::Opaque, Some(IccClass::ConvertedToSrgb), serde_json::json!({}));
+        assert!(made.color.icc.is_none() && made.color.chromaticities == Some(BT2020));
+        assert!(made.rgba[..3].iter().all(|v| (v.powf(1.0 / GAMMA) - 0.2).abs() < 1e-3), "{:?}", made.rgba);
+    }
+
+    #[test]
+    fn a_chosen_curve_and_alpha_are_read_into_the_samples() {
+        let px = [0.25, 0.5, 0.125, 0.5];
+        let read = |interpret| picture(px, AlphaMode::Straight, None, interpret).rgba;
+        assert_eq!(read(serde_json::json!({"transfer":"displayE"})), px);
+        assert_eq!(read(serde_json::json!({"transfer":"linear","alpha":"ignore"}))[3], 1.0);
+        assert_eq!(read(serde_json::json!({"transfer":"linear","alpha":"premultiplied"})), [0.5, 1.0, 0.25, 0.5]);
     }
 }
 
@@ -259,7 +344,7 @@ mod tests {
 #[ignore = "needs a picture"]
 fn cuts_out_a_picture() {
     let path = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
-    let made = cut_out_still(&path("PM_CUTOUT_IN"), &path("PM_CUTOUT_OUT"), Subject::Auto, Rendition::Hdr, &|| false);
+    let made = cut_out_still(&path("PM_CUTOUT_IN"), &path("PM_CUTOUT_OUT"), Subject::Auto, &Interpretation::default(), &|| false);
     println!("{made:?}");
     made.unwrap();
 }

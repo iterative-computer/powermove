@@ -31,7 +31,7 @@ impl EngineHook for Scissors {
         std::fs::write(out, "movie").unwrap();
         progress(1.);
         self.0.lock().unwrap().push((from, to, subject.into()));
-        Ok(Cutout { person: true, coverage: 0.25, frames: 60 })
+        Ok(Cutout { person: true, coverage: 0.25, frames: 60, source: asset.clone() })
     }
 }
 /// The cutout is in the project already: importing it finds it.
@@ -41,6 +41,9 @@ impl MediaImporter for Shelf {
         let name = r.path.file_name().unwrap().to_str().unwrap();
         assert!(["talk cutout.mov", "photo cutout.png"].contains(&name), "{name}");
         assert_eq!(std::fs::read(&r.path).unwrap(), b"movie");
+        // Read as the media it was cut out of.
+        let source = r.cut_out_of.as_ref().unwrap();
+        assert_eq!(name.split(' ').next().unwrap(), source["id"].as_str().unwrap());
         let FrozenProject { revision, .. } = r.frozen;
         Ok(ImportedMedia {
             status: "already_available",

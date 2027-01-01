@@ -10,9 +10,9 @@ use crate::{
 };
 use gpui::Context;
 use pm_builtins::media_import::{CutoutOf, ImportRequest};
-use pm_export::mac::cutout::{Subject, cut_out, cut_out_still, reason};
+use pm_export::mac::cutout::{Reading, Subject, cut_out, cut_out_still, reason};
 use pm_kernel::Published;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -26,7 +26,6 @@ use std::{
 const MARGIN: f64 = 0.1;
 /// How long a still's turn counts for beside a video's seconds.
 const STILL: f64 = 1.;
-const SWITCHED: &str = "The project changed before the cutout was ready.";
 
 /// The cutout being made; dropped with its window, it stops.
 pub struct Running(Arc<AtomicBool>);
@@ -84,15 +83,12 @@ fn clips(published: &Published, ids: &[String]) -> Result<Vec<Clip>, String> {
             .and_then(|r| r.get("assets")?.get(asset))
             .and_then(|a| serde_json::from_str(&pm_model::json::to_canonical_string(&a.to_value())).ok())
             .unwrap_or(Value::Null);
-        let name = layer["name"].as_str().unwrap_or("Clip").to_owned();
+        let name = layer["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Clip").to_owned();
         if record["imageSequence"].is_object() {
             return Err(format!("“{name}” is an image sequence, which can’t be cut out yet."));
         }
         let shown = if !video {
             None
-        } else if !record["interpret"]["frameRate"].is_null() {
-            // Played at another rate than the file's, its times are not the file's.
-            Some((0., f64::INFINITY))
         } else {
             let target: Vec<Target> = crate::captions_generate::targets(&comp, &[id.to_owned()]);
             let target = target.first().ok_or("That clip has no media.")?;
@@ -104,9 +100,12 @@ fn clips(published: &Published, ids: &[String]) -> Result<Vec<Clip>, String> {
     Ok(out)
 }
 
-/// Whether `now` shows nothing but what was cut out of `cut`.
+/// Whether `now` shows nothing but what was cut out of `cut`: the same file,
+/// read the same way, and no more of it.
 fn covered(cut: &Clip, now: &Clip) -> bool {
+    let media = |clip: &Clip| ["fingerprint", "interpret"].map(|key| clip.record[key].clone());
     cut.asset == now.asset
+        && media(cut) == media(now)
         && match (cut.shown, now.shown) {
             (Some(cut), Some(now)) => now.0 >= cut.0 - MARGIN && now.1 <= cut.1 + MARGIN,
             (None, None) => true,
@@ -128,50 +127,99 @@ enum Failure {
     Said(String),
 }
 
-/// Cuts every clip out into `folder`, `progress` hearing the share done.
+/// A clip's cutout, and the record its file is read by.
+struct Made {
+    path: PathBuf,
+    source: Value,
+}
+
+/// Cuts every clip out into `folder`, `progress` hearing the share done. One
+/// that can't be cut out doesn't cost the others.
 fn cut(
     clips: &[Clip],
     files: &std::collections::BTreeMap<String, PathBuf>,
     folder: &Path,
     progress: &dyn Fn(f64),
     stop: &dyn Fn() -> bool,
-) -> Result<Vec<PathBuf>, Failure> {
+) -> Result<Vec<Result<Made, String>>, Failure> {
     let total: f64 = clips.iter().map(seconds).sum();
     let mut done = 0.;
     let mut made = vec![];
     for (n, clip) in clips.iter().enumerate() {
-        let failed = |why: String| Failure::Said(format!("Couldn’t cut out “{}”. {why}", clip.name));
-        let source = files.get(&clip.asset).ok_or_else(|| {
-            failed("Its media is offline. Relink it first.".into())
-        })?;
-        let file = clip.record["name"].as_str().unwrap_or(&clip.name);
-        let stem = Path::new(file).file_stem().map_or(file.into(), |s| s.to_string_lossy());
-        // Two clips of one file have cutouts of one name.
-        let folder = folder.join(n.to_string());
-        std::fs::create_dir(&folder).map_err(|e| failed(e.to_string()))?;
-        let out = |kind: &str| folder.join(format!("{} cutout.{kind}", stem.replace(['/', ':'], "-")));
         let share = seconds(clip);
-        let result = match clip.shown {
-            Some((from, to)) => {
-                let range = ((from - MARGIN).max(0.), to + MARGIN);
-                let progress = |p: f64| progress((done + share * p) / total);
-                cut_out(source, &out("mov"), range, Subject::Auto, &progress, stop)
-            }
-            None => cut_out_still(source, &out("png"), Subject::Auto, rendition(&clip.record), stop),
-        };
-        made.push(result.map_err(|e| match e {
-            pm_export::Error::Cancelled => Failure::Cancelled,
-            e => failed(reason(&e)),
-        })?.path);
+        let progress_in = |p: f64| progress((done + share * p) / total);
+        made.push(match cut_one(clip, files, &folder.join(n.to_string()), &progress_in, stop) {
+            Err(Failure::Cancelled) => return Err(Failure::Cancelled),
+            Err(Failure::Said(why)) => Err(format!("Couldn’t cut out “{}”. {why}", clip.name)),
+            Ok(made) => Ok(made),
+        });
         done += share;
         progress(done / total);
     }
     Ok(made)
 }
 
-/// The picture of a still with a gain map that the project shows.
-pub(crate) fn rendition(record: &Value) -> pm_media::image::Rendition {
-    serde_json::from_value(record["interpret"]["gainMap"].clone()).unwrap_or_default()
+/// Two clips of one file have cutouts of one name, so each has a folder.
+fn cut_one(
+    clip: &Clip,
+    files: &std::collections::BTreeMap<String, PathBuf>,
+    folder: &Path,
+    progress: &dyn Fn(f64),
+    stop: &dyn Fn() -> bool,
+) -> Result<Made, Failure> {
+    let source = files
+        .get(&clip.asset)
+        .ok_or_else(|| Failure::Said("Its media is offline. Relink it first.".into()))?;
+    let file = clip.record["name"].as_str().unwrap_or(&clip.name);
+    let stem = Path::new(file).file_stem().map_or(file.into(), |s| s.to_string_lossy());
+    std::fs::create_dir(folder).map_err(|e| Failure::Said(e.to_string()))?;
+    let out = |kind: &str| folder.join(format!("{} cutout.{kind}", stem.replace(['/', ':'], "-")));
+    let interp = interpretation(&clip.record);
+    let made = match clip.shown {
+        Some((from, to)) => {
+            let range = ((from - MARGIN).max(0.), to + MARGIN);
+            cut_out(source, &out("mov"), range, Subject::Auto, &interp, progress, stop)
+        }
+        None => cut_out_still(source, &out("png"), Subject::Auto, &interp, stop),
+    }
+    .map_err(|e| match e {
+        pm_export::Error::Cancelled => Failure::Cancelled,
+        e => Failure::Said(reason(&e)),
+    })?;
+    Ok(Made { path: made.path, source: source_record(&clip.record, &made.reading) })
+}
+
+/// How the project reads the media of an asset `record`.
+pub(crate) fn interpretation(record: &Value) -> pm_media::interpret::Interpretation {
+    pm_model::json::parse(&record.to_string())
+        .ok()
+        .and_then(|value| pm_render::footage::interpretation(&pm_model::Node::from_value(value, 0)))
+        .unwrap_or_default()
+}
+
+/// The source's `record` as its cutout is read by it
+/// (`pm_builtins::media_import::read_as_source`).
+pub(crate) fn source_record(record: &Value, reading: &Reading) -> Value {
+    let mut source = record.clone();
+    if let Some(interpret) = source.get_mut("interpret").and_then(Value::as_object_mut) {
+        interpret.retain(|key, _| !reading.dropped.contains(&key.as_str()));
+    }
+    // The cutout's file can't say its fields are woven.
+    if let Some(order) = reading.field_order
+        && source["interpret"]["fieldOrder"].as_str().is_none_or(|o| o == "auto")
+    {
+        source["interpret"]["fieldOrder"] = json!(order);
+    }
+    source
+}
+
+/// What was done, and what wasn't, in a sentence or two.
+fn summary(done: &[&str], failed: &[String]) -> String {
+    let did = match done {
+        [one] => format!("Cut out the subject of “{one}”"),
+        _ => format!("Cut out the subjects of {} clips", done.len()),
+    };
+    if failed.is_empty() { did } else { format!("{did}. {}", failed.join(" ")) }
 }
 
 fn status(name: &str, done: f64) -> pm_shell::TaskStatus {
@@ -231,21 +279,31 @@ impl Controller {
         let (profile, doc) = (self.profile.clone(), published.snapshot.doc_id);
         let (row, at) = (task.clone(), folder.path().to_owned());
         let asked = clips.clone();
+        let stop = cancel.clone();
         let job = cx.background_executor().spawn(async move {
             let files = originals(&published, &profile);
             let progress = |p: f64| {
                 share.store((p * 1000.) as u32, Ordering::Release);
                 row.progress((p * total as f64) as u64, total);
             };
-            cut(&asked, &files, &at, &progress, &|| cancel.load(Ordering::Acquire))
+            cut(&asked, &files, &at, &progress, &|| stop.load(Ordering::Acquire))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
+            // Dropped with its window, the row says it was cancelled.
             let task = Arc::try_unwrap(task).ok();
             let _ = this.update(cx, |v, cx| {
-                v.cutting = None;
-                v.host.borrow_mut().set_task(None);
-                let result = result.and_then(|files| v.still_covered(doc, &clips).map(|()| files));
+                // Another project's cutout may be running by now.
+                if v.cutting.as_ref().is_some_and(|r| Arc::ptr_eq(&r.0, &cancel)) {
+                    v.cutting = None;
+                    v.host.borrow_mut().set_task(None);
+                }
+                let gone = v.published.as_ref().is_none_or(|p| p.snapshot.doc_id != doc);
+                let result = match result {
+                    // Pressed as the last file was being written.
+                    _ if cancel.load(Ordering::Acquire) || gone => Err(Failure::Cancelled),
+                    result => result.and_then(|made| v.still_covered(&clips, made)),
+                };
                 if let Some(task) = task {
                     task.finish(match &result {
                         Ok(_) => Ok(()),
@@ -254,27 +312,29 @@ impl Controller {
                     });
                 }
                 match result {
-                    Ok(paths) => {
-                        let note = match clips.as_slice() {
-                            [one] => format!("Cut out the subject of “{}”", one.name),
-                            _ => format!("Cut out the subjects of {} clips", clips.len()),
-                        };
+                    Ok((made, failed)) => {
+                        let names: Vec<&str> = made.iter().map(|(clip, _)| clip.name.as_str()).collect();
+                        let note = summary(&names, &failed);
+                        for why in &failed {
+                            v.errors.borrow_mut().push("Cut Out Subject", why);
+                        }
                         v.import(
                             ImportRequest {
-                                paths,
+                                paths: made.iter().map(|(_, made)| made.path.clone()).collect(),
                                 // Beside the media it was cut out of.
-                                folder: clips[0].record["folder"].as_str().map(str::to_owned),
+                                folder: made[0].0.record["folder"].as_str().map(str::to_owned),
                                 staged: Some(folder),
                                 note: Some(note),
-                                cutouts: clips
+                                cutouts: made
                                     .into_iter()
-                                    .map(|c| CutoutOf { layer: c.layer, source: c.record })
+                                    .map(|(clip, made)| CutoutOf { layer: clip.layer, source: made.source })
                                     .collect(),
                                 ..Default::default()
                             },
                             cx,
                         );
                     }
+                    Err(Failure::Cancelled) if gone => {}
                     Err(Failure::Cancelled) => v.note("Cut Out Subject was cancelled.".into(), cx),
                     Err(Failure::Said(why)) => {
                         v.errors.borrow_mut().push("Cut Out Subject", &why);
@@ -287,22 +347,17 @@ impl Controller {
         .detach();
     }
 
-    /// The clips may have been edited while their subjects were found: each
-    /// has to still show only what was cut out.
-    fn still_covered(&self, doc: u64, cut: &[Clip]) -> Result<(), Failure> {
-        let said = |why: &str| Failure::Said(why.to_owned());
-        let published = self.published.as_ref().filter(|p| p.snapshot.doc_id == doc).ok_or(said(SWITCHED))?;
+    /// The cutouts to add, each with its clip, and why the rest aren't. A clip
+    /// may have been edited while its subject was found: it has to still show
+    /// only what was cut out.
+    fn still_covered(
+        &self,
+        cut: &[Clip],
+        made: Vec<Result<Made, String>>,
+    ) -> Result<(Vec<(Clip, Made)>, Vec<String>), Failure> {
         let ids: Vec<String> = cut.iter().map(|c| c.layer.clone()).collect();
-        let now = clips(published, &ids).map_err(Failure::Said)?;
-        for clip in cut {
-            if !now.iter().any(|n| n.layer == clip.layer && covered(clip, n)) {
-                return Err(Failure::Said(format!(
-                    "“{}” was changed while its subject was being cut out. Cut it out again.",
-                    clip.name
-                )));
-            }
-        }
-        Ok(())
+        let now = self.published.as_ref().map_or(Ok(vec![]), |p| clips(p, &ids)).map_err(Failure::Said)?;
+        keep(cut, &now, made)
     }
 
     /// The toolbar's pill while a cutout runs; an import's own comes first.
@@ -332,10 +387,30 @@ impl Controller {
     }
 }
 
+/// [`Controller::still_covered`], with the clips as they are `now`. Nothing to
+/// add is a failure that says why.
+fn keep(
+    cut: &[Clip],
+    now: &[Clip],
+    made: Vec<Result<Made, String>>,
+) -> Result<(Vec<(Clip, Made)>, Vec<String>), Failure> {
+    let (mut kept, mut failed) = (vec![], vec![]);
+    for (clip, made) in cut.iter().zip(made) {
+        match made {
+            Ok(_) if !now.iter().any(|n| n.layer == clip.layer && covered(clip, n)) => failed.push(format!(
+                "“{}” was changed while its subject was being cut out. Cut it out again.",
+                clip.name
+            )),
+            Ok(made) => kept.push((clip.clone(), made)),
+            Err(why) => failed.push(why),
+        }
+    }
+    if kept.is_empty() { Err(Failure::Said(failed.join(" "))) } else { Ok((kept, failed)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn clip(asset: &str, shown: Option<(f64, f64)>) -> Clip {
         Clip { layer: "a".into(), name: "Talk".into(), asset: asset.into(), record: json!({"dur": 20}), shown }
@@ -350,6 +425,39 @@ mod tests {
         assert!(!covered(&cut, &clip("talk", Some((4., 9.)))));
         assert!(!covered(&cut, &clip("other", Some((4., 8.)))));
         assert!(covered(&clip("photo", None), &clip("photo", None)));
+        // Replace Footage keeps the asset's id; Interpret Footage its file.
+        for change in [json!({"fingerprint":"new"}), json!({"interpret":{"frameRate":24}})] {
+            let mut now = clip("talk", Some((5., 7.)));
+            now.record.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(!covered(&cut, &now));
+        }
+    }
+
+    #[test]
+    fn one_clip_that_fails_or_is_edited_does_not_cost_the_others() {
+        let named = |name: &str, shown| Clip { layer: name.into(), name: name.into(), ..clip("talk", Some(shown)) };
+        let cut = [named("a", (1., 2.)), named("b", (1., 2.)), named("c", (1., 2.))];
+        let now = [named("a", (1., 2.)), named("b", (1., 9.)), named("c", (1., 2.))];
+        let made = || Ok(Made { path: "x.mov".into(), source: json!({}) });
+        let Ok((kept, failed)) = keep(&cut, &now, vec![made(), made(), Err("No “c”.".into())]) else {
+            panic!("one is left");
+        };
+        assert_eq!(kept.iter().map(|(c, _)| c.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        let said = summary(&["a"], &failed);
+        assert!(said.starts_with("Cut out the subject of “a”. “b” was changed") && said.ends_with("No “c”."), "{said}");
+        let Err(Failure::Said(why)) = keep(&cut[1..2], &[], vec![made()]) else { panic!("nothing is left") };
+        assert!(why.contains("“b” was changed"), "{why}");
+    }
+
+    #[test]
+    fn a_cutout_takes_over_only_the_choices_that_fit_it() {
+        let record = json!({"interpret":{"range":"full","frameRate":24}});
+        let full = Reading { dropped: &["range"], field_order: Some("topFirst") };
+        assert_eq!(source_record(&record, &full)["interpret"], json!({"frameRate":24,"fieldOrder":"topFirst"}));
+        let chosen = json!({"interpret":{"fieldOrder":"progressive"}});
+        assert_eq!(source_record(&chosen, &full), chosen);
+        assert_eq!(source_record(&json!({}), &Reading::default()), json!({}));
+        assert!(interpretation(&record).frame_rate.is_some());
     }
 
     #[test]
@@ -379,10 +487,10 @@ mod tests {
         let ids = |ids: &[&str]| ids.iter().map(|i| (*i).to_owned()).collect::<Vec<_>>();
         let found = clips(&desk.published(), &ids(&["talk", "photo", "locked", "slow", "sound"])).unwrap();
         let shown: Vec<_> = found.iter().map(|c| (c.layer.as_str(), c.shown)).collect();
-        // Double speed from 1.5 s in; an interpreted rate takes the whole file.
+        // Double speed from 1.5 s in, an interpreted rate's seconds too.
         assert_eq!(
             shown,
-            [("photo", None), ("talk", Some((1.5, 9.5))), ("slow", Some((0., f64::INFINITY)))]
+            [("photo", None), ("talk", Some((1.5, 9.5))), ("slow", Some((1.5, 9.5)))]
         );
         assert_eq!(clips(&desk.published(), &ids(&["locked", "sound"])), Ok(vec![]));
         assert!(clips(&desk.published(), &ids(&["frames"])).unwrap_err().contains("image sequence"));
