@@ -171,9 +171,12 @@ impl Layer {
             all.push((id, cx.weak_entity()));
         });
         // The window closed with cards on it: none of them will be answered.
-        cx.on_release(move |_, _| {
-            let (gone, kept): (Vec<_>, Vec<_>) =
-                STANDING.take().into_iter().partition(|card| card.window == window);
+        // Only its own: a question may already stand in the next layer.
+        cx.on_release(move |layer, _| {
+            let (gone, kept): (Vec<_>, Vec<_>) = STANDING
+                .take()
+                .into_iter()
+                .partition(|card| layer.cards.iter().any(|own| own.id == card.id));
             STANDING.set(kept);
             gone.iter().for_each(|card| (card.end)());
         })
