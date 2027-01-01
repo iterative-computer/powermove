@@ -19,7 +19,7 @@ use std::{
 mod menu_bar;
 mod palette;
 pub(crate) mod popup;
-mod preferences;
+pub(crate) mod preferences;
 mod tabs;
 mod title_bar;
 mod toolbar;

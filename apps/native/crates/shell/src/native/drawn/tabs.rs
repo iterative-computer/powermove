@@ -1065,6 +1065,7 @@ impl Chrome {
         } else {
             d
         };
+        let d = self.placed(d, &id);
         // The close button is there while the pointer is on the tab, always
         // at the same place.
         d.when(over > 0.01, |d| {
