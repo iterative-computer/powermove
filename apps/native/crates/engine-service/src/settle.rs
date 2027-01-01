@@ -31,7 +31,7 @@
 
 use crate::render::{FrameSpec, Scene};
 use anyhow::Result;
-use pm_gpu::bridge_out::surface::ExportedSurface;
+use crate::screen::Surface;
 use pm_render::slices::{Gate, Slices};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -105,7 +105,7 @@ pub(crate) struct Job {
     pub spec: FrameSpec,
     pub request: pm_render::RenderRequest,
     /// Where it is drawn: the viewer engine's surface, on the shared device.
-    pub surface: Arc<ExportedSurface>,
+    pub surface: Arc<Surface>,
     pub resources: Arc<crate::resources::ResourceSnapshot>,
     pub compat: Option<Arc<crate::compat::CompatStore>>,
     pub fonts: Option<pm_render::text::host::RenderFonts>,
@@ -143,7 +143,7 @@ pub(crate) struct Timing {
 pub(crate) struct Settled {
     pub key: crate::policy::CacheKey,
     pub scene: Scene,
-    pub surface: Arc<ExportedSurface>,
+    pub surface: Arc<Surface>,
     pub outcome: Outcome,
     /// The font registry generation it was drawn with.
     pub fonts: Option<u64>,
@@ -215,7 +215,7 @@ struct Shared {
     inflight: Mutex<Option<Owed>>,
 }
 /// A picture sent to the thread: its key, scene and surface, and when.
-type Owed = (crate::policy::CacheKey, Scene, Arc<ExportedSurface>, f64);
+type Owed = (crate::policy::CacheKey, Scene, Arc<Surface>, f64);
 impl Shared {
     /// The thread is ending: the picture it owes fails with `why`.
     fn end(&self, why: &str, waker: &Waker) {
@@ -383,6 +383,7 @@ fn run(
 ) {
     // Below the worker's frames, which a person watches land; above jobs.
     // SAFETY: affects only the calling thread.
+    #[cfg(target_os = "macos")]
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
@@ -404,7 +405,7 @@ fn run(
             Ok(message) => message,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if !std::mem::replace(&mut idle, true) {
-                    objc2::rc::autoreleasepool(|_| {
+                    pm_gpu::autoreleasepool(|| {
                         renderer.clear_draw_reuse();
                         renderer.release_idle_targets();
                         renderer.release_idle_media();
@@ -429,7 +430,7 @@ fn run(
         idle = false;
         match message {
             Message::Forget => {
-                objc2::rc::autoreleasepool(|_| renderer.release_project_memory());
+                pm_gpu::autoreleasepool(|| renderer.release_project_memory());
                 renderer.set_text_fonts(None);
                 configure(&mut renderer, budget);
                 (document, fonts) = (None, None);
@@ -439,7 +440,7 @@ fn run(
                 configure(&mut renderer, budget);
             }
             Message::Release => {
-                objc2::rc::autoreleasepool(|_| {
+                pm_gpu::autoreleasepool(|| {
                     renderer.clear_draw_reuse();
                     renderer.release_idle_targets();
                     renderer.release_idle_media();
@@ -455,7 +456,7 @@ fn run(
                 // A release asked before this picture is not about it.
                 shared.abort.store(false, Ordering::Release);
                 let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    objc2::rc::autoreleasepool(|_| {
+                    pm_gpu::autoreleasepool(|| {
                         draw(
                             &mut renderer,
                             &mut document,

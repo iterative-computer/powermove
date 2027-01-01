@@ -451,6 +451,7 @@ fn a_graded_frame_is_the_same_in_the_viewer_the_cache_the_scopes_and_the_export(
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: None,
             rate: pm_time::Rate::FPS_30,
             end: Some(3 * TICKS_PER_SECOND),
@@ -775,6 +776,7 @@ fn a_corrected_range_is_read_the_same_in_the_viewer_and_the_export() {
                     headroom: 1.,
                     crop: None,
                 },
+                #[cfg(target_os = "macos")]
                 layer: None,
                 rate: pm_time::Rate::FPS_30,
                 end: Some(3 * TICKS_PER_SECOND),
@@ -1116,6 +1118,7 @@ fn a_clip_read_as_in_powermove_1_is_the_same_in_the_viewer_the_cache_the_proxy_a
             snapshot: snapshot.clone(),
             media: media.clone(),
             output,
+            #[cfg(target_os = "macos")]
             layer: None,
             rate: pm_time::Rate::FPS_30,
             end: Some(3 * TICKS_PER_SECOND),
@@ -1288,6 +1291,7 @@ fn the_output_scopes_count_what_the_export_writes() {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: None,
             rate: pm_time::Rate::FPS_30,
             end: Some(3 * TICKS_PER_SECOND),

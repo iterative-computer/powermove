@@ -256,6 +256,7 @@ fn the_scope_tap_reports_a_paused_frame_and_stops_when_cleared() {
                 headroom: 1.,
                 crop: None,
             },
+            #[cfg(target_os = "macos")]
             layer: None,
             rate: pm_time::Rate::FPS_30,
             end: Some(TICKS_PER_SECOND),
