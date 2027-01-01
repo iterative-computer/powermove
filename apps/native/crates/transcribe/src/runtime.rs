@@ -18,6 +18,7 @@ const ERR_OUTPUT_REPETITION: c_int = 19;
 const TIMESTAMPS_AUTO: c_int = 1;
 const BACKEND_AUTO: c_int = 0;
 const BACKEND_CPU: c_int = 1;
+const ERR_OOM: c_int = 7;
 const ERR_BACKEND: c_int = 8;
 #[cfg(target_os = "linux")]
 const LIBRARY: &str = "libtranscribe.so";
@@ -341,7 +342,9 @@ impl Runtime {
     }
 }
 fn retry_on_cpu(backend: c_int, status: c_int) -> bool {
-    cfg!(target_os = "linux") && backend == BACKEND_AUTO && status == ERR_BACKEND
+    // The driver may refuse the weights at load time or the scratch
+    // buffers for a longer window after the idle probe succeeded.
+    backend == BACKEND_AUTO && matches!(status, ERR_BACKEND | ERR_OOM)
 }
 /// A loaded model and its session. Dropping frees both.
 pub struct Model<'a> {
@@ -545,8 +548,9 @@ impl Drop for Model<'_> {
 mod tests {
     use super::*;
     #[test]
-    #[cfg(target_os = "linux")]
-    fn only_a_device_failure_retries_once() {
+    fn device_failure_and_allocation_failure_retry_once() {
+        assert!(retry_on_cpu(BACKEND_AUTO, ERR_OOM));
+        assert!(!retry_on_cpu(BACKEND_CPU, ERR_OOM));
         assert!(retry_on_cpu(BACKEND_AUTO, ERR_BACKEND));
         assert!(!retry_on_cpu(BACKEND_CPU, ERR_BACKEND));
         assert!(!retry_on_cpu(BACKEND_AUTO, ERR_ABORTED));
