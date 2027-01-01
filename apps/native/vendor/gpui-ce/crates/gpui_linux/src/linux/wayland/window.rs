@@ -1148,8 +1148,12 @@ impl WaylandWindowStatePtr {
         // Another wl_surface commit may have carried this callback while a retry
         // timer owned the render-loop wakeup.
         self.state.borrow_mut().pending_frame_callback = None;
+        // Not drawn here, in the middle of reading events: presenting reads on,
+        // and two windows slower than the screen would bring each other's next
+        // callback for ever, with no turn for anything else.
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
-            self.frame();
+            self.frame_loop.set(FrameLoop::Scheduled);
+            self.frame_ping.ping();
         }
     }
 
@@ -1353,7 +1357,9 @@ impl WaylandWindowStatePtr {
                 height,
                 states,
             } => {
-                let size = if width == 0 || height == 0 {
+                // GNOME asks for less than nothing when a window under its top
+                // bar is resized.
+                let size = if width <= 0 || height <= 0 {
                     None
                 } else {
                     Some(size(px(width as f32), px(height as f32)))
