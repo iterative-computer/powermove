@@ -5,7 +5,7 @@ Upstream: crates.io `naga` 30.0.1 (gfx-rs/wgpu, `naga/`), MIT OR Apache-2.0
 workspaces that build the engine, `engine/Cargo.toml` and
 `apps/native/Cargo.toml`, like `third_party/wgpu`.
 
-Two changes for Vulkan and one for Metal.
+Three changes for Vulkan and one for Metal.
 
 On Vulkan, `!(a > b)` of two floats (and the other five comparisons) is written
 as the one comparison that is its opposite, for a NaN too, `negated_comparison` in
@@ -18,6 +18,16 @@ card, also for the forms that were never wrong.
 Also on Vulkan, `a != b` of two floats is `OpFUnordNotEqual`, true for a NaN;
 upstream writes `OpFOrdNotEqual`, and a shader that looks for a NaN with
 `x != x` never finds it. The same two tests hold it.
+
+Everywhere but on Apple's systems, what a pipeline's constants switch off is
+left out before the program is written (`src/back/switched_off.rs`, called at
+the end of `process_overrides`). Studio's tracer is one shader with some forty
+switches; Metal's compiler drops what is off at once, NVIDIA's works through all
+of it first: 62 to 88 s for a program that takes 2 to 6 s without those parts.
+`pm-gpu`'s `switched_off` test runs each form twice, with its switches as
+constants and read from memory, and wants the same answers.
+`PM_KEEP_SWITCHED_OFF=1` turns this off, to compare the two after a new driver
+or a new naga.
 
 On Metal, a ray query that only wants the nearest (or any)
 opaque triangle is written as one `intersector::intersect` call. Upstream writes

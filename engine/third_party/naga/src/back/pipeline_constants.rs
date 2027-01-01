@@ -279,6 +279,10 @@ pub fn process_overrides<'a>(
     module.entry_points = entry_points;
     module.overrides = overrides;
 
+    // Powermove: NVIDIA's compiler is slow with what the constants switch off.
+    #[cfg(not(target_vendor = "apple"))]
+    super::switched_off::leave_out(&mut module);
+
     // Now that we've rewritten all the expressions, we need to
     // recompute their types and other metadata. For the time being,
     // do a full re-validation.
