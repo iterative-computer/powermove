@@ -2181,7 +2181,7 @@ fn offline_store_and_catalog_retry_without_exposing_transport_details() {
             .entries
             .iter()
             .any(|entry| {
-                entry.source == "Store" && entry.message.contains("synthetic transport detail")
+                entry.source == "Store" && entry.message.contains("Synthetic transport detail")
             })
     });
     assert!(logged);
