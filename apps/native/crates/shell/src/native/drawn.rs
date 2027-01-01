@@ -298,19 +298,8 @@ impl Host {
         let (under, over) = overlay.unzip();
         // Without a place of its own it would stand below the content.
         let layer = |view: AnyView| div().absolute().inset_0().child(view);
-        let tiling = match window.window_decorations() {
-            Decorations::Client { tiling } if !window.is_fullscreen() && !window.is_maximized() => tiling,
-            _ => Tiling::tiled(),
-        };
-        // Concentric with the panels, a dock's gap inside it.
-        let radius = px(tokens.metrics.panel_radius + tokens.metrics.dock_gap);
-        let corner = |a: bool, b: bool| if a || b { Pixels::ZERO } else { radius };
-        let corners = Corners {
-            top_left: corner(tiling.top, tiling.left),
-            top_right: corner(tiling.top, tiling.right),
-            bottom_right: corner(tiling.bottom, tiling.right),
-            bottom_left: corner(tiling.bottom, tiling.left),
-        };
+        let tiling = window_tiling(window);
+        let corners = window_corners(&tokens, tiling);
         let rounded = |mut d: Div| {
             d.style().corner_radii = CornersRefinement {
                 top_left: Some(corners.top_left.into()),
@@ -942,6 +931,39 @@ impl Drop for Host {
     fn drop(&mut self) {
         tabs::closed(self.number());
     }
+}
+
+/// The sides of the window the desktop holds: all when it isn't ours to round.
+fn window_tiling(window: &Window) -> Tiling {
+    match window.window_decorations() {
+        Decorations::Client { tiling } if !window.is_fullscreen() && !window.is_maximized() => tiling,
+        _ => Tiling::tiled(),
+    }
+}
+fn window_corners(t: &Tokens, tiling: Tiling) -> Corners<Pixels> {
+    // Concentric with the panels, a dock's gap inside it.
+    let radius = px(t.metrics.panel_radius + t.metrics.dock_gap);
+    let corner = |a: bool, b: bool| if a || b { Pixels::ZERO } else { radius };
+    Corners {
+        top_left: corner(tiling.top, tiling.left),
+        top_right: corner(tiling.top, tiling.right),
+        bottom_right: corner(tiling.bottom, tiling.right),
+        bottom_left: corner(tiling.bottom, tiling.left),
+    }
+}
+/// What lies over the whole of `window`, cut to its corners. A window with no
+/// room for a shadow is not drawn rounded.
+pub fn over_window<E: Styled>(mut over: E, t: &Tokens, window: &Window) -> E {
+    if window.outer_margin() != Edges::default() {
+        let corners = window_corners(t, window_tiling(window));
+        over.style().corner_radii = CornersRefinement {
+            top_left: Some(corners.top_left.into()),
+            top_right: Some(corners.top_right.into()),
+            bottom_right: Some(corners.bottom_right.into()),
+            bottom_left: Some(corners.bottom_left.into()),
+        };
+    }
+    over
 }
 
 /// The shadow of a window that floats, and the hairline that parts it from
