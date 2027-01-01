@@ -1421,6 +1421,18 @@ impl Builtins {
             let stamp = pm_panel_media::Catalog::published(&published)
                 .map_err(|_| "The project's media could not be read")?
                 .stamp;
+            // A cutout whose layer is gone by now has nowhere to go.
+            if !above.is_empty() {
+                let root = published.snapshot.root().ok_or(SWITCHED)?;
+                let gone = |asset: &str| {
+                    above.iter().any(|(layer, a)| a == asset && layer_name(root, layer).is_none())
+                };
+                items.retain(|item| !gone(&item.id.to_string()));
+                above.retain(|(layer, _)| layer_name(root, layer).is_some());
+                if above.is_empty() {
+                    return Err(LAYER_GONE.into());
+                }
+            }
             let cutouts = (!above.is_empty()).then(|| cutout_commands(&published, &above)).transpose()?;
             let label = cutouts.is_some().then_some("Cut Out Subject");
             let model_only = request.place_at.is_none() && !request.models && !request.add_3d;
@@ -1533,6 +1545,14 @@ impl Builtins {
     }
 }
 
+const LAYER_GONE: &str = "The layer was deleted while its subject was being cut out";
+
+fn layer_name(root: &pm_model::Node, layer: &str) -> Option<String> {
+    let at = pm_kernel::model::find_layer(root, layer)?;
+    let name = pm_kernel::model::layer_at(root, &at)?.get("name").map(|n| n.to_value());
+    Some(name.and_then(|n| n.as_str().map(str::to_owned)).unwrap_or_default())
+}
+
 /// A copy right above each layer, showing the asset paired with it: the
 /// copies' ids and the commands making them.
 fn cutout_commands(
@@ -1542,10 +1562,7 @@ fn cutout_commands(
     let root = published.snapshot.root().ok_or(SWITCHED)?;
     let (mut ids, mut commands) = (vec![], vec![]);
     for (layer, asset) in above {
-        let name = pm_kernel::model::find_layer(root, layer)
-            .and_then(|at| pm_kernel::model::layer_at(root, &at))
-            .and_then(|l| l.get("name")?.to_value().as_str().map(str::to_owned))
-            .ok_or("The layer was deleted while its subject was being cut out")?;
+        let name = layer_name(root, layer).ok_or(LAYER_GONE)?;
         let id = pm_kernel::commands::new_id("L");
         commands.push(
             LayerCommand::Duplicate { layer_ids: vec![layer.clone()], new_ids: vec![id.clone()] }.into(),
@@ -1567,9 +1584,10 @@ fn cutout_commands(
     Ok((ids, commands))
 }
 /// A cutout holds its source's own colour codes at its source's own times,
-/// so it is read as the source is, whatever its tags say. Only its alpha is
-/// its own.
-fn read_as_source(asset: &mut serde_json::Value, source: &serde_json::Value) {
+/// so it is read as the source is, with the same Interpret Footage choices.
+/// Only its alpha is its own. `source` is the source's record less what its
+/// cutout can't take over.
+pub fn read_as_source(asset: &mut serde_json::Value, source: &serde_json::Value) {
     let Some(asset) = asset.as_object_mut() else {
         return;
     };
@@ -1578,6 +1596,12 @@ fn read_as_source(asset: &mut serde_json::Value, source: &serde_json::Value) {
             Some(value) => asset.insert(key.into(), value.clone()),
             None => asset.remove(key),
         };
+    }
+    // As long and as large as its source, which those choices count in.
+    for key in ["dur", "w", "h"] {
+        if let Some(value) = source.get(key).filter(|v| v.as_f64().is_some_and(|v| v > 0.)) {
+            asset.insert(key.into(), value.clone());
+        }
     }
     if let Some(interpret) = asset.get_mut("interpret").and_then(|i| i.as_object_mut()) {
         for key in ["alpha", "alphaMatte", "gainMap"] {
@@ -4663,7 +4687,7 @@ mod tests {
                 {"id":"under","type":"text","name":"Under","from":0,"dur":4,"p":{},"d":{"text":"LOW"}}]}"##,
         );
         let kernel = f.actor.handle();
-        let source = json!({"id":"talk","cameraLog":"slog3",
+        let source = json!({"id":"talk","cameraLog":"slog3","dur":20,
             "interpret":{"frameRate":24,"alpha":"ignore","gainMap":"sdrBase"}});
         let layers = || {
             let published = kernel.published("p").unwrap();
@@ -4680,8 +4704,15 @@ mod tests {
                 document(&f),
                 &f.root,
                 ImportRequest {
-                    paths: vec![write(&f.root, "talk cutout.png", PNG)],
-                    cutouts: vec![CutoutOf { layer: "clip".into(), source }],
+                    // The second's layer is deleted by the time it is added.
+                    paths: vec![
+                        write(&f.root, "talk cutout.png", PNG),
+                        write(&f.root, "gone cutout.png", &[PNG, b" "].concat()),
+                    ],
+                    cutouts: vec![
+                        CutoutOf { layer: "clip".into(), source },
+                        CutoutOf { layer: "gone".into(), source: json!({}) },
+                    ],
                     ..Default::default()
                 },
                 &AtomicBool::new(false),
@@ -4702,7 +4733,8 @@ mod tests {
         ))
         .unwrap();
         let asset = &root["assets"][cutout["d"]["asset"].as_str().unwrap()];
-        assert_eq!(asset["name"], "talk cutout.png");
+        assert_eq!((&asset["name"], &asset["dur"]), (&json!("talk cutout.png"), &json!(20)));
+        assert_eq!(root["assets"].as_object().unwrap().len(), 2, "the deleted layer's cutout isn't added");
         assert_eq!((&asset["cameraLog"], &asset["interpret"]), (&json!("slog3"), &json!({"frameRate":24})));
         assert_eq!(published.history.undo_label.as_deref(), Some("Cut Out Subject"));
         let undo = Request::new(Caller::native(), pm_kernel::HistoryCall::Undo);
