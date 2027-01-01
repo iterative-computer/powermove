@@ -81,17 +81,9 @@ pub fn receive_launches(cx: &mut gpui::App) {
                 crate::entry::editors(cx)
                     .iter()
                     .any(|editor| editor.read(cx).playing())
-                    || crate::export_coordinator::tasks()
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|task| {
-                            task.kind == pm_promedia::tasks::TaskKind::Export
-                                && !task.state.terminal()
-                        })
             });
             if busy {
-                awake.get_or_insert_with(|| Busy::awake("Playing or exporting a project"));
+                awake.get_or_insert_with(|| Busy::awake("Playing a project"));
             } else {
                 awake = None;
             }

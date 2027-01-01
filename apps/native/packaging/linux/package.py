@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a relocatable folder from the app and shader compiler built on Ubuntu 22.04."""
+"""Build a relocatable folder from the app and shader compiler built on Ubuntu 24.04."""
 import argparse
 import os
 from pathlib import Path
@@ -42,6 +42,15 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
     binaries = [root / "bin/powermove-native.bin", root / "bin/pm-glsl-compiler"]
     copy(app, binaries[0])
     copy(compiler, binaries[1])
+    # The editor looks for the matched pair beside its own executable.
+    # Some development builds of FFmpeg contain only its shared libraries.
+    tools = [ffmpeg / "bin" / name for name in ("ffmpeg", "ffprobe")]
+    if any(tool.is_file() for tool in tools):
+        for tool in tools:
+            if not tool.is_file() or not os.access(tool, os.X_OK):
+                raise SystemExit(f"Missing executable: {tool}")
+            binaries.append(root / "bin" / tool.name)
+            copy(tool, binaries[-1])
     # OIDN loads the selected device at run time, outside DT_NEEDED.
     devices = list((oidn / "lib").glob("libOpenImageDenoise_device_*.so.*"))
     if not devices or not (ffmpeg / "lib/libavcodec.so").exists():
@@ -68,8 +77,8 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
     for binary in binaries + list(lib.iterdir()):
         versions = re.findall(r"GLIBC_(\d+)\.(\d+)", command("readelf", "-V", binary))
         newest = max(((int(a), int(b)) for a, b in versions), default=(0, 0))
-        if newest > (2, 35) and not local:
-            raise SystemExit(f"{binary.name} requires glibc {newest[0]}.{newest[1]}. Rebuild on Ubuntu 22.04.")
+        if newest > (2, 39) and not local:
+            raise SystemExit(f"{binary.name} requires glibc {newest[0]}.{newest[1]}. Rebuild on Ubuntu 24.04.")
         # RPATH reaches dependencies of the driver loaded by Vulkan too.
         # RUNPATH alone leaves the driver unable to find libXext on a bare OS.
         rpath = "$ORIGIN" if binary.parent == lib else "$ORIGIN/../lib"
