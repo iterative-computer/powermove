@@ -91,12 +91,52 @@ mod blas {
         }
     }
 }
+// Accelerate schedules its own work. On Linux matrixmultiply selects
+// AVX-512 or AVX2/FMA at runtime but works on one thread. Share a bounded
+// pool across jobs, leaving cores for playback, the UI and recognition.
+#[cfg(target_os = "linux")]
+fn workers() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism().ok()?.get().saturating_sub(2).min(8);
+        if n < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()
+    }).as_ref()
+}
+
+/// Disjoint rows, in consecutive blocks. The last can be short.
+fn blocks<T: Send>(out: &mut [T], width: usize, grain: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    #[cfg(target_os = "linux")]
+    if out.len() > width * grain && let Some(pool) = workers() {
+        use rayon::prelude::*;
+        let rows = (out.len() / width).div_ceil(pool.current_num_threads()).next_multiple_of(grain);
+        let work = &f;
+        pool.install(|| {
+            out.par_chunks_mut(rows * width).enumerate().for_each(|(i, part)| work(i * rows, part));
+        });
+        return;
+    }
+    let _ = (width, grain);
+    f(0, out);
+}
+
 /// `c[m×n] = a[m×k] · bᵀ` with `b` stored `[n×k]` (a PyTorch weight), row-major.
 fn matmul_t(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
     debug_assert!(a.len() >= m * k && b.len() >= n * k && c.len() >= m * n);
     if m == 0 {
         return;
     }
+    if cfg!(target_os = "linux") && m * n * k >= 32_000_000 {
+        blocks(&mut c[..m * n], n, 16, |start, rows| {
+            product(&a[start * k..], b, rows.len() / n, n, k, rows);
+        });
+    } else {
+        product(a, b, m, n, k, c);
+    }
+}
+fn product(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
     // SAFETY: the slices hold the sizes asserted above; Accelerate reads a and
     // b and writes c within them.
     unsafe {
@@ -149,36 +189,65 @@ fn matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
         );
     }
 }
-/// `e^x` for `x` in ±87, within 2 units in the last place: plain arithmetic,
-/// so a loop over it runs on whole vectors (the C library's is a call a value).
+// On baseline x86 each mul_add can be a call out to fmaf. Specialise the
+// whole loop, so its arithmetic can be vectorised without requiring AVX2
+// at startup. Apple silicon already has fused multiply-add.
+macro_rules! vector_loop {
+    ($name:ident, $body:ident($($arg:ident: $ty:ty),+)) => {
+        fn $name($($arg: $ty),+) {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                #[target_feature(enable = "avx2,fma")]
+                unsafe fn vector($($arg: $ty),+) {
+                    $body::<true>($($arg),+)
+                }
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    // SAFETY: both features were detected on this processor.
+                    return unsafe { vector($($arg),+) };
+                }
+                $body::<false>($($arg),+)
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            $body::<true>($($arg),+)
+        }
+    };
+}
+
 #[inline(always)]
-fn exp(x: f32) -> f32 {
+fn mad<const FUSED: bool>(x: f32, y: f32, z: f32) -> f32 {
+    if FUSED { x.mul_add(y, z) } else { x * y + z }
+}
+
+/// e^x on ±87. Split ln 2 so the reduction also works without an FMA.
+/// Relative error below 5e-7 (see the sweep in the tests).
+#[inline(always)]
+fn exp<const FUSED: bool>(x: f32) -> f32 {
     const ROUND: f32 = 12_582_912.;
     let x = x.clamp(-87., 87.);
-    let shifted = x.mul_add(std::f32::consts::LOG2_E, ROUND);
+    let shifted = mad::<FUSED>(x, std::f32::consts::LOG2_E, ROUND);
     let n = shifted - ROUND;
-    let r = n.mul_add(-1.428_606_8e-6, n.mul_add(-0.693_145_75, x));
-    let p = r
-        .mul_add(1.388_888_9e-3, 8.333_334e-3)
-        .mul_add(r, 4.166_666_8e-2)
-        .mul_add(r, 1.666_666_7e-1)
-        .mul_add(r, 0.5)
-        .mul_add(r, 1.)
-        .mul_add(r, 1.);
+    let r = mad::<FUSED>(n, -1.428_606_8e-6, mad::<FUSED>(n, -0.693_145_75, x));
+    let p = mad::<FUSED>(r, 1.388_888_9e-3, 8.333_334e-3);
+    let p = mad::<FUSED>(p, r, 4.166_666_8e-2);
+    let p = mad::<FUSED>(p, r, 1.666_666_7e-1);
+    let p = mad::<FUSED>(p, r, 0.5);
+    let p = mad::<FUSED>(p, r, 1.);
+    let p = mad::<FUSED>(p, r, 1.);
     p * f32::from_bits(shifted.to_bits().wrapping_add(127) << 23)
 }
-/// `x · Φ(x)`, the normal curve's area by Abramowitz and Stegun 7.1.26
-/// (within 1.5e-7).
-fn gelu(x: &mut [f32]) {
+vector_loop!(gelu, gelu_loop(x: &mut [f32]));
+/// x · Φ(x) via the erf approximation of Abramowitz and Stegun 7.1.26
+/// (maximum absolute error of the approximation 1.5e-7).
+#[inline(always)]
+fn gelu_loop<const FUSED: bool>(x: &mut [f32]) {
     for v in x {
         let z = v.abs() * std::f32::consts::FRAC_1_SQRT_2;
-        let t = 1. / z.mul_add(0.327_591_1, 1.);
-        let tail = t
-            * t.mul_add(1.061_405_4, -1.453_152)
-                .mul_add(t, 1.421_413_7)
-                .mul_add(t, -0.284_496_74)
-                .mul_add(t, 0.254_829_6)
-            * exp(-z * z);
+        let t = 1. / mad::<FUSED>(z, 0.327_591_1, 1.);
+        let p = mad::<FUSED>(t, 1.061_405_4, -1.453_152);
+        let p = mad::<FUSED>(p, t, 1.421_413_7);
+        let p = mad::<FUSED>(p, t, -0.284_496_74);
+        let p = mad::<FUSED>(p, t, 0.254_829_6);
+        let tail = t * p * exp::<FUSED>(-z * z);
         *v = 0.5 * (*v + v.abs() * (1. - tail));
     }
 }
@@ -194,6 +263,7 @@ fn sum(x: &[f32], f: impl Fn(f32) -> f32) -> f32 {
     }
     lanes.iter().sum::<f32>() + rest.iter().map(|v| f(*v)).sum::<f32>()
 }
+#[inline(always)]
 fn largest(x: &[f32]) -> f32 {
     let mut lanes = [f32::NEG_INFINITY; 16];
     let (whole, rest) = x.as_chunks::<16>();
@@ -204,17 +274,21 @@ fn largest(x: &[f32]) -> f32 {
     }
     lanes.iter().chain(rest).copied().fold(f32::NEG_INFINITY, f32::max)
 }
-fn softmax(row: &mut [f32]) {
+vector_loop!(softmax, softmax_loop(row: &mut [f32]));
+#[inline(always)]
+fn softmax_loop<const FUSED: bool>(row: &mut [f32]) {
     let max = largest(row);
     for s in row.iter_mut() {
-        *s = exp(*s - max);
+        *s = exp::<FUSED>(*s - max);
     }
     let inv = 1. / sum(row, |v| v);
     for s in row.iter_mut() {
         *s *= inv;
     }
 }
-fn layer_norm(x: &mut [f32], width: usize, w: &[f32], b: &[f32]) {
+vector_loop!(layer_norm, layer_norm_loop(x: &mut [f32], width: usize, w: &[f32], b: &[f32]));
+#[inline(always)]
+fn layer_norm_loop<const FUSED: bool>(x: &mut [f32], width: usize, w: &[f32], b: &[f32]) {
     for row in x.chunks_exact_mut(width) {
         let mean = sum(row, |v| v) / width as f32;
         let var = sum(row, |v| (v - mean) * (v - mean)) / width as f32;
@@ -224,8 +298,10 @@ fn layer_norm(x: &mut [f32], width: usize, w: &[f32], b: &[f32]) {
         }
     }
 }
-/// Each of the 512 channels over time (a group per channel).
-fn group_norm(y: &mut [f32], w: &[f32], b: &[f32]) {
+// Each of the 512 channels over time (a group per channel).
+vector_loop!(group_norm, group_norm_loop(y: &mut [f32], w: &[f32], b: &[f32]));
+#[inline(always)]
+fn group_norm_loop<const FUSED: bool>(y: &mut [f32], w: &[f32], b: &[f32]) {
     let over = (y.len() / 512) as f32;
     let (mut mean, mut scale) = (vec![0f32; 512], vec![0f32; 512]);
     for row in y.chunks_exact(512) {
@@ -450,7 +526,7 @@ impl Aligner {
             if i == 0 {
                 group_norm(&mut y, &self.group_norm.0, &self.group_norm.1);
             }
-            gelu(&mut y);
+            blocks(&mut y, 512, 128, |_, rows| gelu(rows));
             h = y;
             width = 512;
         }
@@ -465,14 +541,17 @@ impl Aligner {
         let mut pos = vec![0f32; t * HIDDEN];
         let mut padded = vec![0f32; (t + 128) * HIDDEN];
         padded[64 * HIDDEN..(t + 64) * HIDDEN].copy_from_slice(&x);
-        for g in 0..16 {
-            if cancel.load(Ordering::Relaxed) {
-                return vec![];
+        blocks(&mut pos, HIDDEN, 16, |start, rows| {
+            for (g, group) in self.position.0.chunks_exact(128 * 48 * 48).enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                for (tap, weight) in group.chunks_exact(48 * 48).enumerate() {
+                    let input = &padded[(start + tap) * HIDDEN + g * 48..];
+                    add_matmul_t(input, weight, rows.len() / HIDDEN, 48, HIDDEN, &mut rows[g * 48..]);
+                }
             }
-            for (tap, weight) in self.position.0[g * 128 * 48 * 48..(g + 1) * 128 * 48 * 48].chunks_exact(48 * 48).enumerate() {
-                add_matmul_t(&padded[tap * HIDDEN + g * 48..], weight, t, 48, HIDDEN, &mut pos[g * 48..]);
-            }
-        }
+        });
         drop(padded);
         add_bias(&mut pos, &self.position.1);
         gelu(&mut pos);
@@ -485,11 +564,10 @@ impl Aligner {
         let mut k = vec![0f32; t * HIDDEN];
         let mut v = vec![0f32; t * HIDDEN];
         let mut ctx = vec![0f32; t * HIDDEN];
-        let mut scores = vec![0f32; t * t];
-        let mut head_q = vec![0f32; t * 64];
-        let mut head_k = vec![0f32; t * 64];
-        let mut head_v = vec![0f32; t * 64];
-        let mut head_o = vec![0f32; t * 64];
+        // One scratch area for serial attention, one per independent head
+        // when the work is split across the pool. Reuse it in every layer.
+        let lanes = if cfg!(target_os = "linux") { HEADS } else { 1 };
+        let mut scratch = vec![vec![0f32; t * (t + 4 * 64)]; lanes];
         let mut up = vec![0f32; t * 3072];
         let mut tmp = vec![0f32; t * HIDDEN];
         let scale = 1. / 8.; // head width 64
@@ -503,21 +581,32 @@ impl Aligner {
             add_bias(&mut k, &layer.k.1);
             matmul_t(&x, &layer.v.0, t, HIDDEN, HIDDEN, &mut v);
             add_bias(&mut v, &layer.v.1);
-            for hd in 0..HEADS {
-                for r in 0..t {
-                    let at = r * HIDDEN + hd * 64;
-                    for c in 0..64 {
-                        head_q[r * 64 + c] = q[at + c] * scale;
+            for first in (0..HEADS).step_by(lanes) {
+                blocks(&mut scratch, 1, 1, |start, group| {
+                    for (i, work) in group.iter_mut().enumerate() {
+                        let hd = first + start + i;
+                        let (head_o, work) = work.split_at_mut(t * 64);
+                        let (head_q, work) = work.split_at_mut(t * 64);
+                        let (head_k, work) = work.split_at_mut(t * 64);
+                        let (head_v, scores) = work.split_at_mut(t * 64);
+                        for r in 0..t {
+                            let at = r * HIDDEN + hd * 64;
+                            for c in 0..64 {
+                                head_q[r * 64 + c] = q[at + c] * scale;
+                            }
+                            head_k[r * 64..(r + 1) * 64].copy_from_slice(&k[at..at + 64]);
+                            head_v[r * 64..(r + 1) * 64].copy_from_slice(&v[at..at + 64]);
+                        }
+                        product(head_q, head_k, t, t, 64, scores);
+                        scores.chunks_exact_mut(t).for_each(softmax);
+                        matmul(scores, head_v, t, 64, t, head_o);
                     }
-                    head_k[r * 64..(r + 1) * 64].copy_from_slice(&k[at..at + 64]);
-                    head_v[r * 64..(r + 1) * 64].copy_from_slice(&v[at..at + 64]);
-                }
-                matmul_t(&head_q, &head_k, t, t, 64, &mut scores);
-                scores.chunks_exact_mut(t).for_each(softmax);
-                matmul(&scores, &head_v, t, 64, t, &mut head_o);
-                for r in 0..t {
-                    ctx[r * HIDDEN + hd * 64..r * HIDDEN + hd * 64 + 64]
-                        .copy_from_slice(&head_o[r * 64..(r + 1) * 64]);
+                });
+                for (i, work) in scratch.iter().enumerate() {
+                    for r in 0..t {
+                        let at = r * HIDDEN + (first + i) * 64;
+                        ctx[at..at + 64].copy_from_slice(&work[r * 64..(r + 1) * 64]);
+                    }
                 }
             }
             matmul_t(&ctx, &layer.out.0, t, HIDDEN, HIDDEN, &mut tmp);
@@ -527,8 +616,10 @@ impl Aligner {
             }
             layer_norm(&mut x, HIDDEN, &layer.norm.0, &layer.norm.1);
             matmul_t(&x, &layer.up.0, t, 3072, HIDDEN, &mut up);
-            add_bias(&mut up, &layer.up.1);
-            gelu(&mut up);
+            blocks(&mut up, 3072, 16, |_, rows| {
+                add_bias(rows, &layer.up.1);
+                gelu(rows);
+            });
             matmul_t(&up, &layer.down.0, t, HIDDEN, 3072, &mut tmp);
             add_bias(&mut tmp, &layer.down.1);
             for (a, b) in x.iter_mut().zip(&tmp) {
@@ -578,7 +669,9 @@ pub struct Stream<'a> {
 }
 /// Cores run at once: the network is on the CPU while the speech model is
 /// on the GPU, and one core at a time left most of the CPU idle.
-const CORES_AT_ONCE: usize = 4;
+// Linux already divides each window over the pool. Start as soon as
+// its context arrives instead of holding a minute of decoded audio.
+const CORES_AT_ONCE: usize = if cfg!(target_os = "linux") { 1 } else { 4 };
 impl Stream<'_> {
     fn core() -> usize {
         (WINDOW_SECONDS * 16_000.) as usize / HOP * HOP
@@ -1104,6 +1197,19 @@ mod tests {
         }
         assert_eq!((c[4], c[9]), (1., 1.));
     }
+    #[test]
+    fn vector_loops_agree_with_portable_math_including_a_short_tail() {
+        let data: Vec<_> = (-4097..4098).map(|i| i as f32 / 512.).collect();
+        for (fast, plain) in [
+            (gelu as fn(&mut [f32]), gelu_loop::<false> as fn(&mut [f32])),
+            (softmax, softmax_loop::<false>),
+        ] {
+            let (mut a, mut b) = (data.clone(), data.clone());
+            fast(&mut a);
+            plain(&mut b);
+            assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-6));
+        }
+    }
     fn word(text: &str, start: f64, end: f64) -> Word {
         Word { text: text.into(), start, end, confidence: None }
     }
@@ -1113,7 +1219,9 @@ mod tests {
         for i in -8700..=880 {
             let x = i as f32 / 100.;
             let exact = f64::from(x).exp();
-            assert!((f64::from(exp(x)) / exact - 1.).abs() < 5e-7, "e^{x}");
+            for approx in [exp::<false>(x), exp::<true>(x)] {
+                assert!((f64::from(approx) / exact - 1.).abs() < 5e-7, "e^{x}");
+            }
         }
         // x · Φ(x) at whole numbers, from a table of the normal curve.
         let area = [0.5, 0.841_344_746, 0.977_249_868, 0.998_650_102, 0.999_968_329];

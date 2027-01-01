@@ -1355,8 +1355,13 @@ impl Engine {
             });
         u
     }
-    /// The lost device's memory goes back to the card before a new one is asked
-    /// for: a card that ran out has none left for that either.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.gpu.device
+    }
+    /// The device's memory goes back to the card. After a loss this comes before
+    /// a new device is asked for: a card that ran out has none left for that
+    /// either.
     #[cfg(not(target_os = "macos"))]
     pub fn let_go(&mut self) {
         #[cfg(feature = "kernel")]
@@ -1364,10 +1369,6 @@ impl Engine {
         self.settler = None;
         self.gpu.device.destroy();
         self.gpu.wait_idle();
-    }
-    #[cfg(target_os = "linux")]
-    pub(crate) fn device(&self) -> &wgpu::Device {
-        &self.gpu.device
     }
     /// A fresh engine on a new device, after `lost` reported a loss or the
     /// window moved to another card. Fonts carry over; every surface, cache

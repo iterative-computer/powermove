@@ -4521,6 +4521,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             settling = None;
             match engine.rebuild() {
                 Ok(next) => {
+                    engine.let_go();
                     window_card::keep(engine.device().clone());
                     screen::keep_presenter();
                     engine = next;

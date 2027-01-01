@@ -2250,7 +2250,8 @@ fn parameters(
 /// Content is open (extensions keep their own keys there), so only the
 /// usual names from other tools that mean one of a layer's own keys are
 /// refused, with the key to use: `fontSize` on a text layer was stored and
-/// never drawn (w188).
+/// never drawn (w188). So is an object for a text layer's words that isn't
+/// their channel.
 fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
     const TEXT: &[(&str, &str)] = &[
         ("fontSize", "size"),
@@ -2274,7 +2275,13 @@ fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
         ("strokeWidth", "stroke"),
     ];
     let aliases = match kind {
-        "text" => TEXT,
+        "text" => {
+            let words = content["text"].as_object();
+            if words.is_some_and(|o| !["v", "kf", "expr"].iter().any(|k| o.contains_key(*k))) {
+                return Err(Error::invalid("A text layer's text is its words, a string."));
+            }
+            TEXT
+        }
         "shape" => {
             crate::vector_commands::check_shape(content)?;
             SHAPE

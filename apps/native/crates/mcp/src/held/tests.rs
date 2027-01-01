@@ -279,6 +279,18 @@ fn the_token_is_what_holds() {
 #[test]
 fn no_pm_function_reaches_past_the_project() {
     let run = run();
+    // What the calls below hand over ends in a layer too, which keeps what it
+    // doesn't know: this project has one like that from the start, so the
+    // kernel's check for a field of ours that isn't in `shared_tree` stays on.
+    let project = json!({"id":"held","name":"The client's","w":320,"h":180,"fps":30,"dur":4,"layers":[
+        {"id":"kept","name":"Kept","type":"text","from":0,"dur":1,"p":{},"d":{"text":"Kept","path":"","url":""}}]});
+    let file = run.root.path().join("held.pmv");
+    std::fs::write(&file, project.to_string()).unwrap();
+    {
+        let mut host = run.host.lock().unwrap();
+        host.open_file("held", file.canonicalize().unwrap()).unwrap();
+        host.agent_projects = Some(Arc::new(|token| (token == "held").then(|| "held".into())));
+    }
     let secret = run.root.path().join("secret.txt");
     std::fs::write(&secret, "SECRET-KEY").unwrap();
     let files = || {
@@ -325,6 +337,7 @@ fn no_pm_function_reaches_past_the_project() {
         called += ran["value"]["called"].as_u64().unwrap();
     }
     assert!(called > 400, "{called}");
+    assert!(run.host.lock().unwrap().view("held").unwrap().snapshot.layers(None).len() > 1, "they worked in it");
     // The project's own journal, and what the script host keeps of a result.
     let own = [run.root.path().join("journals"), run.root.path().join("mcp")];
     let new: Vec<_> = files().into_iter().filter(|f| !before.contains(f) && !own.iter().any(|o| f.starts_with(o))).collect();
