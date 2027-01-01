@@ -404,10 +404,7 @@ pub fn app_name() -> &'static str {
 const ABSENT: [&str; 0] = [];
 #[cfg(not(target_os = "macos"))]
 const ABSENT: &[&str] = &[
-    "accountSettings",
-    "approvedMacs",
     "bringWorkspace",
-    "cloudSignIn",
     "review.dismiss",
     "review.done",
     "review.next",
