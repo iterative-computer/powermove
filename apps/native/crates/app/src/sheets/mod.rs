@@ -16,6 +16,10 @@ mod view;
 #[cfg(not(target_os = "macos"))]
 pub use drawn::*;
 
+/// The height a sheet over `window` may have.
+pub fn room(window: &gpui::Window, t: &pm_design::Tokens) -> f32 {
+    f32::from(window.viewport_size().height) - 2. * t.space.lg
+}
 /// `#RGB` or `#RRGGBB`. Anything else leaves a well unseeded.
 pub fn hex_colour(hex: &str) -> Option<u32> {
     let digits = hex.strip_prefix('#')?;

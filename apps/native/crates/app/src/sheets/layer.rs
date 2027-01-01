@@ -246,7 +246,7 @@ impl Render for Layer {
             .children(self.cards.iter().map(|card| {
                 let t = &card.tokens;
                 let veil = pm_shell::kit::ink(t.colors.black, t.translucency.faint / 2.);
-                div()
+                pm_shell::over_window(div(), t, window)
                     .absolute()
                     .inset_0()
                     .occlude()

@@ -25,7 +25,7 @@ mod title_bar;
 mod toolbar;
 mod viewer_slot;
 pub(crate) use popup::show_choices;
-pub use popup::{PopupAt, menu_overlay, popup, show_popup, show_popup_with_icons};
+pub use popup::{PopupAt, is_open as menu_open, menu_overlay, popup, show_popup, show_popup_with_icons};
 pub use preferences::{set_viewer_preference, viewer_preference};
 pub use viewer_slot::ViewerPlace;
 
@@ -298,19 +298,8 @@ impl Host {
         let (under, over) = overlay.unzip();
         // Without a place of its own it would stand below the content.
         let layer = |view: AnyView| div().absolute().inset_0().child(view);
-        let tiling = match window.window_decorations() {
-            Decorations::Client { tiling } if !window.is_fullscreen() && !window.is_maximized() => tiling,
-            _ => Tiling::tiled(),
-        };
-        // Concentric with the panels, a dock's gap inside it.
-        let radius = px(tokens.metrics.panel_radius + tokens.metrics.dock_gap);
-        let corner = |a: bool, b: bool| if a || b { Pixels::ZERO } else { radius };
-        let corners = Corners {
-            top_left: corner(tiling.top, tiling.left),
-            top_right: corner(tiling.top, tiling.right),
-            bottom_right: corner(tiling.bottom, tiling.right),
-            bottom_left: corner(tiling.bottom, tiling.left),
-        };
+        let tiling = window_tiling(window);
+        let corners = window_corners(&tokens, tiling);
         let rounded = |mut d: Div| {
             d.style().corner_radii = CornersRefinement {
                 top_left: Some(corners.top_left.into()),
@@ -328,20 +317,26 @@ impl Host {
             let place = div().absolute().top_0().left_0().w_full().h(height).style().clone();
             div().absolute().inset_0().when(ink < 1., |d| d.opacity(ink)).child(AnyView::from(chrome).cached(place))
         });
-        let surround = host.borrow().viewer_rect.get().filter(|_| !aside);
+        // The viewer stands where this frame puts it: known once it is painted.
+        let surround = (!aside).then(|| host.borrow().viewer_rect.clone()).map(|rect| {
+            let color = rgb(tokens.colors.viewer);
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    if let Some(r) = rect.get() {
+                        let at = Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)));
+                        window.paint_quad(fill(at, color));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
         let inside = rounded(div())
             .absolute()
             .inset_0()
             .overflow_hidden()
-            .children(surround.map(|r| {
-                div()
-                    .absolute()
-                    .left(px(r.x))
-                    .top(px(r.y))
-                    .w(px(r.w))
-                    .h(px(r.h))
-                    .bg(rgb(tokens.colors.viewer))
-            }))
+            .children(surround)
             .children(under.map(layer))
             .child(content)
             .children(over.map(layer))
@@ -364,7 +359,7 @@ impl Host {
                 tiling != Tiling::tiled(),
                 |d| d.shadow(window_shadow(&tokens, window.is_window_active())),
             ))
-            .child(watch_button())
+            .child(watch_button(host))
             .child(inside)
             .children(edges(tiling, window))
             .child(menu_overlay(window, cx))
@@ -391,8 +386,72 @@ impl Host {
             if on_bar && matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 return false;
             }
+            let field = window.context_stack().iter().any(|c| c.contains("TextField"));
+            if !window.has_active_prompt() && !host.borrow().keys.recording {
+                // Nothing in the window has the keyboard: Tab starts at the bar.
+                let m = event.keystroke.modifiers;
+                if event.keystroke.key == "tab"
+                    && !(m.control || m.alt || m.platform)
+                    && window.focused(cx).is_none_or(|focus| focus == *back)
+                    && !host.borrow().canvas_takes_tab(m.shift)
+                    && host.borrow().focus_toolbar(m.shift)
+                {
+                    host.borrow().keyboard_navigated.set(true);
+                    return true;
+                }
+                if let Some((command, args)) = host.borrow().moves_on(event, field, on_bar) {
+                    host.borrow().keyboard_navigated.set(true);
+                    host.borrow().send_command(command, args);
+                    return true;
+                }
+                if !field && host.borrow().control_keeps(event) {
+                    return false;
+                }
+            }
         }
         menu_bar::key_down(host, event, window, cx)
+    }
+    /// Tab goes to the next control, through the bar too, and Ctrl+F6 to the
+    /// next panel; Ctrl+Tab as well when there is no other tab. A field and
+    /// the canvas have their own use for Tab.
+    fn moves_on(
+        &self,
+        event: &KeyDownEvent,
+        field: bool,
+        on_bar: bool,
+    ) -> Option<(&'static str, Vec<serde_json::Value>)> {
+        let m = event.keystroke.modifiers;
+        if m.alt || m.platform {
+            return None;
+        }
+        match (event.keystroke.key.as_str(), m.control) {
+            ("tab" | "f6", true) if m.shift => Some(("shellPanelPrevious", vec![])),
+            ("tab" | "f6", true) => Some(("shellPanelNext", vec![])),
+            ("tab", false) if field => None,
+            ("tab", false) if !on_bar && self.canvas_takes_tab(m.shift) => None,
+            ("tab", false) if m.shift => Some(("shellFocusPrevious", vec![on_bar.into()])),
+            ("tab", false) => Some(("shellFocusNext", vec![on_bar.into()])),
+            _ => None,
+        }
+    }
+    /// On the canvas Tab goes through what is there, backwards only from one
+    /// point of a path to the last.
+    fn canvas_takes_tab(&self, reverse: bool) -> bool {
+        let points = || matches!(self.bar.borrow().tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        self.composition_canvas_focused() && (!reverse || points())
+    }
+    /// Return and the arrows are the focused control's, and Space when Tab
+    /// went to it; after a click Space still plays.
+    fn control_keeps(&self, event: &KeyDownEvent) -> bool {
+        if event.keystroke.modifiers.modified() {
+            return false;
+        }
+        let control = self.keyboard_control_focus.get();
+        match event.keystroke.key.as_str() {
+            "enter" | "up" | "down" | "left" | "right" => control || self.splitter_focus,
+            "space" => control && self.keyboard_navigated.get(),
+            _ => false,
+        }
     }
     /// Asks for a frame of the bar.
     fn changed(&self) {
@@ -879,6 +938,39 @@ impl Drop for Host {
     }
 }
 
+/// The sides of the window the desktop holds: all when it isn't ours to round.
+fn window_tiling(window: &Window) -> Tiling {
+    match window.window_decorations() {
+        Decorations::Client { tiling } if !window.is_fullscreen() && !window.is_maximized() => tiling,
+        _ => Tiling::tiled(),
+    }
+}
+fn window_corners(t: &Tokens, tiling: Tiling) -> Corners<Pixels> {
+    // Concentric with the panels, a dock's gap inside it.
+    let radius = px(t.metrics.panel_radius + t.metrics.dock_gap);
+    let corner = |a: bool, b: bool| if a || b { Pixels::ZERO } else { radius };
+    Corners {
+        top_left: corner(tiling.top, tiling.left),
+        top_right: corner(tiling.top, tiling.right),
+        bottom_right: corner(tiling.bottom, tiling.right),
+        bottom_left: corner(tiling.bottom, tiling.left),
+    }
+}
+/// What lies over the whole of `window`, cut to its corners. A window with no
+/// room for a shadow is not drawn rounded.
+pub fn over_window<E: Styled>(mut over: E, t: &Tokens, window: &Window) -> E {
+    if window.outer_margin() != Edges::default() {
+        let corners = window_corners(t, window_tiling(window));
+        over.style().corner_radii = CornersRefinement {
+            top_left: Some(corners.top_left.into()),
+            top_right: Some(corners.top_right.into()),
+            bottom_right: Some(corners.bottom_right.into()),
+            bottom_left: Some(corners.bottom_left.into()),
+        };
+    }
+    over
+}
+
 /// The shadow of a window that floats, and the hairline that parts it from
 /// what is behind it; both step back with the window.
 fn window_shadow(t: &Tokens, active: bool) -> Vec<BoxShadow> {
@@ -960,12 +1052,16 @@ fn edges(tiling: Tiling, window: &Window) -> Vec<AnyElement> {
 }
 
 /// Tells the launch side when the left button goes down and comes up over the
-/// window, whoever takes the press.
-fn watch_button() -> impl IntoElement {
+/// window, whoever takes the press. Any press ends going about by Tab.
+fn watch_button(host: &Rc<RefCell<Host>>) -> impl IntoElement + use<> {
+    let host = host.clone();
     canvas(
         |_, _, _| (),
-        |_, _, window, _| {
-            window.on_mouse_event(|event: &MouseDownEvent, phase, _, _| {
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+                if phase.capture() {
+                    host.borrow().keyboard_navigated.set(false);
+                }
                 if phase.capture() && event.button == MouseButton::Left {
                     crate::launch::note_button(true);
                 }

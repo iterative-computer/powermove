@@ -1108,6 +1108,7 @@ mod captures {
                 )
         }
     }
+    #[cfg(target_os = "macos")]
     #[::core::prelude::v1::test]
     #[ignore = "writes headless viewer-control review captures"]
     fn capture_gradient_handles() {
