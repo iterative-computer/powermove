@@ -152,10 +152,15 @@ fn a_request_set_in_another_version_of_apples_font_or_one_that_isnt_here_says_so
         "fx": [], "masks": [], "d": { "text": "Reel", "font": font, "weight": 400, "size": 40, "color": "#ffffff" },
     });
     let other = json!({ "system": { "version": "1.0", "fingerprint": "another" } });
+    let (here, another, nobody) = if cfg!(target_os = "macos") {
+        ("Helvetica", "another version", "isn’t on this Mac")
+    } else {
+        ("Inter", "a different version", "isn’t on this computer")
+    };
     for (font, lock, says) in [
-        ("Helvetica", json!({}), None),
-        ("Helvetica", json!({ "Helvetica": { "400": other } }), Some("another version")),
-        ("Nobody Has This", json!({}), Some("isn’t on this Mac")),
+        (here, json!({}), None),
+        (here, json!({ here: { "400": other } }), Some(another)),
+        ("Nobody Has This", json!({}), Some(nobody)),
     ] {
         let folder = tempfile::tempdir().unwrap();
         set_out_with(folder.path(), |whole| {

@@ -3300,7 +3300,12 @@ impl Controller {
         if cfg!(not(target_os = "macos")) {
             let line = "Powermove can show it only there. The rest of its extension works here.";
             let height = px((bounds.h - t.metrics.header).max(0.));
-            return Some(pm_shell::view::empty_state(&t, "This panel needs a Mac", line).h(height).into_any_element());
+            return Some(pm_shell::kit::empty_state(&t, "puzzlepiece.extension", "This panel needs a Mac", line)
+                .w_full()
+                .h(height)
+                .justify_center()
+                .px(px(t.space.xxl))
+                .into_any_element());
         }
         // Layout uses the same full-width body as native rows. Splitter
         // grabs are protected separately by the shell's presentation mask.
