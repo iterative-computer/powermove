@@ -230,8 +230,6 @@ impl TextField {
 
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let was_editing = self.editing;
-        self.focus.focus(window, cx);
-        self.start(cx);
         cx.stop_propagation();
         let Some(layout) = &self.layout else {
             return;
@@ -240,9 +238,15 @@ impl TextField {
         let caret = layout.hit(p);
         #[cfg(target_os = "linux")]
         if event.button == MouseButton::Middle {
-            if let Some(text) = cx.read_from_primary().and_then(|i| i.text()) {
-                self.editor.select(caret.into());
+            // Focusing can publish an old selection. Sample PRIMARY first.
+            let paste = cx.read_from_primary().and_then(|i| i.text());
+            self.editor.select(caret.into());
+            self.focus.focus(window, cx);
+            self.start(cx);
+            if let Some(text) = paste {
                 self.insert(None, &text, false, None, cx);
+            } else if was_editing {
+                self.moved(cx);
             }
             return;
         }
@@ -276,7 +280,12 @@ impl TextField {
             });
             self.drag = Some(Drag::Select { initial, kind });
         }
-        self.moved(cx);
+        self.focus.focus(window, cx);
+        if was_editing {
+            self.moved(cx);
+        } else {
+            self.start(cx);
+        }
     }
 
     fn drag_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
@@ -293,9 +302,13 @@ impl TextField {
                 if !*moved && dx.abs() < 3. {
                     return;
                 }
-                *moved = true;
                 let n = *value + (dx / 3.).round() as f64;
-                self.number(n, cx);
+                let continuing = *moved;
+                if self.number(n, continuing, cx)
+                    && let Some(Drag::Number { moved, .. }) = &mut self.drag
+                {
+                    *moved = true;
+                }
             }
             Drag::Select { initial, kind } => {
                 let next = if let Some(kind) = kind {
@@ -403,6 +416,8 @@ impl TextField {
                         );
                     }
                 }
+                // Parley has already positioned RTL rows at the trailing edge.
+                // Paint at those offsets without applying direction a second time.
                 if layout.text.text.is_empty() && !self.placeholder.is_empty() {
                     let hint = self.shape(
                         self.placeholder.to_string(),
@@ -413,7 +428,7 @@ impl TextField {
                     let _ = hint.paint(
                         point(viewport.left(), origin.y),
                         line,
-                        TextAlign::Start,
+                        TextAlign::Left,
                         None,
                         window,
                         cx,
@@ -421,7 +436,7 @@ impl TextField {
                 } else {
                     let _ = layout
                         .text
-                        .paint(origin, line, TextAlign::Start, None, window, cx);
+                        .paint(origin, line, TextAlign::Left, None, window, cx);
                 }
                 if let Some(mark) = self.editor.marked.clone() {
                     let range = layout
@@ -636,7 +651,9 @@ impl Render for TextField {
                 .when(self.kind != TextKind::Canvas, |d| {
                     d.cursor(CursorStyle::IBeam)
                         .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-                        .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
+                        .when(cfg!(target_os = "linux"), |d| {
+                            d.on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
+                        })
                         .on_mouse_down_out(cx.listener(|field, _, window, cx| {
                             if field.focus.is_focused(window) {
                                 window.blur(cx);

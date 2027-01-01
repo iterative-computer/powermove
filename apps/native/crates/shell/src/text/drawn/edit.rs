@@ -76,18 +76,23 @@ impl Editor {
         self.undo.push_back(state);
     }
 
-    pub fn history(&mut self, redo: bool) {
+    pub fn history(&mut self, redo: bool) -> bool {
         if let Some(before) = self.before_mark.take() {
             self.restore(before);
         } else if redo {
-            if let Some(next) = self.redo.pop() {
-                self.undo.push_back(self.snapshot());
-                self.restore(next);
-            }
-        } else if let Some(previous) = self.undo.pop_back() {
+            let Some(next) = self.redo.pop() else {
+                return false;
+            };
+            self.undo.push_back(self.snapshot());
+            self.restore(next);
+        } else {
+            let Some(previous) = self.undo.pop_back() else {
+                return false;
+            };
             self.redo.push(self.snapshot());
             self.restore(previous);
         }
+        true
     }
 
     /// A sequence of previews, even if the last preview is identical to the
@@ -141,6 +146,15 @@ impl Editor {
             }
             .into()
         };
+    }
+
+    /// One undo step for the entire drag, regardless of how many frames it took.
+    pub fn set_number(&mut self, text: String, continuing_drag: bool) {
+        if !continuing_drag {
+            self.record(self.snapshot());
+        }
+        self.text = text;
+        self.select(self.text.len().into());
     }
 
     pub fn unmark(&mut self) {
@@ -271,6 +285,30 @@ mod tests {
     }
 
     #[test]
+    fn unmark_accepts_the_whole_preview_once() {
+        let mut e = Editor::new("a🌊b");
+        e.insert(Some(1..3), "ㅎ", true, None);
+        e.insert(None, "한", true, None);
+        e.unmark();
+        assert_eq!(e.text, "a한b");
+        assert!(e.marked.is_none());
+        assert!(e.history(false));
+        assert_eq!(e.text, "a🌊b");
+        assert!(!e.history(false));
+        assert!(e.history(true));
+        assert_eq!(e.text, "a한b");
+        assert!(!e.history(true));
+    }
+
+    #[test]
+    fn utf16_ranges_clamp_to_scalar_and_document_boundaries() {
+        let text = "ab🌊한";
+        assert_eq!(bytes(text, 3..usize::MAX), 6..7);
+        assert_eq!(bytes(text, 5..usize::MAX), 7..7);
+        assert_eq!(utf16(text, 2..6), 2..4);
+    }
+
+    #[test]
     fn typing_coalesces_but_movement_and_new_edits_break_history() {
         let mut e = Editor::default();
         for c in ["a", "b", "c"] {
@@ -285,6 +323,21 @@ mod tests {
         e.insert(None, "y", false, None);
         e.history(true);
         assert_eq!(e.text, "y");
+    }
+
+    #[test]
+    fn scrubbing_is_one_edit_and_stepping_is_another() {
+        let mut e = Editor::new("42");
+        e.set_number("43".into(), false);
+        e.set_number("44".into(), true);
+        e.set_number("45".into(), false);
+        assert!(e.history(false));
+        assert_eq!(e.text, "44");
+        assert!(e.history(false));
+        assert_eq!(e.text, "42");
+        assert!(!e.history(false));
+        assert!(e.history(true));
+        assert_eq!(e.text, "44");
     }
 
     #[test]
