@@ -6,6 +6,7 @@ use gpui::{PathPromptOptions, SharedString};
 use pm_shell::{OsWindow, OsWindowRef};
 use std::{
     cell::RefCell,
+    ffi::OsStr,
     path::{Path, PathBuf},
 };
 
@@ -143,23 +144,129 @@ pub fn paths_named_in(
         opts.start = start.map(Path::to_owned);
         return open(window, opts, first);
     }
+    let project = Path::new(name)
+        .extension()
+        .filter(|ext| ext.eq_ignore_ascii_case(OsStr::new("pmv")));
+    save_path(window, name, start, project)
+}
+
+// GTK selects the stem, so typing a complete name can leave the suggested
+// extension after the one the person typed. Keep the first one's spelling.
+fn with_suffix(mut path: PathBuf, suffix: &OsStr) -> PathBuf {
+    let matches = |p: &Path| {
+        p.extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
+    };
+    if !matches(&path) {
+        if path.extension().is_some_and(OsStr::is_empty) {
+            path.set_extension(suffix);
+        } else {
+            path.add_extension(suffix);
+        }
+    }
+    while path
+        .file_stem()
+        .is_some_and(|stem| matches(Path::new(stem)))
+    {
+        path.set_extension("");
+    }
+    path
+}
+
+fn save_path(
+    window: &OsWindowRef,
+    name: &str,
+    start: Option<&Path>,
+    suffix: Option<&OsStr>,
+) -> Receiver<Option<PathBuf>> {
     let start = start
         .map(Path::to_owned)
         .or_else(std::env::home_dir)
         .unwrap_or_default();
+    let parent = *window;
+    let suffix = suffix.filter(|s| !s.is_empty()).map(OsStr::to_owned);
     let name = Path::new(name)
         .file_name()
-        .and_then(|s| s.to_str())
-        .map(str::to_owned);
+        .map(PathBuf::from)
+        .map(|path| match &suffix {
+            Some(ext) => with_suffix(path, ext),
+            None => path,
+        });
     prompt(window, async move {
         let Some(platform) = pm_shell::launch::platform() else {
             return Ok(None);
         };
-        platform
-            .prompt_for_new_path(&start, name.as_deref())
-            .await?
+        // Only the editable stem goes in the field. The filter still
+        // shows the format when the person types a name without a suffix.
+        let selected = match suffix.as_deref().and_then(OsStr::to_str) {
+            Some(ext) => {
+                let stem = name
+                    .as_deref()
+                    .and_then(Path::file_stem)
+                    .and_then(OsStr::to_str);
+                platform.prompt_for_new_path_with_extension(&start, stem, Some(ext))
+            }
+            None => platform.prompt_for_new_path(&start, name.as_deref().and_then(Path::to_str)),
+        };
+        let Some(chosen) = selected.await?? else {
+            return Ok(None);
+        };
+        let Some(ext) = suffix else {
+            return Ok(Some(chosen));
+        };
+        let path = with_suffix(chosen.clone(), &ext);
+        if path == chosen {
+            return Ok(Some(path));
+        }
+        // The portal only confirmed the exact path it returned.
+        let (path, exists) = platform
+            .background_executor()
+            .spawn(async move {
+                let exists = match path.symlink_metadata() {
+                    Ok(_) => true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error),
+                };
+                Ok((path, exists))
+            })
+            .await?;
+        if exists {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let replace = Alert::new(
+                format!("Replace “{name}”?"),
+                "A file with this name already exists in the folder.",
+                vec![
+                    Button::new("Cancel", false).default().cancel(),
+                    Button::new("Replace", true).destructive(),
+                ],
+            )
+            .sheet(&parent);
+            if replace.recv().await != Ok(Some(true)) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(path))
     })
 }
+
+#[test]
+fn a_save_keeps_one_copy_of_the_chosen_format() {
+    for (typed, expected) in [
+        ("out", "out.mp4"),
+        ("out.", "out.mp4"),
+        ("out.mp4", "out.mp4"),
+        ("out.mp4.mp4", "out.mp4"),
+        ("out.MP4.mp4.mp4", "out.MP4"),
+        ("film.v2", "film.v2.mp4"),
+        ("dir.mp4/film.v2.mp4", "dir.mp4/film.v2.mp4"),
+    ] {
+        assert_eq!(
+            with_suffix(typed.into(), OsStr::new("mp4")),
+            Path::new(expected)
+        );
+    }
+}
+
 pub fn export_destination_in(
     window: &OsWindowRef,
     folder: bool,
@@ -170,7 +277,7 @@ pub fn export_destination_in(
         return answer(Some(path));
     }
     if !folder {
-        return paths_named_in(window, true, name, directory);
+        return save_path(window, name, directory, Path::new(name).extension());
     }
     let mut opts = options(true, false, &[], "Export");
     opts.start = directory.map(Path::to_owned);
@@ -212,5 +319,5 @@ pub fn ext_save_dialog(
     {
         name.set_extension(ext);
     }
-    paths_named_in(window, true, &name.to_string_lossy(), default_path)
+    save_path(window, &name.to_string_lossy(), default_path, None)
 }

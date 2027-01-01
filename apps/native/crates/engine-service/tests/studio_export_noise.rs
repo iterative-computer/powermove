@@ -126,6 +126,8 @@ fn export(project_path: &Path, output: &Path, fonts: RenderFonts) {
     };
     let destination = if lossless { output.join("frames") } else { output.join("export.mp4") };
     let mut renderer = Renderer::headless().unwrap();
+    #[cfg(not(target_os = "macos"))]
+    renderer.set_draws_3d(var("PM_FRAMES_3D").as_deref() == Some("1"));
     renderer.set_document_effects(&doc, &[]).unwrap();
     fonts.sync(&mut renderer, &mut None);
     let quality = var("PM_NOISE_QUALITY")

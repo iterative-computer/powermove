@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a relocatable folder from the app and shader compiler built on Ubuntu 22.04."""
+"""Build a relocatable folder from the app and shader compiler built on Ubuntu 24.04."""
 import argparse
 import os
 from pathlib import Path
@@ -77,8 +77,8 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
     for binary in binaries + list(lib.iterdir()):
         versions = re.findall(r"GLIBC_(\d+)\.(\d+)", command("readelf", "-V", binary))
         newest = max(((int(a), int(b)) for a, b in versions), default=(0, 0))
-        if newest > (2, 35) and not local:
-            raise SystemExit(f"{binary.name} requires glibc {newest[0]}.{newest[1]}. Rebuild on Ubuntu 22.04.")
+        if newest > (2, 39) and not local:
+            raise SystemExit(f"{binary.name} requires glibc {newest[0]}.{newest[1]}. Rebuild on Ubuntu 24.04.")
         # RPATH reaches dependencies of the driver loaded by Vulkan too.
         # RUNPATH alone leaves the driver unable to find libXext on a bare OS.
         rpath = "$ORIGIN" if binary.parent == lib else "$ORIGIN/../lib"

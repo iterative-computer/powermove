@@ -222,6 +222,16 @@ pub trait Platform: 'static {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
+    /// Suggest an editable name separately from the format filter. The
+    /// caller adds the extension if the person leaves it out.
+    fn prompt_for_new_path_with_extension(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        _extension: Option<&str>,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        self.prompt_for_new_path(directory, suggested_name)
+    }
     fn can_select_mixed_files_and_dirs(&self) -> bool;
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);

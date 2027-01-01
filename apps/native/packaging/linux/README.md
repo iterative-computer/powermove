@@ -1,11 +1,16 @@
 # Linux folder
 
-Use an x86-64 Ubuntu 22.04 build environment with Python 3, binutils and
+Powermove requires x86-64 Linux with glibc 2.39 or later (Ubuntu 24.04,
+Debian 13, Fedora 40 or newer).
+
+Use an x86-64 Ubuntu 24.04 build environment with Python 3, binutils and
 patchelf. Install libvulkan1, libwayland-client0, libwayland-server0,
 libwayland-egl1, libegl1, libgbm1, libdrm2, libxext6 and xkb-data. Build
 the app, the shader compiler and the media libraries there.
-Set `PM_FFMPEG_DIR` and `OIDN_DIR` to the library prefixes. For proxies and
-video thumbnails, build `ffmpeg` and `ffprobe` under `$PM_FFMPEG_DIR/bin`.
+Set `PM_FFMPEG_DIR` and `OIDN_DIR` to the library prefixes. For video
+thumbnails, filmstrips and skim previews in the Project panel, build
+`ffmpeg` and `ffprobe` under `$PM_FFMPEG_DIR/bin` with the `scale`,
+`thumbnail` and `tile` filters and raw video and PNG output.
 The packager copies both when present. Pass the app and shader compiler
 executables and a fresh output directory.
 

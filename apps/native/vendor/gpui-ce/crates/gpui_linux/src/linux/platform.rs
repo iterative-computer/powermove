@@ -462,10 +462,22 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
+        let extension = suggested_name
+            .and_then(|name| Path::new(name).extension())
+            .and_then(|ext| ext.to_str());
+        self.prompt_for_new_path_with_extension(directory, suggested_name, extension)
+    }
+
+    fn prompt_for_new_path_with_extension(
+        &self,
+        directory: &Path,
+        suggested_name: Option<&str>,
+        extension: Option<&str>,
+    ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (done_tx, done_rx) = oneshot::channel();
 
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
-        let _ = (done_tx.send(Ok(None)), directory, suggested_name);
+        let _ = (done_tx.send(Ok(None)), directory, suggested_name, extension);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
         let identifier = self.inner.window_identifier();
@@ -475,6 +487,7 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
             .spawn({
                 let directory = directory.to_owned();
                 let suggested_name = suggested_name.map(|s| s.to_owned());
+                let extension = extension.map(|s| SharedString::from(s.to_owned()));
 
                 async move {
                     let mut request_builder =
@@ -486,9 +499,6 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                             .expect("pathbuf should not be nul terminated");
 
                     if let Some(suggested_name) = suggested_name {
-                        let extension = Path::new(&suggested_name)
-                            .extension()
-                            .map(|extension| extension.to_string_lossy().into_owned().into());
                         request_builder = request_builder
                             .filters(file_filter(extension.as_slice()))
                             .current_name(suggested_name.as_str());
@@ -773,7 +783,22 @@ pub(super) fn open_uri_internal(
     if let Some(uri) = ashpd::Uri::parse(uri).log_err() {
         executor
             .spawn(async move {
-                let mut xdg_open_failed = false;
+                // The portal owns the browser choice. A dismissal must never
+                // trigger a second launch through a different handler.
+                match ashpd::desktop::open_uri::OpenFileRequest::default()
+                    .activation_token(activation_token.clone().map(ashpd::ActivationToken::from))
+                    .send_uri(&uri)
+                    .await
+                    .and_then(|request| request.response())
+                {
+                    Ok(()) | Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => return,
+                    Err(ashpd::Error::PortalNotFound(_)) => {}
+                    Err(error) => {
+                        log::error!("Failed to open with the desktop portal: {error}");
+                        return;
+                    }
+                }
+
                 for mut command in open::commands(uri.to_string()) {
                     if let Some(token) = activation_token.as_ref() {
                         command.env("XDG_ACTIVATION_TOKEN", token);
@@ -784,31 +809,13 @@ pub(super) fn open_uri_internal(
                             Ok(status) if status.success() => return,
                             Ok(status) => {
                                 log::error!("Command {} exited with status: {}", program, status);
-                                xdg_open_failed = true;
                             }
                             Err(e) => {
                                 log::error!("Failed to get status from {}: {}", program, e);
-                                xdg_open_failed = true;
                             }
                         },
                         Err(e) => {
                             log::error!("Failed to open with {}: {}", program, e);
-                            xdg_open_failed = true;
-                        }
-                    }
-                }
-
-                if xdg_open_failed {
-                    match ashpd::desktop::open_uri::OpenFileRequest::default()
-                        .activation_token(activation_token.map(ashpd::ActivationToken::from))
-                        .send_uri(&uri)
-                        .await
-                        .and_then(|e| e.response())
-                    {
-                        Ok(()) => {}
-                        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {}
-                        Err(e) => {
-                            log::error!("Failed to open with dbus: {}", e);
                         }
                     }
                 }
