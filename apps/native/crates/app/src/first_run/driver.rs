@@ -312,15 +312,7 @@ impl Driver {
     fn apply(&self, effects: Vec<Effect>, cx: &mut gpui::App) {
         for effect in effects {
             match effect {
-                Effect::StopAgent => {
-                    let profile = self.library.plan.profile.clone();
-                    std::thread::spawn(move || {
-                        pm_mcp::transport::stop_headless_host(
-                            &profile,
-                            pm_mcp::transport::STOP_WAIT,
-                        );
-                    });
-                }
+                Effect::StopAgent => self.library.stop_agent(),
                 Effect::Connect(provider) => self.connect(provider),
                 Effect::EnterCode => self.enter_code(cx),
                 Effect::SignInPage(provider) => self.open_sign_in(provider),

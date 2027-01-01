@@ -1137,8 +1137,16 @@ impl Host {
     fn recovery_in_progress_or_failed(&self, id: &str) -> bool {
         matches!(
             self.memory_recovery.get(id),
-            Some(MemoryRecovery::Restarting | MemoryRecovery::Failed)
+            Some(MemoryRecovery::Restarting | MemoryRecovery::Failed | MemoryRecovery::NotStarted)
         )
+    }
+    /// A project's panel that starts when it is shown, and isn't up yet.
+    pub(crate) fn starting(&self, id: &str) -> bool {
+        self.runtime.is_some()
+            && !self.application
+            && !self.ready.contains(id)
+            && !self.recovery_in_progress_or_failed(id)
+            && pm_builtins::builtin_panel(id).is_some_and(|panel| panel.parks)
     }
 
     fn set_media_observation_current(&mut self, current: bool) {
@@ -2428,6 +2436,9 @@ impl Controller {
                             .await
                     };
                     let _ = this.update(cx, |v, cx| {
+                        if !v.builtins.owns_runtime(&runtime) {
+                            return;
+                        }
                         v.builtins.parking.remove(&panel);
                         if !parked {
                             v.builtins.ready.insert(panel.clone());
@@ -2461,7 +2472,9 @@ impl Controller {
             };
             let Some(ticket) = ticket else {
                 let _ = this.update(cx, |v, _| {
-                    v.builtins.unparking.remove(&id);
+                    if v.builtins.owns_runtime(&runtime) {
+                        v.builtins.unparking.remove(&id);
+                    }
                 });
                 return;
             };
@@ -2470,20 +2483,21 @@ impl Controller {
                 Err(error) => Err(error),
             };
             let _ = this.update(cx, |v, cx| {
-                v.builtins.unparking.remove(&id);
                 if !v.builtins.owns_runtime(&runtime) {
                     return;
                 }
+                v.builtins.unparking.remove(&id);
                 match result {
                     Ok(generation) => v.builtin_did_mount(&runtime, id, generation, cx),
                     Err(error) => {
                         v.drain_builtins(cx);
-                        // A built-in an extension stands in for was stopped
-                        // on purpose.
+                        // Its one start is used up and nothing else starts
+                        // it: again, then the Reload button. A built-in an
+                        // extension stands in for was stopped on purpose.
                         if !v.builtins.recovery_in_progress_or_failed(&id)
                             && !v.extensions.panel_replacements.contains_key(&id)
                         {
-                            v.message = format!("Panel {id} could not start: {error}");
+                            v.recover_builtin(&runtime, id, error, cx);
                         }
                         cx.notify();
                         return;
@@ -2535,13 +2549,13 @@ impl Controller {
         if pm_builtins::SCREENS.contains(&id.as_str()) {
             self.errors.borrow_mut().push("Extension", &format!("{id} screen stopped: {error}"));
         }
-        let state = MemoryRecovery::after_failure(self.builtins.memory_recovery.get(&id).copied());
+        let state = MemoryRecovery::after_failure(self.builtins.memory_recovery.get(&id).copied(), &error);
         self.set_panel_recovery(&id, state, cx);
         if state == MemoryRecovery::Restarting {
             eprintln!("Panel {id} restarting after {error}");
             self.restart_builtin(runtime.clone(), id, cx);
         } else {
-            self.message = format!("{} — Reload", panel_recovery_message(&id, true));
+            self.message = format!("{} — Reload", panel_recovery_message(&id, state));
         }
         cx.notify();
     }
@@ -2577,9 +2591,10 @@ impl Controller {
                         v.builtins.memory_recovery.remove(&id);
                     }
                     Err(error) => {
-                        v.message = format!("Panel {id} could not reload: {error}");
-                        eprintln!("{}", v.message);
-                        v.set_panel_recovery(&id, MemoryRecovery::Failed, cx);
+                        eprintln!("Panel {id} could not reload: {error}");
+                        let state = MemoryRecovery::NotStarted;
+                        v.message = format!("{} — Reload", panel_recovery_message(&id, state));
+                        v.set_panel_recovery(&id, state, cx);
                     }
                 }
                 v.drain_builtins(cx);
@@ -2603,11 +2618,11 @@ impl Controller {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
-        if self.builtins.memory_recovery.get(id) != Some(&MemoryRecovery::Failed) {
+        let Some(state) = self.builtins.memory_recovery.get(id).copied().filter(|s| s.stopped()) else {
             return;
-        }
+        };
         self.set_panel_recovery(id, MemoryRecovery::Restarting, cx);
-        if self.message == format!("{} — Reload", panel_recovery_message(id, true)) {
+        if self.message == format!("{} — Reload", panel_recovery_message(id, state)) {
             self.message.clear();
         }
         self.restart_builtin(runtime, id.to_owned(), cx);
@@ -2635,7 +2650,7 @@ impl Controller {
         if windowed { pm_shell::theme::window_tokens(&host.tokens) } else { host.tokens.clone() }
     }
 
-    fn memory_status_panel(&self, id: &str, retry: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn memory_status_panel(&self, id: &str, state: MemoryRecovery, cx: &mut Context<Self>) -> AnyElement {
         let t = self.host.borrow().tokens.clone();
         let panel = id.to_owned();
         div()
@@ -2648,8 +2663,8 @@ impl Controller {
             .p(px(t.space.sm))
             .bg(pm_shell::kit::ink(t.colors.panel, 1.))
             .text_color(pm_shell::kit::ink(t.colors.text, 1.))
-            .child(panel_recovery_message(id, retry))
-            .when(retry, |body| {
+            .child(panel_recovery_message(id, state))
+            .when(state.stopped(), |body| {
                 body.child(
                     div()
                         .id(SharedString::from(format!("reload-{id}")))
@@ -2729,7 +2744,7 @@ impl Controller {
             {
                 continue;
             }
-            if self.builtins.memory_recovery.get(&p.panel) == Some(&MemoryRecovery::Failed) {
+            if self.builtins.memory_recovery.get(&p.panel).is_some_and(|s| s.stopped()) {
                 continue;
             }
             effect_controls_changed |= matches!(p.panel.as_str(),"layer-effects"|"inspector");
@@ -2935,12 +2950,12 @@ impl Controller {
             self.settings_sidebar(&sidebar, cx);
         }
         if self.builtins.recovery_in_progress_or_failed("settings") {
-            if let Some(form) = &mut self.builtins.settings_form {
-                let retry = self.builtins.memory_recovery.get("settings")
-                    == Some(&MemoryRecovery::Failed);
+            if let Some(form) = &mut self.builtins.settings_form
+                && let Some(&state) = self.builtins.memory_recovery.get("settings")
+            {
                 form.show_memory_status(
-                    &panel_recovery_message("settings", retry),
-                    retry,
+                    &panel_recovery_message("settings", state),
+                    state.stopped(),
                     &crate::settings_window::base_tokens(&self.host.borrow().tokens),
                     cx,
                 );
@@ -3206,12 +3221,10 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        match self.builtins.memory_recovery.get(id) {
-            Some(MemoryRecovery::Restarting) => {
-                return Some(self.memory_status_panel(id, false, cx));
-            }
-            Some(MemoryRecovery::Failed) => return Some(self.memory_status_panel(id, true, cx)),
-            _ => {}
+        if let Some(&state) = self.builtins.memory_recovery.get(id)
+            && self.builtins.recovery_in_progress_or_failed(id)
+        {
+            return Some(self.memory_status_panel(id, state, cx));
         }
         if !self.builtins.ready.contains(id) {
             if id == "timeline" {
@@ -8977,26 +8990,35 @@ pub(crate) fn viewer_new_menu() -> pm_shell::MenuEntry {
 enum MemoryRecovery {
     Restarting,
     Restarted,
+    /// Out of memory again.
     Failed,
+    /// It didn't come up, the second time either.
+    NotStarted,
 }
 impl MemoryRecovery {
-    fn after_failure(previous: Option<Self>) -> Self {
+    fn after_failure(previous: Option<Self>, error: &pm_runtime_v8::Error) -> Self {
         if previous.is_none() {
             Self::Restarting
-        } else {
+        } else if error.is_memory() {
             Self::Failed
+        } else {
+            Self::NotStarted
         }
+    }
+    /// Only its Reload button starts it again.
+    fn stopped(self) -> bool {
+        matches!(self, Self::Failed | Self::NotStarted)
     }
 }
 fn builtin_title(id: &str) -> &str {
     pm_builtins::builtin_panel(id).map_or(id, |panel| panel.title.as_str())
 }
-fn panel_recovery_message(id: &str, retry: bool) -> String {
+fn panel_recovery_message(id: &str, state: MemoryRecovery) -> String {
     let title = builtin_title(id);
-    if retry {
-        format!("{title} ran out of memory")
-    } else {
-        format!("Reloading {title}…")
+    match state {
+        MemoryRecovery::Failed => format!("{title} ran out of memory"),
+        MemoryRecovery::NotStarted => format!("{title} couldn’t start"),
+        _ => format!("Reloading {title}…"),
     }
 }
 
@@ -9006,24 +9028,37 @@ mod memory_recovery_tests {
 
     #[test]
     fn restarts_once_then_shows_the_reload_error() {
-        let first = MemoryRecovery::after_failure(None);
+        let full = pm_runtime_v8::Error::Quota("heap");
+        let first = MemoryRecovery::after_failure(None, &full);
         assert_eq!(first, MemoryRecovery::Restarting);
         assert_eq!(
-            MemoryRecovery::after_failure(Some(first)),
+            MemoryRecovery::after_failure(Some(first), &full),
             MemoryRecovery::Failed
         );
         assert_eq!(
-            MemoryRecovery::after_failure(Some(MemoryRecovery::Restarted)),
+            MemoryRecovery::after_failure(Some(MemoryRecovery::Restarted), &full),
             MemoryRecovery::Failed
         );
         assert_eq!(
-            panel_recovery_message("timeline", true),
+            panel_recovery_message("timeline", MemoryRecovery::Failed),
             "Timeline ran out of memory"
         );
         assert_eq!(
-            panel_recovery_message("inspector", true),
+            panel_recovery_message("inspector", MemoryRecovery::Failed),
             "Properties ran out of memory"
         );
+    }
+
+    /// A start that is cut off is tried again, whatever cut it off, and the
+    /// second failure leaves a button: never an empty panel.
+    #[test]
+    fn a_start_that_fails_is_tried_again_then_shows_reload() {
+        let cut = pm_runtime_v8::Error::Terminated;
+        let first = MemoryRecovery::after_failure(None, &cut);
+        assert_eq!(first, MemoryRecovery::Restarting);
+        let second = MemoryRecovery::after_failure(Some(first), &cut);
+        assert!(second.stopped());
+        assert_eq!(panel_recovery_message("assets", second), "Project couldn’t start");
     }
 
     #[test]

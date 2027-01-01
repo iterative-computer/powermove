@@ -2226,6 +2226,12 @@ struct Opened {
 }
 const LATER_FAILED: &str = "Recent changes from the original app couldn’t be brought in. Powermove will try again next launch.";
 impl Library {
+    fn stop_agent(&self) {
+        let profile = self.plan.profile.clone();
+        std::thread::spawn(move || {
+            pm_mcp::transport::stop_headless_host(&profile, pm_mcp::transport::STOP_WAIT);
+        });
+    }
     /// Nothing on the steps of setup says that an agent is waited for, or can
     /// stop it: the end of setup does both, and asks again.
     fn during_setup(&self) -> Self {

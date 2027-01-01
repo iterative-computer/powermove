@@ -57,7 +57,7 @@ mkdir -p "$STAGE/bin" "$STAGE/lib" "$STAGE/share"
 
 # Stage from the manifest, so exactly the recorded outputs ship. Prints one
 # "<staged path> <sha256>" line per file for the checksum pass below.
-python3 -I - "$SRC" "$STAGE" >"$STAGE.sums" <<'PY'
+python3 -I - "$SRC" "$STAGE" "$HERE/notice.py" >"$STAGE.sums" <<'PY'
 import json, os, shutil, sys
 src, stage = sys.argv[1], sys.argv[2]
 manifest = json.load(open(os.path.join(src, "manifest.json")))
@@ -77,27 +77,9 @@ for out in manifest["outputs"]:
 shutil.copytree(os.path.join(src, "share", "licenses"), os.path.join(stage, "share", "licenses"))
 shutil.copy2(os.path.join(src, "manifest.json"), os.path.join(stage, "manifest.json"))
 
-shipped = [s for s in manifest["sources"] if s.get("role") == "shipped"]
-ff = next(s for s in shipped if s["name"] == "ffmpeg")
-lines = [
-    f"Powermove uses FFmpeg {ff['version']} (https://ffmpeg.org) under the GNU Lesser General",
-    "Public License, version 2.1 or later. The FFmpeg libraries in lib/ are dynamically",
-    "linked and can be replaced.",
-    "",
-    f"FFmpeg source: {ff['url']}",
-    f"SHA-256: {ff['sha256']}",
-    "Build script and configuration:",
-    "https://github.com/iterative-computer/powermove/tree/main/engine/third_party/ffmpeg",
-    "",
-    "Components built into these libraries (license texts and patent grants in",
-    "share/licenses/):",
-    "",
-]
-for s in shipped:
-    lines.append(f"  {s['name']} {s['version']}  {s['license']}")
-    lines.append(f"    {s['url']}")
-    lines.append(f"    SHA-256 {s['sha256']}")
-open(os.path.join(stage, "NOTICE.txt"), "w").write("\n".join(lines) + "\n")
+import runpy
+notice = runpy.run_path(sys.argv[3])["notice"]
+open(os.path.join(stage, "NOTICE.txt"), "w").write(notice(manifest["sources"]))
 PY
 
 failures=0

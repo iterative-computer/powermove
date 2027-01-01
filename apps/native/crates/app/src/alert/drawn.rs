@@ -89,6 +89,32 @@ pub fn end_sheet(window: &OsWindowRef) {
 pub fn dismiss_notice(window: &OsWindowRef) -> bool {
     layer::dismiss(window, true)
 }
+/// The About panel's credits live beside the installed app.
+pub fn about(window: &OsWindowRef) {
+    let notices = std::env::current_exe().ok().and_then(|exe| {
+        let path = exe.parent()?.parent()?.join("share/doc/powermove/NOTICE.txt");
+        path.is_file().then_some(path)
+    });
+    let mut buttons = vec![Button::new("OK", false).default().cancel()];
+    if notices.is_some() {
+        buttons.push(Button::new("Credits and Licences…", true));
+    }
+    let answer = Alert::new(
+        pm_environment::NAME,
+        format!("Version {}", crate::updates::current_version()),
+        buttons,
+    )
+    .notice()
+    .sheet(window);
+    layer::spawn(async move {
+        if let Some(path) = notices
+            && let Ok(Some(true)) = answer.recv().await
+            && !crate::platform::open_document(&path)
+        {
+            crate::platform::reveal(&path);
+        }
+    });
+}
 /// A one-button alert over the window in front.
 pub fn note(message: &str, informative: &str) {
     let alert = Alert::new(message, informative, vec![Button::new("OK", ()).default()]).notice();

@@ -55,6 +55,24 @@ fn notes_text([notes, removed]: [Option<Value>; 2]) -> String {
         .collect::<Vec<_>>()
         .join("\n\n")
 }
+fn read_alert(text: &str) -> Alert<Read> {
+    let intro = "An earlier version of Powermove kept these in the project file.";
+    // AppKit has a separate text view. The drawn question scrolls its own body.
+    let body = if cfg!(target_os = "macos") {
+        intro.to_owned()
+    } else {
+        format!("{intro}\n\n{text}")
+    };
+    Alert::new(
+        "Old Notes",
+        body,
+        vec![
+            Button::new("Done", Read::Done).default().cancel(),
+            Button::new("Copy All", Read::Copy),
+        ],
+    )
+    .notice()
+}
 fn delete_alert() -> Alert<bool> {
     Alert::new(
         "Delete the old notes in this project?",
@@ -108,15 +126,7 @@ impl Controller {
             let text = notes_text(pm_kernel::memory_metadata::notes(root));
             #[cfg(target_os = "macos")]
             let view = text_view(&text);
-            let question = Alert::new(
-                "Old Notes",
-                "An earlier version of Powermove kept these in the project file.",
-                vec![
-                    Button::new("Done", Read::Done).default().cancel(),
-                    Button::new("Copy All", Read::Copy),
-                ],
-            )
-            .notice();
+            let question = read_alert(&text);
             #[cfg(target_os = "macos")]
             let answer = question.sheet_with(&window, |a| a.setAccessoryView(Some(&view)));
             #[cfg(not(target_os = "macos"))]
@@ -229,6 +239,8 @@ mod tests {
         ]);
         assert!(text.starts_with("Goal: Synthetic goal\nWhy: Synthetic reason\n\n"), "{text}");
         assert!(text.contains("Unknown field"), "{text}");
+        #[cfg(not(target_os = "macos"))]
+        assert!(super::read_alert(&text).informative.ends_with(&text));
         assert!(text.ends_with("Removed Notes\n\nFact: Synthetic removed"), "{text}");
         // A shape no version of the notes model wrote, and an empty kind.
         assert!(notes_text([stored(r#"{"goal":"Odd"}"#), None]).contains("Odd"));
