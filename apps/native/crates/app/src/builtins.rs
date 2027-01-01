@@ -557,6 +557,8 @@ pub struct Host {
     /// where its back and forward go (PM-375).
     pub settings_chrome: Option<std::rc::Rc<pm_shell::settings_window::SettingsChrome>>,
     pub(crate) settings_history: crate::settings_window::History,
+    #[cfg(not(target_os = "macos"))]
+    pending_settings_sidebar: Option<Value>,
     pub(crate) settings_form: Option<crate::settings_window::form::Form>,
     /// The Export sheet's settings, in the same form.
     pub(crate) export_form: Option<crate::export_form::ExportForm>,
@@ -2888,9 +2890,19 @@ impl Controller {
         }
         self.sync_v4_themes(&runtime, cx);
         self.sync_v4_chrome(&runtime, cx);
-        self.builtins
-            .requests
-            .extend(runtime.take_platform_requests());
+        for request in runtime.take_platform_requests() {
+            // The drawn window needs the title and sidebar on its first
+            // frame, before the editor next handles platform requests.
+            #[cfg(not(target_os = "macos"))]
+            if request.operation == "settings.sidebar"
+                && self.builtins.opening_windows.contains("settings")
+            {
+                self.builtins.pending_settings_sidebar = Some(request.input);
+                runtime.platform_reply(request.id, Ok(Value::Null));
+                continue;
+            }
+            self.builtins.requests.push_back(request);
+        }
         if !self.builtins.requests.is_empty() {
             self.host.borrow().send_command("v4.platform", vec![]);
         }
@@ -2900,6 +2912,12 @@ impl Controller {
         }
     }
     pub(crate) fn mount_settings_form(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "macos"))]
+        if self.builtins.settings_chrome.is_some()
+            && let Some(sidebar) = self.builtins.pending_settings_sidebar.take()
+        {
+            self.settings_sidebar(&sidebar, cx);
+        }
         if self.builtins.recovery_in_progress_or_failed("settings") {
             if let Some(form) = &mut self.builtins.settings_form {
                 let retry = self.builtins.memory_recovery.get("settings")
