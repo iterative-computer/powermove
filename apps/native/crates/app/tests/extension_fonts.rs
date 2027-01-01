@@ -163,6 +163,7 @@ impl Window {
                     headroom: 1.,
                     crop: None,
                 },
+                #[cfg(target_os = "macos")]
                 layer: None,
                 rate: pm_time::Rate::FPS_30,
                 end: Some(TICKS_PER_SECOND),
