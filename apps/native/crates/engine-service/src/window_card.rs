@@ -74,7 +74,8 @@ impl WindowCard {
 
 /// Holds a device that was moved away from until the program ends: NVIDIA's
 /// driver can wait for ever in destroying one while another makes a pipeline,
-/// which an engine does first of all.
+/// which an engine does first of all. Those that a 4K project was shown with
+/// still held 0.6 GB of an RTX 5080, of 1.4 GB in use.
 #[cfg(target_os = "linux")]
 pub(crate) fn keep(device: wgpu::Device) {
     static KEPT: Mutex<Vec<wgpu::Device>> = Mutex::new(Vec::new());
