@@ -2254,6 +2254,76 @@ fn a_disabled_field_still_shows_its_value(cx: &mut TestAppContext) {
     assert_eq!(decorated, Some((true, false)));
 }
 
+/// The sheet's list fades where it runs past an edge on every wheel step, as
+/// it does at rest, and what AppKit draws in it fades along.
+#[gpui::test]
+fn the_export_sheets_list_fades_while_it_scrolls(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let mut ops = node_ops(
+        1,
+        0,
+        "scroll",
+        json!({"metadata":{"scrollEdge":"colors.panel"},"style":{"width":400,"height":200,"display":"flex","flexDirection":"column","overflowY":"scroll"}}),
+        &[],
+    );
+    for row in 0..20 {
+        ops.extend(node_ops(
+            10 + row * 2,
+            1,
+            "div",
+            json!({"style":{"height":40,"minHeight":40,"background":"#336699"}}),
+            &[],
+        ));
+        ops.extend(node_ops(
+            11 + row * 2,
+            10 + row * 2,
+            "button",
+            json!({"id":format!("choice.{row}"),"data-pm-component":"pop-up-button","label":"Choice","value":"a","options":[{"v":"a","label":"A"}]}),
+            &[],
+        ));
+    }
+    let (_, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.simulate_resize(size(px(400.), px(200.)));
+    for _ in 0..3 {
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+    }
+    vcx.run_until_parked();
+    // Which edges fade: of the rows drawn there, and of the native controls.
+    let fades = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, _| {
+            let rows: Vec<_> = (window.painted_quads().into_iter())
+                .filter(|q| (q.bounds.size.height.0 / window.scale_factor() - 40.).abs() < 0.5)
+                .collect();
+            let drawn = rows.iter().fold([false; 2], |[top, bottom], q| {
+                [top || q.content_mask.fade_out.top.0 > 0., bottom || q.content_mask.fade_out.bottom.0 > 0.]
+            });
+            let native = window.slot_region_geometry().into_iter().fold([false; 2], |[top, bottom], r| {
+                [top || r.fade[0] > px(0.), bottom || r.fade[1] > px(0.)]
+            });
+            (drawn, native)
+        })
+    };
+    let wheel = |vcx: &mut VisualTestContext, dy: f32| {
+        vcx.simulate_event(ScrollWheelEvent {
+            position: point(px(20.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+    };
+    assert_eq!(fades(&mut vcx), ([false, true], [false, true]), "at the top");
+    for step in 0..6 {
+        wheel(&mut vcx, -30.);
+        assert_eq!(fades(&mut vcx), ([true, true], [true, true]), "step {step}, still scrolling");
+    }
+    wheel(&mut vcx, -5000.);
+    assert_eq!(fades(&mut vcx), ([true, false], [true, false]), "at the end");
+    wheel(&mut vcx, 5000.);
+    assert_eq!(fades(&mut vcx), ([false, true], [false, true]), "back at the top");
+}
+
 /// Output settings with an offline-media notice above the pinned actions.
 fn export_footer(cx: &mut TestAppContext, offline: usize) -> [Bounds<Pixels>; 5] {
     let wait = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
@@ -2793,10 +2863,10 @@ fn render_queue_keyboard_focus_reveals_inline_actions(cx: &mut TestAppContext) {
     assert!(revealed.get(), "keyboard focus reveals the row's actions");
 }
 
-/// A client's video being drawn leaves the sheet free, and its Queue page opens
+/// A watcher's video being drawn leaves the sheet free, and its Queue page opens
 /// and follows it.
 #[gpui::test]
-fn the_queue_opens_while_a_clients_video_is_drawn(_: &mut TestAppContext) {
+fn the_queue_opens_while_a_sent_video_is_drawn(_: &mut TestAppContext) {
     let rig = rig("export", 1);
     let settle = |ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>| {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -2807,7 +2877,7 @@ fn the_queue_opens_while_a_clients_video_is_drawn(_: &mut TestAppContext) {
         }
     };
     let row = |id: u64, status: &str, progress: f64| json!({"id":id,"name":"Garden Film","status":status,"finishedAt":(status == "Done").then_some(1798724194),
-        "format":"link","client":"Alder · V2","path":"","error":null,"progress":progress});
+        "format":"link","link":"Garden Film · V2","path":"","error":null,"progress":progress});
     settle(rig.runtime.observe_render_queue(json!([row(3, "Done", 1.), row(4, "Rendering", 0.02)])).unwrap());
     settle(rig.runtime.show("export").unwrap());
     settle(rig.runtime.show_section("export", "queue").unwrap());

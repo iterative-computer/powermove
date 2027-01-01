@@ -6,7 +6,7 @@ export type PlanId = 'aerolite' | 'aero';
 /** `lookupKey` is only what stripe-setup names the price it creates; the Worker never resolves a plan by it. */
 export interface Plan { id: PlanId; name: string; priceCents: number; credits: number; lookupKey: string; envPrice: 'STRIPE_PRICE_AEROLITE' | 'STRIPE_PRICE_AERO'; forSale: boolean; includes: Includes }
 /** What a plan lets a workspace do in the cloud: share its projects with guests, have members, sync its Library
-    between Macs, send videos to clients by review links, and hold this many bytes. Joining someone's project as a guest needs no plan. */
+    between Macs, send videos to review links, and hold this many bytes. Joining someone's project as a guest needs no plan. */
 export interface Includes { guests: boolean; members: boolean; librarySync: boolean; reviewLinks: boolean; storageBytes: number }
 const GB = 1e9;
 export const PLANS: readonly Plan[] = [

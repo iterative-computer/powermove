@@ -1,4 +1,4 @@
-//! The review links of the made-up cloud: a client's notes on the project
+//! The review links of the made-up cloud: the notes on the project
 //! that is open, as `powermove://review/notes/<story>` has them.
 use super::fake::{Answer, ME, OWN, avatar, id, name, notice};
 use pm_protocol::common::TICKS_PER_SECOND;
@@ -64,7 +64,7 @@ fn arrow(from: [f64; 2], to: [f64; 2]) -> Value {
     let head = |by: f64| [to[0] - 0.035 * (turn + by).cos(), to[1] - 0.06 * (turn + by).sin()];
     json!([(0..=24).map(along).collect::<Vec<_>>(), [head(0.6), to, head(-0.6)]])
 }
-/// What a client wrote, `at` a part of the way through the video.
+/// What somebody wrote, `at` a part of the way through the video.
 struct Wrote {
     who: &'static str,
     at: Option<f64>,
@@ -84,9 +84,9 @@ struct Story<'a> {
     news: Vec<Value>,
 }
 impl Story<'_> {
-    /// A link made for `client`, with a video for each of `videos`, oldest
+    /// A link called `title`, with a video for each of `videos`, oldest
     /// first, and what was written on it.
-    fn link(&mut self, n: u32, client: &str, videos: Vec<(u32, Vec<Wrote>)>) {
+    fn link(&mut self, n: u32, title: &str, videos: Vec<(u32, Vec<Wrote>)>) {
         let scene = self.scene;
         let (mut all, mut notes) = (vec![], vec![]);
         for (i, (day, wrote)) in (0..).zip(videos) {
@@ -112,13 +112,13 @@ impl Story<'_> {
             }
         }
         self.links.push(json!({"id": id(n), "workspaceId": id(OWN), "documentId": scene.document, "projectId": null, "comp": scene.comp,
-            "client": client, "title": "In the Garden", "state": "on", "url": (!scene.reads).then(|| format!("https://review.example/{n:022}")),
+            "title": title, "state": "on", "url": (!scene.reads).then(|| format!("https://review.example/{n:022}")),
             "password": false, "endsAt": null, "download": false, "comments": true,
             "by": {"id": ME, "name": name(ME), "avatar": avatar(ME)}, "createdAt": at(20, 0),
             "may": if scene.reads { "read" } else { "send" }, "videos": all}));
         self.notes.insert(id(n), json!(notes));
     }
-    /// The client wrote on the `number`th video of the link last made and has
+    /// Somebody wrote on the `number`th video of the link last made and has
     /// stopped for now.
     fn round(&mut self, number: u32, notes: usize, answer: Option<&str>) {
         let link = self.links.last_mut().expect("a link");
@@ -126,7 +126,7 @@ impl Story<'_> {
         if let Some(answer) = answer {
             link["videos"][video]["answers"] = json!([{"by": visitor("Maya"), "answer": answer, "at": at(30, 50)}]);
         }
-        let round = json!({"id": link["id"], "documentId": link["documentId"], "client": link["client"], "title": link["title"],
+        let round = json!({"id": link["id"], "documentId": link["documentId"], "title": link["title"],
             "videoId": link["videos"][video]["id"], "number": number, "notes": notes, "answer": answer});
         // A round of its own each time the story is told.
         static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(900);
@@ -156,15 +156,15 @@ pub fn tell(state: &mut Value, story: &str, scene: &Scene) {
     let mut told = Story { scene, links: vec![], notes: Default::default(), news: vec![] };
     match story {
         "motion" => {
-            told.link(LUMEN, "Harbour", vec![(30, vec![
+            told.link(LUMEN, "Harbour Titles", vec![(30, vec![
                 wrote("Inés", 0.31, "This comes in late. I’d already looked away.", ring(0.5, 0.82, 0.34, 0.12)),
                 wrote("Inés", 0.52, "Can this be our orange? #FF5A1F", ring(0.5, 0.46, 0.25, 0.32)),
             ])]);
             told.round(1, 2, None);
         }
         "two" => {
-            told.link(ALDER, "Alder", vec![before(), (29, four())]);
-            told.link(LUMEN, "Lumen", vec![(30, vec![
+            told.link(ALDER, "In the Garden", vec![before(), (29, four())]);
+            told.link(LUMEN, "Lumen Teaser", vec![(30, vec![
                 wrote("Inés", 0.57, "The music gets in the way here. A little softer?", json!([[[0.62, 0.34]]])),
             ])]);
             told.round(1, 1, None);
@@ -172,7 +172,7 @@ pub fn tell(state: &mut Value, story: &str, scene: &Scene) {
         "late" => {
             let (day, mut notes) = before();
             notes[0].state = "open";
-            told.link(ALDER, "Alder", vec![(day, notes), (30, vec![])]);
+            told.link(ALDER, "In the Garden", vec![(day, notes), (30, vec![])]);
             told.round(1, 1, None);
         }
         "forty" => {
@@ -181,7 +181,7 @@ pub fn tell(state: &mut Value, story: &str, scene: &Scene) {
                 "The cut feels early.", "Our logo is the old one.", "Whose voice is this?", "Too loud.", "Could the text come in from the left, like in the other film?",
             ];
             let who = ["Maya", "Tom", "Dana", "Inés"];
-            // Most of them in two heaps, as a client writes.
+            // Most of them in two heaps, as people write.
             let place = |n: usize| match n {
                 0..=13 => 0.08 + n as f64 * 0.004,
                 14..=27 => 0.55 + (n - 14) as f64 * 0.007,
@@ -193,12 +193,12 @@ pub fn tell(state: &mut Value, story: &str, scene: &Scene) {
                 Wrote { state: if n % 9 == 4 { "done" } else if n % 13 == 6 { "dismissed" } else { "open" }, ..one }
             }).collect();
             notes.sort_by(|a, b| a.at.partial_cmp(&b.at).expect("no NaN"));
-            told.link(ALDER, "Alder", vec![(30, notes)]);
+            told.link(ALDER, "In the Garden", vec![(30, notes)]);
             told.round(1, 40, Some("changes"));
         }
         "long" => {
             let long = "I showed this to everybody on our side and we think the opening is lovely, but the part from here on takes its time in a way that made two of us reach for our phones. Could it get to the point sooner?\n\nAlso: the line at the bottom says “Donaudampfschifffahrtsgesellschaftskapitän”, which is right, but it runs into the edge on a narrow screen.\n\n".repeat(3);
-            told.link(ALDER, "The Alder & Sons Landscape Architecture Company of Greater Copenhagen", vec![(30, vec![
+            told.link(ALDER, "In the Garden: A Film About Four Generations of People Who Plant Trees They Will Never See Grown", vec![(30, vec![
                 Wrote { replies: vec![("Tom", "Agreed, all of it."), ("Dana", "I like the pace, actually. But I’ve seen it eleven times by now, so I may not be the one to ask about what somebody sees who comes to it cold.")],
                     ..wrote("Maximiliana von Hohenfels-Oberndorff", 0.3, &long, ring(0.5, 0.92, 0.34, 0.1)) },
                 wrote("Tom", 0.5, "Supercalifragilisticexpialidociousantidisestablishmentarianism", json!([])),
@@ -209,18 +209,18 @@ pub fn tell(state: &mut Value, story: &str, scene: &Scene) {
         "approved" => {
             let mut notes = four();
             notes.iter_mut().for_each(|note| note.state = "done");
-            told.link(ALDER, "Alder", vec![(28, notes), (30, vec![])]);
+            told.link(ALDER, "In the Garden", vec![(28, notes), (30, vec![])]);
             told.round(2, 0, Some("approved"));
         }
         "none" => {}
         "three" => {
-            told.link(ALDER, "Alder", vec![before(), (30, vec![])]);
-            told.link(LUMEN, "Lumen", vec![(30, vec![])]);
+            told.link(ALDER, "In the Garden", vec![before(), (30, vec![])]);
+            told.link(LUMEN, "Lumen Teaser", vec![(30, vec![])]);
             told.link(400, "Test Screening", vec![(28, vec![]), (29, vec![]), (30, vec![])]);
         }
-        "empty" => told.link(ALDER, "Alder", vec![(30, vec![])]),
+        "empty" => told.link(ALDER, "In the Garden", vec![(30, vec![])]),
         _ => {
-            told.link(ALDER, "Alder", vec![before(), (30, four())]);
+            told.link(ALDER, "In the Garden", vec![before(), (30, four())]);
             told.round(2, 4, (story == "changes").then_some("changes"));
         }
     }
@@ -256,7 +256,7 @@ pub fn answer(state: &mut Value, method: &str, parts: &[&str], query: &str, body
         ("GET", ["workspaces", workspace, "reviews"]) => {
             let links = state["links"].as_array().into_iter().flatten().filter(|link| link["workspaceId"] == *workspace).map(|link| {
                 let videos = link["videos"].as_array().map_or(0, Vec::len);
-                let mut row = json!({"id": link["id"], "client": link["client"], "title": link["title"], "projectName": "Launch Film", "by": link["by"],
+                let mut row = json!({"id": link["id"], "title": link["title"], "projectName": "Launch Film", "by": link["by"],
                     "createdAt": link["createdAt"], "sentAt": link["videos"][videos.max(1) - 1]["readyAt"], "state": link["state"],
                     "videos": videos, "bytes": videos * 48_200_000, "mine": true});
                 row.as_object_mut().unwrap().extend(link["row"].as_object().cloned().unwrap_or_default());

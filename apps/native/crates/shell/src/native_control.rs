@@ -3220,6 +3220,19 @@ impl NativeControl {
             v.ivars().live.set(true);
         }
     }
+    /// Whether Return presses this button, which its window then draws in the
+    /// accent: a panel that turns one button into another (Add to Queue into
+    /// Create Link) keeps the control.
+    pub fn default_button(&mut self, on: bool) {
+        if let Control::Button(v) = &self.control
+            && matches!(self._target.ivars().kind, Kind::Push)
+        {
+            let key = NSString::from_str(if on { "\r" } else { "" });
+            if v.keyEquivalent() != key {
+                v.setKeyEquivalent(&key);
+            }
+        }
+    }
     pub fn retitle(&mut self, title: &str, cx: &mut Context<Self>) {
         let Control::Button(button) = &self.control else {
             return;

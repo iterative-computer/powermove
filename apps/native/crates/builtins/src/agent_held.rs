@@ -153,7 +153,7 @@ impl Drop for Run {
     }
 }
 
-/// Where a run's own files are, its picture of a client's note among them:
+/// Where a run's own files are, its picture of a watcher's note among them:
 /// a folder of its own, and Aero's journal of it.
 struct Folder {
     root: PathBuf,
