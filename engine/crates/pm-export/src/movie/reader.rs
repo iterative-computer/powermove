@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pm_media::sys::ffmpeg as ff;
 
-use super::encoder::ON_A_CARD;
 use crate::Error;
 use crate::convert::{EncoderInput, Plane, PlaneData};
 use crate::ff::{Decoder, Demuxer, EAGAIN, file_url, rational};
@@ -129,7 +128,7 @@ pub fn decode(
                 ff::AVCHROMA_LOC_TOPLEFT => ChromaLocation::TopLeft,
                 _ => return Err(Error::Verify("the chroma sits nowhere known".into())),
             };
-            if ON_A_CARD && place != spec.tags.chroma_location() {
+            if !cfg!(feature = "lossless") && place != spec.tags.chroma_location() {
                 return Err(Error::Verify("the chroma sits elsewhere".into()));
             }
             decoded.add(frames, spec.frames, planes(f, format, (spec.width, spec.height))?);

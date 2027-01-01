@@ -543,6 +543,10 @@ fn video_probe(
     single_video: bool,
     metadata: &[(String, String)],
 ) -> Result<(VideoProbe, FrameIndex)> {
+    #[cfg(target_os = "linux")]
+    if input.codec_id(v) == ff::AV_CODEC_ID_PRORES_RAW {
+        return Err(MediaError::unsupported("Powermove can’t open ProRes RAW video."));
+    }
     let info = input.codec_info(v);
     let idx = index::build(path, input, v)?;
     let side = SideData::read(input, v);
