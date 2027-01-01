@@ -2780,3 +2780,74 @@ fn the_live_step_is_never_a_line_without_words() {
     send(&mut panel, Trace(json!({"kind":"thought","text":"**Reading the transcript**\n\nI will look for"})));
     assert_eq!(step(&panel), "Reading the transcript");
 }
+/// One rule for a reply's fragments, before Stop and after it: none of them is
+/// a receipt of its own, however many the provider still sends.
+#[test]
+fn fragments_sent_after_stop_are_not_kept_one_by_one() {
+    let (mut store, mut panel, _) = setup();
+    panel.save(&mut store, 10).unwrap();
+    let mut client = codex::Client::default();
+    let mut sequence = 0;
+    let mut publish = |panel: &mut Panel, effects: pm_agents::Effects| {
+        for event in effects.events {
+            let receipt = Receipt {
+                source: "run".into(),
+                sequence,
+                event,
+            };
+            sequence += 1;
+            panel.provider_event(&mut store, "t", &receipt, 11).unwrap();
+        }
+    };
+    let run = codex::Run {
+        id: "run".into(),
+        cwd: "/workspace/agent".into(),
+        prompt: "Original brief".into(),
+        model: None,
+        reasoning_effort: None,
+        schema: None,
+        image_paths: vec![],
+        config: json!({"mcp_servers":{}}),
+        resume_thread: None,
+        fresh_prompt: None,
+        project: None,
+        automated: false,
+    };
+    publish(&mut panel, client.run(run, 0).unwrap());
+    for answer in [
+        json!({"id":1,"result":{}}),
+        json!({"id":2,"result":{"thread":{"id":"c"}}}),
+        json!({"id":3,"result":{"turn":{"id":"u"}}}),
+    ] {
+        publish(&mut panel, client.receive(answer, 0));
+    }
+    let mut stream = |panel: &mut Panel, client: &mut codex::Client| {
+        for method in [
+            "item/agentMessage/delta",
+            "item/reasoning/textDelta",
+            "item/reasoning/summaryTextDelta",
+        ] {
+            for _ in 0..20 {
+                let delta = json!({"method":method,"params":{"threadId":"c","turnId":"u","itemId":"m","delta":"token "}});
+                publish(panel, client.receive(delta, 1));
+            }
+        }
+    };
+    let receipts = |panel: &Panel| {
+        panel.raw_archive()["threads"][0]["nativeRunEvents"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    stream(&mut panel, &mut client);
+    let before = receipts(&panel);
+    let stop = client.cancel("run", 2).unwrap();
+    let interrupt = stop.outgoing[0]["id"].clone();
+    stream(&mut panel, &mut client);
+    assert_eq!(receipts(&panel), before);
+    let settled = client.receive(json!({"id":interrupt,"result":{}}), 3);
+    assert!(matches!(settled.events[..], [Event::Completed { .. }]));
+    publish(&mut panel, settled);
+    assert_eq!(receipts(&panel).len(), before.len() + 1);
+    assert!(panel.session("t").unwrap().run.is_none());
+}
