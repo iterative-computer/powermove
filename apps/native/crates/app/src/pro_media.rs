@@ -1358,6 +1358,9 @@ impl Inner {
         assets: Vec<Original>,
         automatic: bool,
     ) -> Result<usize, String> {
+        if !pm_panel_media::MAKES_RENDITIONS {
+            return Ok(0);
+        }
         let mut queued = 0;
         {
             let mut tasks = self.tasks.lock().unwrap();
@@ -2767,7 +2770,12 @@ impl crate::session::Controller {
             serde_json::json!({"id":id,"label":label,"detail":detail,"value":value,
                 "options":options.into_iter().map(|(v, label)| serde_json::json!({"v":v,"label":label})).collect::<Vec<_>>()})
         };
-        let mut rows: Vec<serde_json::Value> = prefs.rows().into_iter().map(row).collect();
+        let mut rows: Vec<serde_json::Value> = prefs
+            .rows()
+            .into_iter()
+            .filter(|r| pm_panel_media::MAKES_RENDITIONS || !r.0.starts_with("media.proxy"))
+            .map(row)
+            .collect();
         // Background rendering stopped at its free-space floor says so
         // where it is switched on and off.
         let paused = crate::render_frames::background_paused_note();
@@ -3387,6 +3395,7 @@ mod tests {
     /// An image sequence read in place larger than HD gets its automatic
     /// HD preview, made from its own files, which Automatic mode plays.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
     fn a_large_image_sequence_gets_its_hd_preview_from_its_files() {
         let Some((ffmpeg, _)) = ffmpeg() else {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -3586,6 +3595,7 @@ mod tests {
     /// proxy of the earlier frames is withdrawn from the catalog the viewer
     /// and draft exports read, and a new proxy is made from the new frames.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
     fn an_open_project_follows_a_sequence_rendered_again() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -3682,6 +3692,7 @@ mod tests {
     /// again from the frames when the project identifies its media, and a
     /// proxy the person attached is left as it is.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
     fn a_sequence_proxy_an_earlier_build_made_is_made_again() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -3809,6 +3820,7 @@ mod tests {
     /// original's codes, reads right as its original reads, and is kept; a
     /// proxy the person attached is never touched.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
     fn a_movie_proxy_an_earlier_recipe_made_of_rgb_footage_is_made_again() {
         let Some((ffmpeg, _)) = ffmpeg() else {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -3935,6 +3947,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
     fn a_sequence_takes_a_proxy_of_its_frames_at_its_rate() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -4006,6 +4019,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
     fn attach_checks_alpha_audio_start_and_colour() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -4155,6 +4169,7 @@ mod tests {
     /// and reaches the catalog; after a location change the next task
     /// writes into the new location.
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
     fn created_proxies_reach_the_catalog_and_follow_the_location() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -4393,6 +4408,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
     fn two_workers_keep_independent_pause_and_cancel_state() {
         if ffmpeg().is_none() {
             return;
@@ -4508,6 +4524,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
     fn reopening_identified_media_creates_its_missing_hd_preview() {
         pm_proxy::set_test_disk_reserve(Some(1 << 30));
         let (_dir, media) = service();
@@ -4521,7 +4538,7 @@ mod tests {
                 "-i",
                 "color=black:s=2000x1200:r=30:d=0.1",
                 "-c:v",
-                if cfg!(target_os = "macos") { "prores_videotoolbox" } else { "prores" },
+                "prores_videotoolbox",
                 "-profile:v",
                 "proxy",
             ],

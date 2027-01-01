@@ -6386,6 +6386,7 @@ fn a_comment_given_up_leaves_no_files(cx: &mut TestAppContext) {
 /// The whole recording without a microphone or a window: a drawn camera and
 /// a silent voice.
 #[gpui::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "no comment is recorded here yet")]
 fn a_recording_over_the_viewer_goes_with_its_comment(cx: &mut TestAppContext) {
     use crate::comment_recording::{Recorder as Take, Shot};
     let Some((ffmpeg, _)) = crate::pro_media::ffmpeg() else {

@@ -832,6 +832,10 @@ impl MediaPanel {
 pub(crate) fn getting<'a>(c: &Catalog, r: &dyn MediaRuntime, mut assets: impl Iterator<Item = &'a String>) -> bool {
     assets.any(|id| matches!(r.state(&c.stamp, id).small, Some(crate::SmallCopy::Getting { .. })))
 }
+/// Whether proxies and optimized media are made here: what encodes them is
+/// Apple's. One made elsewhere can be attached on every system.
+pub const MAKES_RENDITIONS: bool = cfg!(target_os = "macos");
+
 /// The rendition commands for `videos` (none: nothing to add). Create needs
 /// an online original; Rebuild and Delete need the rendition; Attach is for
 /// one video. Always Play Original shows checked (as `PlayOriginal(false)`,
@@ -855,17 +859,21 @@ fn renditions(
     let proxied = states.iter().any(|s| ready(&s.proxy));
     let optimized = states.iter().any(|s| ready(&s.optimized));
     let all_original = states.iter().all(|s| s.play_original);
-    commands.extend([
-        (MenuCommand::Rendition(CreateProxy), online),
-        (MenuCommand::Rendition(RebuildProxy), online && proxied),
-        (MenuCommand::Rendition(DeleteProxy), proxied),
-    ]);
+    if MAKES_RENDITIONS {
+        commands.extend([
+            (MenuCommand::Rendition(CreateProxy), online),
+            (MenuCommand::Rendition(RebuildProxy), online && proxied),
+        ]);
+    }
+    commands.push((MenuCommand::Rendition(DeleteProxy), proxied));
     if single {
         commands.push((MenuCommand::Rendition(AttachProxy), online));
     }
-    commands.extend([
-        (MenuCommand::Rendition(CreateOptimized), online),
-        (MenuCommand::Rendition(DeleteOptimized), optimized),
-        (MenuCommand::Rendition(PlayOriginal(!all_original)), true),
-    ]);
+    if MAKES_RENDITIONS {
+        commands.extend([
+            (MenuCommand::Rendition(CreateOptimized), online),
+            (MenuCommand::Rendition(DeleteOptimized), optimized),
+        ]);
+    }
+    commands.push((MenuCommand::Rendition(PlayOriginal(!all_original)), true));
 }
