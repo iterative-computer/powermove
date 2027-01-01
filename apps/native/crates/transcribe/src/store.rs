@@ -1606,6 +1606,7 @@ mod tests {
     }
     /// Bytes of `path` no other file shares (APFS `ATTR_CMNEXT_PRIVATESIZE`):
     /// none for a fresh clone, all of them for a copy.
+    #[cfg(target_os = "macos")]
     fn private_bytes(path: &Path) -> u64 {
         use std::os::unix::ffi::OsStrExt;
         #[repr(C)]
@@ -1715,6 +1716,7 @@ mod tests {
             .join(&model.id)
             .join(&model.files[0].name);
         assert_eq!(std::fs::read(&ours).unwrap(), bytes);
+        #[cfg(target_os = "macos")]
         assert_eq!(private_bytes(&ours), 0, "a clone shares every block");
         assert!(
             !ours
@@ -1790,9 +1792,11 @@ mod tests {
                 .unwrap()
                 .is_symlink()
         );
+        #[cfg(target_os = "macos")]
         assert_eq!(private_bytes(&root.join("ours.gguf")), 0);
         // A copy, by contrast, owns its blocks.
         std::fs::write(root.join("copy.gguf"), &bytes).unwrap();
+        #[cfg(target_os = "macos")]
         assert!(private_bytes(&root.join("copy.gguf")) >= bytes.len() as u64);
         // Never over an existing file.
         assert!(found::take(&link, &root.join("ours.gguf")).is_err());

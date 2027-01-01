@@ -136,7 +136,10 @@ pub fn paths_named_in(
     start: Option<&Path>,
 ) -> Receiver<Option<PathBuf>> {
     if !save {
-        let mut opts = options(false, false, &["pmv"], "Open");
+        // Open also starts a project from media, including captions.
+        let mut extensions = pm_builtins::media_import::extensions();
+        extensions.extend(["pmv", "json", "srt", "vtt"]);
+        let mut opts = options(false, false, &extensions, "Open");
         opts.start = start.map(Path::to_owned);
         return open(window, opts, first);
     }

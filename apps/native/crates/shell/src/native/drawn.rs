@@ -272,6 +272,17 @@ impl Host {
             let ink = host.ink.get() as f32;
             (host.tokens.ground().0, host.overlay.clone(), chrome, host.tokens.clone(), host.aside(), ink)
         };
+        // Home stays alive behind a project. Its focused control can leave
+        // the tree while the window still has its handle and keys go nowhere.
+        window.use_keyed_state("editor-focus-fallback", cx, |window, cx| {
+            let back = back.clone();
+            cx.on_focus_lost(window, move |_, window, cx| {
+                if !window.has_active_prompt() {
+                    let target = window.focus_lost_restore_target(cx).unwrap_or_else(|| back.clone());
+                    window.focus(&target, cx);
+                }
+            })
+        });
         if window.focused(cx).is_none() {
             let back = back.clone();
             window.defer(cx, move |window, cx| {
@@ -281,6 +292,7 @@ impl Host {
             });
         }
         let (under, over) = overlay.unzip();
+        // Without a place of its own it would stand below the content.
         let layer = |view: AnyView| div().absolute().inset_0().child(view);
         let tiling = match window.window_decorations() {
             Decorations::Client { tiling } if !window.is_fullscreen() && !window.is_maximized() => tiling,

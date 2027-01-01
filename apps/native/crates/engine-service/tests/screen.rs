@@ -1,0 +1,533 @@
+//! The engine's picture on the window's device, off the Mac: that it is the
+//! export's, that playback puts every frame there, and what a heavy frame
+//! costs the window. The window here is a device of its own without a screen.
+#![cfg(target_os = "linux")]
+use pm_engine_service::{screen::ScreenPicture, trace::now, *};
+use pm_export::render::{ExportJob, MediaPaths, Unrestricted, plan_export_for, render_frame_reusing};
+use pm_protocol::{
+    clock::{SeekMode, TransportCommand as C},
+    color::{OutputColor, Precision},
+    common::{FrameRate, PlaybackRate, Size, TICKS_PER_SECOND, TickRange, Ticks},
+    priority::{AlphaOutput, ExportFormat, ExportSettings, QualityTier},
+    snapshot::SnapshotPixels,
+};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+
+const SECONDS: i64 = 6;
+
+fn clip() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../engine/fixtures/h264-aac.mp4")
+}
+fn snapshot(project: &Value) -> Snapshot {
+    let value = pm_model::json::parse(&project.to_string()).unwrap();
+    #[cfg(feature = "kernel")]
+    {
+        pm_kernel::document::DocumentStore::new_untitled(value).snapshot()
+    }
+    #[cfg(not(feature = "kernel"))]
+    {
+        Snapshot {
+            doc_id: 7,
+            revision: 1,
+            document: Arc::new(pm_model::Document::new(
+                Some(pm_model::canonical::canonical_project(value)),
+                1,
+            )),
+        }
+    }
+}
+fn still(value: f64) -> Value {
+    json!({ "v": value, "kf": [], "expr": null })
+}
+/// A layer over the whole time, its middle moving across the picture.
+fn layer(id: &str, kind: &str, size: Size, d: Value, fx: Value) -> Value {
+    let (w, h) = (f64::from(size.width), f64::from(size.height));
+    json!({
+        "id": id, "type": kind, "name": id, "from": 0, "dur": SECONDS,
+        "on": true, "solo": false, "mblur": false, "masks": [], "fx": fx, "d": d,
+        "p": {
+            "position.x": { "v": w * 0.25, "expr": null, "kf": [
+                { "t": 0, "v": w * 0.25, "e": "linear" },
+                { "t": SECONDS, "v": w * 0.75, "e": "linear" },
+            ] },
+            "position.y": still(h / 2.), "anchor.x": still(0.), "anchor.y": still(0.),
+            "scale.x": still(100.), "scale.y": still(100.),
+            "rotation": still(20.), "opacity": still(80.),
+        },
+    })
+}
+fn rect(id: &str, size: Size, color: &str, side: u32, fx: Value) -> Value {
+    let d = json!({ "shape": "rect", "w": side, "h": side, "radius": side / 8, "color": color });
+    layer(id, "shape", size, d, fx)
+}
+/// Moving shapes, one of them glowing, over a clip that fills the picture.
+fn project(size: Size, fps: u32) -> Value {
+    let (w, h) = (size.width, size.height);
+    let glow = json!([{ "id": "g", "type": "glow", "on": true, "p": {
+        "threshold": still(20.), "radius": still(60.), "intensity": still(90.),
+    } }]);
+    let mut film = layer(
+        "film",
+        "video",
+        size,
+        json!({ "asset": "clip", "trim": 0, "speed": 1, "w": w, "h": h }),
+        json!([]),
+    );
+    film["p"]["position.x"] = still(f64::from(w) / 2.);
+    film["p"]["rotation"] = still(0.);
+    json!({
+        "id": "P", "name": "P", "compId": "C", "compName": "C",
+        "w": w, "h": h, "fps": fps, "dur": SECONDS, "bg": "#1C4A7E",
+        "layers": [
+            rect("red", size, "#E83A5E", h / 3, json!([])),
+            rect("glowing", size, "#38C172", h / 2, glow),
+            film,
+        ],
+        "comps": {}, "markers": [], "work": [0, SECONDS], "params": {},
+        "assets": { "clip": { "id": "clip", "type": "video", "name": "clip", "w": w, "h": h, "dur": 3 } },
+    })
+}
+fn output(size: Size) -> Output {
+    Output {
+        width: size.width,
+        height: size.height,
+        display: 0,
+        headroom: 1.,
+        crop: None,
+    }
+}
+fn viewer(service: &EngineService, project: &Value, size: Size, fps: u32) -> Viewer {
+    let snapshot = snapshot(project);
+    let mut media = MediaCatalog::default();
+    media.originals.insert("clip".into(), clip());
+    service
+        .viewer(ViewerConfig {
+            composition: snapshot.open_comp().unwrap(),
+            snapshot,
+            media,
+            output: output(size),
+            rate: pm_time::Rate::new(fps.into(), 1).unwrap(),
+            end: Some(SECONDS * TICKS_PER_SECOND),
+            audio: false,
+        })
+        .unwrap()
+}
+fn service() -> EngineService {
+    let gpu = pm_gpu::Gpu::new("engine").unwrap();
+    println!("engine on {}", gpu.info.name);
+    EngineService::start(gpu).unwrap()
+}
+fn ticks(frame: i64, fps: u32) -> Ticks {
+    Ticks::new(frame * TICKS_PER_SECOND / i64::from(fps)).unwrap()
+}
+/// The settled picture of `time` on the window's device.
+fn settled(viewer: &Viewer, window: &Window, time: Ticks) -> ScreenPicture {
+    viewer.command(C::Seek { time, mode: SeekMode::Exact }).unwrap();
+    let start = Instant::now();
+    loop {
+        let status = viewer.status();
+        assert_eq!(status.error, None);
+        let stamp = viewer.stamp();
+        let done = |f: &FrameReport| f.settled && f.time == time && Some(f.stamp) == stamp;
+        if status.frame.as_ref().is_some_and(done)
+            && let Some(picture) = viewer.screen_picture(&window.gpu.device)
+            && Some(picture.stamp) == stamp
+        {
+            assert!(status.layer_failures.is_empty(), "{:?}", status.layer_failures);
+            assert_eq!(picture.time, time);
+            return picture;
+        }
+        assert!(start.elapsed() < Duration::from_secs(240), "no picture: {status:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+/// `project` at `time` as `pm-frames` and an export to PNG have it.
+fn exported(project: &Value, size: Size, fps: u32, time: Ticks) -> Vec<u8> {
+    let mut media = MediaPaths::default();
+    media.insert("clip", clip());
+    let document = snapshot(project).document;
+    let job = ExportJob {
+        composition: snapshot(project).open_comp().unwrap(),
+        document,
+        settings: ExportSettings {
+            format: ExportFormat::PngSequence { sixteen_bit: false },
+            alpha: AlphaOutput::None,
+            quality: QualityTier::High,
+            size,
+            frame_rate: FrameRate::new(fps.into(), 1),
+            range: TickRange { start: Ticks::ZERO, end: ticks(SECONDS * i64::from(fps), fps) },
+            audio: false,
+            audio_index_playhead: None,
+            motion_blur: true,
+            color: OutputColor::SrgbImage,
+            precision: Precision::Float16,
+            dither: false,
+            draft_from_proxies: false,
+            delivery: Default::default(),
+        },
+        media: Arc::new(media),
+        destination: "export".into(),
+        overwrite: pm_export::Overwrite::Fail,
+        mode: None,
+        seed: 1,
+    };
+    let gpu = pm_gpu::Gpu::new("export").unwrap();
+    let mut renderer = pm_render::Renderer::new(gpu.device, gpu.queue);
+    renderer.set_document_effects(&job.document, &[]).unwrap();
+    let plan = plan_export_for(&job, &renderer).unwrap();
+    let frame = render_frame_reusing(
+        &mut renderer,
+        &plan.document,
+        &job.composition,
+        time,
+        &plan.request,
+        &job.media,
+        &Unrestricted,
+        0,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+    pm_export::raster::encode_rgba8_f32(&frame.rgba, SnapshotPixels::Opaque)
+}
+
+/// A window's device, and what it draws in each of its frames.
+struct Window {
+    gpu: pm_gpu::Gpu,
+    target: wgpu::Texture,
+    pipeline: wgpu::RenderPipeline,
+}
+impl Window {
+    fn new() -> Self {
+        let gpu = pm_gpu::Gpu::new("window").unwrap();
+        println!("window on {}", gpu.info.name);
+        let device = &gpu.device;
+        // The picture, then forty sheets of an interface over all of it.
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var picture: texture_2d<f32>;
+                struct At { @builtin(position) at: vec4f, @location(0) @interpolate(flat) sheet: u32 }
+                @vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) sheet: u32) -> At {
+                    return At(vec4f(f32(i & 1) * 4 - 1, f32(i >> 1) * 4 - 1, 0, 1), sheet);
+                }
+                @fragment fn fs(in: At) -> @location(0) vec4f {
+                    let size = textureDimensions(picture);
+                    let color = textureLoad(picture, vec2u(in.at.xy) % size, 0);
+                    return select(vec4f(color.bgr, 0.02), color, in.sheet == 0);
+                }"
+                .into(),
+            ),
+        });
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: None,
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: None,
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 2560, height: 1600, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        Self { gpu, target, pipeline }
+    }
+    /// Draws a frame of the window and waits until the card has.
+    fn draw(&self, picture: &ScreenPicture) {
+        let device = &self.gpu.device;
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(
+                    &picture.texture.create_view(&Default::default()),
+                ),
+            }],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.target.create_view(&Default::default()),
+                depth_slice: None,
+                resolve_target: None,
+                ops: Default::default(),
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..41);
+        drop(pass);
+        let index = self.gpu.queue.submit([encoder.finish()]);
+        device
+            .poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None })
+            .unwrap();
+    }
+    /// The picture's RGBA8, read on the window's device.
+    fn read(&self, picture: &ScreenPicture) -> Vec<u8> {
+        let (device, size) = (&self.gpu.device, picture.texture.size());
+        // What the window paints may only be sampled.
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var picture: texture_2d<f32>;
+                @group(0) @binding(1) var<storage, read_write> out: array<u32>;
+                @compute @workgroup_size(8, 8) fn read(@builtin(global_invocation_id) id: vec3u) {
+                    let size = textureDimensions(picture);
+                    if all(id.xy < size) {
+                        out[id.y * size.x + id.x] = pack4x8unorm(textureLoad(picture, id.xy, 0));
+                    }
+                }"
+                .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &shader,
+            entry_point: None,
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(size.width) * u64::from(size.height) * 4,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let out = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &picture.texture.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: out.as_entire_binding() },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
+        drop(pass);
+        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, out.size());
+        self.gpu.queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        read.slice(..).get_mapped_range().unwrap().to_vec()
+    }
+}
+
+/// What a run of window frames saw.
+#[derive(Default)]
+struct Seen {
+    /// The frames of the composition, each at its first showing.
+    frames: Vec<i64>,
+    /// From a window frame's start until the card had drawn it, in ms.
+    took: Vec<f64>,
+}
+impl Seen {
+    fn worst(&mut self) -> String {
+        self.took.sort_by(f64::total_cmp);
+        let at = |share: f64| self.took[((self.took.len() - 1) as f64 * share) as usize];
+        format!("half in {:.1} ms, 99 % in {:.1}, all in {:.1}", at(0.5), at(0.99), at(1.))
+    }
+}
+/// Draws the window `hz` times a second, as the app does, until `until`.
+fn look(viewer: &Viewer, window: &Window, hz: u32, fps: u32, until: impl Fn(&Seen) -> bool) -> Seen {
+    let interval = 1. / f64::from(hz);
+    let (mut seen, mut next) = (Seen::default(), now());
+    let limit = now() + 40.;
+    while !until(&seen) {
+        next += interval;
+        let wait = next - now();
+        if wait > 0. {
+            std::thread::sleep(Duration::from_secs_f64(wait));
+        } else {
+            next = now();
+        }
+        let start = now();
+        assert!(start < limit, "{} frames in 40 s", seen.frames.len());
+        viewer.try_playback_tick(Some((next + interval, interval)));
+        if let Some(picture) = viewer.screen_picture(&window.gpu.device) {
+            let frame = (picture.time.get() * i64::from(fps) + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND;
+            if seen.frames.last() != Some(&frame) {
+                seen.frames.push(frame);
+            }
+            window.draw(&picture);
+            seen.took.push((now() - start) * 1e3);
+        }
+    }
+    seen
+}
+
+#[test]
+fn the_windows_picture_is_the_exports() {
+    let (size, fps) = (Size::new(1920, 1080), 30);
+    let project = project(size, fps);
+    let (service, window) = (service(), Window::new());
+    let viewer = viewer(&service, &project, size, fps);
+    for frame in [0, 37, 75] {
+        let time = ticks(frame, fps);
+        let shown = window.read(&settled(&viewer, &window, time));
+        let exported = exported(&project, size, fps, time);
+        keep(&format!("window-{frame}"), size, &shown);
+        keep(&format!("export-{frame}"), size, &exported);
+        assert_eq!(shown.len(), exported.len());
+        let apart = shown.iter().zip(&exported).map(|(a, b)| a.abs_diff(*b));
+        let (worst, off) = (apart.clone().max().unwrap(), apart.filter(|d| *d > 0).count());
+        println!("frame {frame}: {off} of {} values apart, by {worst} at most", shown.len());
+        assert!(worst <= 1, "frame {frame}");
+    }
+}
+/// A PNG in `PM_SCREEN_OUT`, for eyes.
+fn keep(name: &str, size: Size, rgba: &[u8]) {
+    let Some(out) = std::env::var_os("PM_SCREEN_OUT") else { return };
+    let file = std::fs::File::create(PathBuf::from(out).join(format!("{name}.png"))).unwrap();
+    let mut png = png::Encoder::new(std::io::BufWriter::new(file), size.width, size.height);
+    png.set_color(png::ColorType::Rgba);
+    png.write_header().unwrap().write_image_data(rgba).unwrap();
+}
+
+/// Five seconds of playback: every frame comes to the window, in order.
+fn plays(size: Size, fps: u32, hz: u32) {
+    let (service, window) = (service(), Window::new());
+    let viewer = viewer(&service, &project(size, fps), size, fps);
+    settled(&viewer, &window, Ticks::ZERO);
+    viewer.command(C::Play { rate: PlaybackRate::NORMAL }).unwrap();
+    let last = 5 * i64::from(fps);
+    let mut seen = look(&viewer, &window, hz, fps, |s| s.frames.last().is_some_and(|f| *f >= last));
+    let status = viewer.status();
+    assert_eq!(status.error, None);
+    println!(
+        "{}x{} at {fps} on {hz} Hz: {} frames up to {last}, {} over budget; a window frame: {}",
+        size.width,
+        size.height,
+        seen.frames.len(),
+        status.over_budget_frames,
+        seen.worst()
+    );
+    assert_eq!(seen.frames, (0..=last).collect::<Vec<_>>());
+}
+#[test]
+fn five_seconds_of_hd_play_without_a_frame_left_out() {
+    plays(Size::new(1920, 1080), 30, 60);
+}
+#[test]
+fn five_seconds_of_4k_play_without_a_frame_left_out() {
+    plays(Size::new(3840, 2160), 30, 60);
+}
+
+/// By hand, alone on the card: what the window's frames take at 120 Hz while
+/// nothing is drawn, and while each frame of the engine is a heavy one.
+#[test]
+#[ignore = "a measurement"]
+fn a_window_beside_heavy_frames() {
+    let (size, fps) = (Size::new(3840, 2160), 30);
+    let glow = |radius: f64| {
+        json!([{ "id": "g", "type": "glow", "on": true, "p": {
+            "threshold": still(0.), "radius": still(radius), "intensity": still(90.),
+        } }])
+    };
+    let mut glowing = project(size, fps);
+    glowing["layers"] = (0..12)
+        .map(|i| rect(&format!("glow{i}"), size, "#38C172", 1800, glow(400. - f64::from(i))))
+        .collect();
+    beside("light", &project(size, fps), size, fps);
+    beside("glowing", &glowing, size, fps);
+}
+/// The same beside 3D. Its first picture waits for its programs to be made.
+#[cfg(feature = "kernel")]
+#[test]
+#[ignore = "a measurement"]
+fn a_window_beside_3d_frames() {
+    let (size, fps) = (Size::new(3840, 2160), 30);
+    beside("3D", &solid(size, fps), size, fps);
+}
+fn beside(name: &str, project: &Value, size: Size, fps: u32) {
+    let window = Window::new();
+    let service = service();
+    let viewer = viewer(&service, project, size, fps);
+    let start = Instant::now();
+    settled(&viewer, &window, Ticks::ZERO);
+    let first = start.elapsed().as_secs_f64();
+    let for_seconds = |s: usize| move |seen: &Seen| seen.took.len() >= s * 120;
+    let mut still = look(&viewer, &window, 120, fps, for_seconds(2));
+    viewer.command(C::Play { rate: PlaybackRate::NORMAL }).unwrap();
+    let mut playing = look(&viewer, &window, 120, fps, for_seconds(4));
+    let status = viewer.status();
+    println!(
+        "{name}: the first after {first:.1} s; standing {}; playing {}; {} frames in 4 s, one took {:?} ms; {:?}",
+        still.worst(),
+        playing.worst(),
+        playing.frames.len(),
+        status.frame.and_then(|f| f.worker_to_completion_ms),
+        status.error,
+    );
+}
+/// A mirror and a floor in the sun, traced at the standard quality.
+#[cfg(feature = "kernel")]
+fn solid(size: Size, fps: u32) -> Value {
+    use pm_scene3d::{schema::Role, service::new_layer};
+    let mut comp = json!({
+        "id": "C", "name": "C", "w": size.width, "h": size.height, "fps": fps, "dur": SECONDS,
+        "bg": "#1C4A7E", "layers": [], "studioQuality": pm_scene3d::quality::standard(),
+    });
+    let add = |id, role, data, at: [f64; 3]| {
+        let at = json!({ "position.x": at[0], "position.y": at[1], "position.z": at[2] });
+        new_layer(&comp, id, id, role, data, at, true, None, 0.).unwrap()
+    };
+    let ball = |color: &str| {
+        json!({ "object": {
+            "source": { "primitive": "sphere", "parameters": { "radius": 1, "segments": 96 } },
+            "material": { "p": { "color": color, "roughness": 0.1, "metalness": 1 } },
+        } })
+    };
+    let layers = json!([
+        add("camera", Role::Camera, json!({ "camera": { "p": { "fov": 41 } } }), [0., 0., 6.]),
+        add("sun", Role::Light, json!({ "light": { "type": "sun", "p": { "intensity": 3 } } }), [2., 4., 3.]),
+        add("one", Role::Object, ball("#F3F3F3"), [-1.2, 0., 0.]),
+        add("two", Role::Object, ball("#E83A5E"), [1.2, 0., 0.]),
+    ]);
+    comp["layers"] = layers;
+    json!({ "id": "P", "compId": "C", "comps": { "C": comp }, "assets": {} })
+}

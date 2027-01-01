@@ -1151,10 +1151,22 @@ fn end_with_parent() {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 // SAFETY: as above.
                 if unsafe { libc::getppid() } != parent {
-                    std::process::exit(0);
+                    leave(0);
                 }
             }
         });
+}
+/// Ends a job's process. Its renderer may still be drawing on a thread of its
+/// own, and off the Mac the exit handlers take the graphics driver down under
+/// it, which crashes: there they don't run.
+fn leave(status: i32) -> ! {
+    #[cfg(target_os = "macos")]
+    std::process::exit(status);
+    // SAFETY: a plain process call; every message was flushed as it was sent.
+    #[cfg(not(target_os = "macos"))]
+    unsafe {
+        libc::_exit(status)
+    }
 }
 /// Set for a job process started before its request ([`keep_ready`]).
 const READY_ENV: &str = "PM_JOB_READY";
@@ -1301,6 +1313,19 @@ fn warm(renderer: &mut pm_render::Renderer) -> Result<()> {
     Ok(())
 }
 pub fn run_child() -> Result<()> {
+    let ended = child();
+    #[cfg(not(target_os = "macos"))]
+    leave(match ended {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            1
+        }
+    });
+    #[cfg(target_os = "macos")]
+    ended
+}
+fn child() -> Result<()> {
     end_with_parent();
     if let Some(ledger) = std::env::var_os(EXPORT_LEDGER_ENV) {
         pm_export::atomic::set_ledger(Some(ledger.into()));

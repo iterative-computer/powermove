@@ -377,10 +377,11 @@ fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
             i.chord
         );
     }
-    // Each tool in the toolbar has a menu row; the registry's tool chords are all shown.
+    // The registry is portable. Show a row for each tool available here.
     for b in registry.iter().filter(|b| b.command.starts_with("tool")) {
-        assert!(
+        assert_eq!(
             items.iter().any(|i| i.command == b.command),
+            menu::is_here(&b.command),
             "{}",
             b.command
         );
@@ -398,8 +399,11 @@ fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
                 .iter()
                 .any(|b| b.command == command && b.chord == chord)
         );
-        let item = all.iter().find(|i| i.command == command).unwrap();
-        assert_eq!(menu::accelerator(&item.chord), menu::accelerator(chord));
+        let item = all.iter().find(|i| i.command == command);
+        assert_eq!(item.is_some(), menu::is_here(command), "{command}");
+        if let Some(item) = item {
+            assert_eq!(menu::accelerator(&item.chord), menu::accelerator(chord));
+        }
     }
     // Workspace and panel menus exist (HIG placement), and v1's tab items
     // (for Open Projects In: Tabs). The system's own tab bar stays
@@ -490,7 +494,8 @@ fn the_project_menu_holds_every_project_job_and_names_recent_projects() {
         labels,
         [
             "Home", "Open…", "New Project", "New Window", "", "Recent", "Film 0", "Film 2",
-            "Film 3", "Film 4", "Film 5", "", "Rename Project…", "Show in Finder",
+            "Film 3", "Film 4", "Film 5", "", "Rename Project…",
+            if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Folder" },
             "Project History…", "", "Close Project",
         ]
     );

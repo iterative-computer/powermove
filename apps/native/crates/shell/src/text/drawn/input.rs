@@ -35,24 +35,32 @@ impl TextField {
         };
         cx.emit(TextEvent::Key(key));
         // Panel and form hosts supply their own scale, precision and limits.
-        if !self.host_navigation.get()
+        if self.kind.number()
+            && !self.host_navigation.get()
             && self.reader.borrow().is_none()
             && let Ok(n) = self.editor.text.trim().parse::<f64>()
         {
             let delta = if shift { 10. } else { 1. };
-            self.number(n + if up { delta } else { -delta }, cx);
+            self.number(n + if up { delta } else { -delta }, false, cx);
         }
     }
 
-    pub(super) fn number(&mut self, mut value: f64, cx: &mut Context<Self>) {
+    pub(super) fn number(
+        &mut self,
+        mut value: f64,
+        continuing_drag: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Some((min, max)) = self.level.filter(|(min, max)| min < max) {
             value = value.clamp(min, max);
         }
-        if !value.is_finite() || self.editor.text == value.to_string() {
-            return;
+        let text = value.to_string();
+        if !value.is_finite() || self.editor.text == text || self.composing() {
+            return false;
         }
-        self.editor.select(selection(0..self.editor.text.len()));
-        self.insert(None, &value.to_string(), false, None, cx);
+        self.editor.set_number(text, continuing_drag);
+        self.changed(cx);
+        true
     }
 
     pub(super) fn key(
@@ -77,6 +85,27 @@ impl TextField {
                 cx.stop_propagation();
             }
             return;
+        }
+        if self.kind == TextKind::Canvas && m.control {
+            let command = match (key, shift, m.alt) {
+                ("enter", _, _) => Some("commit"),
+                ("b", false, false) => Some("bold"),
+                ("i", false, false) => Some("italic"),
+                ("." | ">", true, false) => Some("larger"),
+                ("," | "<", true, false) => Some("smaller"),
+                ("." | ">", true, true) => Some("larger10"),
+                ("," | "<", true, true) => Some("smaller10"),
+                ("l", false, true) => Some("alignLeft"),
+                ("t", false, true) => Some("alignCenter"),
+                ("r", false, true) => Some("alignRight"),
+                _ => None,
+            };
+            if let Some(command) = command {
+                cx.emit(TextEvent::Key(command));
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
         }
         match key {
             "a" if ctrl => {
@@ -179,6 +208,7 @@ impl TextField {
                 );
                 window.blur(cx);
             }
+            "tab" if self.kind == TextKind::Canvas => {}
             "tab" if self.code.is_some() && !host => self.insert(None, "\t", false, None, cx),
             "tab" if host || self.multiline() => {
                 cx.emit(TextEvent::Key(if shift { "backtab" } else { "tab" }))

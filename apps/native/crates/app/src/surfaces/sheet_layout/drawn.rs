@@ -20,6 +20,21 @@ pub enum Control {
     Editor { value: String, lines: usize, code: bool },
     Button { title: String, symbol: Option<(&'static str, bool)>, default: bool, cancel: bool },
 }
+impl Control {
+    /// What a field holds.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text { value, .. } | Self::Number(value) | Self::Editor { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+    pub fn text_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Text { value, .. } | Self::Number(value) | Self::Editor { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+}
 /// A control in its sheet: its name for a screen reader, and whether it answers.
 #[derive(Clone, Debug)]
 pub struct Part {

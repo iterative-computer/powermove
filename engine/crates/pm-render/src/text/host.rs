@@ -89,6 +89,11 @@ impl std::fmt::Debug for RenderFonts {
 
 impl RenderFonts {
     pub fn new(broker: FontBroker) -> Self {
+        #[cfg(target_os = "linux")]
+        if !pm_text::registry::BUNDLED_FONTS.is_empty() {
+            pm_media::image::svg::set_desktop_fonts(svg_fonts::selector);
+            pm_vector::render::svg::set_desktop_fonts(svg_fonts::selector);
+        }
         RenderFonts {
             broker,
             health: FontHealth::default(),
@@ -158,5 +163,65 @@ impl RenderFonts {
             self.reinstall.store(true, Ordering::Release);
         }
         failure
+    }
+}
+
+/// Only the app and its rendering child construct a live RenderFonts.
+/// A sent folder must never acquire a worker's local fonts.
+#[cfg(target_os = "linux")]
+mod svg_fonts {
+    use pm_media::image::svg::usvg::{self, fontdb};
+    use pm_text::system_fonts;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    fn database() -> Arc<fontdb::Database> {
+        static DB: Mutex<Option<(u64, Arc<fontdb::Database>)>> = Mutex::new(None);
+        let epoch = system_fonts::epoch();
+        let mut cache = DB.lock().unwrap();
+        if let Some((version, db)) = cache.as_ref()
+            && *version == epoch
+        {
+            return db.clone();
+        }
+        let mut db = fontdb::Database::new();
+        for &file in pm_text::registry::BUNDLED_FONTS {
+            db.load_font_source(fontdb::Source::Binary(Arc::new(file)));
+        }
+        for path in system_fonts::available_files() {
+            if let Ok(data) = std::fs::read(&path)
+                && !pm_text::project_fonts::apple_file(&data)
+            {
+                // Keep paths, not every installed font in memory.
+                let _ = db.load_font_file(path);
+            }
+        }
+        db.set_sans_serif_family("Inter");
+        db.set_serif_family("Inter");
+        db.set_monospace_family("JetBrains Mono");
+        let db = Arc::new(db);
+        *cache = Some((epoch, db.clone()));
+        db
+    }
+
+    pub(super) fn selector(failed: Arc<OnceLock<String>>) -> usvg::FontSelectionFn<'static> {
+        let select = usvg::FontResolver::default_font_selector();
+        Box::new(move |font, db| {
+            if db.is_empty() {
+                *db = database();
+            }
+            // usvg silently adds a serif fallback after the authored list.
+            // Respect explicit CSS alternatives, but fail a missing list.
+            if !font.families().iter().any(|family| match family {
+                usvg::FontFamily::Named(name) => db.faces().any(|face| {
+                    face.families.iter().any(|(family, _)| family == name)
+                }),
+                _ => true,
+            }) {
+                let names = font.families().iter().map(ToString::to_string).collect::<Vec<_>>();
+                let _ = failed.set(format!("Unavailable SVG font: {}", names.join(", ")));
+                return None;
+            }
+            select(font, db)
+        })
     }
 }

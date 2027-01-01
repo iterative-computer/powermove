@@ -90,7 +90,7 @@ fn capture_builtin_panels() {
     let only = std::env::var("PM_PANEL_CAPTURE_ONLY").ok();
     let export_view = std::env::var("PM_PANEL_CAPTURE_EXPORT_VIEW").ok();
     if let Some(view) = &export_view {
-        assert!(["settings", "settings-bottom", "project", "rendering", "queue", "empty"].contains(&view.as_str()), "unknown export capture view");
+        assert!(["settings", "settings-bottom", "project", "link", "rendering", "queue", "empty"].contains(&view.as_str()), "unknown export capture view");
     }
     for (panel, w, h) in [
         ("timeline", 1100., 360.),
@@ -236,7 +236,7 @@ fn capture_builtin_panels() {
                 let preview = tempfile::tempdir().unwrap();
                 let preview_key = "export-preview/capture-fixture";
                 if panel == "export" {
-                    if matches!(export_view.as_deref(), Some("settings" | "settings-bottom" | "project")) {
+                    if matches!(export_view.as_deref(), Some("settings" | "settings-bottom" | "project" | "link")) {
                         // An idle sheet has a pending item and a finished export.
                         wait_export_publication(r.runtime.observe_render_queue(serde_json::json!([
                             {"id":2,"name":"Logo","format":"prores","path":"/Exports/Logo.mov","status":"Pending","progress":0.,"error":""},
@@ -253,6 +253,12 @@ fn capture_builtin_panels() {
                         wait_export_publication(r.runtime.observe_render_queue(serde_json::json!([])).unwrap());
                     }
                     wait_export_publication(r.runtime.observe_export_destination(serde_json::json!({"path":"/Exports/Launch Film.mp4","format":"mp4"})).unwrap());
+                    if export_view.as_deref() == Some("link") {
+                        wait_export_publication(r.runtime.observe_export_send(serde_json::json!({
+                            "title": "Synthetic Film", "links": [], "most": {"side": 4096, "fps": 60, "seconds": 14_400, "bytes": 20_u64 << 30},
+                            "problem": null, "reads": false, "refused": null, "waits": false, "wanted": 1, "to": null,
+                        })).unwrap());
+                    }
                     if std::env::var_os("PM_PANEL_CAPTURE_QUEUE").is_some()
                         || export_view.as_deref().is_some_and(|v|v == "rendering" || v == "queue") {
                         let image = preview.path().join("frame.png");
@@ -335,22 +341,22 @@ fn capture_builtin_panels() {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     first = r.runtime.take_publications().pop().unwrap();
-                    assert!(first.surface.nodes().values().any(|n| n.props.get("id").and_then(serde_json::Value::as_str) == Some("export.project.editable")));
+                    assert!(first.surface.nodes().values().any(|n| n.text.starts_with("Every layer stays editable")));
                 }
                 if panel == "export"
-                    && matches!(export_view.as_deref(), Some("settings" | "settings-bottom" | "project"))
+                    && matches!(export_view.as_deref(), Some("settings" | "settings-bottom" | "project" | "link"))
                 {
                     // Drive the same host wake that republishes completed encoder checks.
                     let summary = if export_view.as_deref() == Some("project") {
-                        "Synthetic Film.pmv"
+                        "Every layer stays editable"
                     } else {
                         "300 frames · 10 s · 640×360"
                     };
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
                     while !first.surface.nodes().values().any(|node| {
-                        node.props.get("id").and_then(serde_json::Value::as_str) == Some("export.summary")
+                        matches!(node.props.get("id").and_then(serde_json::Value::as_str), Some("export.summary" | "export.link.line"))
                             && node.props.get("label").and_then(serde_json::Value::as_str)
-                                == Some(summary)
+                                .is_some_and(|label| label.starts_with(summary))
                     }) {
                         if let Some(ticket) = r.runtime.publish_finished_checks().transpose().unwrap() {
                             wait_export_publication(ticket);
