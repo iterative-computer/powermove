@@ -638,13 +638,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         if let Some(m)=&mut audio_meter {
                             if let Some(t)=&timeline {
-                                let covered = geometry.zip(t.read(cx).audio_meter_place()).is_some_and(|((r, y), place)| {
-                                    let area = gpui::Bounds::new(
-                                        gpui::point(gpui::px(r.x + place.x as f32), gpui::px(r.y + y + place.y as f32)),
-                                        gpui::size(gpui::px(place.width as f32), gpui::px(place.height as f32)),
-                                    );
-                                    v.builtins.views.get("timeline").is_some_and(|view| view.read(cx).head_control_over(area))
-                                });
+                                let covered = meter_covered(v, t, geometry, cx);
                                 t.update(cx, |t, cx| {
                                     t.set_native_audio_meter(true);
                                     t.set_audio_meter_covered(covered, cx);
@@ -656,11 +650,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 let place = geometry.zip(meter_rect).map(|((r, y), rect)| {
                                     (r.x as f64 + rect.x, (r.y + y) as f64 + rect.y)
                                 });
-                                let peaks = status.levels.as_ref().map(|l| {
-                                    std::array::from_fn(|i| {
-                                        l.master.peak.get(i).or(l.master.peak.first()).copied().unwrap_or(0.) as f64
-                                    })
-                                });
+                                let peaks = meter_peaks(status);
                                 m.update(place, height, peaks, playing, reset_gen);
                             } else {
                                 m.hide();

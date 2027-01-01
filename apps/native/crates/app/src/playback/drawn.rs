@@ -256,10 +256,7 @@ impl Stage {
         let Some(timeline) = v.builtins.timeline.clone() else {
             return false;
         };
-        let peaks = status.levels.as_ref().map(|l| {
-            let peak = &l.master.peak;
-            std::array::from_fn(|i| f64::from(peak.get(i).or(peak.first()).copied().unwrap_or(0.)))
-        });
+        let peaks = meter_peaks(status);
         self.meter.step(
             peaks,
             self.playing,
@@ -350,7 +347,7 @@ impl Stage {
         let seconds = ticks as f64 / TICKS_PER_SECOND as f64;
         let format = pm_time::timecode::TimecodeFormat::for_rate(v.rate);
         let easing = v.builtins.timeline.clone().and_then(|t| {
-            let covered = meter_covered(v, &t, cx);
+            let covered = meter_covered(v, &t, v.builtins.timeline_place, cx);
             t.update(cx, |t, cx| {
                 t.set_native_audio_meter(true);
                 t.set_audio_meter_covered(covered, cx);
@@ -589,25 +586,6 @@ impl Stage {
     }
 }
 
-/// Whether one of the timeline head's controls is where the meter goes.
-fn meter_covered(
-    v: &Controller,
-    timeline: &Entity<crate::timeline_surface::TimelineSurface>,
-    cx: &gpui::App,
-) -> bool {
-    let place = v
-        .builtins
-        .timeline_place
-        .zip(timeline.read(cx).audio_meter_place());
-    place.is_some_and(|((r, y), place)| {
-        let area = Bounds::new(
-            point(px(r.x + place.x as f32), px(r.y + y + place.y as f32)),
-            size(px(place.width as f32), px(place.height as f32)),
-        );
-        let head = v.builtins.views.get("timeline");
-        head.is_some_and(|view| view.read(cx).head_control_over(area))
-    })
-}
 fn bounds(r: layout::Rect) -> Bounds<Pixels> {
     Bounds::new(point(px(r.x), px(r.y)), size(px(r.w), px(r.h)))
 }

@@ -146,6 +146,30 @@ fn report_layer_failures(status: &pm_engine_service::ViewerStatus, v: &Controlle
     }
 }
 
+/// Whether one of the timeline head's controls is where the meter goes.
+fn meter_covered(
+    v: &Controller,
+    t: &gpui::Entity<crate::timeline_surface::TimelineSurface>,
+    geometry: Option<(pm_shell::layout::Rect, f32)>,
+    cx: &App,
+) -> bool {
+    geometry.zip(t.read(cx).audio_meter_place()).is_some_and(|((r, y), place)| {
+        let area = gpui::Bounds::new(
+            gpui::point(gpui::px(r.x + place.x as f32), gpui::px(r.y + y + place.y as f32)),
+            gpui::size(gpui::px(place.width as f32), gpui::px(place.height as f32)),
+        );
+        v.builtins.views.get("timeline").is_some_and(|view| view.read(cx).head_control_over(area))
+    })
+}
+
+fn meter_peaks(status: &pm_engine_service::ViewerStatus) -> Option<[f64; 2]> {
+    status.levels.as_ref().map(|l| {
+        std::array::from_fn(|i| {
+            l.master.peak.get(i).or(l.master.peak.first()).copied().unwrap_or(0.) as f64
+        })
+    })
+}
+
 /// Gives memory back once nothing has moved for three seconds.
 fn rest_when_idle(
     gen_ref: std::sync::Arc<std::sync::atomic::AtomicU64>,
