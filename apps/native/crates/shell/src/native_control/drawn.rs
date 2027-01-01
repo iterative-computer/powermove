@@ -607,7 +607,11 @@ impl NativeControl {
                 None => self.measure(row_label(o), t.typography.body, t.typography.regular_weight),
             })
             .collect();
-        let room = 2. * if self.well { t.space.md } else { t.space.lg };
+        let room = 2. * match () {
+            _ if self.well => t.space.md,
+            _ if self.glass => t.space.lg + t.space.hair,
+            _ => t.space.lg,
+        };
         self.options
             .iter()
             .zip(titles)
@@ -1153,7 +1157,7 @@ impl NativeControl {
                 .child(title),
         )
         .child(quiet_symbol(
-            if self.inline || self.pull { "chevron.down" } else { "chevron.up.chevron.down" },
+            if self.pull { "chevron.down" } else { "chevron.up.chevron.down" },
             CHEVRON,
             style.quiet_text().unwrap_or(if self.quiet { c.muted } else { c.secondary }),
             window,
@@ -1364,8 +1368,14 @@ impl Render for NativeControl {
             }
             Kind::Segmented => {
                 let height = self.height;
-                let face = kit.choices(self.id.clone(), name, &self.segments(), self.chosen(), height, &style);
-                let corner = if height < t.metrics.control { t.metrics.inner_radius } else { t.metrics.control_radius };
+                let corner = if self.glass {
+                    height / 2.
+                } else if height < t.metrics.control {
+                    t.metrics.inner_radius
+                } else {
+                    t.metrics.control_radius
+                };
+                let face = kit.choices(self.id.clone(), name, &self.segments(), self.chosen(), (height, corner), &style);
                 (face.w_full(), corner)
             }
             Kind::Slider => {

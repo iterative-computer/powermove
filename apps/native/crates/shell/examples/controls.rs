@@ -202,7 +202,7 @@ mod linux {
                 name: "In a bar",
                 controls: vec![
                     m.one(ControlSpec { inline: true, ..spec(Kind::Popup, "Zoom", "popup-inline", &zoom, zooms.clone()) }, as_is, cx),
-                    m.one(ControlSpec { inline: true, quiet: true, ..spec(Kind::Popup, "Zoom", "popup-quiet", &zoom, zooms.clone()) }, as_is, cx),
+                    m.one(ControlSpec { inline: true, quiet: true, pull: true, ..spec(Kind::Popup, "Zoom", "popup-quiet", &zoom, zooms.clone()) }, as_is, cx),
                     m.one(spec(Kind::PopupTrigger, "Inter Display", "trigger", &null, json!([])), as_is, cx),
                 ],
             });

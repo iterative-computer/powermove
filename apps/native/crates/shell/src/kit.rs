@@ -904,32 +904,39 @@ impl Kit {
         let d = self.active(d, k, |s| s.bg(active));
         if resolved.hover_fill.is_some() { d } else { self.wash(d, k, resolved.radius_or(size.radius)) }
     }
-    /// A few exclusive choices as one well (language §9), `height` high: the
-    /// chosen one is a step brighter, concentric inside it, and the brighter
-    /// step glides to the next choice. With widths of their own the segments
-    /// stand side by side; without, they share the room the well is given.
+    /// A few exclusive choices as one well (language §9), `height` high with
+    /// corners of `radius`: the chosen one is a step brighter, concentric
+    /// inside it, and the brighter step glides to the next choice. With widths
+    /// of their own the segments stand side by side; without, they share the
+    /// room the well is given.
     pub fn choices(
         &self,
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
         options: &[Choice],
         chosen: Option<usize>,
-        height: f32,
+        (height, radius): (f32, f32),
         resolved: &ResolvedControlStyle,
     ) -> Stateful<Div> {
         let (t, id) = (&self.t, id.into());
         let (c, m) = (&t.colors, &t.metrics);
         let pad = choice_gap(t);
-        let radius = resolved.radius_or(if height < m.control { m.inner_radius } else { m.control_radius });
+        let radius = resolved.radius_or(radius);
         let inner = t.radius.nested(radius, pad);
         let n = options.len().max(1) as f32;
+        // A capsule is a panel's mode switch: all its words are in full ink,
+        // and a hairline holds the chosen step.
+        let capsule = radius >= height / 2.;
         let widths: Option<Vec<f32>> = options.iter().map(|o| o.width).collect();
         // Where the brighter step is: it glides from choice to choice.
         let step = chosen.filter(|i| *i < options.len()).map(|i| {
             let lit = div()
                 .h_full()
                 .rounded(px(inner))
-                .bg(resolved.selected_fill.map_or(ink(c.text, t.translucency.selected), rgb));
+                .bg(resolved.selected_fill.map_or(ink(c.text, t.translucency.selected), rgb))
+                .when(capsule, |d| {
+                    d.shadow(vec![shadow(ink(c.text, t.translucency.selected), 0., 0., t.metrics.border / 2., true)])
+                });
             let glide = |part: &str, to: f32| {
                 self.animate(key(&format!("{id}.{part}")), to, Some(Preset::Layout))
             };
@@ -980,7 +987,7 @@ impl Kit {
                 } else if selected {
                     resolved.selected_text().unwrap_or(c.text)
                 } else {
-                    resolved.text().unwrap_or(c.secondary)
+                    resolved.text().unwrap_or(if capsule { c.text } else { c.secondary })
                 };
                 let tip = option.tip.clone().or(option.symbol.is_some().then(|| option.label.clone()));
                 let d = div()
