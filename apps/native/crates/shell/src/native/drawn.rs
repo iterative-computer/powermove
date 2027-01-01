@@ -845,8 +845,13 @@ impl Host {
     }
     pub fn close_versions(&mut self) {}
     /// The Comment tool is in hand or not, and whether a comment is open.
-    pub fn set_commenting(&self, on: bool, _writing: bool) {
+    pub fn set_commenting(&self, on: bool, _writing: bool, _list: Option<Rect>) {
         self.commenting.set(on);
+    }
+    pub(crate) fn set_comment_agent(&self, _bounds: Option<Rect>) {}
+    pub fn set_comment_pins(&self, _pins: Vec<Rect>) {}
+    pub(crate) fn comment_crosshair(&self, _x: f32, _y: f32) -> bool {
+        true
     }
     pub fn commenting(&self) -> bool {
         self.commenting.get()

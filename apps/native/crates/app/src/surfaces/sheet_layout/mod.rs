@@ -13,6 +13,8 @@ pub struct SheetLayout {
     /// How far the text column stands in from the margin: a row's inset, for
     /// the titles over cards to start where their rows do.
     pub lead: f64,
+    /// What stands beside the cards, and the gap after it (`Sheet::beside`).
+    pub beside: f64,
     /// The widest a trailing control stands.
     pub value_column: f64,
     /// The least height of a row that carries a control.
@@ -31,16 +33,21 @@ impl SheetLayout {
             inset: t.metrics.sheet_inset.into(),
             pad: t.metrics.inset.into(),
             lead: t.metrics.inset.into(),
+            beside: 0.,
             value_column: t.metrics.sheet_value_column.into(),
             row: t.metrics.form_row.into(),
             field: t.metrics.field.into(),
             gap: t.metrics.gap.into(),
         }
     }
-    /// The one x every line of text starts on: the sheet's title, section
-    /// headings, row titles and notes.
+    /// Where the cards start.
+    pub fn card_x(self) -> f64 {
+        self.inset + self.beside
+    }
+    /// The one x every line of text starts on: section headings, row titles
+    /// and notes, and the sheet's title with nothing beside the cards.
     pub fn text_x(self) -> f64 {
-        self.inset + self.lead
+        self.card_x() + self.lead
     }
     /// Where a label's frame starts so that its first glyph stands on
     /// `text_x`: AppKit sets a label's text this far inside its frame.
@@ -52,7 +59,7 @@ impl SheetLayout {
         self.width - self.inset - self.pad
     }
     pub fn card_width(self) -> f64 {
-        self.width - 2. * self.inset
+        self.width - self.card_x() - self.inset
     }
     /// A text field: the value column, never more than half its card.
     pub fn text_width(self) -> f64 {
@@ -108,6 +115,12 @@ mod tests {
                     assert_eq!(g.text_x(), g.inset + f64::from(t.metrics.inset));
                     assert_eq!(g.text_x() + g.control_right(), g.width);
                     assert_eq!(g.card_width() + 2. * g.inset, g.width);
+                    // Something beside the cards narrows them from the leading
+                    // edge alone: controls still end where they did.
+                    let beside = SheetLayout { beside: 100., ..g };
+                    assert_eq!(beside.card_x(), g.card_x() + 100.);
+                    assert_eq!(beside.card_x() + beside.card_width(), g.width - g.inset);
+                    assert_eq!(beside.control_right(), g.control_right());
                     // A size's two fields and their cross fit the value column.
                     assert!(2. * g.number_width() + g.cross_width() + 2. * g.gap <= g.value_column);
                     assert!(g.text_width() <= g.card_width() / 2.);

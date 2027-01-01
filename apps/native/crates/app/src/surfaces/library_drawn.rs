@@ -6,7 +6,7 @@ use super::{
 use pm_builtins::{MASTERING_PEAKS, RESOLUTIONS};
 
 /// The aspect Link's symbol, label and state for the form's current lock.
-pub fn show_link(link: &Push, form: &NewProjectForm) {
+fn show_link(link: &Push, form: &NewProjectForm) {
     let (symbol, _, tip) = form.link_presentation();
     link.show(symbol, form.linked == Some(true), tip);
 }
@@ -14,7 +14,7 @@ pub fn show_link(link: &Push, form: &NewProjectForm) {
 /// S018 fields; publication/validation remain NewProjectForm-owned. The size
 /// reports when its editing ends, which applies the aspect link to a whole
 /// number rather than to every keystroke.
-pub fn new_project_sheet(form: &NewProjectForm, tokens: &pm_design::Tokens) -> Sheet {
+pub fn new_project_sheet(form: &NewProjectForm, tokens: &pm_design::Tokens) -> (Sheet, ProjectViews) {
     let errors = form.validation();
     let tokens = &pm_shell::theme::window_tokens(tokens);
     let open = !form.submitting;
@@ -71,5 +71,61 @@ pub fn new_project_sheet(form: &NewProjectForm, tokens: &pm_design::Tokens) -> S
     sheet.button("cancel", "Cancel", cancel, false, true);
     sheet.button("create", label, create, true, false);
     sheet.footer(&["cancel", "create"], None);
-    sheet
+    (sheet, ProjectViews)
+}
+
+pub struct ProjectViews;
+impl ProjectViews {
+    /// Reads the sheet back into the form after `action`, then shows the form.
+    pub fn update(&self, open: &crate::sheets::OpenSheet, form: &mut NewProjectForm, action: &str) {
+        form.name = open.text("name");
+        form.fps = open.text("fps");
+        form.duration = open.text("duration");
+        if let Some(colour) = open.changed_colour("background") {
+            form.background = colour;
+        }
+        let (width, height) = (open.text("width"), open.text("height"));
+        match action {
+            // The end of a size edit: a locked aspect moves the other side.
+            "width" | "height" => {
+                let is_width = action == "width";
+                let draft = if is_width { width } else { height };
+                let current = if is_width { &form.width } else { &form.height };
+                if draft != *current {
+                    let _ = form.edit_dimension(is_width, draft);
+                }
+                open.set_text("width", &form.width);
+                open.set_text("height", &form.height);
+            }
+            "link" => {
+                form.linked = form.linked.map(|linked| !linked);
+                if let Some(link) = open.sheet.buttons.get("link") {
+                    show_link(link, form);
+                }
+            }
+            "output" | "masteringPeak" => {
+                let picked = open.popup("output").zip(open.popup("masteringPeak"));
+                if let Some((output, peak)) = picked {
+                    let _ = form.choose_output(output, peak);
+                }
+                open.sheet.show_row("masteringPeak", form.output.hdr());
+            }
+            "resolution" => {
+                let _ =
+                    form.choose_preset(open.popup("resolution").filter(|i| *i < RESOLUTIONS.len()));
+                open.set_text("width", &form.width);
+                open.set_text("height", &form.height);
+            }
+            // Mid-edit, a locked size waits for the edit to end; an unlocked
+            // one is taken as typed so Create tracks it. Create takes what
+            // the fields show, even if Return beat the end of an edit.
+            _ if (form.linked != Some(true) || action == "create")
+                && (width != form.width || height != form.height) =>
+            {
+                let _ = form.edit_size(width, height);
+            }
+            _ => {}
+        }
+        open.enable("create", form.can_create());
+    }
 }

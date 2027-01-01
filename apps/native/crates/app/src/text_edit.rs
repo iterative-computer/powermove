@@ -3,8 +3,8 @@
 //! The engine keeps painting the layer while it is edited, so what the user
 //! sees is exactly what renders and exports. An invisible `NSTextView` (P-TEXT
 //! canvas slot) owns typing, IME composition, dictation, emoji, spelling and
-//! the clipboard; every change is written through one kernel gesture, so the
-//! whole session is one undo step. Frame, caret, selection and misspellings
+//! the clipboard. Typing and keyboard formatting share a gesture until focus
+//! moves to Properties. Frame, caret, selection and misspellings
 //! are drawn here from the engine's own caret geometry (`textLayout`).
 //!
 //! Contract carried over from the shipped app:
@@ -84,6 +84,7 @@ pub struct Line {
     pub x: f64,
     pub y: f64,
     pub width: f64,
+    pub height: f64,
     /// UTF-16 index and x of each caret stop.
     pub boundaries: Vec<(usize, f64)>,
 }
@@ -130,6 +131,7 @@ impl Layout {
                 x: num(l.get("x")),
                 y: num(l.get("y")),
                 width: num(l.get("width")),
+                height: num(l.get("height")),
                 boundaries: l
                     .get("boundaries")
                     .and_then(Value::as_array)
@@ -170,6 +172,11 @@ impl Layout {
     }
     /// One line pitch, centred on the glyph box so lines abut.
     fn line_box(&self, line: &Line) -> (f64, f64) {
+        // Styled lines can each have a different pitch. Native shaping
+        // gives the top of the line box directly.
+        if line.height > 0. {
+            return (line.y, line.height);
+        }
         let height = self.size.max(self.line_height);
         (line.y + self.size / 2. - height / 2., height)
     }
@@ -409,6 +416,7 @@ pub fn first_line(text: &str) -> String {
 pub struct TextPose {
     pub revision: u64,
     pub layout: Layout,
+    styled: bool,
     plane: [f64; 9],
     offset: [f64; 2],
     pub text: String,
@@ -443,7 +451,7 @@ fn model_text(p: &pm_kernel::Published, id: &str) -> String {
             let text = pm_kernel::model::layer_at(root, &at)?
                 .get("d")?
                 .get("text")?;
-            text.to_value().as_str().map(str::to_owned)
+            text.get("v").unwrap_or(text).to_value().as_str().map(str::to_owned)
         })
         .unwrap_or_default()
 }
@@ -481,7 +489,7 @@ pub fn read_text(p: &pm_kernel::Published, id: &str, time: f64) -> Option<TextPo
             layer
                 .get("d")
                 .and_then(|d| d.get("text"))
-                .and_then(|t| t.to_value().as_str().map(str::to_owned))
+                .and_then(|t| t.get("v").unwrap_or(t).to_value().as_str().map(str::to_owned))
         })
         .unwrap_or_default();
     let font = value("c.font")
@@ -489,6 +497,10 @@ pub fn read_text(p: &pm_kernel::Published, id: &str, time: f64) -> Option<TextPo
         .unwrap_or_default();
     Some(TextPose {
         revision: p.revision(),
+        styled: matches!(
+            layer.get("d").and_then(|d| d.get("styles")).map(pm_model::Node::kind),
+            Some(pm_model::NodeKind::Array(styles)) if !styles.is_empty()
+        ),
         layout,
         plane,
         offset,
@@ -524,6 +536,11 @@ enum Job {
         replace: bool,
         text: bool,
     },
+    Format {
+        range: std::ops::Range<usize>,
+        key: &'static str,
+        time: f64,
+    },
     Select(String),
     Finish {
         text: String,
@@ -544,6 +561,8 @@ pub struct TextSession {
     gesture: Option<u64>,
     /// The newest queued or written step is a text step a later one may supersede.
     text_step: bool,
+    /// Preserve intermediate replacements when they move style boundaries.
+    styled: bool,
     written: String,
     last_write_revision: Option<u64>,
     selection: (usize, usize),
@@ -554,6 +573,11 @@ pub struct TextSession {
     /// A press inside the text took first responder for a moment; the editor
     /// asked for it back, so the blur it caused does not end the session.
     refocus: bool,
+    /// The Properties panel has focus. Retain the highlight but close the
+    /// typing gesture so each inspector edit has its own undo step.
+    paused: bool,
+    selected: bool,
+    waiting_for_pause: bool,
     finishing: bool,
     reading: u64,
 }
@@ -613,6 +637,11 @@ impl GizmoSurface {
     pub fn text_session(&self) -> Option<&TextSession> {
         self.text.as_ref().filter(|s| s.active())
     }
+    pub fn text_selection(&self) -> Option<(&str, usize, usize)> {
+        let s = self.text_session()?;
+        let (start, end) = s.selection;
+        (start < end).then_some((&s.layer, start, end))
+    }
     /// Begins editing `layer` (existing text). The pose is read first so the
     /// editor starts with the layer's own text.
     pub fn edit_text(
@@ -622,7 +651,16 @@ impl GizmoSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.text.is_some() {
+        if let Some(session) = self.text.as_mut() {
+            if session.paused && session.active() && session.layer == layer
+                && let Some(input) = session.input.clone()
+            {
+                session.resume(&*input);
+                input.focus();
+                input.set_selection(session.selection.0, session.selection.1);
+                self.text_pump(cx);
+                cx.notify();
+            }
             return;
         }
         let time = self.host.time(cx);
@@ -644,8 +682,9 @@ impl GizmoSurface {
                     }
                     // Without fonts there is no caret geometry yet, but the
                     // text still edits; the frame appears once it measures.
-                    let text = model_text(&p, &id);
-                    Some((read_text(&p, &id, time), text))
+                    let pose = read_text(&p, &id, time);
+                    let text = pose.as_ref().map(|p| p.text.clone()).unwrap_or_else(|| model_text(&p, &id));
+                    Some((pose, text))
                 })
                 .await;
             let Some((pose, text)) = pose else { return };
@@ -764,6 +803,7 @@ impl GizmoSurface {
             busy: false,
             gesture: None,
             text_step: false,
+            styled: false,
             written: initial,
             last_write_revision: None,
             selection,
@@ -771,6 +811,9 @@ impl GizmoSurface {
             sticky: None,
             misspelled: vec![],
             refocus: false,
+            paused: false,
+            selected: false,
+            waiting_for_pause: self.host.playing(cx),
             finishing: false,
             reading: 0,
         };
@@ -779,6 +822,9 @@ impl GizmoSurface {
             session.jobs.push_back(Job::Select(layer));
         }
         self.text = Some(session);
+        if selection.0 < selection.1 {
+            self.host.text_selection_changed(cx);
+        }
         if let Some(pose) = pose {
             self.adopt_text_pose(pose, cx);
         }
@@ -790,6 +836,7 @@ impl GizmoSurface {
     fn adopt_text_pose(&mut self, pose: TextPose, cx: &mut Context<Self>) {
         let Some(s) = self.text.as_mut() else { return };
         let entry = s.entry.take();
+        s.styled |= pose.styled;
         s.pose = Some(pose.clone());
         if let Some(input) = s.input.clone() {
             // Outside edits (undo, the inspector) flow back into the editor.
@@ -805,6 +852,12 @@ impl GizmoSurface {
             ) {
                 input.replace_value(&pose.text);
                 s.written = pose.text.clone();
+                if s.paused {
+                    // The text field or Undo replaced the source while the
+                    // viewer was inactive. Retire the old range immediately.
+                    self.finish_text(false, cx);
+                    return;
+                }
             }
             match entry {
                 Some(Entry::Caret(at)) => {
@@ -815,7 +868,14 @@ impl GizmoSurface {
                 Some(Entry::End) => input.set_selection(usize::MAX, usize::MAX),
                 None => {}
             }
-            s.selection = input.selection();
+            let selection = input.selection();
+            if !s.paused && s.selection != selection {
+                let changed = s.selection.0 < s.selection.1 || selection.0 < selection.1;
+                s.selection = selection;
+                if changed {
+                    self.host.text_selection_changed(cx);
+                }
+            }
             s.misspelled = input.misspelled();
         }
         cx.notify();
@@ -826,6 +886,22 @@ impl GizmoSurface {
         let Some(s) = self.text.as_mut().filter(|s| s.active()) else {
             return;
         };
+        // Pause is asynchronous and can settle a frame past the click.
+        // Follow the clock while typing. A seek while Properties owns the
+        // selection retires the old range, as does starting playback again.
+        let playing = self.host.playing(cx);
+        let time = self.host.time(cx);
+        s.waiting_for_pause &= playing;
+        if s.selected
+            && (self.kernel.published(&self.project).is_none_or(|p| {
+                !matches!(p.selection.layers(), [id] if id == &s.layer)
+            }) || (playing && !s.waiting_for_pause)
+                || (s.paused && (time - s.time).abs() > 1e-6))
+        {
+            self.finish_text(false, cx);
+            return;
+        }
+        s.time = time;
         s.reading = ticket;
         let Some(ticket) = self.text_read.start(()) else {
             return;
@@ -875,28 +951,59 @@ impl GizmoSurface {
                     }
                 }
                 TextEvent::Selection { start, end } => {
-                    s.selection = (start, end);
-                    cx.notify();
+                    if !s.paused && s.selection != (start, end) {
+                        let changed = start < end || s.selection.0 < s.selection.1;
+                        s.selection = (start, end);
+                        if changed {
+                            self.host.text_selection_changed(cx);
+                        }
+                        cx.notify();
+                    }
                 }
                 TextEvent::Key(key) => self.text_key(key, cx),
                 TextEvent::Blurred => {
                     if std::mem::take(&mut s.refocus) {
                         continue;
                     }
-                    if !input.focused() {
-                        self.finish_text(false, cx);
+                    if !input.focused() && !s.paused {
+                        input.take_pending();
+                        if s.selection.0 < s.selection.1
+                            && !s.written.trim().is_empty()
+                            && input.value() == s.written
+                        {
+                            s.paused = true;
+                            s.dragging = None;
+                            s.queue_finish();
+                            self.text_pump(cx);
+                        } else {
+                            self.finish_text(false, cx);
+                        }
                     }
                 }
                 TextEvent::Committed(_) | TextEvent::Cancelled | TextEvent::Submitted(_) => {}
             }
         }
     }
-    fn text_key(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn text_key(&mut self, key: &'static str, cx: &mut Context<Self>) {
         if key == "commit" {
             self.finish_text(false, cx);
             return;
         }
         let Some(s) = self.text.as_mut() else { return };
+        let (start, end) = s.selection;
+        if start < end
+            && matches!(key, "bold" | "italic" | "larger" | "smaller" | "larger10" | "smaller10")
+        {
+            s.styled = true;
+            s.jobs.push_back(Job::Format {
+                range: start..end,
+                key,
+                time: s.time,
+            });
+            s.text_step = false;
+            self.text_pump(cx);
+            return;
+        }
         let Some(pose) = s.pose.clone() else { return };
         let (id, time) = (s.layer.clone(), s.time);
         let property = |key: &str, value: f64| -> Command {
@@ -979,7 +1086,7 @@ impl GizmoSurface {
             return false;
         };
         s.finishing = true;
-        if let Some(input) = s.input.take() {
+        if let Some(input) = s.input.take().filter(|_| !s.paused) {
             // Fast typing ended by Escape, Command-Return, a click or another
             // tool: the last keys may still be on their way. They count.
             input.take_pending();
@@ -989,13 +1096,12 @@ impl GizmoSurface {
                 s.push_text(value);
             }
         }
-        let rename = s.fresh && s.pose.as_ref().is_none_or(|p| p.name == "Text");
-        s.jobs.push_back(Job::Finish {
-            text: s.written.clone(),
-            fresh: s.fresh,
-            rename,
-            time: s.time,
-        });
+        if !s.paused {
+            s.queue_finish();
+        }
+        if s.selection.0 < s.selection.1 {
+            self.host.text_selection_changed(cx);
+        }
         // Afterwards the tool returns to Select. Asked once the update that
         // ended the edit is over: Escape ends it inside the Controller's own
         // update (cancel_gesture), and the tool is read from the Controller.
@@ -1023,7 +1129,7 @@ impl GizmoSurface {
         let (Some(input), Some(index)) = (s.input.clone(), s.index_at(&self.studio, at)) else {
             return true;
         };
-        s.refocus = !input.focused();
+        s.resume(&*input);
         input.focus();
         let text = input.value();
         s.sticky = None;
@@ -1079,13 +1185,13 @@ impl GizmoSurface {
             } else {
                 word_range(&input.value(), index)
             };
-            s.refocus = !input.focused();
+            s.resume(&*input);
             input.focus();
             input.context_menu(word);
         }
         true
     }
-    fn text_pump(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn text_pump(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.text.as_mut() else { return };
         if s.busy {
             return;
@@ -1116,7 +1222,8 @@ impl GizmoSurface {
                 match result {
                     Ok(JobOutcome::Began(id)) => s.gesture = Some(id),
                     Ok(JobOutcome::Wrote(revision)) => s.last_write_revision = Some(revision),
-                    Ok(JobOutcome::Done) => {}
+                    Ok(JobOutcome::Selected) => s.selected = true,
+                    Ok(JobOutcome::Done) => s.gesture = None,
                     Err(error) => {
                         // A refused step ends the session rather than typing
                         // into nothing.
@@ -1370,7 +1477,25 @@ fn add_text(
     commands
 }
 impl TextSession {
-    /// Queues a text write; a run of them supersedes itself in the kernel.
+    fn resume(&mut self, input: &dyn TextInput) {
+        self.refocus = !self.paused && !input.focused();
+        if self.paused {
+            self.paused = false;
+            self.jobs.push_back(Job::Begin("Edit Text"));
+            self.text_step = false;
+        }
+    }
+    fn queue_finish(&mut self) {
+        self.jobs.push_back(Job::Finish {
+            text: self.written.clone(),
+            fresh: self.fresh,
+            rename: self.fresh && self.pose.as_ref().is_none_or(|p| p.name == "Text"),
+            time: self.time,
+        });
+        self.fresh = false;
+    }
+    /// Plain text writes supersede each other. Once styled, two edits on
+    /// opposite sides of a range must not become one replacement across it.
     fn push_text(&mut self, text: String) {
         let set: Command = TextCommand::SetText {
             layer_id: self.layer.clone(),
@@ -1384,12 +1509,16 @@ impl TextSession {
             ..
         }) = self.jobs.back_mut()
         {
-            *commands = vec![set];
+            if self.styled {
+                commands.push(set);
+            } else {
+                *commands = vec![set];
+            }
             return;
         }
         self.jobs.push_back(Job::Step {
             commands: vec![set],
-            replace: self.text_step,
+            replace: self.text_step && !self.styled,
             text: true,
         });
         self.text_step = true;
@@ -1412,9 +1541,87 @@ async fn call(
 }
 enum JobOutcome {
     Began(u64),
+    Selected,
     Wrote(u64),
     Done,
 }
+/// Resolve after earlier queued keystrokes, even when a new layout has not arrived.
+fn character_shortcut(
+    p: &pm_kernel::Published,
+    layer: &str,
+    range: std::ops::Range<usize>,
+    key: &str,
+    time: f64,
+) -> Result<Command, String> {
+    let root = p.snapshot.root().ok_or("No open project")?;
+    let d = pm_kernel::model::find_layer(root, layer)
+        .and_then(|at| pm_kernel::model::layer_at(root, &at))
+        .and_then(|layer| layer.get("d"))
+        .ok_or("Missing text")?
+        .to_value();
+    let styles = d
+        .get("styles")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let field = match key {
+        "bold" => "weight",
+        "italic" => "italic",
+        _ => "size",
+    };
+    let current =
+        crate::text_host::query(p, |q| {
+            let base_key = if field == "weight" && d.get("fontAxis.wght").is_some() {
+                "fontAxis.wght"
+            } else {
+                field
+            };
+            let base = d
+                .get(base_key)
+                .map(|v| {
+                    if let Some(initial) = v.get("v") {
+                        q.evaluate_property(None, layer, &format!("c.{base_key}"), time)
+                            .unwrap_or_else(|_| initial.clone())
+                    } else {
+                        v.clone()
+                    }
+                })
+                .unwrap_or_default();
+            Ok(pm_kernel::commands::text::selection_value(
+                styles,
+                range.clone(),
+                field,
+                base,
+                |path| q.evaluate_property(None, layer, path, time).ok(),
+            )
+            .0)
+        })
+        .map_err(|e| e.to_string())?;
+    let value = match key {
+        "bold" => Value::Number(if current.as_f64().unwrap_or(400.) >= 600. {
+            400.
+        } else {
+            700.
+        }),
+        "italic" => Value::Bool(current.as_bool() != Some(true)),
+        _ => {
+            let delta = match key {
+                "larger" => 1.,
+                "smaller" => -1.,
+                "larger10" => 10.,
+                _ => -10.,
+            };
+            Value::Number((current.as_f64().unwrap_or(16.) + delta).round().max(4.))
+        }
+    };
+    Ok(TextCommand::StyleSelection {
+        layer_id: layer.into(),
+        range,
+        field: field.into(),
+        value,
+    }
+    .into())
+}
+
 async fn run_job(
     kernel: &pm_kernel::KernelHandle,
     project: &str,
@@ -1461,13 +1668,20 @@ async fn run_job(
             let ack = call(kernel, project, step(gesture, commands, replace)).await?;
             Ok(JobOutcome::Wrote(ack.revision))
         }
+        Job::Format { range, key, time } => {
+            let gesture = gesture.ok_or("The edit could not start")?;
+            let p = kernel.published(project).ok_or("No open project")?;
+            let command = character_shortcut(&p, layer, range, key, time)?;
+            let ack = call(kernel, project, step(gesture, vec![command], false)).await?;
+            Ok(JobOutcome::Wrote(ack.revision))
+        }
         Job::Select(id) => {
             let select = SelectionCall::Layers {
                 ids: vec![id],
                 add: false,
             };
             call(kernel, project, select.user().into()).await?;
-            Ok(JobOutcome::Done)
+            Ok(JobOutcome::Selected)
         }
         Job::Finish {
             text,
@@ -1857,6 +2071,7 @@ mod tests {
             x: 0.,
             y,
             width: 20.,
+            height: 0.,
             boundaries: vec![(start, 0.), (start + 1, 10.), (start + 2, 20.)],
         };
         Layout {
@@ -1903,6 +2118,19 @@ mod tests {
         assert_eq!(l.vertical(1, true, 10.), Some(4));
         assert_eq!(l.vertical(4, false, 10.), Some(1));
         assert_eq!(l.vertical(4, true, 10.), None);
+    }
+    #[test]
+    fn text_selection_follows_each_styled_line_height() {
+        let mut layout = layout();
+        layout.lines[0].height = 48.;
+        layout.lines[1].y = 48.;
+        layout.lines[1].height = 22.;
+        let rects = layout.selection_rects(0, 5);
+        assert_eq!((rects[0].y, rects[0].h), (0., 48.));
+        assert_eq!((rects[1].y, rects[1].h), (48., 22.));
+        assert_eq!(layout.index_at(10., 47.), 1);
+        assert_eq!(layout.index_at(10., 49.), 4);
+        assert_eq!(layout.frame().h, 70.);
     }
     #[test]
     fn a_selection_across_lines_has_one_rect_per_line() {

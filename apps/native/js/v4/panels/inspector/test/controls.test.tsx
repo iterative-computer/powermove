@@ -160,3 +160,36 @@ test("all 16 appearance combinations validate tokens and preserve authored contr
     await c.dispose();
   }
 });
+
+test("a selection with different fonts shows Mixed and checks no family", async () => {
+  const s = snapshot();
+  s.sections = [
+    {
+      id: "characters",
+      title: "Selected Characters",
+      collapsed: false,
+      rows: [
+        {
+          id: "content.font",
+          label: "Font",
+          control: {
+            kind: "font",
+            options: [],
+            value: "Helvetica",
+            mixed: true,
+            binding: binding("selected-font"),
+          },
+        },
+      ],
+    },
+  ];
+  const f = fixture(s);
+  const p = new Probe();
+  await f.session.start();
+  await p.render(<InspectorPanel session={f.session} />);
+  expect(Object.values(p.result.nodes).some((n) => n.text === "Mixed")).toBe(true);
+  await p.drive("value:content.font", "click");
+  expect(f.native[0]).toMatchObject({ type: "font-menu", row: "content.font" });
+  expect(f.native[0]).not.toHaveProperty("current", "Helvetica");
+  await f.session.dispose();
+});

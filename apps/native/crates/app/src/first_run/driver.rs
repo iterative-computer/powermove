@@ -12,6 +12,7 @@ pub fn gate(
         let (tx, rx) = async_channel::unbounded();
         let driver = Driver {
             started: Default::default(),
+            starting: Default::default(),
             library: Library {
                 plan: plan.clone(),
                 kernel,
@@ -36,31 +37,33 @@ pub fn gate(
     })
 }
 #[derive(Clone)]
-struct Driver {
+pub(super) struct Driver {
     /// The app's first window opened early, for the interface asked for
     /// (`start_interface`): the end of setup opens no other.
-    started: Rc<std::cell::Cell<bool>>,
-    library: Library,
-    finish: pm_shell::Finish,
-    pause: Arc<AtomicBool>,
+    pub(super) started: Rc<std::cell::Cell<bool>>,
+    /// The library is being opened for it.
+    pub(super) starting: Rc<std::cell::Cell<bool>>,
+    pub(super) library: Library,
+    pub(super) finish: pm_shell::Finish,
+    pub(super) pause: Arc<AtomicBool>,
     /// The worker's live bytes and folder prompt, polled while it runs.
-    activity: Arc<Activity>,
-    running: Rc<std::cell::Cell<bool>>,
-    flow: Rc<RefCell<Flow>>,
-    window: Rc<RefCell<Option<GateWindow>>>,
-    tx: async_channel::Sender<Message>,
+    pub(super) activity: Arc<Activity>,
+    pub(super) running: Rc<std::cell::Cell<bool>>,
+    pub(super) flow: Rc<RefCell<Flow>>,
+    pub(super) window: Rc<RefCell<Option<GateWindow>>>,
+    pub(super) tx: async_channel::Sender<Message>,
     /// The prompt box's sign-ins, made when a person first presses Connect
     /// (nothing reads an account before that).
-    accounts: Rc<RefCell<Option<Arc<pm_agents::account::Accounts>>>>,
+    pub(super) accounts: Rc<RefCell<Option<Arc<pm_agents::account::Accounts>>>>,
     /// Providers the person asked to connect in the prompt box. `Accounts::new`
     /// starts every slot in `State::Checking`, so only requested providers are
     /// published back to the step.
-    connecting: Arc<std::sync::Mutex<Vec<pm_agents::Provider>>>,
+    pub(super) connecting: Arc<std::sync::Mutex<Vec<pm_agents::Provider>>>,
 }
 /// Where the first run shows: the stage on the launch that onboards (the
 /// film, then the steps on its card), else the Welcome window.
 #[derive(Clone)]
-enum GateWindow {
+pub(super) enum GateWindow {
     Welcome(gpui::WindowHandle<pm_shell::welcome_view::WelcomeView>),
     Stage(crate::first_run_stage::StageWindow),
 }
@@ -495,7 +498,7 @@ impl Driver {
     /// with it, unseen behind setup, whose Agent takes the request at once
     /// (`firstRunInterface`). Setup keeps the keys and shows how it goes
     /// until it ends (`opened`). A later request goes straight there.
-    fn start_interface(&self, asked: pm_builtins::InterfaceRequest, cx: &mut gpui::App) {
+    pub(super) fn start_interface(&self, asked: pm_builtins::InterfaceRequest, cx: &mut gpui::App) {
         if self.started.get() {
             let sent = asked.clone();
             if !request::with_editor(cx, |c, window, cx| c.send_interface_request(sent, window, cx)) {
@@ -503,10 +506,9 @@ impl Driver {
             }
             return;
         }
-        // Sent again before the library had opened: that open takes it.
-        let opening = request::request_waits();
         request::note_request(asked);
-        if opening {
+        // Sent again before the library had opened: that open takes it.
+        if self.starting.replace(true) {
             return;
         }
         let library = self.library.during_setup();
@@ -522,6 +524,7 @@ impl Driver {
         cx.spawn(async move |cx| {
             let result = work.await;
             shown.await;
+            driver.starting.set(false);
             cx.update(|cx| match result {
                 Ok(_) if driver.started.replace(true) => {}
                 Ok(_) => {
@@ -539,21 +542,15 @@ impl Driver {
                             .borrow_mut()
                             .push("Library", &format!("{error:#}"));
                     }
-                    // Setup goes on; its end tries the library again.
-                    if let Some(asked) = request::take_request() {
-                        driver.failed_interface(asked.number, cx);
+                    // Setup goes on; its end tries the library again, and the
+                    // editor that opens then takes the request.
+                    if let Some(number) = request::waiting_request() {
+                        driver.step(|flow| flow.message(Message::InterfaceLater(number)), cx);
                     }
                 }
             });
         })
         .detach();
-    }
-    fn failed_interface(&self, number: u64, cx: &mut gpui::App) {
-        let feed = pm_builtins::InterfaceFeed {
-            number,
-            state: pm_builtins::InterfaceState::Failed,
-        };
-        self.step(|flow| flow.message(Message::Interface(feed)), cx);
     }
     /// How the agent's thread stands, read into the steps until setup ends;
     /// and, once the editor is made and in sight, its window as it draws.

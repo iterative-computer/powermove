@@ -323,14 +323,56 @@ pub fn publish_accessibility(view: &NSView, order: Vec<AccessibilityItem>) {
         crate::composition_accessibility::changed(key);
     }
 }
+thread_local! { static EXPOSED: RefCell<Vec<(usize, objc2::rc::Weak<NSView>)>> = const { RefCell::new(Vec::new()) }; }
+/// Reads `native` and what is in it with `gpui`'s own nodes, before its text
+/// and control slots: a view its host places itself, in a window with no
+/// registered composition. [`conceal`] it before `gpui` goes.
+pub fn expose(gpui: &NSView, native: &NSView) {
+    let key = gpui as *const NSView as usize;
+    let known = EXPOSED.with(|all| {
+        all.borrow().iter().any(|(on, view)| *on == key && view.load().is_some_and(|v| std::ptr::eq(&*v, native)))
+    });
+    if known {
+        return;
+    }
+    conceal(native);
+    EXPOSED.with(|all| all.borrow_mut().push((key, objc2::rc::Weak::new(native))));
+    crate::composition_accessibility::changed(key);
+}
+/// The inverse of [`expose`].
+pub fn conceal(native: &NSView) {
+    let mut left = Vec::new();
+    EXPOSED.with(|all| {
+        all.borrow_mut().retain(|(on, view)| match view.load() {
+            Some(view) if std::ptr::eq(&*view, native) => {
+                left.push((*on, view));
+                false
+            }
+            Some(_) => true,
+            None => false,
+        })
+    });
+    for (on, view) in left {
+        clear_parents(&[AccessibilityItem::Native(view)]);
+        crate::composition_accessibility::changed(on);
+    }
+}
+fn exposed(view: usize) -> Vec<AccessibilityItem> {
+    EXPOSED.with(|all| {
+        let all = all.borrow();
+        let on = all.iter().filter(|(on, _)| *on == view);
+        on.filter_map(|(_, native)| native.load()).map(AccessibilityItem::Native).collect()
+    })
+}
 pub(crate) fn accessibility(view: usize) -> Option<Vec<AccessibilityItem>> {
     let order = HOSTS.with(|hosts| hosts.borrow().get(&view).map(|h| h.accessibility.clone()));
-    if order.is_none() && !crate::native_text::has_slots(view) && !crate::native_control::has_slots(view) {
+    let exposed = exposed(view);
+    if order.is_none() && exposed.is_empty() && !crate::native_text::has_slots(view) && !crate::native_control::has_slots(view) {
         return None;
     }
     let mut order = order.unwrap_or_default();
     // Explicit native anchors win; otherwise append managed text slots once.
-    for entry in crate::native_text::accessibility(view).into_iter().chain(crate::native_control::accessibility(view)) {
+    for entry in exposed.into_iter().chain(crate::native_text::accessibility(view)).chain(crate::native_control::accessibility(view)) {
         if !order.iter().any(|old|matches!((old,&entry),(AccessibilityItem::Native(a),AccessibilityItem::Native(b)) if std::ptr::eq(&**a,&**b))) {order.push(entry);}
     }
     Some(order)

@@ -113,7 +113,7 @@ impl Form {
         let s = t.settings;
         let of = self.of;
         let mut page = div()
-            .id(of.root())
+            .id(of.panel())
             .min_h_0()
             .flex()
             .flex_col()
@@ -152,7 +152,7 @@ impl Form {
                 .surface
                 .nodes()
                 .values()
-                .find(|n| semantic(n) == Some(of.root()))
+                .find(|n| of.shows(n))
         {
             let previous = self.recorder.take();
             let narrow = of == Page::Settings && pm_shell::settings_window::compact(window, &s);

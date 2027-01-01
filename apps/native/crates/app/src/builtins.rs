@@ -570,6 +570,7 @@ pub struct Host {
     /// (PM-397).
     pub(crate) settings_watch: Option<gpui::Subscription>,
     pub export_job: Option<crate::export_coordinator::Job>,
+    pub export_preview: Option<crate::export_coordinator::Preview>,
     pub export_retry: Option<crate::export_coordinator::Frozen>,
     pub export_destination: Option<crate::export_coordinator::Destination>,
     /// What the extensions following exports were told.
@@ -1398,6 +1399,10 @@ impl Controller {
         facts["look"] = flip::fact(self);
         facts["agentStarters"] = self.builtins.interface_mods["agentStarters"].clone();
         facts["agentChanges"] = self.agent_changes.fact();
+        facts["textSelection"] = self.builtins.gizmos.as_ref()
+            .and_then(|gizmo| gizmo.read(cx).text_selection())
+            .map(|(layer, start, end)| json!({ "layer": layer, "start": start, "end": end }))
+            .unwrap_or(Value::Null);
         facts["vectorEdit"] = vector_edit;
         facts["vectorGhosts"] = vector_ghosts;
         (facts, io)
@@ -4653,6 +4658,7 @@ impl Controller {
     }
     /// Closes the Export sheet. The sheet has no close button of its own.
     pub(crate) fn close_export_sheet(&mut self, cx: &mut Context<Self>) {
+        self.builtins.export_preview = None;
         if let Some(handle) = self.builtins.windows.remove("export") {
             #[cfg(not(target_os = "macos"))]
             {
@@ -7602,6 +7608,14 @@ impl crate::gizmo::Host for ControllerDelegate {
             cx.notify();
         });
     }
+    fn ask_agent(&self, prompt: String, cx: &mut App) {
+        crate::timeline_surface::Delegate::run(self, "agent.ask", vec![json!(prompt)], cx);
+    }
+    fn comment_pins(&self, pins: Vec<pm_shell::layout::Rect>, cx: &App) {
+        if let Some(controller) = self.0.upgrade() {
+            controller.read(cx).host.borrow().set_comment_pins(pins);
+        }
+    }
     fn free_view(&self, cx: &App) -> bool {
         self.0
             .upgrade()
@@ -7617,6 +7631,12 @@ impl crate::gizmo::Host for ControllerDelegate {
     }
     fn command(&self, name: &str, cx: &mut App) {
         crate::timeline_surface::Delegate::command(self, name, cx);
+    }
+    fn text_selection_changed(&self, cx: &mut App) {
+        let controller = self.0.clone();
+        cx.defer(move |cx| {
+            let _ = controller.update(cx, |v, cx| v.update_view_builtins(cx));
+        });
     }
     fn vector_changed(&self, cx: &mut App) {
         let controller = self.0.clone();

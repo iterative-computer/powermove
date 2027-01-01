@@ -2463,6 +2463,7 @@ impl Controller {
         // Home waits for the answer, showing the project's ghost, so a
         // project that reopens never flashes Home or an empty editor first.
         self.reopening = true;
+        self.mcp.window_restoring(self.window_key);
         cx.spawn(async move |this, cx| {
             let found = found.await;
             let _ = this.update(cx, |v, cx| {
@@ -2485,6 +2486,7 @@ impl Controller {
                     v.viewer_poster = None;
                 }
                 if found.is_none() {
+                    v.mcp.window_ready(v.window_key);
                     v.release_front();
                     // Nothing to reopen: the window is Home, and starts its
                     // panels now.
@@ -3790,7 +3792,7 @@ impl Controller {
         let open_id = match &source {
             SessionSource::Library { project, .. } => project.clone(),
             SessionSource::File(p) => stable_id(p),
-            SessionSource::New(_) => pm_kernel::new_id("app"),
+            SessionSource::New(_) | SessionSource::Created(_) => pm_kernel::new_id("app"),
         };
         let name = name.unwrap_or_else(|| match &source {
             SessionSource::File(path) => path
@@ -3801,7 +3803,7 @@ impl Controller {
                 .iter()
                 .find(|(id, _)| id == project)
                 .map_or("Untitled".into(), |(_, name)| name.clone()),
-            SessionSource::New(_) => "Untitled".into(),
+            SessionSource::New(_) | SessionSource::Created(_) => "Untitled".into(),
         });
         let path = match &source {
             SessionSource::File(path) => Some(path.clone()),
@@ -4225,6 +4227,7 @@ impl Controller {
             // quit retries after the task has finished and released it.
             let _ = this.update(cx, |v, cx| {
                 v.opening = false;
+                v.mcp.window_ready(window_key);
                 v.recovery_pending = false;
                 v.recovery_cancel = None;
                 if cancelled {
@@ -4312,7 +4315,11 @@ impl Controller {
                         v.telemetry_open = None;
                         v.message = String::new();
                         if std::mem::take(&mut v.restoring) {
-                            if pm_shell::live_window_ids().len() > 1 {
+                            // An agent opened it first and it waits for a
+                            // window: this one takes it (`follow_mcp`).
+                            let here = v.mcp.claim_waiting(window_key, &project);
+                            if !here && pm_shell::live_window_ids().len() > 1 {
+                                v.mcp.window_leaving(window_key);
                                 let window = v.host.borrow().window.clone();
                                 cx.defer(move |_| pm_shell::request_close(&window));
                             }
@@ -4839,6 +4846,7 @@ impl Controller {
             .push("Project", &format!("“{name}” was not reopened: {error}"));
         self.message = String::new();
         if pm_shell::live_window_ids().len() > 1 {
+            self.mcp.window_leaving(self.window_key);
             let window = self.host.borrow().window.clone();
             cx.defer(move |_| pm_shell::request_close(&window));
         }
@@ -5004,6 +5012,9 @@ impl Controller {
     /// is opening one already, or a quit has begun.
     fn open_restored(&mut self, id: &str, name: &str, front: bool, cx: &mut Context<Self>) {
         if self.session.is_some() || self.opening || crate::lifecycle::quitting(cx) {
+            if !self.opening {
+                self.mcp.window_ready(self.window_key);
+            }
             return;
         }
         crate::diag::line(serde_json::json!({"restore": "open", "front": front}));
@@ -5016,6 +5027,9 @@ impl Controller {
             Some(name.to_owned()),
             cx,
         );
+        if !self.opening {
+            self.mcp.window_ready(self.window_key);
+        }
         // It could not start: the ghost gives way to Home.
         if !self.opening && self.session.is_none() && self.opening_name.as_deref() == Some(name) {
             self.end_ghost(cx);
@@ -5178,32 +5192,32 @@ impl Controller {
                 self.show_overwrite_toast(project, overwrites, cx);
             }
         }
-        if self.opening || self.close_pending {
-            return;
-        }
-        // Taken atomically: an MCP open racing this one can't close it now.
-        let Some(session) = self.mcp.claim_placed(self.window_key) else {
-            return;
-        };
-        if Some(&session) == self.session.as_ref() {
-            return;
-        }
-        if self.kernel.published(&session.project).is_none() {
-            // Gone before the window took it: keep showing what it showed.
-            self.mcp.bind_window(self.window_key, self.session.clone());
+        // A window about to reopen its last project shows that one first.
+        if self.opening || self.close_pending || self.mcp.is_restoring(self.window_key) {
             return;
         }
         if self.session.is_some() {
             // This window still shows its own project; an agent's project
             // opens in a window of its own (one project per window), never
             // in place of the one the person is working on.
-            self.mcp.bind_window(self.window_key, self.session.clone());
+            let Some(session) = self.mcp.hand_over(self.window_key) else {
+                return;
+            };
             if pm_shell::tabs_mode() {
                 let leader = self.shell_window_id(cx);
                 crate::entry::open_in_new_tab(crate::entry::Pending::Session(session), leader, cx);
             } else {
                 crate::entry::open_in_new_window(crate::entry::Pending::Session(session), cx);
             }
+            return;
+        }
+        // Taken atomically: an MCP open racing this one can't close it now.
+        let Some(session) = self.mcp.claim_placed(self.window_key) else {
+            return;
+        };
+        if self.kernel.published(&session.project).is_none() {
+            // Gone before the window took it: the window stays empty.
+            self.mcp.bind_window(self.window_key, None);
             return;
         }
         self.adopt(session, pm_kernel::locks::OpenDecision::Writable, false, cx);

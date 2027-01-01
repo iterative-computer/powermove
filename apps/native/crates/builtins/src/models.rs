@@ -353,6 +353,7 @@ impl Backend {
         let playing = self.native.facts["playing"].as_bool().unwrap_or(false);
         self.native.properties.project_fonts = self.kernel.project_fonts().cloned();
         self.native.properties.failures = self.native.facts["layerFailures"].clone();
+        self.native.properties.text_selection(&self.native.facts["textSelection"]);
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();
         self.native
@@ -2474,7 +2475,7 @@ impl Backend {
                 "hasAudio":kept("hasAudio", json!(false)),"captionLayers":kept("captionLayers", json!(0)),
                 "hasWorkArea":comp.get("work").is_some(),"workArea":work_area.map(|(a, b)| [a, b]),
                 "duration":n("dur", 0.),"hdr":pm_kernel::model::project_output(root).hdr(),
-                "summary":kept("summary", json!("")),"note":kept("note", json!(""))});
+                "frames":kept("frames", Value::Null),"summary":kept("summary", json!("")),"note":kept("note", json!(""))});
             let studio = kept("studio", Value::Null);
             self.native.export["project"] = project;
             if !studio.is_null() {
@@ -2499,7 +2500,7 @@ impl Backend {
         let work_area = comp
             .get("work")
             .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
-        self.native.export["project"] = json!({"id":p.project,"name":name,"width":width,"height":height,"hasAudio":plan.has_audio,"captionLayers":plan.captions,"hasWorkArea":comp.get("work").is_some(),"workArea":work_area.map(|(a, b)| [a, b]),"duration":n("dur", 0.),"hdr":pm_kernel::model::project_output(root).hdr(),"summary":plan.summary,"note":plan.note});
+        self.native.export["project"] = json!({"id":p.project,"name":name,"width":width,"height":height,"hasAudio":plan.has_audio,"captionLayers":plan.captions,"hasWorkArea":comp.get("work").is_some(),"workArea":work_area.map(|(a, b)| [a, b]),"duration":n("dur", 0.),"hdr":pm_kernel::model::project_output(root).hdr(),"frames":plan.frames,"summary":plan.summary,"note":plan.note});
         // A composition with 3D layers offers a per-export 3D quality; the sheet
         // names the composition's own preset as the default choice. Inspect the
         // revisioned tree directly instead of materializing and caching a full
@@ -2986,6 +2987,7 @@ impl Backend {
         gesture: Option<u64>,
     ) -> Result<Request, String> {
         let time = self.time();
+        self.native.properties.text_selection(&self.native.facts["textSelection"]);
         self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
         if self.native.fields.contains_key(handle) {
             return Err("Local controls must dispatch their authored change listener".into());
@@ -3048,6 +3050,7 @@ impl Backend {
         }
         let value = match command {
             "panel.inspector" => {
+                self.native.properties.text_selection(&self.native.facts["textSelection"]);
                 self.native.properties.vector_selection(&self.native.facts["vectorEdit"]);
                 self.ensure_model()?;
                 let request = self.native.properties.intent(
@@ -3854,7 +3857,7 @@ impl Backend {
                 }));
             }
             "export.cancel" => {
-                self.native.export["run"] = json!({"phase":"cancelling"});
+                self.native.export["run"]["phase"] = json!("cancelling");
                 self.native
                     .platform
                     .push(("export.cancel".into(), Value::Null));

@@ -1770,6 +1770,26 @@ fn the_comment_button_shows_its_tool_is_on_and_turns_it_off() {
     assert_eq!(pressed(&mut panel), Some(false));
     panel.panels.close();
 }
+#[test]
+fn a_comment_request_runs_and_accepts_follow_up_with_the_tool_on() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    panel.panels.update_facts(json!({"tool": {"tool": "comment"}}));
+    panel.panels.take_platform_requests();
+    assert!(panel.panels.ask_agent("Work on comment #2 only.").unwrap());
+    panel.wait(idle);
+    assert!(panel.text().contains("Saw: Work on comment #2 only."));
+    panel.send("Keep the original color");
+    panel.wait(idle);
+    assert!(panel.text().contains("Saw: Keep the original color"));
+    assert!(panel.surface().surface.nodes().values().any(|node| {
+        node.props.get("id").and_then(Value::as_str) == Some("agent-comment")
+            && node.props.get("aria-pressed") == Some(&json!(true))
+    }));
+    panel.panels.close();
+}
 /// A comment is the project's: nobody has to be signed in to leave one.
 #[test]
 fn comment_needs_no_agent_signed_in() {

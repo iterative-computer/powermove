@@ -22,10 +22,17 @@ export function moment(seconds: number) {
 const LONGEST = 160;
 /** A comment's words in the list: whole when short, or cut at a word. */
 export function brief(text: string) {
+  return previewOf(text).preview;
+}
+
+function previewOf(text: string) {
   const words = text.trim().replace(/\s+/g, " ");
-  if (words.length <= LONGEST) return words;
+  if (words.length <= LONGEST) return { preview: words, title: undefined };
   const cut = words.slice(0, LONGEST);
-  return `${cut.slice(0, cut.lastIndexOf(" ") + 1 || LONGEST).trimEnd()}…`;
+  return {
+    preview: `${cut.slice(0, cut.lastIndexOf(" ") + 1 || LONGEST).trimEnd()}…`,
+    title: text,
+  };
 }
 
 const row = { display: "flex", flexDirection: "row", alignItems: "center" } as const;
@@ -40,6 +47,7 @@ function Thread({
   command: (name: string, ...args: Json[]) => void;
 }) {
   const [over, setOver] = useState(false);
+  const { preview, title } = previewOf(thread.text);
   const replies =
     thread.replies === 0
       ? ""
@@ -60,9 +68,11 @@ function Thread({
       style={{
         ...row,
         alignItems: "start",
-        paddingLeft: token("metrics.inset"),
-        paddingRight: token("space.xs"),
-        background: over ? token("colors.hover") : undefined,
+        marginLeft: token("space.xs"),
+        marginRight: token("space.xs"),
+        paddingLeft: token("space.md"),
+        borderRadius: token("metrics.control_radius"),
+        ...(over ? { background: token("colors.hover") } : {}),
       }}
     >
       <div
@@ -70,7 +80,8 @@ function Thread({
         role="button"
         tabIndex={0}
         label={`${thread.text}, ${about}`}
-        title={thread.text}
+        title={title}
+        metadata={{ pmKit: { still: true } }}
         onClick={() => command("comment.open", thread.id)}
         style={{
           ...row,
@@ -121,7 +132,7 @@ function Thread({
               fontSize: token("typography.body"),
             }}
           >
-            {brief(thread.text)}
+            {preview}
           </text>
           <text
             style={{
@@ -144,7 +155,10 @@ function Thread({
         metadata={{
           symbol: thread.resolved ? "arrow.uturn.backward" : "checkmark.circle",
         }}
-        style={{ color: token(over ? "colors.text" : "colors.faint") }}
+        style={{
+          marginTop: token("space.xs"),
+          color: token(over ? "colors.text" : "colors.faint"),
+        }}
         onClick={() =>
           command(thread.resolved ? "comment.reopen" : "comment.resolve", thread.id)
         }
@@ -186,7 +200,13 @@ export function CommentsList({
     />
   ) : null;
   return (
-    <div id="inspector:comments" role="group" label="Comments" style={column}>
+    <div
+      id="inspector:comments"
+      role="group"
+      label="Comments"
+      metadata={{ menuAnchor: true }}
+      style={column}
+    >
       {open.length > 0 ? (
         <>
           <div
