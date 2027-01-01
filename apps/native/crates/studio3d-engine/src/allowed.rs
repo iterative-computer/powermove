@@ -44,23 +44,42 @@ pub(crate) struct Room {
 }
 static ROOM: Mutex<Weak<Room>> = Mutex::new(Weak::new());
 
+/// What the last picture that was let draw needed, and what there was for it;
+/// then the same of one that ran out all the same.
+static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+static RAN_OUT: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// The card had no memory left while 3D was drawn. As large a picture waits
+/// until clearly more is free than there was for that one.
+pub fn ran_out() {
+    let (needed, had) = *LAST.lock().unwrap();
+    *RAN_OUT.lock().unwrap() = (needed, had + (256 << 20));
+}
+
 /// `Err` is a sentence for the person: what 3D needs and this card lacks.
-/// `held` keeps the answer, which only a larger picture asks for again: the
+/// `scene` is what the scene brings, 0 while that isn't known. `held` keeps
+/// the answer, which only a larger picture or scene asks for again: the
 /// renderer's own memory would speak against it.
 pub(crate) fn may_draw(
     device: &wgpu::Device,
     size: (u32, u32),
+    scene: u64,
     held: &mut Option<Arc<Room>>,
 ) -> Result<(), String> {
-    if ASKS.load(Ordering::Relaxed) { ask(device, size, held) } else { Ok(()) }
+    if ASKS.load(Ordering::Relaxed) { ask(device, size, scene, held) } else { Ok(()) }
 }
 
 fn ask(
     device: &wgpu::Device,
     (width, height): (u32, u32),
+    scene: u64,
     held: &mut Option<Arc<Room>>,
 ) -> Result<(), String> {
-    let needed = memory::needed(width, height)?;
+    let mut needed = memory::needed(width, height, scene)?;
+    let (from, more) = *RAN_OUT.lock().unwrap();
+    if needed >= from {
+        needed = needed.max(more);
+    }
     let enough = |room: &Arc<Room>| room.given.load(Ordering::Relaxed) >= needed;
     if held.as_ref().is_some_and(enough) {
         return Ok(());
@@ -83,6 +102,7 @@ fn ask(
         fits(needed, free + taken, (width, height))?;
         let room = room.unwrap_or_else(|| Arc::new(Room { before: used, given: AtomicU64::new(0) }));
         room.given.store(needed, Ordering::Relaxed);
+        *LAST.lock().unwrap() = (needed, free + taken);
         *shared = Arc::downgrade(&room);
         *held = Some(room);
     } else {
@@ -110,7 +130,7 @@ mod tests {
     #[test]
     fn a_card_is_asked_once_for_a_size() {
         let gpu = pm_gpu::Gpu::new("3D allowed").unwrap();
-        let may = |side: u32, held: &mut Option<Arc<Room>>| ask(&gpu.device, (side, side), held);
+        let may = |side: u32, held: &mut Option<Arc<Room>>| ask(&gpu.device, (side, side), 0, held);
         let mut held = None;
         let answer = may(64, &mut held);
         if !traces(&gpu.device) {
@@ -125,8 +145,18 @@ mod tests {
             assert!(Arc::ptr_eq(held.as_ref().unwrap(), other.as_ref().unwrap()));
             may(640, &mut other).unwrap();
             assert!(given(&held) > first);
+            // So does a scene that turns out heavy.
+            let light = given(&held);
+            ask(&gpu.device, (640, 640), 1 << 30, &mut other).unwrap();
+            assert!(given(&held) > light + (1 << 30));
             (held, other) = (None, None);
             assert!(held.is_none() && other.is_none() && ROOM.lock().unwrap().upgrade().is_none());
+            // After one that ran out, only a smaller one is tried in as much room.
+            let size = |side: u32| ask(&gpu.device, (side, side), 0, &mut None);
+            size(640).unwrap();
+            ran_out();
+            assert!(refusal(&size(640).unwrap_err()).is_some());
+            size(64).unwrap();
         } else {
             assert!(answer.unwrap_err().contains("doesn’t say how much is free"));
         }
