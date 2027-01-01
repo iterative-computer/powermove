@@ -880,8 +880,13 @@ fn every_viewer_of_a_window_follows_its_extensions_as_they_load_and_reload() {
                 .is_some_and(|f| f.stamp == stamp && f.pixels.is_some())
         });
         assert!(
-            drawn.missing_effects.is_empty() && drawn.error.is_none(),
-            "{why}: {drawn:?}"
+            drawn.missing_effects.is_empty()
+                && drawn.layer_failures.is_empty()
+                && drawn.error.is_none(),
+            "{why}: {:?} {:?} {:?}",
+            drawn.missing_effects,
+            drawn.layer_failures,
+            drawn.error
         );
         drawn.frame.unwrap().pixels.unwrap()[90 * 320 + 160]
     };
