@@ -26,6 +26,8 @@ mod scopes;
 pub mod screen;
 mod settle;
 pub use scopes::ScopeResult;
+#[cfg(not(target_os = "macos"))]
+mod pipelines;
 pub mod studio;
 pub mod surface;
 mod threads;
@@ -2140,6 +2142,12 @@ impl EngineService {
         jobs::set_font_broker(Some(fonts.broker.clone()));
         let mut engine = render::Engine::without_definitions(gpu, shader_cache)?;
         engine.set_fonts(fonts);
+        // What most projects' video is read with, before one opens.
+        #[cfg(not(target_os = "macos"))]
+        engine.prewarm_sources(&[
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ]);
         let mut service = Self::start_engine(engine)?;
         service.layer_rasters = Some(layer_rasters);
         Ok(service)
