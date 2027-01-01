@@ -135,8 +135,9 @@ impl LinuxCommon {
         let text_system: Arc<dyn PlatformTextSystem> = Arc::new(
             gpui_parley::ParleyTextSystem::new_with_system_font(
                 gpui_parley::SystemFonts::Load,
-                "Inter",
+                "Inter Variable",
             )
+            .with_automatic_optical_sizing()
             .with_fallback_families([
                 "Ubuntu",
                 "Cantarell",
