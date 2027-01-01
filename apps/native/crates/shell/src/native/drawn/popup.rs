@@ -118,7 +118,7 @@ pub(crate) fn show_choices(
     show(window, cx, popup);
 }
 
-fn rect(b: Bounds<Pixels>) -> Rect {
+pub(super) fn rect(b: Bounds<Pixels>) -> Rect {
     Rect {
         x: b.origin.x.into(),
         y: b.origin.y.into(),
@@ -976,10 +976,7 @@ mod tests {
         for item in items {
             let command = item.command.as_str();
             match command {
-                "" | "newFile" | "checkForUpdates" | "whatsNew" | "native.saveTake" | "share"
-                | "reviewLink" | "sync" | "newBranch" | "generateCaptions" | "agent"
-                | "toolComment" | "store" | "welcomeIntro" | "panelLibrary" | "look.reset"
-                | "moveTabToNewWindow" | "mergeAllWindows" => {}
+                "" => {}
                 "openRecent" => commands.push("openRecentProject:one".into()),
                 "panels" => commands.push("panel:toggle:timeline".into()),
                 "workspaces" => commands.extend(
@@ -1138,6 +1135,7 @@ mod tests {
                         "viewer.keepRendered",
                         "viewer.deleteRendered",
                         "viewer.applyLut",
+                        "viewer.interpretFootage",
                         "viewer.interpret",
                         "viewer.interpret.0",
                         "viewer.interpret.1",

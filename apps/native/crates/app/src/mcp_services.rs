@@ -34,7 +34,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -433,7 +436,11 @@ impl HeadlessRuntime {
         let _ = self.connection.disconnect();
         let drained = if drain_exports {
             let export_jobs = self.tools.automation.lock().unwrap().export_jobs.clone();
-            export_jobs.drain(export_jobs.limit)
+            let drained = export_jobs.drain(export_jobs.limit);
+            for failure in export_jobs.failures() {
+                eprintln!("Powermove host: an export ended without a file: {failure}");
+            }
+            drained
         } else {
             Ok(())
         };
@@ -454,8 +461,17 @@ struct HeadlessHandoff {
     mode: Arc<Mutex<HeadlessMode>>,
     export_jobs: Arc<pm_mcp::export_jobs::ExportJobs>,
 }
+impl HeadlessHandoff {
+    /// The stopped call may have started an export after the others ended.
+    fn cancel_if_stopping(&self) {
+        if crate::headless_input::stopping() {
+            self.export_jobs.cancel_running();
+        }
+    }
+}
 impl pm_mcp::transport::HandoffHandler for HeadlessHandoff {
     fn check(&self) -> Result<()> {
+        self.cancel_if_stopping();
         if self.export_jobs.has_running() {
             return Err(Error::invalid(
                 "Powermove MCP is finishing a background export; try again once it completes.",
@@ -464,8 +480,23 @@ impl pm_mcp::transport::HandoffHandler for HeadlessHandoff {
         Ok(())
     }
 
+    fn stop(&self) {
+        crate::headless_input::stop_hosted_call();
+        self.export_jobs.cancel_running();
+    }
+
     fn release(&self) -> Result<()> {
-        let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        // The call that was finished may have started an export after `check`.
+        // It ends first, and meanwhile the client can ask about it.
+        let mut mode = loop {
+            self.cancel_if_stopping();
+            let drained = self.export_jobs.drain(self.export_jobs.limit);
+            let mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+            if drained.is_err() || !self.export_jobs.has_running() {
+                break mode;
+            }
+        };
+        crate::headless_input::stop_is_over();
         match std::mem::replace(&mut *mode, HeadlessMode::HandedOff) {
             HeadlessMode::Headless(runtime) => runtime.shutdown(false),
             other => {
@@ -489,15 +520,20 @@ fn wait_for_running_host(profile: &Path, timeout: Duration) -> Result<bool> {
     }
 }
 
+/// An outside client's session. An agent run of the app never has one: its
+/// helper ends with the app (`proxy_stdio`).
 struct AdaptiveSession {
     profile: PathBuf,
     exports: PathBuf,
-    agent_run: Option<String>,
     /// The client's name and version (`initialize`), handed to each host
     /// this session attaches to.
     client: Option<(String, String)>,
     fonts: pm_render::text::host::RenderFonts,
     mode: Arc<Mutex<HeadlessMode>>,
+    /// The host that had the client's project is gone, and it opened none since.
+    loss: pm_mcp::transport::HostLoss,
+    /// This process is the host the client last worked with.
+    hosted: bool,
     /// Kept on the stdio thread (never dropped inside a LoopbackServer handoff
     /// thread) so `LoopbackServer::shutdown()` can join cleanly on EOF.
     owned_servers: Vec<pm_mcp::transport::LoopbackServer>,
@@ -507,16 +543,16 @@ impl AdaptiveSession {
     fn new(
         profile: PathBuf,
         exports: PathBuf,
-        agent_run: Option<String>,
         fonts: pm_render::text::host::RenderFonts,
     ) -> Self {
         Self {
             profile,
             exports,
-            agent_run,
             client: None,
             fonts,
             mode: Arc::new(Mutex::new(HeadlessMode::Idle)),
+            loss: Default::default(),
+            hosted: false,
             owned_servers: Vec::new(),
         }
     }
@@ -525,6 +561,9 @@ impl AdaptiveSession {
         &self,
         launch: Option<PathBuf>,
     ) -> anyhow::Result<(HeadlessRuntime, pm_mcp::transport::LoopbackServer)> {
+        // Only a host transcribes: a helper of the running app never needs
+        // the speech models or the Keychain.
+        crate::transcription::install(&self.profile);
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
             journal_root: Some(self.profile.join("journals")),
             backup_root: Some(self.profile.join("backups")),
@@ -575,10 +614,8 @@ impl AdaptiveSession {
         })();
         match init {
             Ok((tools, server)) => {
+                crate::headless_input::serves(server.clients());
                 let mut connection = tools.connect();
-                if let Some(run) = self.agent_run.as_deref() {
-                    pm_mcp::transport::ToolConnection::bind_agent_run(&mut connection, run);
-                }
                 if let Some((name, version)) = &self.client {
                     pm_mcp::transport::ToolConnection::bind_client(&mut connection, name, version);
                 }
@@ -602,19 +639,67 @@ impl AdaptiveSession {
         }
     }
 
-    /// A bridge to the running host, told who the client is.
-    fn introduce(&self, mut bridge: pm_mcp::transport::Bridge) -> pm_mcp::transport::Bridge {
+    /// A bridge to the running host, told who the client is. The host may
+    /// never answer, so a signal ends this process meanwhile.
+    fn join_host(&self) -> Result<pm_mcp::transport::Bridge> {
+        let _proxied = crate::headless_input::proxied_call();
+        let mut bridge =
+            pm_mcp::transport::Bridge::open(&self.profile, None)?;
         if let Some((name, version)) = &self.client {
             pm_mcp::transport::ToolConnection::bind_client(&mut bridge, name, version);
         }
-        bridge
+        Ok(bridge)
     }
 
     fn start_eager(&mut self, launch: Option<PathBuf>) -> anyhow::Result<()> {
         let (runtime, server) = self.start_headless(launch)?;
         self.owned_servers.push(server);
+        self.hosted = true;
         *self.mode.lock().unwrap() = HeadlessMode::Headless(runtime);
         Ok(())
+    }
+
+    /// Notices a host that closed or handed over since the last call.
+    fn notice_loss(&mut self, mode: &mut HeadlessMode) {
+        match mode {
+            HeadlessMode::Proxy(bridge) => {
+                bridge.drop_closed();
+                self.loss.absorb(bridge.loss());
+            }
+            HeadlessMode::HandedOff if std::mem::take(&mut self.hosted) => self.loss.note(),
+            _ => {}
+        }
+    }
+
+    /// `call` on the host this session is attached to, once the client knows
+    /// of any host it lost.
+    fn on_host(
+        &mut self,
+        name: &str,
+        args: Value,
+        call: impl FnOnce(&mut HeadlessMode, Value) -> Result<Value>,
+    ) -> Result<Value> {
+        let mode_arc = self.mode.clone();
+        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.notice_loss(&mut mode);
+        let settles = self.loss.admit(name, &args)?;
+        self.ensure_attached(&mut mode)?;
+        self.hosted = matches!(*mode, HeadlessMode::Headless(_));
+        // The app works on; only this client of it ends with a signal.
+        let _proxied = (!self.hosted).then(crate::headless_input::proxied_call);
+        if self.hosted && let Some(server) = self.owned_servers.last() {
+            server.clients().finishing()?;
+        }
+        // Its own work stops when the client goes, as the app's would.
+        let _hosted = match &*mode {
+            HeadlessMode::Headless(runtime) => Some(crate::headless_input::hosted_call(
+                pm_mcp::transport::ToolConnection::lost_flag(&runtime.connection),
+            )?),
+            _ => None,
+        };
+        let answer = call(&mut mode, args);
+        self.loss.settle(settles, &answer);
+        answer
     }
 
     fn ensure_attached(&mut self, mode: &mut HeadlessMode) -> Result<()> {
@@ -635,8 +720,7 @@ impl AdaptiveSession {
             HeadlessMode::Idle => {}
         }
         if pm_mcp::transport::has_running_host(&self.profile)? {
-            let bridge = pm_mcp::transport::Bridge::open(&self.profile, self.agent_run.clone())?;
-            *mode = HeadlessMode::Proxy(self.introduce(bridge));
+            *mode = HeadlessMode::Proxy(self.join_host()?);
             return Ok(());
         }
         match self.start_headless(None) {
@@ -647,9 +731,7 @@ impl AdaptiveSession {
             }
             Err(error) => {
                 if wait_for_running_host(&self.profile, Duration::from_secs(1))? {
-                    let bridge =
-                        pm_mcp::transport::Bridge::open(&self.profile, self.agent_run.clone())?;
-                    *mode = HeadlessMode::Proxy(self.introduce(bridge));
+                    *mode = HeadlessMode::Proxy(self.join_host()?);
                     return Ok(());
                 }
                 Err(Error::unavailable(error.to_string()))
@@ -663,65 +745,88 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
         self.client = Some((name.to_owned(), version.to_owned()));
         match &mut *self.mode.lock().unwrap_or_else(|e| e.into_inner()) {
             HeadlessMode::Headless(runtime) => runtime.connection.bind_client(name, version),
-            HeadlessMode::Proxy(bridge) => bridge.bind_client(name, version),
+            HeadlessMode::Proxy(bridge) => {
+                let _proxied = crate::headless_input::proxied_call();
+                bridge.bind_client(name, version);
+            }
             HeadlessMode::Idle | HeadlessMode::HandedOff => {}
-        }
-    }
-    fn bind_agent_run(&mut self, token: &str) {
-        self.agent_run = Some(token.to_owned());
-        if let HeadlessMode::Headless(runtime) =
-            &mut *self.mode.lock().unwrap_or_else(|e| e.into_inner())
-        {
-            runtime.connection.bind_agent_run(token);
         }
     }
     fn instructions(&self) -> Option<String> {
         pm_mcp::transport::client_instructions(
-            self.agent_run.is_some(),
+            false,
             self.client.as_ref().map(|(name, _)| name.as_str()),
         )
     }
 
     fn list(&mut self) -> Result<Value> {
         let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        if let HeadlessMode::Proxy(bridge) = &mut *mode {
+            bridge.drop_closed();
+        }
         match &mut *mode {
-            HeadlessMode::Idle | HeadlessMode::HandedOff => Ok(pm_mcp::script::listing()),
-            HeadlessMode::Proxy(bridge) => bridge.list(),
+            HeadlessMode::Proxy(bridge) if bridge.is_connected() => {
+                let _proxied = crate::headless_input::proxied_call();
+                bridge.list()
+            }
+            HeadlessMode::Idle | HeadlessMode::HandedOff | HeadlessMode::Proxy(_) => {
+                Ok(pm_mcp::script::listing())
+            }
             HeadlessMode::Headless(runtime) => runtime.connection.list(),
         }
     }
 
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
-        let mode_arc = self.mode.clone();
-        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_attached(&mut mode)?;
-        match &mut *mode {
+        self.on_host(name, args, |mode, args| match mode {
             HeadlessMode::Proxy(bridge) => bridge.invoke(name, args),
             HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
             HeadlessMode::Idle | HeadlessMode::HandedOff => {
                 Err(Error::unavailable("MCP host failed to attach"))
             }
-        }
+        })
     }
 
     /// A call's progress lines: through the bridge to a running host (the
     /// headless host in this process has no channel back mid-call).
     fn invoke_progress(&mut self, name: &str, args: Value, on: &mut dyn FnMut(Value)) -> Result<Value> {
-        let mode_arc = self.mode.clone();
-        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_attached(&mut mode)?;
-        match &mut *mode {
+        self.on_host(name, args, |mode, args| match mode {
             HeadlessMode::Proxy(bridge) => bridge.invoke_progress(name, args, on),
             HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
             HeadlessMode::Idle | HeadlessMode::HandedOff => {
                 Err(Error::unavailable("MCP host failed to attach"))
             }
-        }
+        })
     }
 
     fn disconnect(&mut self) -> Result<()> {
+        // Another agent's call, or an export, may keep the library a while.
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_asked = stopped.clone();
+        let exports = match &*self.mode.lock().unwrap_or_else(|e| e.into_inner()) {
+            HeadlessMode::Headless(runtime) => {
+                Some(runtime.tools.automation.lock().unwrap().export_jobs.clone())
+            }
+            _ => None,
+        };
+        let _finishing = (!self.owned_servers.is_empty()).then(|| {
+            let exports = exports.clone();
+            let clients: Vec<_> = self.owned_servers.iter().map(|server| server.clients()).collect();
+            pm_mcp::transport::mark_handing_over(&self.profile, move || {
+                stop_asked.store(true, Ordering::SeqCst);
+                clients.iter().for_each(|clients| clients.stop());
+                if let Some(exports) = &exports {
+                    exports.cancel_running();
+                }
+            })
+        });
         for mut server in self.owned_servers.drain(..) {
             server.shutdown();
+        }
+        // A stopped call may have started one more as it ended.
+        if stopped.load(Ordering::SeqCst)
+            && let Some(exports) = &exports
+        {
+            exports.cancel_running();
         }
         let current = {
             let mut mode = self.mode.lock().unwrap_or_else(|e| e.into_inner());
@@ -746,7 +851,6 @@ pub fn headless(
     profile: PathBuf,
     exports: PathBuf,
     launch: Option<PathBuf>,
-    agent_run: Option<String>,
     eval: bool,
 ) -> anyhow::Result<()> {
     crate::mcp_extensions::run(move |fonts| -> anyhow::Result<()> {
@@ -803,7 +907,7 @@ pub fn headless(
             actor.shutdown();
             return result.and(drained).and(closed).map_err(Into::into);
         }
-        let mut session = AdaptiveSession::new(profile, exports, agent_run, fonts);
+        let mut session = AdaptiveSession::new(profile, exports, fonts);
         if launch.is_some() {
             session.start_eager(launch)?;
         }
@@ -1034,7 +1138,7 @@ impl EngineJobs {
                         rasters: Some(overrides.hooks()),
                         clipboard: None,
                         vars: Some(crate::extensions::vars_source(&self.profile)),
-                        wake: Arc::new(|| {}),
+                        wake: Arc::new(crate::mcp_extensions::host_changed),
                     },
                     scope,
                 ));

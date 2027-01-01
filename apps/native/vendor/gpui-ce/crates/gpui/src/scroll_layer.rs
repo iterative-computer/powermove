@@ -297,7 +297,7 @@ pub(crate) fn shiftable(op: &PaintOperation) -> bool {
     }
 }
 
-fn shift_bounds(bounds: &mut Bounds<ScaledPixels>, delta: Point<ScaledPixels>) {
+pub(crate) fn shift_bounds(bounds: &mut Bounds<ScaledPixels>, delta: Point<ScaledPixels>) {
     bounds.origin.x += delta.x;
     bounds.origin.y += delta.y;
 }
@@ -305,7 +305,7 @@ fn shift_bounds(bounds: &mut Bounds<ScaledPixels>, delta: Point<ScaledPixels>) {
 /// A recorded clip moves with what it clips: its rectangle and its rounded
 /// shape (PM-710 review: a rounded thumbnail kept its shape at the recorded
 /// place and was sliced or hidden after a replayed step).
-fn shift_mask(mask: &mut ContentMask<ScaledPixels>, delta: Point<ScaledPixels>) {
+pub(crate) fn shift_mask(mask: &mut ContentMask<ScaledPixels>, delta: Point<ScaledPixels>) {
     shift_bounds(&mut mask.bounds, delta);
     shift_bounds(&mut mask.shape, delta);
 }

@@ -78,6 +78,7 @@ pub fn frame(model: &Model) -> Frame {
                 label: b.label.into(),
                 enabled: b.enabled,
                 leading: false,
+                wide: false,
             })
             .collect(),
         default: view.default.map(str::to_owned),

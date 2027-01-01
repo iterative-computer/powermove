@@ -474,7 +474,7 @@ pub struct Host {
     /// which each layout pass clears: comparing against that redrew the
     /// gizmos every pass, and their notify asked for the next frame forever.
     pub gizmo_place: Option<pm_shell::layout::Rect>,
-    frame_outline: crate::playback::FrameOutline,
+    pub(crate) frame_outline: crate::playback::FrameOutline,
     pub gizmos: Option<Entity<crate::gizmo::GizmoSurface>>,
     /// The window's open panels, and closed built-ins whose isolates are going.
     pub(crate) open: BTreeSet<String>,

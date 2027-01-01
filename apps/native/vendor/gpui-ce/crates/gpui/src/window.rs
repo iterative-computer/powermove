@@ -1339,6 +1339,11 @@ pub struct Window {
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     /// What the window's close button asks first (P-REQUEST-CLOSE).
     should_close: RefCell<Option<Rc<dyn Fn(&mut Window, &mut App) -> bool>>>,
+    links: PlatformLinks,
+    a11y_callbacks: Option<Rc<dyn Fn() -> crate::A11yCallbacks>>,
+    /// The window that takes this one's place when it closes
+    /// ([`Self::set_heir`]).
+    pub(crate) heir: Option<AnyWindowHandle>,
     display_id: Option<DisplayId>,
     is_resizable: bool,
     is_minimizable: bool,
@@ -1461,6 +1466,10 @@ pub struct Window {
     pub(crate) pending_input_observers: SubscriberSet<(), AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
+    /// Whether the client inset is kept out of the window's coordinates
+    /// ([`Self::set_outer_margin`]), and what it takes on each side now.
+    outer_margin: bool,
+    margin: Edges<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
@@ -1609,257 +1618,43 @@ fn default_bounds(display_id: Option<DisplayId>, cx: &mut App) -> WindowBounds {
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
-impl Window {
-    pub(crate) fn new(
-        handle: AnyWindowHandle,
-        options: WindowOptions,
-        cx: &mut App,
-    ) -> Result<Self> {
-        let background_appearance = options.background_appearance();
-        let WindowOptions {
-            window_bounds,
-            titlebar,
-            focus,
-            show,
-            kind,
-            is_movable,
-            app_owns_titlebar_drag,
-            inactive_frame_interval,
-            is_resizable,
-            is_minimizable,
-            display_id,
-            app_id,
-            window_min_size,
-            window_decorations,
-            #[cfg_attr(
-                not(any(target_os = "linux", target_os = "freebsd")),
-                allow(unused_variables)
-            )]
-            icon,
-            #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-            tabbing_identifier,
-            parent,
-            ..
-        } = options;
-        let parent = parent
-            .and_then(|parent| cx.windows.get(parent.window_id())?.as_ref())
-            .and_then(|parent| parent.platform_window.window_handle().ok())
-            .map(|handle| handle.as_raw());
+/// What a platform window's callbacks reach the window by. They are connected
+/// again when two windows exchange theirs ([`App::exchange_windows`]).
+struct PlatformLinks {
+    handle: AnyWindowHandle,
+    invalidator: WindowInvalidator,
+    active: Rc<Cell<bool>>,
+    needs_present: Rc<Cell<bool>>,
+    next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    input_rate_tracker: Rc<RefCell<InputRateTracker>>,
+    inactive_frame_interval: Option<Duration>,
+    last_frame_time: Rc<Cell<Option<Instant>>>,
+}
 
-        let initial_window_title = titlebar
-            .as_ref()
-            .and_then(|titlebar| titlebar.title.clone());
-
-        let window_bounds = window_bounds.unwrap_or_else(|| default_bounds(display_id, cx));
-        let mut platform_window = cx.platform.open_window(
+impl PlatformLinks {
+    fn connect(&self, platform_window: &dyn PlatformWindow, cx: &App) {
+        let Self {
             handle,
-            WindowParams {
-                bounds: window_bounds.get_bounds(),
-                titlebar,
-                kind,
-                is_movable,
-                app_owns_titlebar_drag,
-                is_resizable,
-                is_minimizable,
-                focus,
-                show,
-                display_id,
-                window_min_size,
-                app_id: app_id.clone(),
-                icon,
-                #[cfg(target_os = "macos")]
-                tabbing_identifier,
-                parent,
-            },
-        )?;
-
-        let tab_bar_visible = platform_window.tab_bar_visible();
-        SystemWindowTabController::init_visible(cx, tab_bar_visible);
-        if let Some(tabs) = platform_window.tabbed_windows() {
-            SystemWindowTabController::add_tab(cx, handle.window_id(), tabs);
-        }
-
-        let display_id = platform_window.display().map(|display| display.id());
-        let sprite_atlas = platform_window.sprite_atlas();
-        let mouse_position = platform_window.mouse_position();
-        let modifiers = platform_window.modifiers();
-        let capslock = platform_window.capslock();
-        let content_size = platform_window.content_size();
-        let scale_factor = platform_window.scale_factor();
-        let appearance = platform_window.appearance();
-        let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
-        let invalidator = WindowInvalidator::new(handle.window_id());
-        let active = Rc::new(Cell::new(platform_window.is_active()));
-        let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
-        let needs_present = Rc::new(Cell::new(false));
-        let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
-        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
-        let last_frame_time = Rc::new(Cell::new(None));
-
-        platform_window
-            .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
-        platform_window.set_background_appearance(background_appearance);
-
-        match window_bounds {
-            WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
-            WindowBounds::Maximized(_) => platform_window.zoom(),
-            WindowBounds::Windowed(_) => {}
-        }
-
-        let accessibility_force_disabled = cx.accessibility_force_disabled;
-        let accessibility_forced = cx.accessibility_forced;
-        let a11y_active_flag = Arc::new(AtomicBool::new(false));
-        // Powermove P-A11Y-CACHE: whether the adapter holds the last tree the
-        // window built; (re)activation starts the adapter from its initial
-        // tree, so the next update carries the whole tree.
-        let a11y_adapter_synced = Arc::new(AtomicBool::new(false));
-        // Powermove: the newest tree built before assistive technology
-        // connected. A window that draws no frame after activation (idle or
-        // occluded) would otherwise expose only its empty root.
-        let a11y_before_activation =
-            Arc::new(parking_lot::Mutex::new(None::<accesskit::TreeUpdate>));
-
-        #[cfg(not(target_family = "wasm"))]
-        if !accessibility_force_disabled {
-            let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
-            if let Some(title) = &initial_window_title {
-                initial_root_node.set_label(title.to_string());
-            }
-            let initial_tree = accesskit::TreeUpdate {
-                nodes: vec![(ROOT_NODE_ID, initial_root_node)],
-                tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
-                tree_id: accesskit::TreeId::ROOT,
-                focus: ROOT_NODE_ID,
-            };
-            let (activation_sender, activation_receiver) = async_channel::unbounded::<()>();
-            let (deactivation_sender, deactivation_receiver) = async_channel::unbounded::<()>();
-            let (action_sender, action_receiver) =
-                async_channel::unbounded::<accesskit::ActionRequest>();
-
-            platform_window.a11y_init(crate::A11yCallbacks {
-                activation: {
-                    let active_flag = a11y_active_flag.clone();
-                    let synced = a11y_adapter_synced.clone();
-                    let built = a11y_before_activation.clone();
-                    Box::new(move || {
-                        log::info!("Accessibility activated");
-                        synced.store(false, SeqCst);
-                        active_flag.store(true, SeqCst);
-                        activation_sender.send_blocking(()).log_err();
-                        Some(built.lock().clone().unwrap_or_else(|| initial_tree.clone()))
-                    })
-                },
-                action: Box::new(move |request| {
-                    action_sender.send_blocking(request).log_err();
-                }),
-                deactivation: {
-                    let active_flag = a11y_active_flag.clone();
-                    let synced = a11y_adapter_synced.clone();
-                    Box::new(move || {
-                        log::info!("Accessibility deactivated");
-                        synced.store(false, SeqCst);
-                        active_flag.store(false, SeqCst);
-                        deactivation_sender.send_blocking(()).log_err();
-                    })
-                },
-            });
-
-            // A11y can be activated at any time, and so we cannot compute a
-            // correct `TreeUpdate` on-demand. When this happens, we return a
-            // default empty `TreeUpdate`.
-            //
-            // So we force a new frame, which will then send a correct `TreeUpdate`.
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while activation_receiver.recv().await.is_ok() {
-                        handle
-                            .update(&mut async_cx, |_, window, _| window.refresh())
-                            .log_err();
-                    }
-                })
-                .detach();
-
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while deactivation_receiver.recv().await.is_ok() {
-                        handle
-                            .update(&mut async_cx, |_, window, _| window.refresh())
-                            .log_err();
-                    }
-                })
-                .detach();
-
-            let mut async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    while let Ok(request) = action_receiver.recv().await {
-                        handle
-                            .update(&mut async_cx, |_, window, cx| {
-                                window.handle_a11y_action(request, cx);
-                            })
-                            .log_err();
-                    }
-                })
-                .detach();
-        }
-
-        #[cfg(all(
-            feature = "hot-patching",
-            debug_assertions,
-            not(target_family = "wasm")
-        ))]
-        let (hot_patch_sender, hot_patch_receiver) = async_channel::bounded(1);
-
+            invalidator,
+            active,
+            needs_present,
+            next_frame_callbacks,
+            input_rate_tracker,
+            inactive_frame_interval,
+            last_frame_time,
+        } = self;
+        let (handle, inactive_frame_interval) = (*handle, *inactive_frame_interval);
+        let last_frame_time = last_frame_time.clone();
         platform_window.on_close(Box::new({
             let window_id = handle.window_id();
             let mut cx = cx.to_async();
-            #[cfg(all(
-                feature = "hot-patching",
-                debug_assertions,
-                not(target_family = "wasm")
-            ))]
-            let hot_patch_sender = hot_patch_sender.clone();
             move || {
-                #[cfg(all(
-                    feature = "hot-patching",
-                    debug_assertions,
-                    not(target_family = "wasm")
-                ))]
-                hot_patch_sender.close();
                 let _ = handle.update(&mut cx, |_, window, _| window.remove_window());
                 let _ = cx.update(|cx| {
                     SystemWindowTabController::remove_tab(cx, window_id);
                 });
             }
         }));
-        #[cfg(all(
-            feature = "hot-patching",
-            debug_assertions,
-            not(target_family = "wasm")
-        ))]
-        {
-            // The patch callback runs off the UI thread. Forward it to the
-            // foreground executor so refresh can wake demand-driven platforms.
-            subsecond::register_handler(Arc::new(move || {
-                let _ = hot_patch_sender.try_send(());
-            }));
-            let mut cx = cx.to_async();
-            let foreground_executor = cx.foreground_executor().clone();
-            foreground_executor
-                .spawn(async move {
-                    while hot_patch_receiver.recv().await.is_ok() {
-                        if handle
-                            .update(&mut cx, |_, window, _| window.refresh())
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-        }
         platform_window.on_request_frame(Box::new({
             let mut cx = cx.to_async();
             let invalidator = invalidator.clone();
@@ -2126,7 +1921,10 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        let event = event.moved(Point::default() - window.origin());
+                        window.dispatch_event(event, cx)
+                    })
                     .log_err()
                     .unwrap_or(DispatchEventResult::default())
             })
@@ -2199,6 +1997,263 @@ impl Window {
                     .log_err();
             })
         });
+    }
+}
+
+impl Window {
+    pub(crate) fn new(
+        handle: AnyWindowHandle,
+        options: WindowOptions,
+        cx: &mut App,
+    ) -> Result<Self> {
+        let background_appearance = options.background_appearance();
+        let WindowOptions {
+            window_bounds,
+            titlebar,
+            focus,
+            show,
+            kind,
+            is_movable,
+            app_owns_titlebar_drag,
+            inactive_frame_interval,
+            is_resizable,
+            is_minimizable,
+            display_id,
+            app_id,
+            window_min_size,
+            window_decorations,
+            #[cfg_attr(
+                not(any(target_os = "linux", target_os = "freebsd")),
+                allow(unused_variables)
+            )]
+            icon,
+            #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+            tabbing_identifier,
+            parent,
+            ..
+        } = options;
+        let parent = parent
+            .and_then(|parent| cx.windows.get(parent.window_id())?.as_ref())
+            .and_then(|parent| parent.platform_window.window_handle().ok())
+            .map(|handle| handle.as_raw());
+
+        let initial_window_title = titlebar
+            .as_ref()
+            .and_then(|titlebar| titlebar.title.clone());
+
+        let window_bounds = window_bounds.unwrap_or_else(|| default_bounds(display_id, cx));
+        let mut platform_window = cx.platform.open_window(
+            handle,
+            WindowParams {
+                bounds: window_bounds.get_bounds(),
+                titlebar,
+                kind,
+                is_movable,
+                app_owns_titlebar_drag,
+                is_resizable,
+                is_minimizable,
+                focus,
+                show,
+                display_id,
+                window_min_size,
+                app_id: app_id.clone(),
+                icon,
+                #[cfg(target_os = "macos")]
+                tabbing_identifier,
+                parent,
+            },
+        )?;
+
+        let tab_bar_visible = platform_window.tab_bar_visible();
+        SystemWindowTabController::init_visible(cx, tab_bar_visible);
+        if let Some(tabs) = platform_window.tabbed_windows() {
+            SystemWindowTabController::add_tab(cx, handle.window_id(), tabs);
+        }
+
+        let display_id = platform_window.display().map(|display| display.id());
+        let sprite_atlas = platform_window.sprite_atlas();
+        let mouse_position = platform_window.mouse_position();
+        let modifiers = platform_window.modifiers();
+        let capslock = platform_window.capslock();
+        let content_size = platform_window.content_size();
+        let scale_factor = platform_window.scale_factor();
+        let appearance = platform_window.appearance();
+        let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
+        let invalidator = WindowInvalidator::new(handle.window_id());
+        let active = Rc::new(Cell::new(platform_window.is_active()));
+        let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
+        let needs_present = Rc::new(Cell::new(false));
+        let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
+        let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
+        let last_frame_time = Rc::new(Cell::new(None));
+
+        platform_window
+            .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
+        platform_window.set_background_appearance(background_appearance);
+
+        match window_bounds {
+            WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
+            WindowBounds::Maximized(_) => platform_window.zoom(),
+            WindowBounds::Windowed(_) => {}
+        }
+
+        let accessibility_force_disabled = cx.accessibility_force_disabled;
+        let accessibility_forced = cx.accessibility_forced;
+        let a11y_active_flag = Arc::new(AtomicBool::new(false));
+        // Powermove P-A11Y-CACHE: whether the adapter holds the last tree the
+        // window built; (re)activation starts the adapter from its initial
+        // tree, so the next update carries the whole tree.
+        let a11y_adapter_synced = Arc::new(AtomicBool::new(false));
+        // Powermove: the newest tree built before assistive technology
+        // connected. A window that draws no frame after activation (idle or
+        // occluded) would otherwise expose only its empty root.
+        let a11y_before_activation =
+            Arc::new(parking_lot::Mutex::new(None::<accesskit::TreeUpdate>));
+
+        let mut a11y_callbacks: Option<Rc<dyn Fn() -> crate::A11yCallbacks>> = None;
+        #[cfg(not(target_family = "wasm"))]
+        if !accessibility_force_disabled {
+            let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
+            if let Some(title) = &initial_window_title {
+                initial_root_node.set_label(title.to_string());
+            }
+            let initial_tree = accesskit::TreeUpdate {
+                nodes: vec![(ROOT_NODE_ID, initial_root_node)],
+                tree: Some(accesskit::Tree::new(ROOT_NODE_ID)),
+                tree_id: accesskit::TreeId::ROOT,
+                focus: ROOT_NODE_ID,
+            };
+            let (activation_sender, activation_receiver) = async_channel::unbounded::<()>();
+            let (deactivation_sender, deactivation_receiver) = async_channel::unbounded::<()>();
+            let (action_sender, action_receiver) =
+                async_channel::unbounded::<accesskit::ActionRequest>();
+
+            let callbacks: Rc<dyn Fn() -> crate::A11yCallbacks> = Rc::new({
+                let active_flag = a11y_active_flag.clone();
+                let synced = a11y_adapter_synced.clone();
+                let built = a11y_before_activation.clone();
+                move || crate::A11yCallbacks {
+                    activation: {
+                        let active_flag = active_flag.clone();
+                        let synced = synced.clone();
+                        let built = built.clone();
+                        let initial_tree = initial_tree.clone();
+                        let activation_sender = activation_sender.clone();
+                        Box::new(move || {
+                            log::info!("Accessibility activated");
+                            synced.store(false, SeqCst);
+                            active_flag.store(true, SeqCst);
+                            activation_sender.send_blocking(()).log_err();
+                            Some(built.lock().clone().unwrap_or_else(|| initial_tree.clone()))
+                        })
+                    },
+                    action: {
+                        let action_sender = action_sender.clone();
+                        Box::new(move |request| {
+                            action_sender.send_blocking(request).log_err();
+                        })
+                    },
+                    deactivation: {
+                        let active_flag = active_flag.clone();
+                        let synced = synced.clone();
+                        let deactivation_sender = deactivation_sender.clone();
+                        Box::new(move || {
+                            log::info!("Accessibility deactivated");
+                            synced.store(false, SeqCst);
+                            active_flag.store(false, SeqCst);
+                            deactivation_sender.send_blocking(()).log_err();
+                        })
+                    },
+                }
+            });
+            platform_window.a11y_init(callbacks());
+            a11y_callbacks = Some(callbacks);
+
+            // A11y can be activated at any time, and so we cannot compute a
+            // correct `TreeUpdate` on-demand. When this happens, we return a
+            // default empty `TreeUpdate`.
+            //
+            // So we force a new frame, which will then send a correct `TreeUpdate`.
+            let mut async_cx = cx.to_async();
+            cx.foreground_executor()
+                .spawn(async move {
+                    while activation_receiver.recv().await.is_ok() {
+                        handle
+                            .update(&mut async_cx, |_, window, _| window.refresh())
+                            .log_err();
+                    }
+                })
+                .detach();
+
+            let mut async_cx = cx.to_async();
+            cx.foreground_executor()
+                .spawn(async move {
+                    while deactivation_receiver.recv().await.is_ok() {
+                        handle
+                            .update(&mut async_cx, |_, window, _| window.refresh())
+                            .log_err();
+                    }
+                })
+                .detach();
+
+            let mut async_cx = cx.to_async();
+            cx.foreground_executor()
+                .spawn(async move {
+                    while let Ok(request) = action_receiver.recv().await {
+                        handle
+                            .update(&mut async_cx, |_, window, cx| {
+                                window.handle_a11y_action(request, cx);
+                            })
+                            .log_err();
+                    }
+                })
+                .detach();
+        }
+
+        #[cfg(all(
+            feature = "hot-patching",
+            debug_assertions,
+            not(target_family = "wasm")
+        ))]
+        let (hot_patch_sender, hot_patch_receiver) = async_channel::bounded(1);
+
+        #[cfg(all(
+            feature = "hot-patching",
+            debug_assertions,
+            not(target_family = "wasm")
+        ))]
+        {
+            // The patch callback runs off the UI thread. Forward it to the
+            // foreground executor so refresh can wake demand-driven platforms.
+            subsecond::register_handler(Arc::new(move || {
+                let _ = hot_patch_sender.try_send(());
+            }));
+            let mut cx = cx.to_async();
+            let foreground_executor = cx.foreground_executor().clone();
+            foreground_executor
+                .spawn(async move {
+                    while hot_patch_receiver.recv().await.is_ok() {
+                        if handle
+                            .update(&mut cx, |_, window, _| window.refresh())
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+        }
+        let links = PlatformLinks {
+            handle,
+            invalidator: invalidator.clone(),
+            active: active.clone(),
+            needs_present: needs_present.clone(),
+            next_frame_callbacks: next_frame_callbacks.clone(),
+            input_rate_tracker: input_rate_tracker.clone(),
+            inactive_frame_interval,
+            last_frame_time,
+        };
+        links.connect(&*platform_window, cx);
 
         if let Some(app_id) = app_id {
             platform_window.set_app_id(&app_id);
@@ -2212,6 +2267,9 @@ impl Window {
             removed: false,
             platform_window,
             should_close: RefCell::default(),
+            links,
+            a11y_callbacks,
+            heir: None,
             display_id,
             is_resizable,
             is_minimizable,
@@ -2306,6 +2364,8 @@ impl Window {
             pending_input_observers: SubscriberSet::new(),
             prompt: None,
             client_inset: None,
+            outer_margin: false,
+            margin: Edges::default(),
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3041,15 +3101,68 @@ impl Window {
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
         self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        self.measure();
         self.display_id = self.platform_window.display().map(|display| display.id());
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self.platform_window.mouse_position() - self.origin();
 
         self.refresh();
 
         self.bounds_observers
             .clone()
             .retain(&(), |callback| callback(self, cx));
+    }
+
+    /// The window shows in another system window now.
+    pub(crate) fn exchanged(&mut self, cx: &mut App) {
+        self.modifiers = self.platform_window.modifiers();
+        self.capslock = self.platform_window.capslock();
+        self.bounds_changed(cx);
+        self.appearance_changed(cx);
+        self.button_layout_changed(cx);
+        self.activation_observers
+            .clone()
+            .retain(&(), |callback| callback(self, cx));
+        self.platform_window.schedule_frame();
+    }
+
+    /// The window's size, without the margin around it.
+    fn measure(&mut self) {
+        let size = self.platform_window.content_size();
+        self.margin = match (self.outer_margin, self.platform_window.window_decorations()) {
+            (true, Decorations::Client { tiling }) if !self.platform_window.is_fullscreen() => {
+                // On whole device pixels, or everything in it would be blurred.
+                let inset = self.client_inset.unwrap_or_default();
+                let inset = px((f32::from(inset) * self.scale_factor).round() / self.scale_factor);
+                let side = |tiled| if tiled { px(0.) } else { inset };
+                Edges {
+                    top: side(tiling.top),
+                    right: side(tiling.right),
+                    bottom: side(tiling.bottom),
+                    left: side(tiling.left),
+                }
+            }
+            _ => Edges::default(),
+        };
+        self.viewport_size = Size {
+            width: (size.width - self.margin.left - self.margin.right).max(px(0.)),
+            height: (size.height - self.margin.top - self.margin.bottom).max(px(0.)),
+        };
+    }
+
+    /// Where the window starts on its surface.
+    pub(crate) fn origin(&self) -> Point<Pixels> {
+        point(self.margin.left, self.margin.top)
+    }
+
+    /// Everything the window can draw on: itself and the margin around it.
+    fn surface_bounds(&self) -> Bounds<Pixels> {
+        Bounds::from_corners(
+            Point::default() - self.origin(),
+            point(
+                self.viewport_size.width + self.margin.right,
+                self.viewport_size.height + self.margin.bottom,
+            ),
+        )
     }
 
     /// Returns the bounds of the current window in the global coordinate space, which could span across multiple displays.
@@ -3211,7 +3324,10 @@ impl Window {
 
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
-        self.platform_window.resize(size);
+        self.platform_window.resize(Size {
+            width: size.width + self.margin.left + self.margin.right,
+            height: size.height + self.margin.top + self.margin.bottom,
+        });
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -3277,7 +3393,8 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(position + self.origin())
     }
 
     /// Handle window movement for Linux and macOS.
@@ -3292,6 +3409,26 @@ impl Window {
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
         self.platform_window.set_client_inset(inset);
+    }
+
+    /// [`Self::set_client_inset`] for a window that draws its own frame with a
+    /// shadow around it: the margin stays outside the window. Sizes, places
+    /// and the pointer are the window's own as with a system's frame, and the
+    /// shadow and the edges to resize it by are drawn and hit at negative
+    /// places and past the viewport.
+    pub fn set_outer_margin(&mut self, margin: Pixels) {
+        if self.outer_margin && self.client_inset == Some(margin) {
+            return;
+        }
+        self.outer_margin = true;
+        self.set_client_inset(margin);
+        self.measure();
+        self.refresh();
+    }
+
+    /// The margin around the window now: none on a side that is tiled.
+    pub fn outer_margin(&self) -> Edges<Pixels> {
+        self.margin
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].
@@ -3692,6 +3829,7 @@ impl Window {
             }
         }
         self.scroll_layer_frame += 1;
+        self.next_frame.scene.origin = self.origin().scale(self.scale_factor);
         if !cx.mode.skip_drawing() {
             self.draw_roots(cx);
             let frame = self.scroll_layer_frame;
@@ -4996,7 +5134,7 @@ impl Window {
 
         // The existing targets cover the viewport, preserving shadows and visible overflow.
         // Child paint operations already carry their clipping and edge fades.
-        let bounds = self.cover_bounds(Bounds::new(Point::default(), self.viewport_size()));
+        let bounds = self.cover_bounds(self.surface_bounds());
         let boundary = FilterBoundary {
             order: 0,
             bounds,
@@ -5128,10 +5266,7 @@ impl Window {
             .last()
             .cloned()
             .unwrap_or_else(|| ContentMask {
-                bounds: Bounds {
-                    origin: Point::default(),
-                    size: self.viewport_size,
-                },
+                bounds: self.surface_bounds(),
                 ..Default::default()
             })
     }
@@ -7907,6 +8042,7 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
+                    let bounds = bounds + window.origin();
                     window.platform_window.update_ime_position(bounds);
                 }
                 window.platform_window.set_input_handler(input_handler);
@@ -8125,12 +8261,61 @@ impl Window {
         cx: &App,
         f: impl Fn(&mut Window, &mut App) -> bool + 'static,
     ) {
-        let f = Rc::new(f);
-        *self.should_close.borrow_mut() = Some(f.clone());
-        let mut cx = self.to_async(cx);
+        *self.should_close.borrow_mut() = Some(Rc::new(f));
+        self.connect_should_close(cx);
+    }
+
+    fn connect_should_close(&self, cx: &App) {
+        let f = self.should_close.borrow().clone();
+        let cx = RefCell::new(self.to_async(cx));
         self.platform_window.on_should_close(Box::new(move || {
-            cx.update(|window, cx| f(window, cx)).unwrap_or(true)
-        }))
+            f.as_ref().is_none_or(|f| {
+                cx.borrow_mut()
+                    .update(|window, cx| f(window, cx))
+                    .unwrap_or(true)
+            })
+        }));
+    }
+
+    /// The window that takes this one's place on the screen when it closes:
+    /// the next tab of the same window. See [`App::exchange_windows`].
+    pub fn set_heir(&mut self, heir: Option<AnyWindowHandle>) {
+        self.heir = heir;
+    }
+
+    /// The two trade the windows the system knows, with all that belongs to
+    /// one: its place, size and state, its atlas and what it says to whom.
+    pub(crate) fn exchange(&mut self, other: &mut Window, cx: &App) {
+        let handlers = [
+            self.platform_window.take_input_handler(),
+            other.platform_window.take_input_handler(),
+        ];
+        mem::swap(&mut self.platform_window, &mut other.platform_window);
+        mem::swap(&mut self.sprite_atlas, &mut other.sprite_atlas);
+        for (window, handler) in [self, other].into_iter().zip(handlers) {
+            if let Some(handler) = handler {
+                window.platform_window.set_input_handler(handler);
+            }
+            window.platform_window.set_handle(window.handle);
+            window.links.connect(&*window.platform_window, cx);
+            window.connect_should_close(cx);
+            window
+                .invalidator
+                .set_platform_waker(window.platform_window.frame_waker());
+            if let Some(callbacks) = &window.a11y_callbacks {
+                window.platform_window.a11y_init(callbacks());
+            }
+            if let Some(inset) = window.client_inset {
+                window.platform_window.set_client_inset(inset);
+            }
+            window.active.set(window.platform_window.is_active());
+            window.hovered.set(window.platform_window.is_hovered());
+            window.pointer_inside_window = window.platform_window.is_hovered();
+            // What was recorded shows glyphs and pictures of the other atlas.
+            window.scroll_layers.clear();
+            window.scroll_layer_rest.clear();
+            window.appearance = window.platform_window.appearance();
+        }
     }
 
     /// Powermove: closes the window as its close button does, once
@@ -10072,6 +10257,98 @@ mod tests {
             ran.get(),
             "next-frame callback must not be dropped when a frame request is deferred"
         );
+    }
+
+    /// What a view was pressed at, and the size it was drawn in.
+    struct Pressed(Vec<Point<Pixels>>, Size<Pixels>);
+    impl Render for Pressed {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.1 = window.viewport_size();
+            div().size_full().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, _| this.0.push(e.position)),
+            )
+        }
+    }
+    fn press(x: f32, y: f32) -> PlatformInput {
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(x), px(y)),
+            click_count: 1,
+            ..Default::default()
+        })
+    }
+
+    #[gpui::test]
+    fn the_outer_margin_is_no_part_of_the_window(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Pressed(vec![], Size::default()));
+        let mut platform = cx.test_window(window.into());
+        platform.0.lock().client_decorations = Some(crate::Tiling {
+            left: true,
+            ..Default::default()
+        });
+        let full = platform.content_size();
+        cx.update_window(window.into(), |_, window, _| window.set_outer_margin(px(24.)))
+            .unwrap();
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        platform.simulate_input(press(10., 34.));
+        window
+            .update(cx, |view, window, _| {
+                assert_eq!(view.1, size(full.width - px(24.), full.height - px(48.)));
+                assert_eq!(view.0, [point(px(10.), px(10.))], "the left side is tiled");
+                assert_eq!(window.outer_margin().left, px(0.));
+                assert_eq!(window.surface_bounds().size, full);
+            })
+            .unwrap();
+
+        platform.0.lock().client_decorations = Some(crate::Tiling::tiled());
+        platform.simulate_resize(full);
+        window
+            .update(cx, |_, window, _| assert_eq!(window.viewport_size(), full))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn windows_trade_places_and_an_heir_takes_a_closed_ones(cx: &mut TestAppContext) {
+        let [a, b] = [0, 1].map(|_| cx.add_window(|_, _| Pressed(vec![], Size::default())));
+        let mut shown = cx.test_window(a.into());
+        let mut parked = cx.test_window(b.into());
+        let presses = |cx: &mut TestAppContext| {
+            [a, b].map(|w| w.update(cx, |view, _, _| view.0.len()).unwrap_or(9))
+        };
+        a.update(cx, |_, window, cx| {
+            window.on_window_should_close(cx, |_, _| false)
+        })
+        .unwrap();
+        for window in [&shown, &parked] {
+            window.simulate_frame_request(RequestFrameOptions::default());
+        }
+
+        cx.update(|cx| cx.exchange_windows(a.into(), b.into())).unwrap();
+        for window in [&shown, &parked] {
+            window.simulate_frame_request(RequestFrameOptions::default());
+        }
+        shown.simulate_input(press(5., 5.));
+        assert_eq!(presses(cx), [0, 1]);
+        assert_eq!(shown.0.lock().handle, b.into());
+        let asks = |window: &crate::TestWindow| {
+            let mut handler = window.0.lock().should_close_handler.take().unwrap();
+            handler()
+        };
+        assert!(asks(&shown) && !asks(&parked), "the question goes with the view");
+
+        // The shown one closes from within its own window's event.
+        b.update(cx, |_, window, _| {
+            window.set_heir(Some(a.into()));
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        shown.simulate_frame_request(RequestFrameOptions::default());
+        shown.simulate_input(press(5., 5.));
+        parked.simulate_input(press(5., 5.));
+        assert_eq!(presses(cx), [1, 9]);
+        assert!(cx.update(|cx| cx.exchange_windows(a.into(), b.into())).is_err());
     }
 
     /// A frame request that arrives while next-frame callbacks are pending

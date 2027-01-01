@@ -162,9 +162,12 @@ fn open_editor_window(
     let t = theme::editor_tokens(t.scheme, t.accessibility);
     let m = t.metrics;
     let focus = visible && restore.is_none();
+    // A tab shows in its leader's window, never for a moment in its own.
+    let joins = cfg!(not(target_os = "macos"))
+        && (tab_leader.is_some() || restore.as_ref().is_some_and(|s| s.tab_group.is_some()));
     let result = cx.open_window(
         window_options()
-            .show(visible)
+            .show(visible && !joins)
             .focus(focus)
             .titlebar(Some(TitlebarOptions {
                 title: Some("Untitled".into()),
