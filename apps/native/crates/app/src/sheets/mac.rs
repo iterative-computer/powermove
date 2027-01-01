@@ -1,6 +1,6 @@
 //! The sheet's controls as AppKit's, which only enqueue their stable ids.
 use super::*;
-use crate::dialogs::{NativePiece, Surface, sheet_layout::native::Sheet};
+use crate::dialogs::{Field, sheet_layout::native::Sheet};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -257,138 +257,33 @@ fn well_colour(control: &NSControl) -> Option<String> {
     let well = control.downcast_ref::<NSColorWell>()?;
     crate::colour_panel::hex(&well.color())
 }
-/// `Surface` forms: labelled controls in spec order and its footer buttons.
-/// A multi-value number field makes one well per value: `{id}.0`, `{id}.1`.
-/// Returns the sheet and its fields' description lines.
-pub fn from_surface(surface: &Surface, tokens: &pm_design::Tokens) -> SheetParts {
-    let tokens = &pm_shell::theme::window_tokens(tokens);
-    let mtm = MainThreadMarker::new().unwrap();
-    let mut descriptions = BTreeMap::new();
-    // An expression editor is the wide sheet: its field holds a line of source.
-    let mut sheet = Sheet::new(&surface.title, tokens, surface.expression_editor, mtm);
-    if let Some(line) = &surface.line {
-        sheet.line(line, tokens.typography.body.into(), tokens.colors.secondary);
+
+pub(super) fn colour_well(sheet: &mut Sheet, field: &Field, value: &str, mtm: MainThreadMarker) {
+    let well = NSColorWell::initWithFrame(NSColorWell::alloc(mtm), NSRect::ZERO);
+    if let Some(rgb) = hex_colour(value) {
+        well.setColor(&crate::dialogs::sheet_layout::native::colour(rgb));
     }
-    for field in &surface.fields {
-        let value = field.values.first().map_or("", String::as_str);
-        if let Some(group) = surface
-            .groups
-            .iter()
-            .find(|g| g.fields.first() == Some(&field.id.as_str()))
-        {
-            sheet.heading(group.title);
-        }
-        match field.piece {
-            NativePiece::NumberField if field.values.len() == 2 => {
-                let (a, b) = (format!("{}.0", field.id), format!("{}.1", field.id));
-                sheet.pair(
-                    &field.label,
-                    [
-                        (&a, "Width", &field.values[0]),
-                        (&b, "Height", &field.values[1]),
-                    ],
-                    &field.unit,
-                    field.enabled,
-                );
-            }
-            NativePiece::NumberField => {
-                sheet.number(&field.id, &field.label, value, &field.unit, field.enabled)
-            }
-            NativePiece::ColourWell => {
-                let well = NSColorWell::initWithFrame(NSColorWell::alloc(mtm), NSRect::ZERO);
-                if let Some(rgb) = hex_colour(value) {
-                    well.setColor(&crate::dialogs::sheet_layout::native::colour(rgb));
-                }
-                sheet.swatch(&field.id, &field.label, well);
-            }
-            NativePiece::PopUpButton => {
-                let popup = NSPopUpButton::initWithFrame_pullsDown(
-                    NSPopUpButton::alloc(mtm),
-                    NSRect::ZERO,
-                    false,
-                );
-                for item in &field.values {
-                    popup.addItemWithTitle(&NSString::from_str(item));
-                }
-                popup.selectItemAtIndex(field.selected as isize);
-                popup.setEnabled(field.enabled);
-                sheet.control(&field.id, &field.label, popup.into_super().into_super());
-            }
-            // A yes-or-no field: the system switch, read back as "true" or
-            // "false" (`OpenSheet::text`).
-            NativePiece::Checkbox => {
-                sheet.toggle(&field.id, &field.label, value == "true", field.enabled)
-            }
-            NativePiece::TextArea => sheet.prose(&field.id, &field.label, value, PROSE_LINES),
-            _ if surface.expression_editor => {
-                sheet.editor(&field.id, &field.label, value, EXPRESSION_LINES)
-            }
-            _ => sheet.text(&field.id, &field.label, value, field.secure, field.enabled),
-        }
-        if let (Some(placeholder), Some(control)) = (field.placeholder, sheet.fields.get(&field.id))
-        {
-            control.setPlaceholderString(Some(&NSString::from_str(placeholder)));
-        }
-        if let Some(text) = &field.description {
-            // Reserve the longest thing the line says (a duration's cut-off warning).
-            let reserve = if field.id == "duration" {
-                crate::dialogs::cut_many(99)
-            } else {
-                text.clone()
-            };
-            let rgb = if field.warning {
-                tokens.colors.warning
-            } else {
-                tokens.colors.muted
-            };
-            if surface.expression_editor {
-                // Under an expression, on the sheet's text column: what the
-                // parser makes of what is typed (two lines kept for it, so
-                // the sheet never changes height), then the names an
-                // expression can use.
-                let (status, bad) = crate::expression_sheet::status(value);
-                let label = sheet.line_reserving(
-                    &status,
-                    "\n",
-                    tokens.typography.label.into(),
-                    if bad { tokens.colors.danger } else { rgb },
-                );
-                descriptions.insert(field.id.clone(), label);
-                sheet.line(text, tokens.typography.minimum.into(), tokens.colors.muted);
-            } else {
-                let label = sheet.note(text, &reserve, rgb);
-                descriptions.insert(field.id.clone(), label);
-            }
-        }
-        if let Some(error) = field.error {
-            sheet.note(error, error, tokens.colors.danger);
-        }
+    sheet.swatch(&field.id, &field.label, well);
+}
+pub(super) fn popup(sheet: &mut Sheet, field: &Field, mtm: MainThreadMarker) {
+    let popup = NSPopUpButton::initWithFrame_pullsDown(
+        NSPopUpButton::alloc(mtm),
+        NSRect::ZERO,
+        false,
+    );
+    for item in &field.values {
+        popup.addItemWithTitle(&NSString::from_str(item));
     }
-    if let Some(warning) = &surface.warning {
-        sheet.line(
-            warning,
-            tokens.typography.minimum.into(),
-            tokens.colors.warning,
-        );
+    popup.selectItemAtIndex(field.selected as isize);
+    popup.setEnabled(field.enabled);
+    sheet.control(&field.id, &field.label, popup.into_super().into_super());
+}
+pub(super) fn placeholder(sheet: &mut Sheet, field: &Field) {
+    if let (Some(placeholder), Some(control)) = (field.placeholder, sheet.fields.get(&field.id))
+    {
+        control.setPlaceholderString(Some(&NSString::from_str(placeholder)));
     }
-    let mut order = Vec::new();
-    for button in &surface.buttons {
-        sheet.button(
-            button.id,
-            button.label,
-            button.enabled,
-            button.default,
-            button.label == "Cancel",
-        );
-        // Return is a new line in an editor: its sheet applies on ⌘Return.
-        if surface.expression_editor
-            && button.default
-            && let Some(button) = sheet.buttons.get(button.id)
-        {
-            button.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
-        }
-        order.push(button.id);
-    }
-    sheet.footer(&order, None);
-    (sheet, descriptions)
+}
+pub(super) fn command_return(button: &objc2_app_kit::NSButton) {
+    button.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
 }
