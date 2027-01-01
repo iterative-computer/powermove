@@ -1784,6 +1784,8 @@ mod embedded_source_tests {
         let dir = Dir::new("changed");
         let path = dir.path().join("v1.pmv");
         pmv3(&path, b"original bytes");
+        // Linux tells a file's times by the tick: the change is in a later one.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         let target = path.clone();
         let result = copy(
             &path,

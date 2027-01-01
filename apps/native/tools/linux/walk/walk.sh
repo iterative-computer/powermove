@@ -1,6 +1,6 @@
 # The whole way a person goes through the editor, in an empty home folder: a new
 # project, a video with sound and a picture, edits with undo, play, save, open
-# again, export, a crash, and every answer to "Save changes?". It ends with
+# again, export, two crashes, and every answer to "Save changes?". It ends with
 # WHOLE, or at the first step that doesn't show what it should.
 #
 #   run.sh env APP=<folder> desktop.sh walk/walk.sh      (PM_LINUX_IMAGE=powermove-linux-walk)
@@ -17,7 +17,7 @@
 #
 # PM_SCREEN and PM_SCALE are desktop.sh's: 2400x1500 at 1.5 is the same walk.
 source "$(dirname "${BASH_SOURCE[0]}")/steps.sh"
-PANEL=50,200,335,500 ROWS=50,600,430,700 STATUS=40,910,700,940 TITLE=40,45,400,80
+PANEL=50,200,335,500 ROWS=50,600,430,700 STATUS=40,910,700,940 TITLE=40,45,400,80 TABS=90,45,620,85
 LAYER_NAME=1150,120,1400,160 LABELS=1150,160,1275,460 ASKED=400,300,1150,700 SHEET=440,90,1080,760
 LAYER=${LAYER:-card} GRAB=${GRAB:-700 320} SIZE=${SIZE:-1920,1080}
 
@@ -269,6 +269,61 @@ want 'Edited' "$TITLE"
 turned 20
 pic recovered
 
+# The file named at the start is the last of three tabs, and another was in
+# front: its tab is still to come back when the file wants to open.
+step "a crash with three tabs, and the last one's file named at the start"
+key -M ctrl s -m ctrl
+want 'Saved' "$STATUS"
+saved=$(md5sum <"$file")
+key -M ctrl q -m ctrl
+quits
+for name in One Two; do
+  first=$("$here/renamed.py" "$file" "${file%/*}/$name.pmv") || broken "no copy called $name"
+done
+tabs_are() { # <name...>: these in this order, and one window
+  pic "$1"
+  shift
+  local seen
+  seen=$("$here/see.py" "$OUT/$(printf %02d $count)-"*.png "" "$TABS" | sort -n | grep -oE "One|Two|$first" | paste -sd,)
+  [[ $seen == "$(IFS=,; echo "$*")" ]] || broken "the tabs are $seen"
+  [[ $(swaymsg -t get_tree | grep -c '"pid": '"$program,") == 1 ]] || broken "more than one window"
+}
+mkdir -p "$empty/profile/store"
+echo '"tabs"' >"$empty/profile/store/openProjectsIn.json"
+start "${file%/*}/One.pmv"
+want One "$TABS"
+sleep 2
+"$PROGRAM" --profile "$empty/profile" "${file%/*}/Two.pmv" >>"$LOG" 2>&1
+want Two "$TABS"
+sleep 2
+turned 20
+rotate 15
+on One "$TABS"
+sleep 2
+turned 20
+sleep 3
+tabs_are three-tabs "$first" One Two
+killed
+start "${file%/*}/Two.pmv"
+want 'Powermove quit'
+pic crash-tabs
+key Return
+gone 'Powermove quit'
+sleep 5
+want One "$TABS"
+turned 15
+tabs_are recovered-tabs "$first" One Two
+key -M ctrl s -m ctrl
+want 'Saved' "$STATUS"
+for name in Two One; do
+  on "$name" "$TABS"
+  sleep 1
+  key -M ctrl w -m ctrl
+  gone "$name" "$TABS"
+done
+turned 20
+rotate 15
+
 step "the last window's close button asks"
 ask
 pic asked
@@ -276,7 +331,7 @@ step "Cancel stays"
 answer cancel
 sleep 2
 runs || broken "it went"
-turned 20
+turned 15
 step "a save that fails stays"
 folder=$(dirname "$file")
 chmod 500 "$folder"
@@ -291,7 +346,7 @@ chmod 700 "$folder"
 chmod 600 "$file"
 key Escape
 sleep 0.5
-turned 20
+turned 15
 step "Save quits, with the change in the file"
 ask
 answer save
@@ -299,7 +354,7 @@ quits
 [[ $(md5sum <"$file") != "$saved" ]] || broken "the file is as it was"
 saved=$(md5sum <"$file")
 start "$file"
-turned 20
+turned 15
 step "Don't Save quits, and the file stays as it was"
 rotate 33
 ask
@@ -307,7 +362,7 @@ answer dont
 quits
 [[ $(md5sum <"$file") == "$saved" ]] || broken "the file changed"
 start "$file"
-turned 20
+turned 15
 pic last
 key -M ctrl q -m ctrl
 quits

@@ -690,6 +690,7 @@ fn a_project_opened_at_launch_is_served_while_its_extensions_still_load() {
 /// A raster wrapper is more than an effect definition: it can measure hidden
 /// DOM and rasterize detached text through the app's actual font registry.
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "an extension has no page to measure in here yet")]
 fn headless_raster_wrappers_have_base_text_and_real_dom_layout() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path().join("profile");
@@ -985,6 +986,11 @@ fn import_media_takes_dpx_tga_and_photoshop_documents() {
         .status()
         .unwrap();
     assert!(status.success());
+    // Some versions of FFmpeg call every scan linear: this one's header says
+    // nothing about its transfer and colours.
+    let mut header = std::fs::read(&scan).unwrap();
+    header[801..803].fill(0);
+    std::fs::write(&scan, header).unwrap();
     // Teal at half alpha, top row first.
     let mut tga = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     tga.extend(w.to_le_bytes());

@@ -69,10 +69,19 @@ call its functions; the last pin releases it.
 `StorePool::helper(id)` runs a Store extension in its own `pm-store-helper`
 process, which is confined before it accepts any extension source.
 
-- It starts with an empty environment and inherited pipes only.
-  [store.sb](../../apps/native/crates/runtime-v8/store.sb) denies by default: no
-  project, home or media files, no writes, network, processes or Mach services.
-  If confinement fails, the helper does not start.
+- It starts with an empty environment and inherited pipes only. It reaches no
+  project, home or media files, no writes, network, processes or services of the
+  system. If a wall can't be put up, the helper does not start, and the person
+  reads which.
+- On the Mac, [store.sb](../../apps/native/crates/runtime-v8/store.sb) denies by
+  default. On Linux, [linux_walls.rs](../../apps/native/crates/runtime-v8/src/linux_walls.rs)
+  puts up several, without more rights than the person has: Landlock with
+  nothing allowed, a list of the system calls that are left (30 once it runs),
+  closed descriptors, a limit on memory, and an end with the app. A network of
+  its own comes on top where the system allows one; it isn't counted on.
+- `StoreSandbox` has the moments both put them up at: before V8 starts, once it
+  runs, and once every thread has started. The app sends no source to a helper
+  that hasn't said its walls stand.
 - Messages are a four-byte little-endian length and UTF-8 JSON, at most 64 MiB.
   Truncated, oversized, malformed or unknown frames end the process.
 - Fetch, storage, engine operations and console go to the same host traits as
@@ -83,7 +92,9 @@ process, which is confined before it accepts any extension source.
 `cargo test -p pm-runtime-v8 --features macos-sandbox` proves the confinement: a
 file, a socket and a shell work before it and are refused after it, and
 optimized code still runs. `scripts/verify-macos.sh` repeats that on signed,
-hardened copies with only the JIT entitlement.
+hardened copies with only the JIT entitlement. On Linux,
+`cargo test -p pm-runtime-v8 --test store_walls` plays whoever broke out of V8:
+each attempt works without walls, then is refused, and it prints every answer.
 
 ## Web APIs
 

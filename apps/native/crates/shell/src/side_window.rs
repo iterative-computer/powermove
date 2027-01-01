@@ -2,7 +2,7 @@
 //! and the Migration Report. The Mac places them where it was told. Elsewhere
 //! the desktop is told which window asked: it opens them over the middle of
 //! that one and holds them above it, and the one below stays usable.
-use gpui::{AnyWindowHandle, App, Render, WindowKind, WindowOptions};
+use gpui::{AnyWindowHandle, App, Render, Window, WindowKind, WindowOptions};
 
 pub fn options(mut options: WindowOptions, asked: Option<AnyWindowHandle>) -> WindowOptions {
     if cfg!(not(target_os = "macos")) {
@@ -10,6 +10,20 @@ pub fn options(mut options: WindowOptions, asked: Option<AnyWindowHandle>) -> Wi
         options.parent = asked;
     }
     options
+}
+
+/// How far the window's own buttons reach into the title line from the left and
+/// from the right, in a window whose content goes up to its edge. The Mac's are
+/// not counted.
+pub fn buttons_reach(window: &Window, cx: &App) -> [f32; 2] {
+    #[cfg(target_os = "macos")]
+    let reach = {
+        let _ = (window, cx);
+        [0.; 2]
+    };
+    #[cfg(not(target_os = "macos"))]
+    let reach = crate::native::buttons_reach(window, cx);
+    reach
 }
 
 /// There is only one window of each: brings an open one forward. Asked for

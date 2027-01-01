@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a relocatable folder from the app and shader compiler built on Ubuntu 24.04."""
 import argparse
+import json
 import lzma
 import os
 from pathlib import Path
@@ -56,6 +57,27 @@ def strip(binary, debug):
     command("strip", "--strip-unneeded", binary)
 
 
+def speech_runtime(root, runtime):
+    """Keep the dynamically discovered CPU and Vulkan modules by libtranscribe."""
+    folder = root / "lib/transcribe"
+    contract = json.loads((runtime / "contract.json").read_text())
+    spec = json.loads((HERE.parent / "release-inputs.json").read_text())["transcribe"]["spec"]
+    if contract["version"] != spec.rsplit("@", 1)[1] or set(contract["backends"]) != {"cpu", "vulkan"}:
+        raise SystemExit("Wrong transcribe.cpp version or backends")
+    libraries = sorted(runtime.glob("libggml-cpu*.so"))
+    if not libraries:
+        raise SystemExit("Missing transcription CPU backend")
+    libraries.extend(runtime / name for name in (
+        "libtranscribe.so", "libggml.so", "libggml-base.so", "libggml-vulkan.so",
+    ))
+    copy(runtime / "contract.json", folder / "contract.json")
+    for license in ("LICENSE", "LICENSE.ggml", "LICENSE.miniz", "LICENSE.silero_vad"):
+        copy(runtime / "licenses" / license, root / "share/doc/powermove/transcribe" / license)
+    for library in libraries:
+        copy(library, folder / library.name)
+    return [folder / library.name for library in libraries]
+
+
 def version(app, local):
     """The package's version, with the commit the app itself reports."""
     commit = os.environ.get("PM_BUILD_COMMIT", "dev")
@@ -65,12 +87,13 @@ def version(app, local):
     return f"Version: {number}+{commit}\n"
 
 
-def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
+def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
     lib = root / "lib"
     lib.mkdir(parents=True)
-    binaries = [root / "bin/powermove-native.bin", root / "bin/pm-glsl-compiler"]
+    binaries = [root / "bin/powermove-native.bin", root / "bin/pm-glsl-compiler", root / "bin/pm-store-helper"]
     copy(app, binaries[0])
     copy(compiler, binaries[1])
+    copy(helper, binaries[2])
     # The editor looks for the matched pair beside its own executable.
     # Some development builds of FFmpeg contain only its shared libraries.
     tools = [ffmpeg / "bin" / name for name in ("ffmpeg", "ffprobe")]
@@ -105,14 +128,21 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
         if not source:
             raise SystemExit(f"Missing runtime library: {name}")
         library(name, Path(source[1]))
+    runtime = os.environ.get("PM_TRANSCRIBE_RUNTIME")
+    if runtime:
+        binaries.extend(speech_runtime(root, Path(runtime)))
+    elif not local:
+        raise SystemExit("Set PM_TRANSCRIBE_RUNTIME to the output of engine/tools/linux/transcribe.sh")
+    speech = (lib / "transcribe").resolve()
     env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(map(str, [lib, ffmpeg / "lib", oidn / "lib"])))
-    for binary in binaries + list(lib.iterdir()):
+    for binary in binaries + list(lib.glob("*.so*")):
         for name, source in dependencies(binary, env):
-            if not (lib / name).exists():
+            # The native speech bundle already contains its own ggml libraries.
+            if source.resolve().parent != speech and not (lib / name).exists():
                 library(name, source)
 
-    for binary in binaries + list(lib.iterdir()):
-        strip(binary, debug if binary in binaries[:2] and not local else None)
+    for binary in binaries + list(lib.glob("*.so*")):
+        strip(binary, debug if binary in binaries[:3] and not local else None)
         versions = re.findall(r"GLIBC_(\d+)\.(\d+)", command("readelf", "-V", binary))
         newest = max(((int(a), int(b)) for a, b in versions), default=(0, 0))
         if newest > (2, 39) and not local:
@@ -120,6 +150,8 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
         # RPATH reaches dependencies of the driver loaded by Vulkan too.
         # RUNPATH alone leaves the driver unable to find libXext on a bare OS.
         rpath = "$ORIGIN" if binary.parent == lib else "$ORIGIN/../lib"
+        if binary.parent == lib / "transcribe":
+            rpath = "$ORIGIN:$ORIGIN/.."
         command("patchelf", "--force-rpath", "--set-rpath", rpath, binary)
 
     stand_ins = [file for file in lib.iterdir() if SHARED.match(file.name)]
@@ -130,7 +162,7 @@ def bundle(root, debug, app, compiler, ffmpeg, oidn, *, local=False):
 
     for binary in binaries + [file for file in lib.iterdir() if file.is_file()]:
         for name, source in dependencies(binary, dict(os.environ, LD_LIBRARY_PATH="")):
-            if not SHARED.match(name) and source.resolve().parent != lib.resolve():
+            if not SHARED.match(name) and source.resolve().parent not in (lib.resolve(), speech):
                 raise SystemExit(f"{binary.name} still loads {name} outside the package")
     copy(HERE / "install-desktop", root / "install-desktop")
     (root / "control").write_text(version(app, local) + (HERE / "control").read_text())
@@ -161,6 +193,7 @@ def main():
                         help="Build a test folder for this system only, without a distribution archive")
     parser.add_argument("app", type=Path)
     parser.add_argument("compiler", type=Path)
+    parser.add_argument("helper", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -171,7 +204,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output) as work:
         root = Path(work) / dest.name
         debug = Path(work) / "Powermove-debug"
-        bundle(root, debug, args.app, args.compiler,
+        bundle(root, debug, args.app, args.compiler, args.helper,
                Path(os.environ["PM_FFMPEG_DIR"]), Path(os.environ["OIDN_DIR"]), local=args.local)
         if args.local:
             root.rename(dest)

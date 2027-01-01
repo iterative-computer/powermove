@@ -389,7 +389,8 @@ impl Render for ErrorLogWindow {
                     ),
             );
         }
-        kit.utility_window(LOG_TITLE, body.into_any_element(), footer)
+        let reach = side_window::buttons_reach(window, cx);
+        kit.utility_window(LOG_TITLE, reach, body.into_any_element(), footer)
     }
 }
 

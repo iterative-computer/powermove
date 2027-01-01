@@ -1199,7 +1199,7 @@ struct WatchdogSlot {
     backstop: Duration,
 }
 
-struct SharedWatchdog {
+pub(crate) struct SharedWatchdog {
     slots: Mutex<Vec<WatchdogSlot>>,
     wake: Condvar,
     next_id: AtomicU64,
@@ -1212,7 +1212,7 @@ impl SharedWatchdog {
     }
 }
 
-fn shared_watchdog() -> &'static Arc<SharedWatchdog> {
+pub(crate) fn shared_watchdog() -> &'static Arc<SharedWatchdog> {
     static INSTANCE: std::sync::OnceLock<Arc<SharedWatchdog>> = std::sync::OnceLock::new();
     INSTANCE.get_or_init(|| {
         let watchdog = Arc::new(SharedWatchdog {

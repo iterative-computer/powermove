@@ -45,6 +45,27 @@ struct Frame {
     held: bool,
 }
 
+fn layout(cx: &App) -> WindowButtonLayout {
+    cx.button_layout().unwrap_or_else(WindowButtonLayout::linux_default)
+}
+
+/// How far the buttons over a window's content reach in from its left and from
+/// its right, with the air of the window's side after them too. 0 where there
+/// are none, or the desktop has them on a bar of its own.
+pub fn buttons_reach(window: &Window, cx: &App) -> [f32; 2] {
+    if window.window_decorations() == Decorations::Server {
+        return [0.; 2];
+    }
+    let sides = layout(cx);
+    [sides.left, sides.right].map(|side| {
+        let shown = side.into_iter().flatten().filter(|button| button_kind(*button, window).is_some());
+        match shown.count() as f32 {
+            0. => 0.,
+            n => 2. * SIDE + n * crate::tokens().metrics.control + (n - 1.) * GAP,
+        }
+    })
+}
+
 impl Frame {
     fn buttons(
         &self,
@@ -123,7 +144,7 @@ impl Render for Frame {
                 .child(title)
         });
         let sides = titlebar.map(|_| {
-            let sides = cx.button_layout().unwrap_or_else(WindowButtonLayout::linux_default);
+            let sides = layout(cx);
             [
                 self.buttons(&sides.left, &kit, &inks, &t, window).left(px(SIDE)),
                 self.buttons(&sides.right, &kit, &inks, &t, window).right(px(SIDE)),

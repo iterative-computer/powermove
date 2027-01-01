@@ -5,6 +5,7 @@
 //! extension, crashes, recovers, and copies again. The main app's profile,
 //! its project file and the media folder stay byte for byte and time for
 //! time, and the guard refuses writes there in a Preview process.
+#![cfg(target_os = "macos")] // Preview needs a Mac (`preview::start`).
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
