@@ -115,6 +115,8 @@ impl Fault {
         match self {
             Fault::None => false,
             Fault::Sync => spell && matches!(step, DiskStep::SyncFile | DiskStep::SyncDir),
+            // Now and then not even a failed line can be cut off.
+            Fault::Full if step == DiskStep::Cut => spell && at % 8 < 4,
             Fault::Full => spell && matches!(step, DiskStep::Create | DiskStep::Write),
             Fault::StaysFull => at >= 30 && matches!(step, DiskStep::Create | DiskStep::Write),
         }
@@ -236,6 +238,8 @@ struct Machine {
     /// The session's folder.
     dir: PathBuf,
     now: Files,
+    /// The files removed.
+    gone: Files,
     /// What a completed sync of each file covered.
     synced: Files,
     /// The names a completed sync of the folder covered, and when it began.
@@ -247,6 +251,8 @@ struct Machine {
     /// Segments synced before the one before them was.
     early: Vec<String>,
     seed: u64,
+    /// The ends of a file already tried, beside how many others.
+    ended: BTreeSet<(String, usize, usize)>,
     /// What a power cut may leave, and the edits that were on the disk.
     left: Vec<(String, Files, u64)>,
 }
@@ -267,6 +273,8 @@ impl Machine {
                 // What the file holds now is what its sync covers.
                 DiskStep::SyncFile => {
                     let held = std::fs::read(path).ok();
+                    // One just removed still has its lines.
+                    let held = held.or_else(|| self.gone.get(&name).cloned());
                     let held =
                         held.unwrap_or_else(|| self.now.get(&name).cloned().unwrap_or_default());
                     // A write that failed halfway shows here first.
@@ -279,7 +287,11 @@ impl Machine {
                     let held = self.now.keys().map(|n| (n.clone(), Vec::new())).collect();
                     self.begun.insert(me, (self.clock, held));
                 }
-                DiskStep::Remove | DiskStep::Rename | DiskStep::Create | DiskStep::Write => {}
+                DiskStep::Create
+                | DiskStep::Write
+                | DiskStep::Cut
+                | DiskStep::Rename
+                | DiskStep::Remove => {}
             }
             return;
         }
@@ -288,7 +300,7 @@ impl Machine {
                 self.synced.insert(name.clone(), Vec::new());
                 self.now.insert(name, Vec::new());
             }
-            DiskStep::Write => {
+            DiskStep::Write | DiskStep::Cut => {
                 self.now
                     .insert(name, std::fs::read(path).unwrap_or_default());
             }
@@ -311,7 +323,9 @@ impl Machine {
                 }
             }
             DiskStep::Remove => {
-                self.now.remove(&name);
+                if let Some(held) = self.now.remove(&name) {
+                    self.gone.insert(name, held);
+                }
             }
         }
         self.cut(&format!(
@@ -357,6 +371,23 @@ impl Machine {
             only_synced,
             on_disk,
         ));
+        // Each journal file ends after any of its lines, all others whole.
+        let files = self.now.len();
+        for (name, all) in &self.now {
+            let sure = held(&self.synced, name).len();
+            if !name.starts_with("journal-") || all.len() <= sure {
+                continue;
+            }
+            for end in (sure..all.len()).filter(|&end| end > 0 && all[end - 1] == b'\n') {
+                if !self.ended.insert((name.clone(), end, files)) {
+                    continue;
+                }
+                let mut files = self.now.clone();
+                files.insert(name.clone(), all[..end].to_vec());
+                let when = format!("{when}, {name} ends at {end}");
+                self.left.push((when, files, on_disk));
+            }
+        }
         for _ in 0..4 {
             let names: BTreeSet<String> = (self.names.1.iter().chain(self.now.keys()))
                 .cloned()
@@ -449,14 +480,19 @@ fn a_power_cut_after_any_step_loses_nothing_that_was_on_the_disk() {
                     {
                         std::thread::sleep(Duration::from_millis(at * seed % 5 * 8));
                     }
-                    let mut machine = machine.lock().unwrap();
-                    let Some(machine) = machine.as_mut() else {
+                    let mut guard = machine.lock().unwrap();
+                    let Some(machine) = guard.as_mut() else {
                         return Ok(());
                     };
                     if !after && fault.hits(step, steps.fetch_add(2, Ordering::AcqRel)) {
                         return Err(fault.error());
                     }
                     machine.step(step, path, after);
+                    drop(guard);
+                    // And some syncs.
+                    if !after && step == DiskStep::SyncFile && at % 3 == 0 {
+                        std::thread::sleep(Duration::from_millis(at * seed % 5 * 8));
+                    }
                     Ok(())
                 }))
             };

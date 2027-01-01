@@ -27,7 +27,9 @@
 //!   doesn't wait on the disk (§3.2: no caller blocks). That thread also
 //!   brings a new segment to the disk, always after the one before it, so
 //!   what is there never has a gap. Only when a whole segment later the last
-//!   new one still isn't there does an edit wait for it.
+//!   new one still isn't there does an edit wait for it. A failed
+//!   sync is tried again. (Linux may call the second try good without having
+//!   written what the first one dropped; that goes unnoticed.)
 //! * **Checkpoints** every 50 revisions or 4 MiB of segment (today's
 //!   `CHECKPOINT_REVISIONS`/`MAX_JOURNAL_BYTES`) rotate to a new segment and
 //!   write `checkpoint-<n>.json` on a background thread (temp file, full
@@ -71,7 +73,9 @@
 //! replays every version up to its own and refuses a newer one as made by a
 //! newer Powermove (the files are kept), instead of failing on a record it
 //! does not know. Version 2 added save points and ancestors with history
-//! identities.
+//! identities. A head's `before` (the length of the segment before it, which
+//! shows one that lost its end) came later, without a version: a reader that
+//! doesn't know it goes by `revision` alone.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -132,6 +136,8 @@ pub struct JournalConfig {
 pub enum DiskStep {
     Create,
     Write,
+    /// Cutting off what a failed write left.
+    Cut,
     SyncFile,
     SyncDir,
     Rename,
@@ -1072,6 +1078,7 @@ impl Journal {
                 start,
                 segment: 0,
                 revision,
+                before: None,
             },
             None,
         )?;
@@ -1185,18 +1192,27 @@ impl Journal {
 
     /// Writes whole lines at the segment's end, or none of them.
     fn write(&mut self, lines: &[u8], durability: &Durability) -> io::Result<()> {
-        if self.torn {
-            self.file.set_len(self.end)?;
-            self.torn = false;
-        }
         let disk = &durability.config().disk;
+        self.cut(disk)?;
         if let Err(e) = DiskHook::write(disk, &self.target.path, &self.file, lines) {
-            self.torn = self.file.set_len(self.end).is_err();
+            self.torn = true;
+            let _ = self.cut(disk);
             return Err(e);
         }
         self.target.dirty.store(true, Ordering::Release);
         self.end += lines.len() as u64;
         self.bytes += lines.len() as u64;
+        Ok(())
+    }
+
+    /// Cuts off what a failed write left after the last whole line.
+    fn cut(&mut self, disk: &Option<DiskHook>) -> io::Result<()> {
+        if self.torn {
+            DiskHook::step(disk, DiskStep::Cut, &self.target.path, || {
+                self.file.set_len(self.end)
+            })?;
+            self.torn = false;
+        }
         Ok(())
     }
 
@@ -1216,6 +1232,7 @@ impl Journal {
                 start: None,
                 segment: next,
                 revision: state.revision,
+                before: Some(self.end),
             },
             Some(self.target.clone()),
         )?;
@@ -1290,36 +1307,34 @@ impl Journal {
             .fail_save_point
             .as_ref()
             .and_then(|f| f.lock().expect("save fault").take());
-        let len = self.end;
+        let disk = &durability.config().disk;
+        let (end, bytes) = (self.end, self.bytes);
         let written = match fault {
             Some(SaveFault::TornWrite | SaveFault::TornWriteUntruncatable) => {
                 (&self.file).write_all(&buf.as_bytes()[..buf.len() / 2])?;
                 Err(io::Error::other("injected torn save point"))
             }
-            _ => (&self.file).write_all(buf.as_bytes()),
+            _ => self.write(buf.as_bytes(), durability),
         };
         let synced = written.and_then(|()| {
-            self.target.dirty.store(true, Ordering::Release);
             if fault == Some(SaveFault::SyncFails) {
                 return Err(io::Error::other("injected save point sync failure"));
             }
             self.target.sync()
         });
         if let Err(e) = synced {
+            (self.end, self.bytes, self.torn) = (end, bytes, true);
             let cut = if fault == Some(SaveFault::TornWriteUntruncatable) {
                 Err(io::Error::other("injected truncate failure"))
             } else {
-                self.file.set_len(len)
+                self.cut(disk)
             };
             self.target.dirty.store(true, Ordering::Release);
-            self.torn = cut.is_err();
-            if self.torn {
+            if cut.is_err() {
                 self.rotate(durability, state())?;
             }
             return Err(e);
         }
-        self.end += buf.len() as u64;
-        self.bytes += buf.len() as u64;
         self.pending = Some(Ancestor {
             hash: hash.to_owned(),
             history: Some(history.to_owned()),
@@ -1389,6 +1404,8 @@ struct Head<'a> {
     start: Option<&'a str>,
     segment: u64,
     revision: u64,
+    /// Where the last whole line of the segment before it ends.
+    before: Option<u64>,
 }
 
 fn open_segment(
@@ -1401,6 +1418,7 @@ fn open_segment(
         start,
         segment,
         revision,
+        before: length,
     }: Head,
     before: Option<Arc<SyncTarget>>,
 ) -> io::Result<(File, Arc<SyncTarget>, u64)> {
@@ -1433,6 +1451,9 @@ fn open_segment(
     }
     head.insert("segment", Value::Number(segment as f64));
     head.insert("revision", Value::Number(revision as f64));
+    if let Some(length) = length {
+        head.insert("before", Value::Number(length as f64));
+    }
     let mut buf = String::new();
     line(&mut buf, &Value::Object(head));
     let begun = DiskHook::write(disk, &path, &file, buf.as_bytes()).and_then(|()| {
@@ -2097,11 +2118,17 @@ fn is_bookkeeping_line(line: &[u8]) -> bool {
 /// A segment's checksummed lines after its header, up to the first torn or
 /// corrupt one (`Err(())` marks where the valid prefix ends). `Err` for a
 /// segment a newer build wrote.
-fn segment_lines(path: &Path) -> Result<Vec<Result<Value, ()>>, String> {
+///
+/// `length`: where its last whole line ended when the next segment began, if
+/// that one says. What a failed write left behind it is no line; an earlier
+/// end is one a power loss took, even between two whole lines.
+fn segment_lines(path: &Path, length: Option<usize>) -> Result<Vec<Result<Value, ()>>, String> {
     let mut text = Vec::new();
     File::open(path)
         .and_then(|mut f| f.read_to_end(&mut text))
         .map_err(|e| e.to_string())?;
+    let short = length.is_some_and(|length| text.len() < length);
+    text.truncate(length.unwrap_or(usize::MAX));
     let text = String::from_utf8_lossy(&text);
     let mut lines = text.split_inclusive('\n');
     if let Some((sum, json)) = lines.next().and_then(|h| h.trim_end().split_once(' '))
@@ -2121,9 +2148,12 @@ fn segment_lines(path: &Path) -> Result<Vec<Result<Value, ()>>, String> {
             Some(value) => out.push(Ok(value)),
             None => {
                 out.push(Err(()));
-                break;
+                return Ok(out);
             }
         }
+    }
+    if short {
+        out.push(Err(()));
     }
     Ok(out)
 }
@@ -2181,11 +2211,17 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
     // until the checkpoint's prune) are behind it.
     let from = start.as_ref().map_or(first, |((n, _), _)| *n);
     let mut lines = Vec::new();
-    for &n in segments.iter().filter(|&&n| n >= from) {
-        let path = session.join(segment_name(n));
-        let segment = segment_lines(&path)?;
+    let mut heads = (segments.iter().filter(|&&n| n >= from))
+        .map(|&n| (n, segment_head(&session.join(segment_name(n)))))
+        .peekable();
+    while let Some((n, head)) = heads.next() {
+        let length = (heads.peek())
+            .filter(|(next, _)| *next == n + 1)
+            .and_then(|(_, next)| next.as_ref()?.get("before")?.as_f64())
+            .map(|length| length as usize);
+        let segment = segment_lines(&session.join(segment_name(n)), length)?;
         let torn = segment.last().is_some_and(Result::is_err);
-        lines.push((n, segment_head(&path), segment));
+        lines.push((n, head, segment));
         if torn {
             break;
         }
