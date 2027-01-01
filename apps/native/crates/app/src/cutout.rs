@@ -325,8 +325,6 @@ impl Controller {
                         v.import(
                             ImportRequest {
                                 paths: made.iter().map(|(_, made)| made.path.clone()).collect(),
-                                // Beside the media it was cut out of.
-                                folder: made[0].0.record["folder"].as_str().map(str::to_owned),
                                 staged: Some(folder),
                                 note: Some(note),
                                 cutouts: made

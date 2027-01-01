@@ -1597,6 +1597,10 @@ pub fn read_as_source(asset: &mut serde_json::Value, source: &serde_json::Value)
             None => asset.remove(key),
         };
     }
+    // Beside its source in the Project panel.
+    if let Some(folder) = source.get("folder").filter(|f| f.is_string()) {
+        asset.insert("folder".into(), folder.clone());
+    }
     // As long and as large as its source, which those choices count in.
     for key in ["dur", "w", "h"] {
         if let Some(value) = source.get(key).filter(|v| v.as_f64().is_some_and(|v| v > 0.)) {
@@ -4681,13 +4685,14 @@ mod tests {
     fn a_cutout_lands_right_above_its_clip_and_is_read_as_its_media_is() {
         let (f, _) = opened(
             r##"{"id":"p","name":"Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000",
+              "assetFolders":{"takes":{"id":"takes","name":"Takes"}},
               "assets":{"talk":{"id":"talk","name":"talk.mov","kind":"video","dur":20}},"comps":{},"layers":[
                 {"id":"title","type":"text","name":"Title","from":0,"dur":4,"p":{},"d":{"text":"BIG"}},
                 {"id":"clip","type":"video","name":"Talk","from":1,"dur":4,"p":{},"d":{"asset":"talk","trim":2,"speed":1,"embeddedAudio":true}},
                 {"id":"under","type":"text","name":"Under","from":0,"dur":4,"p":{},"d":{"text":"LOW"}}]}"##,
         );
         let kernel = f.actor.handle();
-        let source = json!({"id":"talk","cameraLog":"slog3","dur":20,
+        let source = json!({"id":"talk","cameraLog":"slog3","dur":20,"folder":"takes",
             "interpret":{"frameRate":24,"alpha":"ignore","gainMap":"sdrBase"}});
         let layers = || {
             let published = kernel.published("p").unwrap();
@@ -4698,26 +4703,24 @@ mod tests {
             comp["layers"].as_array().unwrap().clone()
         };
         let before = layers();
-        let outcome = f
-            .runtime
-            .import_media(
-                document(&f),
-                &f.root,
-                ImportRequest {
-                    // The second's layer is deleted by the time it is added.
-                    paths: vec![
-                        write(&f.root, "talk cutout.png", PNG),
-                        write(&f.root, "gone cutout.png", &[PNG, b" "].concat()),
-                    ],
-                    cutouts: vec![
-                        CutoutOf { layer: "clip".into(), source },
-                        CutoutOf { layer: "gone".into(), source: json!({}) },
-                    ],
-                    ..Default::default()
-                },
-                &AtomicBool::new(false),
-            )
-            .unwrap();
+        let cut_out = |source: serde_json::Value| {
+            let staged = tempfile::tempdir().unwrap();
+            let request = ImportRequest {
+                // The second's layer is deleted by the time it is added.
+                paths: vec![
+                    write(staged.path(), "talk cutout.png", PNG),
+                    write(staged.path(), "gone cutout.png", &[PNG, b" "].concat()),
+                ],
+                cutouts: vec![
+                    CutoutOf { layer: "clip".into(), source },
+                    CutoutOf { layer: "gone".into(), source: json!({}) },
+                ],
+                staged: Some(staged),
+                ..Default::default()
+            };
+            f.runtime.import_media(document(&f), &f.root, request, &AtomicBool::new(false)).unwrap()
+        };
+        let outcome = cut_out(source.clone());
         let after = layers();
         let names: Vec<_> = after.iter().map(|l| l["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["Title", "Talk cutout", "Talk", "Under"]);
@@ -4736,12 +4739,19 @@ mod tests {
         assert_eq!((&asset["name"], &asset["dur"]), (&json!("talk cutout.png"), &json!(20)));
         assert_eq!(root["assets"].as_object().unwrap().len(), 2, "the deleted layer's cutout isn't added");
         assert_eq!((&asset["cameraLog"], &asset["interpret"]), (&json!("slog3"), &json!({"frameRate":24})));
+        assert_eq!(asset["folder"], "takes");
         assert_eq!(published.history.undo_label.as_deref(), Some("Cut Out Subject"));
         let undo = Request::new(Caller::native(), pm_kernel::HistoryCall::Undo);
         kernel.call("p", undo).wait().unwrap().unwrap();
         assert_eq!(layers(), before);
         let root = kernel.published("p").unwrap().snapshot.root().unwrap().to_value();
         assert_eq!(pm_kernel::asset_order::keys(&root).len(), 1);
+        // Its folder deleted while it was made: it is still added.
+        let mut source = source;
+        source["folder"] = json!("deleted");
+        let outcome = cut_out(source);
+        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(layers().len(), before.len() + 1);
     }
 
     #[test]
