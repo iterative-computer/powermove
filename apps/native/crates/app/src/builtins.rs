@@ -671,6 +671,8 @@ impl Controller {
             self.builtins.interface_mods.clone(),
         );
         self.builtins = Host::default();
+        // The app's one list: Background Tasks, quitting and Cancel read it.
+        self.builtins.export_tasks = crate::export_coordinator::tasks();
         self.builtins.windows = windows;
         (
             self.builtins.settings_chrome,
