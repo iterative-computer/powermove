@@ -249,9 +249,17 @@ impl Draw<'_, '_> {
             .flex_none()
             .min_w_0();
         if self.form.reveal.is_some() && self.form.reveal.as_deref() == semantic(node) {
-            let anchor = ScrollAnchor::for_handle(self.form.scroll.clone());
+            let scroll = self.form.scroll.clone();
+            let anchor = ScrollAnchor::for_handle(scroll.clone());
             anchor.scroll_to(self.window, self.cx);
-            self.window.on_next_frame(|window, _| window.refresh());
+            // The anchor puts a row at the very top. Keep the row out of
+            // the fade that marks more content above it.
+            self.window.on_next_frame(move |window, _| {
+                let mut offset = scroll.offset();
+                offset.y = (offset.y + px(pm_design::DOCK_SCROLL_FADE)).min(px(0.));
+                scroll.set_offset(offset);
+                window.refresh();
+            });
             view = view.anchor_scroll(Some(anchor));
             self.form.reveal = None;
         }
