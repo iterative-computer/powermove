@@ -559,7 +559,8 @@ impl Controller {
             NativePiece::PopUpButton,
             offered.iter().map(|m| facts(&m.id)).collect(),
         );
-        field.description = Some("Runs on this Mac. Your audio is never uploaded.".into());
+        let computer = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
+        field.description = Some(format!("Runs on this {computer}. Your audio is never uploaded."));
         let project = self
             .session
             .as_ref()
