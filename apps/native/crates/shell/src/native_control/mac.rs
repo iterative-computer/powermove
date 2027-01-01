@@ -2607,50 +2607,7 @@ impl NativeControl {
         }
     }
 
-    /// A native search with the same height as the kit's header buttons.
-    pub fn header_search(
-        label: &str,
-        id: &str,
-        value: &str,
-        t: &pm_design::Tokens,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::header_search_with_shortcut(label, id, value, "⌘F", t, window, cx)
-    }
-
-    /// The search field in a sidebar whose focus shortcut differs from Find.
-    pub fn header_search_with_shortcut(
-        label: &str,
-        id: &str,
-        value: &str,
-        shortcut: &str,
-        t: &pm_design::Tokens,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut control = Self::new(
-            ControlSpec {
-                kind: Kind::Search,
-                label,
-                identifier: id,
-                value: &Value::String(value.to_owned()),
-                options: vec![],
-                disabled: false,
-                default: false,
-                destructive: false,
-                inline: false,
-                quiet: false,
-                pull: false,
-                tint: None,
-                symbol: None,
-                glass: true,
-                well: false,
-            },
-            t,
-            window,
-            cx,
-        );
+    pub(super) fn style_header_search(control: &mut Self, value: &str, shortcut: &str, t: &pm_design::Tokens) {
         if let Control::Search(field) = &control.control {
             let mtm = MainThreadMarker::new().expect("main thread");
             field.setControlSize(NSControlSize::Large);
@@ -2672,7 +2629,6 @@ impl NativeControl {
             field.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
             capsule.setCornerRadius(f64::from(control.height) / 2.);
         }
-        control
     }
     /// A text the view's host set (a filter applied from outside) replaces
     /// a search field's text even while it is typed in, once per revision.

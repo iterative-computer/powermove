@@ -10,7 +10,7 @@
 //! (cpal's own `playback` estimate adds the I/O buffer as well, which would
 //! put the clock a buffer late, about 10 ms at 512 frames.)
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 
 use super::*;
 
@@ -145,13 +145,7 @@ pub fn default_output_state(rate: u32) -> Option<(u32, u32)> {
 
 /// The default output device's format and latency.
 pub fn default_output_info() -> Result<DeviceInfo> {
-    let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| AudioError::Device("no output device".into()))?;
-    let config = device
-        .default_output_config()
-        .map_err(|e| AudioError::Device(e.to_string()))?;
+    let (device, config) = default_device_config()?;
     let name = device
         .description()
         .map(|d| d.name().to_string())
@@ -175,13 +169,7 @@ impl OutputStream {
         mut callback: impl FnMut(&mut [f32], usize, u64) + Send + 'static,
     ) -> Result<OutputStream> {
         let mut info = default_output_info()?;
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| AudioError::Device("no output device".into()))?;
-        let supported = device
-            .default_output_config()
-            .map_err(|e| AudioError::Device(e.to_string()))?;
+        let (device, supported) = default_device_config()?;
         let config = cpal::StreamConfig {
             channels: info.channels as u16,
             sample_rate: info.sample_rate,

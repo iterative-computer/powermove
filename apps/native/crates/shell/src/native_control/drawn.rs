@@ -238,51 +238,9 @@ impl NativeControl {
         control.fit();
         control
     }
-    pub fn header_search(
-        label: &str,
-        id: &str,
-        value: &str,
-        t: &Tokens,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::header_search_with_shortcut(label, id, value, "Ctrl+F", t, window, cx)
-    }
-    /// The search field in a sidebar whose focus shortcut differs from Find.
-    pub fn header_search_with_shortcut(
-        label: &str,
-        id: &str,
-        value: &str,
-        shortcut: &str,
-        t: &Tokens,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut control = Self::new(
-            ControlSpec {
-                kind: Kind::Search,
-                label,
-                identifier: id,
-                value: &Value::String(value.to_owned()),
-                options: vec![],
-                disabled: false,
-                default: false,
-                destructive: false,
-                inline: false,
-                quiet: false,
-                pull: false,
-                tint: None,
-                symbol: None,
-                glass: true,
-                well: false,
-            },
-            t,
-            window,
-            cx,
-        );
+    pub(super) fn style_header_search(control: &mut Self, _: &str, shortcut: &str, _: &Tokens) {
         control.shortcut = Some(shortcut.to_owned().into());
         control.height = HEADER_SEARCH_HEIGHT;
-        control
     }
 
     pub fn set_build_snapshot(&mut self, build: Option<BuildSnapshot>) -> bool {

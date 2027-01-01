@@ -33,7 +33,7 @@ mod target;
 
 #[cfg(any(test, feature = "headless-support", feature = "frame-capture"))]
 pub use headless::WgpuHeadlessRenderer;
-use pipelines::WgpuPipelines as ShaderPipelines;
+pub(crate) use resources::DevicePipelines;
 use resources::{GlobalBufferLayout, ResourceMetadata, WgpuResources};
 use settings::RenderingParameters;
 pub use settings::{FontRasterizationSettings, SubpixelOrder, WgpuSurfaceConfig};
@@ -108,7 +108,6 @@ impl WgpuRenderer {
             surface,
             target.configuration(),
             &rendering_params,
-            dual_source_blending,
         )?;
         let ResourceMetadata {
             globals,
@@ -190,14 +189,10 @@ impl WgpuRenderer {
         let Some(resources) = self.resources.as_mut() else {
             return;
         };
-        resources.pipelines = ShaderPipelines::new(
+        resources.pipelines = resources.device_pipelines.get(
             &resources.device,
-            &resources.bind_group_layouts,
-            config.format,
-            config.alpha_mode,
+            config,
             self.rendering_params.path_sample_count,
-            self.dual_source_blending,
-            resources.renderer_tier,
         );
     }
 
@@ -434,6 +429,26 @@ mod tests {
             premultiplied.alpha.dst_factor,
             wgpu::BlendFactor::OneMinusSrcAlpha
         );
+    }
+
+    #[test]
+    fn windows_share_pipelines_only_for_compatible_targets() -> anyhow::Result<()> {
+        let context = WgpuContext::new_headless(None)?;
+        let first =
+            WgpuRenderer::new_headless(&context, gpui::size(DevicePixels(8), DevicePixels(8)))?;
+        let mut next =
+            WgpuRenderer::new_headless(&context, gpui::size(DevicePixels(20), DevicePixels(10)))?;
+        let original = &first.resources().pipelines;
+        assert!(Arc::ptr_eq(original, &next.resources().pipelines));
+        assert!(Arc::ptr_eq(
+            &first.resources().bind_group_layouts,
+            &next.resources().bind_group_layouts
+        ));
+        next.update_transparency(true);
+        assert!(!Arc::ptr_eq(original, &next.resources().pipelines));
+        next.update_transparency(false);
+        assert!(Arc::ptr_eq(original, &next.resources().pipelines));
+        Ok(())
     }
 
     #[test]

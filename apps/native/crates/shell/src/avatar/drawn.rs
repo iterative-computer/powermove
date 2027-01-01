@@ -22,12 +22,8 @@ const CAPITALS: f32 = 728.;
 
 /// "+1": the square after the faces, for those a stack doesn't show.
 pub(super) fn more(people: usize, side: u32) -> Option<Pixmap> {
-    let mut out = Pixmap::new(side, side)?;
+    let mut out = badge(side)?;
     let s = side as f32;
-    let mut paint = Paint { anti_alias: true, ..Paint::default() };
-    // Of its own, so white reads on it whatever it stands on.
-    paint.set_color_rgba8(104, 100, 95, 255);
-    out.fill_path(&square(0., 0., s, s * CORNER)?, &paint, FillRule::Winding, Transform::identity(), None);
     let (mut wide, mut letters) = (0, String::new());
     for letter in format!("+{people}").bytes() {
         let (goes, outline) = LETTERS["+0123456789".find(char::from(letter))?];

@@ -192,35 +192,17 @@ pub(crate) fn paint_skimmer(
 /// the timeline's, the levels in it are drawn with the playhead.
 #[derive(Default)]
 pub(crate) struct AudioMeter {
-    meters: [mixer::Meter; 2],
-    sampled: Option<Instant>,
-    reset_gen: u64,
+    pub(super) meters: [mixer::Meter; 2],
+    pub(super) sampled: Option<Instant>,
+    pub(super) reset_gen: u64,
     lit: bool,
 }
 impl AudioMeter {
     /// Takes the newest `peaks`; whether it still falls and wants the next
     /// frame too.
     pub fn step(&mut self, peaks: Option<[f64; 2]>, playing: bool, reset_gen: u64) -> bool {
-        if self.reset_gen != reset_gen {
-            self.reset_gen = reset_gen;
-            for m in &mut self.meters {
-                m.clear_clip();
-            }
-        }
-        let now = Instant::now();
-        let dt = self
-            .sampled
-            .replace(now)
-            .map_or(0., |at| now.duration_since(at).as_secs_f64().min(0.25));
-        let peaks = peaks.filter(|p| playing || p[0].abs() > 0. || p[1].abs() > 0.);
-        for (i, meter) in self.meters.iter_mut().enumerate() {
-            if let Some(p) = peaks {
-                let _ = meter.step(p[i], 0., dt);
-            } else {
-                meter.peak_db = -120.;
-                let _ = meter.step(0., 0., dt);
-            }
-        }
+        self.reset_clips(reset_gen);
+        self.sample(peaks, playing);
         let falls = self
             .meters
             .iter()

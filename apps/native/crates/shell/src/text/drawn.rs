@@ -21,7 +21,7 @@ pub struct TextField {
     kind: TextKind,
     tokens: pm_design::Tokens,
     label: RefCell<SharedString>,
-    value: String,
+    pub(super) value: String,
     editor: Editor,
     focus: FocusHandle,
     editing: bool,
@@ -54,10 +54,10 @@ pub struct TextField {
     host_navigation: Cell<bool>,
     reader: RefCell<Option<NumberReader>>,
     paste_handler: Option<Rc<dyn Fn() -> bool>>,
-    host_value: u64,
-    composer_epoch: Option<u64>,
-    composer_optimistic: bool,
-    submitted: Option<String>,
+    pub(super) host_value: u64,
+    pub(super) composer_epoch: Option<u64>,
+    pub(super) composer_optimistic: bool,
+    pub(super) submitted: Option<String>,
 }
 
 impl EventEmitter<TextEvent> for TextField {}
@@ -407,108 +407,13 @@ impl TextField {
             self.set_value(value, cx);
         }
     }
-    pub fn host_set(&self, revision: u64) -> bool {
-        revision > self.host_value
+    pub(super) fn composer_caret(&mut self, caret: usize, cx: &mut Context<Self>) {
+        self.editor
+            .select(selection(bytes(&self.editor.text, caret..caret)));
+        self.moved(cx);
     }
-    /// Words put in the composer for the person (`metadata.hostValue`): they
-    /// replace the draft mid-edit, with the caret (UTF-16) after what was put.
-    pub fn put_in_composer(
-        &mut self,
-        value: &str,
-        epoch: u64,
-        revision: u64,
-        caret: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        self.composer_epoch = Some(epoch);
-        self.submitted = None;
-        self.composer_optimistic = false;
-        self.set_value_from_host(value, revision, cx);
-        if let Some(caret) = caret {
-            self.editor
-                .select(selection(bytes(&self.editor.text, caret..caret)));
-            self.moved(cx);
-        }
-    }
-    /// Send and Return sample the same editor. Marked input belongs to
-    /// the input method until the person commits it.
-    pub fn composer_submission(&mut self) -> Option<String> {
-        if self.editor.marked.is_some() {
-            return None;
-        }
-        let text = self.editing_text();
-        self.submitted = Some(text.clone());
-        Some(text)
-    }
-
-    pub fn composer_epoch(&self) -> Option<u64> {
-        self.composer_epoch
-    }
-
-    pub fn set_composer_value(
-        &mut self,
-        value: &str,
-        epoch: u64,
-        sending: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let previous = self.composer_epoch.replace(epoch);
-        if let Some(sending) = sending {
-            if !self.composer_optimistic
-                && self.editor.marked.is_none()
-                && self.editor.text == sending
-            {
-                self.composer_optimistic = true;
-                self.replace_text(value, cx);
-            }
-            return;
-        }
-        if std::mem::take(&mut self.composer_optimistic) {
-            self.submitted = None;
-            if self.editor.marked.is_none() {
-                let editing = self.editing_text();
-                if editing.is_empty() {
-                    self.replace_text(value, cx);
-                } else {
-                    // New input during submission belongs to the next draft.
-                    // Report it against the current epoch.
-                    cx.emit(TextEvent::Changed(editing));
-                }
-            }
-            return;
-        }
-        if !self.is_editing() {
-            if self.value != value {
-                self.editor = Editor::new(value);
-                self.value = value.into();
-                cx.notify();
-            }
-            self.submitted = None;
-            return;
-        }
-        if !previous.is_some_and(|previous| previous < epoch) {
-            return;
-        }
-        let editing = self.editing_text();
-        let Some(sent) = self.submitted.take() else {
-            if editing.is_empty() && !value.is_empty() && self.editor.marked.is_none() {
-                self.replace_text(value, cx);
-            }
-            return;
-        };
-        if editing == sent && self.editor.marked.is_none() {
-            self.replace_text(value, cx);
-        } else if self.editor.marked.is_none() {
-            // The person typed while the send was being admitted. Preserve
-            // that input and publish it against the newly opened draft.
-            let draft = if value.is_empty() {
-                editing.strip_prefix(&sent).unwrap_or(&editing)
-            } else {
-                &editing
-            };
-            self.replace_text(draft, cx);
-            cx.emit(TextEvent::Changed(draft.to_owned()));
-        }
+    pub(super) fn set_editor_value(&mut self, value: &str) {
+        self.editor = Editor::new(value);
     }
 }
 

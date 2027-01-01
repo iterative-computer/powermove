@@ -1313,6 +1313,7 @@ impl Backend for Pass {
         x: f32,
         y: f32,
     ) -> Result<Option<pm_render::scene3d::provider::SurfaceHit>, String> {
+        let _drawing = crate::drawing::begins();
         self.prepared_materials = None;
         self.prepare_materials(request, tier)?;
         self.service
@@ -1357,6 +1358,7 @@ impl Backend for Pass {
         Pass::counters(self)
     }
     fn lay_out(&mut self, request: &SceneRequest, tier: Tier) -> Result<Vec<pm_render::LayerFailure>, String> {
+        let _drawing = crate::drawing::begins();
         let request = &self.traced(request, tier)?;
         self.prepare(request, tier)?;
         self.source.scene(request)?;
@@ -1369,6 +1371,7 @@ impl Backend for Pass {
         tier: Tier,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<wgpu::Texture, String> {
+        let _drawing = crate::drawing::begins();
         self.render_texture(layer, request, tier, encoder)
     }
     fn render_layers(
@@ -1378,6 +1381,7 @@ impl Backend for Pass {
         tier: Tier,
         _encoder: &mut wgpu::CommandEncoder,
     ) -> Result<Option<wgpu::Texture>, String> {
+        let _drawing = crate::drawing::begins();
         self.render_layers_texture(layers, request, tier)
     }
     fn render_exposure(
@@ -1386,6 +1390,7 @@ impl Backend for Pass {
         requests: &[SceneRequest],
         tier: Tier,
     ) -> Result<Option<wgpu::Texture>, String> {
+        let _drawing = crate::drawing::begins();
         self.render_exposed_texture(layers, requests, tier)
     }
     fn joins(&mut self, layers: &[&str], request: &SceneRequest, tier: Tier) -> bool {

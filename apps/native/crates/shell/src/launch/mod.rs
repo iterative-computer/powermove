@@ -25,6 +25,27 @@ pub type Gate = Box<dyn FnOnce(Finish, &mut App)>;
 /// Files and `powermove://` links LaunchServices hands the app (Finder, the
 /// Dock icon, `open`), as absolute URL strings, in arrival order.
 pub type OpenUrls = Rc<dyn Fn(Vec<String>, &mut App)>;
+
+/// A cold start delivers its documents before `run`'s callback: listen
+/// first, hand them over once the app exists.
+fn listen_for_urls(app: &Application) -> async_channel::Receiver<Vec<String>> {
+    let (urls_tx, urls_rx) = async_channel::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        let _ = urls_tx.try_send(urls);
+    });
+    urls_rx
+}
+fn open_pending_urls(urls_rx: async_channel::Receiver<Vec<String>>, open_urls: Option<OpenUrls>, cx: &mut App) {
+    if let Some(open_urls) = open_urls {
+        cx.spawn(async move |cx| {
+            while let Ok(urls) = urls_rx.recv().await {
+                cx.update(|cx| open_urls(urls, cx));
+            }
+        })
+        .detach();
+    }
+}
+
 /// Development builds: a review's `press:` holds the button until its
 /// `release:` (the real button is up while a background review drags).
 static REVIEW_HELD: std::sync::atomic::AtomicBool =

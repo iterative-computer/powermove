@@ -7,7 +7,7 @@ use std::sync::{atomic::AtomicU32, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, SupportedBufferSize};
 
 mod transition;
@@ -15,12 +15,6 @@ pub(crate) use transition::Transition;
 
 use super::*;
 use crate::clock::host_now_us;
-
-fn device() -> Result<cpal::Device> {
-    cpal::default_host()
-        .default_output_device()
-        .ok_or_else(|| AudioError::Device("no output device".into()))
-}
 
 fn error(e: cpal::Error) -> AudioError {
     AudioError::Device(e.to_string())
@@ -38,8 +32,7 @@ fn presentation(now_us: u64, ts: cpal::OutputStreamTimestamp) -> u64 {
 }
 
 pub fn default_output_info() -> Result<DeviceInfo> {
-    let device = device()?;
-    let config = device.default_output_config().map_err(error)?;
+    let (device, config) = default_device_config()?;
     Ok(DeviceInfo {
         name: device.description().map_err(error)?.name().to_owned(),
         sample_rate: config.sample_rate(),
@@ -152,7 +145,7 @@ struct Output<F> {
 
 impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
     fn connect(&self, id: u32) -> Result<cpal::Stream> {
-        let device = device()?;
+        let (device, supported) = default_device_config()?;
         let channels = self.info.channels;
         let config = cpal::StreamConfig {
             channels: channels as u16,
@@ -162,10 +155,7 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
                 n => BufferSize::Fixed(n),
             },
         };
-        let format = device
-            .default_output_config()
-            .map_err(error)?
-            .sample_format();
+        let format = supported.sample_format();
         let mut scratch = match format {
             SampleFormat::F32 => Vec::new(),
             SampleFormat::I16 | SampleFormat::I24 | SampleFormat::I32 | SampleFormat::U16 => {

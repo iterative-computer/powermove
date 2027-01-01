@@ -304,12 +304,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut binding = None::<pm_engine_service::layers::OutputBinding>;
     let mut bound_layer = None;
     let weak = entity.downgrade();
-    // The viewer's last status line shown (an error, or what a frame leaves
-    // out): set when it changes, cleared only while no other message
-    // replaced it.
-    let mut shown = None::<String>;
-    let mut extension_notice = ExtensionNotice::default();
-    let mut studio_status = None;
+    let mut updates = ViewerUpdates::default();
     let mut measured = None::<((f32, f32), Slot)>;
     let mut last_playhead_style = None::<(pm_design::Playhead, u32, u64)>;
     // Where the open edit's timeline has its time, from the panel's corner.
@@ -411,17 +406,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     p.show(!crate::panels::ghost_shows(v, "viewer"));
                 }
                 if !film {
-                    let next_studio_status = (
-                        status.studio_render, status.refine_progress, status.export_estimate.clone(),
-                        status.effective_quality.to_bits(),
-                    );
-                    if studio_status.as_ref()!=Some(&next_studio_status) {
-                        studio_status=Some(next_studio_status);
-                        v.update_builtins(cx);
-                    }
-                    v.tell_presented(status.frame.as_ref());
-                    v.settle_gizmos(status.frame.as_ref());
-                    v.watch_still(status.frame.as_ref(), cx);
+                    updates.frame(status, v, cx);
                     // The front window's restored project is on screen: the
                     // other restored windows open theirs now.
                     if status.frame.as_ref().is_some_and(|f| v.published.as_ref().is_some_and(|p| p.snapshot.doc_id == f.stamp.doc_id)) {
@@ -431,40 +416,12 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         placeholder = None;
                         crate::diag::line(serde_json::json!({"placeholder": "first frame"}));
                     }
-                    if !status.layer_failures.is_empty() {
-                        let contributions = v.extensions.host.as_ref().and_then(|host| host.contributions());
-                        record_layer_failures(&mut v.errors.borrow_mut(), &status.layer_failures, |failure| {
-                            layer_failure_source(failure, v.published.as_deref(), contributions.as_deref())
-                        });
-                    }
+                    report_layer_failures(status, v);
                 }
                 // Run through the audio-start wait too: its vsync phase places the start.
                 link.set_paused(!status.wants_display);
                 if !film {
-                    // One readable line; a longer report goes to Window ▸ Error Log.
-                    let line=status.error.as_ref().map(|e|{
-                        let (first,rest)=e.split_once('\n').unwrap_or((e,""));
-                        if rest.trim().is_empty() { format!("Viewer: {first}") } else {
-                            crate::error_log::shared(cx).borrow_mut().push("Viewer",e);
-                            format!("Viewer: {first} Details are in Window ▸ Error Log.")
-                        }
-                    }).or_else(|| extension_notice.line(status))
-                        .or_else(|| failures_line(status, v.published.as_deref()))
-                        .or_else(|| status.notice());
-                    if line!=shown {
-                        // Layers newly left out (or back): Properties marks them.
-                        v.update_builtins(cx);
-                        match &line {
-                            Some(text)=>{v.message=text.clone();cx.notify();}
-                            None if shown.as_ref()==Some(&v.message)=>{v.message.clear();cx.notify();}
-                            None=>{}
-                        }
-                        shown=line;
-                    }
-                    let time = status.clock.map_or(0., |clock| {
-                        clock.media_time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64
-                    });
-                    v.tick_builtins_at(sample.playing, time, cx);
+                    updates.say(&sample, v, cx);
                 }
                 let scale=v.host.borrow().window.backingScaleFactor();
                 let mut playing_now = sample.playing;
@@ -496,85 +453,19 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         if !playing_now {
                             let expected = last_activity_gen;
                             let gen_ref = activity_gen.clone();
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor()
-                                    .timer(std::time::Duration::from_secs(3))
-                                    .await;
-                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
-                                    return;
-                                }
-                                let _ = this.update(cx, |v, _| {
-                                    if v.playing() {
-                                        return;
-                                    }
-                                    if let Some(runtime) = &v.builtins.runtime {
-                                        runtime.memory_pressure();
-                                    }
-                                    if let Some(host) = &v.extensions.host {
-                                        host.memory_pressure();
-                                    }
-                                    pm_engine_service::memory::pressure_relief();
-                                });
-                            })
-                            .detach();
+                            rest_when_idle(gen_ref, expected, cx);
                         }
                     }
                     if !film && last_playing_event != Some(playing_now) {
                         last_playing_event = Some(playing_now);
-                        if let Some(runtime) = &v.builtins.runtime {
-                            let seconds = clock.media_time.get() as f64
-                                / pm_protocol::common::TICKS_PER_SECOND as f64;
-                            runtime.emit_event(
-                                "playback",
-                                &serde_json::json!({
-                                    "playing": playing_now,
-                                    "time": seconds,
-                                    "rate": clock.rate.num as f64 / clock.rate.den.max(1) as f64,
-                                }),
-                            );
-                        }
+                        playback_event(v, &clock, playing_now);
                         if !playing_now {
                             let expected = last_activity_gen;
                             let gen_ref = activity_gen.clone();
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor()
-                                    .timer(std::time::Duration::from_secs(3))
-                                    .await;
-                                if gen_ref.load(std::sync::atomic::Ordering::Acquire) != expected {
-                                    return;
-                                }
-                                let _ = this.update(cx, |v, _| {
-                                    if v.playing() {
-                                        return;
-                                    }
-                                    if let Some(runtime) = &v.builtins.runtime {
-                                        runtime.memory_pressure();
-                                    }
-                                    if let Some(host) = &v.extensions.host {
-                                        host.memory_pressure();
-                                    }
-                                    pm_engine_service::memory::pressure_relief();
-                                });
-                            })
-                            .detach();
+                            rest_when_idle(gen_ref, expected, cx);
                         }
                     }
-                    // The playhead for extensions (`events.on("time")`): about
-                    // thirty times a second while it moves, and wherever it
-                    // lands when stopped, so a panel never polls for it.
-                    let seconds = clock.media_time.get() as f64
-                        / pm_protocol::common::TICKS_PER_SECOND as f64;
-                    let due = match last_time_event {
-                        None => true,
-                        Some((at, when)) => {
-                            (seconds - at).abs() > 1e-6
-                                && (!playing_now || when.elapsed() >= std::time::Duration::from_millis(33))
-                        }
-                    };
-                    if due && !film && let Some(runtime) = &v.builtins.runtime {
-                        last_time_event = Some((seconds, std::time::Instant::now()));
-                        runtime.emit_event("time", &serde_json::json!({ "time": seconds, "playing": playing_now }));
-                    }
+                    time_event(v, &clock, playing_now, film, &mut last_time_event);
                     // Playing, the head and timecode show the time at the vsync this
                     // tick lands on. A sample's own time only moves when a new one
                     // arrives, so a late sample held the head a frame, then jumped two.
@@ -747,13 +638,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         }
                         if let Some(m)=&mut audio_meter {
                             if let Some(t)=&timeline {
-                                let covered = geometry.zip(t.read(cx).audio_meter_place()).is_some_and(|((r, y), place)| {
-                                    let area = gpui::Bounds::new(
-                                        gpui::point(gpui::px(r.x + place.x as f32), gpui::px(r.y + y + place.y as f32)),
-                                        gpui::size(gpui::px(place.width as f32), gpui::px(place.height as f32)),
-                                    );
-                                    v.builtins.views.get("timeline").is_some_and(|view| view.read(cx).head_control_over(area))
-                                });
+                                let covered = meter_covered(v, t, geometry, cx);
                                 t.update(cx, |t, cx| {
                                     t.set_native_audio_meter(true);
                                     t.set_audio_meter_covered(covered, cx);
@@ -765,11 +650,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                                 let place = geometry.zip(meter_rect).map(|((r, y), rect)| {
                                     (r.x as f64 + rect.x, (r.y + y) as f64 + rect.y)
                                 });
-                                let peaks = status.levels.as_ref().map(|l| {
-                                    std::array::from_fn(|i| {
-                                        l.master.peak.get(i).or(l.master.peak.first()).copied().unwrap_or(0.) as f64
-                                    })
-                                });
+                                let peaks = meter_peaks(status);
                                 m.update(place, height, peaks, playing, reset_gen);
                             } else {
                                 m.hide();

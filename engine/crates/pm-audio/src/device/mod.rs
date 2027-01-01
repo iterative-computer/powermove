@@ -15,6 +15,24 @@ pub(crate) mod linux;
 #[cfg(all(target_os = "linux", feature = "output"))]
 pub use linux::{default_output_info, default_output_state};
 
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "output")))]
+fn device() -> Result<cpal::Device> {
+    use cpal::traits::HostTrait;
+    let host = cpal::default_host();
+    host.default_output_device()
+        .ok_or_else(|| AudioError::Device("no output device".into()))
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "output")))]
+fn default_device_config() -> Result<(cpal::Device, cpal::SupportedStreamConfig)> {
+    use cpal::traits::DeviceTrait;
+    let device = device()?;
+    let config = device
+        .default_output_config()
+        .map_err(|e| AudioError::Device(e.to_string()))?;
+    Ok((device, config))
+}
+
 /// What the default output device reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {

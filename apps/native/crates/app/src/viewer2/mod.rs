@@ -332,6 +332,54 @@ pub fn command_action(command: &str) -> Option<Action> {
 }
 
 impl Controller {
+    /// The outline and handles: drawn by the app over the picture
+    /// (`gizmo_layer`), on screen with the first picture of the revision
+    /// they show (`gizmo_depicts`), never ahead of it.
+    pub fn set_gizmos(
+        &mut self,
+        lines: Vec<OverlayLine>,
+        at: Option<crate::gizmo_layer::Placement>,
+    ) {
+        #[cfg(target_os = "macos")]
+        let Some((bare, parent, scale)) = self.gizmo_parent() else {
+            return;
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (bare, parent, scale) = (self.bare_picture, self.playback_wake.as_ref(), 1.);
+        // Of the playhead as it stands. The skimmer's picture is of another
+        // time, and one the playhead has left never comes.
+        let start = |seconds: f64| crate::session::frame_start_at(self.rate, seconds);
+        let time = self.gizmo_time.filter(|_| self.skimming.at.is_none()).and_then(start).filter(|time| start(self.sought()) == Some(*time));
+        self.gizmo_lock.attach(parent);
+        self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
+            depicts: if at.is_some() {
+                self.gizmo_depicts
+            } else {
+                crate::gizmo_layer::Depicts::Now
+            },
+            time,
+            lines: if bare { Vec::new() } else { lines },
+            marks: if bare { Vec::new() } else { self.gizmo_marks.clone() },
+            at,
+            scale,
+            since: std::time::Instant::now(),
+        });
+    }
+    /// The picture on screen finished: outlines waiting for it (or an
+    /// earlier one) that its present didn't take show now; one waiting past
+    /// `GIZMO_WAIT_AT_MOST` (a failed frame, a hidden viewer) shows anyway.
+    pub fn settle_gizmos(&self, frame: Option<&pm_engine_service::FrameReport>) {
+        if let Some(frame) = frame {
+            self.gizmo_lock.retired(frame.stamp.revision, frame.time.get());
+        }
+        if self
+            .gizmo_lock
+            .waiting_since()
+            .is_some_and(|since| since.elapsed() >= GIZMO_WAIT_AT_MOST)
+        {
+            self.gizmo_lock.flush();
+        }
+    }
     pub fn viewer_action(&mut self, action: Action, cx: &mut Context<Self>) {
         match action {
             Action::Output(mode) => self.set_output_mode(mode, cx),
