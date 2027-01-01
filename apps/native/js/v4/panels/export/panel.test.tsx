@@ -1529,7 +1529,7 @@ test("off the Mac nothing speaks of a Mac", async () => {
   seed.run = { phase: "done", path: "/tmp/film.mp4" };
   const f = await mounted(seed);
   const said = JSON.stringify([...f.root.host.nodes.values()].map((n) => n.props));
-  expect(said).toContain("Show in Files");
+  expect(said).toContain("Show in Folder");
   expect(said).not.toMatch(/\bMac\b|in Finder|Touch ID/);
   await f.root.dispose();
 });
