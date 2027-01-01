@@ -66,6 +66,8 @@ enum Msg {
     /// The screens, as the first window finds them.
     #[cfg(not(target_os = "macos"))]
     Screens(u32, f32, &'static str),
+    #[cfg(target_os = "linux")]
+    Noticed,
     /// Raw return addresses and a scrubbed location, from the panic hook,
     /// which waits on the sender until the record is on disk.
     Panic(Vec<u64>, Option<(String, u32)>, i64, u64, SyncSender<()>),
@@ -183,6 +185,11 @@ pub fn set_active(active: bool) {
     if active {
         send(Msg::Wake);
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn noticed() {
+    send(Msg::Noticed);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -472,6 +479,11 @@ impl Worker {
                 self.supers.insert("display_count".into(), count.into());
                 self.supers.insert("display_max_scale".into(), scale.into());
                 self.supers.insert("display_server".into(), server.into());
+            }
+            #[cfg(target_os = "linux")]
+            Msg::Noticed => {
+                self.state.noticed = true;
+                self.save();
             }
             Msg::Identify(id, g) if self.current(g) => self.identify(id),
             Msg::Panic(addrs, location, at, g, written) if self.current(g) => {
