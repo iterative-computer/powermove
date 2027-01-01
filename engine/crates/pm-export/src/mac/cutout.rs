@@ -56,6 +56,8 @@ pub struct Cutout {
 const INSIDE: u8 = 128;
 /// Less than this share of the picture is no subject.
 const NOTHING: f64 = 0.002;
+/// How sure Vision has to be that someone is a person.
+const SURE: f32 = 0.5;
 /// Above this many frames a second, every other frame takes a mask between
 /// its neighbours': so little moves in that time that finding the subject in
 /// each only takes twice as long.
@@ -63,6 +65,21 @@ const FAST: f64 = 45.0;
 
 fn fail(what: &str, detail: impl std::fmt::Display) -> Error {
     Error::Encode(format!("{what}: {detail}"))
+}
+
+/// Nothing in the `shot` or `picture` is a subject.
+fn nothing_found(what: &str) -> Error {
+    Error::InvalidSpec(format!("nothing in the {what} stands out enough to cut out"))
+}
+
+/// Why a cutout failed, as a sentence for the person who asked for it.
+pub fn reason(error: &Error) -> String {
+    let what = match error {
+        Error::InvalidSpec(what) | Error::Encode(what) => what.clone(),
+        other => other.to_string(),
+    };
+    let mut letters = what.trim_end_matches([':', ' ', '.']).chars();
+    letters.next().map_or(String::new(), |first| format!("{}{}.", first.to_uppercase(), letters.as_str()))
 }
 
 fn av<T>(constant: Option<&'static T>) -> &'static T
@@ -170,6 +187,34 @@ struct Finder {
     request: Retained<AnyObject>,
     /// Keeps what it saw in the last frame, which steadies people's edges.
     sequence: Retained<AnyObject>,
+}
+
+/// Whether a person is in `frame`. The mask of people can't say: asked about
+/// a parrot, it keeps half of it.
+fn shows_people(frame: &PixelBuffer, orientation: u32) -> Result<bool, Error> {
+    let buffer: &CVPixelBuffer = &frame.0;
+    let bodies = vision(c"VNDetectHumanRectanglesRequest")?;
+    let faces = vision(c"VNDetectFaceRectanglesRequest")?;
+    let requests = NSArray::from_retained_slice(&[bodies.clone(), faces.clone()]);
+    let handler = vision(c"VNSequenceRequestHandler")?;
+    let mut error: *mut NSError = std::ptr::null_mut();
+    let ok: Bool = unsafe {
+        objc2::msg_send![&*handler, performRequests: &*requests,
+            onCVPixelBuffer: buffer, orientation: orientation, error: &mut error]
+    };
+    if !ok.as_bool() {
+        let detail = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+        return Err(fail("finding the subject", detail.unwrap_or_default()));
+    }
+    Ok([bodies, faces].iter().any(|request| {
+        let found: Option<Retained<NSArray<AnyObject>>> = unsafe { objc2::msg_send![&**request, results] };
+        found.is_some_and(|found| {
+            found.iter().any(|one| {
+                let sure: f32 = unsafe { objc2::msg_send![&*one, confidence] };
+                sure >= SURE
+            })
+        })
+    }))
 }
 
 impl Finder {
@@ -445,7 +490,11 @@ impl Writer {
     }
 
     fn error(&self) -> Error {
-        let detail = unsafe { self.writer.error() }.map(|e| cf::describe(&e));
+        let detail = unsafe { self.writer.error() }.map(|e| {
+            // The reason names the code underneath.
+            let why = e.localizedFailureReason().map(|why| format!(". {why}")).unwrap_or_default();
+            format!("{}{why}", e.localizedDescription())
+        });
         fail("writing the cutout", detail.unwrap_or_default())
     }
 
@@ -503,6 +552,21 @@ pub fn cut_out(
     done
 }
 
+/// Which of the `tail` times get an empty frame: those after the last picture,
+/// `drawn`, and before the video's end, each after the one before. A picture
+/// that is the video's last gets none; a second sample at its time, or an
+/// earlier one, fails the whole movie.
+fn empties<T>(tail: [(T, f64); 2], drawn: f64, length: f64) -> impl Iterator<Item = T> {
+    let mut after = drawn;
+    tail.into_iter().filter_map(move |(at, seconds)| {
+        let fits = seconds > after + 1e-3 && seconds < length - 1e-3;
+        if fits {
+            after = seconds;
+        }
+        fits.then_some(at)
+    })
+}
+
 fn write(
     source: &Path,
     out: &Path,
@@ -511,7 +575,8 @@ fn write(
     progress: &dyn Fn(f64),
     stop: &dyn Fn() -> bool,
 ) -> Result<Cutout, Error> {
-    let (asset, track) = super::reader::video_track(source)?;
+    let (asset, track) = super::reader::video_track(source)
+        .map_err(|_| Error::InvalidSpec("this video’s format can’t be read by macOS".into()))?;
     let whole = unsafe { asset.duration() };
     let length = unsafe { whole.seconds() };
     let (from, to) = (range.0.max(0.0), range.1.min(length));
@@ -533,10 +598,9 @@ fn write(
         Subject::Auto => {
             let middle = (from + to) / 2.0;
             let frame = Reader::new(&asset, &track, read_as, span(middle, to))?.next()?;
-            let people = Finder::new(Subject::Person, turned)?;
             match frame {
-                Some((frame, ..)) if people.mask(&frame)?.coverage() < NOTHING => Subject::Object,
-                _ => Subject::Person,
+                Some((frame, ..)) if shows_people(&frame, turned)? => Subject::Person,
+                _ => Subject::Object,
             }
         }
         known => known,
@@ -610,17 +674,13 @@ fn write(
     };
     let coverage = covered / found as f64;
     if coverage < NOTHING {
-        return Err(Error::InvalidSpec("nothing in the shot stands out enough to cut out".into()));
+        return Err(nothing_found("shot"));
     }
     // Two, as a movie ends a frame after its last sample.
     let tail = [end, unsafe { whole.subtract(gap) }];
-    let mut after = f64::NEG_INFINITY;
-    for at in tail {
-        let seconds = unsafe { at.seconds() };
-        if seconds > after + 1e-3 && seconds < length - 1e-3 {
-            writer.append(&masked(&last, None, deep, &pool)?, at, stop)?;
-            after = seconds;
-        }
+    let drawn = before.map_or(0.0, |at| unsafe { at.seconds() });
+    for at in empties(tail.map(|at| (at, unsafe { at.seconds() })), drawn, length) {
+        writer.append(&masked(&last, None, deep, &pool)?, at, stop)?;
     }
     writer.finish(whole)?;
     Ok(Cutout { path: out.to_path_buf(), frames, subject, coverage })
@@ -629,6 +689,35 @@ fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_cutout_says_why_in_a_sentence() {
+        assert_eq!(reason(&nothing_found("shot")), "Nothing in the shot stands out enough to cut out.");
+        assert_eq!(reason(&fail("reading the video", "Disk full.")), "Reading the video: Disk full.");
+    }
+
+    #[test]
+    fn the_empty_frames_after_a_cutout_never_land_on_its_last_picture() {
+        let times = |tail: [f64; 2], drawn, length| empties(tail.map(|t| (t, t)), drawn, length).collect::<Vec<_>>();
+        // Cut out in the middle of a 10 s video at 10 fps.
+        assert_eq!(times([5.0, 9.9], 4.9, 10.0), [5.0, 9.9]);
+        // Up to its last frame: nothing comes after.
+        assert!(times([10.0, 9.9], 9.9, 10.0).is_empty());
+        // The sound goes on a little longer than the picture.
+        assert_eq!(times([10.0, 9.95], 9.9, 10.05), [10.0]);
+    }
+
+    /// Cut out a real video: `PM_CUTOUT_IN=clip.mov PM_CUTOUT_OUT=new.mov`.
+    #[test]
+    #[ignore = "needs a video"]
+    fn cuts_out_a_video() {
+        let path = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+        let made = cut_out(
+            &path("PM_CUTOUT_IN"), &path("PM_CUTOUT_OUT"), (0.0, f64::INFINITY), Subject::Auto, &|_| {}, &|| false,
+        );
+        println!("{made:?}");
+        made.unwrap();
+    }
 
     #[test]
     fn a_mask_scales_and_turns_with_its_frame() {
