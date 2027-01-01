@@ -57,6 +57,12 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 bytes = "1"
 http-body = "1"
+# Nor a decoder of pictures and clips (pixels_linux.rs): the engine's read them.
+pm-media = { path = "../../../../engine/crates/pm-media" }
+pm-color = { path = "../../../../engine/crates/pm-color" }
+pm-time = { path = "../../../../engine/crates/pm-time" }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+moxcms = "0.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
