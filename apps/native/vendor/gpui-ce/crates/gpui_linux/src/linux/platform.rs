@@ -773,7 +773,22 @@ pub(super) fn open_uri_internal(
     if let Some(uri) = ashpd::Uri::parse(uri).log_err() {
         executor
             .spawn(async move {
-                let mut xdg_open_failed = false;
+                // The portal owns the browser choice. A dismissal must never
+                // trigger a second launch through a different handler.
+                match ashpd::desktop::open_uri::OpenFileRequest::default()
+                    .activation_token(activation_token.clone().map(ashpd::ActivationToken::from))
+                    .send_uri(&uri)
+                    .await
+                    .and_then(|request| request.response())
+                {
+                    Ok(()) | Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => return,
+                    Err(ashpd::Error::PortalNotFound(_)) => {}
+                    Err(error) => {
+                        log::error!("Failed to open with the desktop portal: {error}");
+                        return;
+                    }
+                }
+
                 for mut command in open::commands(uri.to_string()) {
                     if let Some(token) = activation_token.as_ref() {
                         command.env("XDG_ACTIVATION_TOKEN", token);
@@ -784,31 +799,13 @@ pub(super) fn open_uri_internal(
                             Ok(status) if status.success() => return,
                             Ok(status) => {
                                 log::error!("Command {} exited with status: {}", program, status);
-                                xdg_open_failed = true;
                             }
                             Err(e) => {
                                 log::error!("Failed to get status from {}: {}", program, e);
-                                xdg_open_failed = true;
                             }
                         },
                         Err(e) => {
                             log::error!("Failed to open with {}: {}", program, e);
-                            xdg_open_failed = true;
-                        }
-                    }
-                }
-
-                if xdg_open_failed {
-                    match ashpd::desktop::open_uri::OpenFileRequest::default()
-                        .activation_token(activation_token.map(ashpd::ActivationToken::from))
-                        .send_uri(&uri)
-                        .await
-                        .and_then(|e| e.response())
-                    {
-                        Ok(()) => {}
-                        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {}
-                        Err(e) => {
-                            log::error!("Failed to open with dbus: {}", e);
                         }
                     }
                 }
