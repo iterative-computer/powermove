@@ -4222,8 +4222,8 @@ impl TimelineSurface {
         self.model.selected_path_key()
     }
 
-    pub(crate) fn key_focused_path(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(command) = self.model.key_focused_path(self.delegate.time(cx)) else {
+    pub(crate) fn key_focused_path(&mut self, time: f64, cx: &mut Context<Self>) -> bool {
+        let Some(command) = self.model.key_focused_path(time) else {
             return false;
         };
         self.queue.push_back(Job::Apply(command));
