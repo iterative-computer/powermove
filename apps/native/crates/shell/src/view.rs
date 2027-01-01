@@ -6404,7 +6404,8 @@ impl Editor {
             let native_id = self
                 .integration
                 .as_ref()
-                .filter(|i| i.native_panel(&id, cx))
+                // No layer under the window holds one off the Mac.
+                .filter(|i| cfg!(target_os = "macos") && i.native_panel(&id, cx))
                 .map(|i| i.native_panel_id(&id, cx))
                 .filter(|surface| {
                     (surface == &id || !self.panel_order.contains(surface))
