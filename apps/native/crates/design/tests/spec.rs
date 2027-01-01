@@ -903,9 +903,7 @@ const ROLES: &[(&str, &str)] = &[
     ("metrics.comp_tab_close", "Composition tab close button width"),
     ("metrics.comp_tab_gap", "Gap between composition tabs"),
     ("metrics.comp_tab_content_gap", "Gap between composition tab label and close button"),
-    ("metrics.export_job_row", "Two-line export job row height"),
-    ("metrics.export_job_progress_width", "Inline export job progress width"),
-    ("metrics.export_job_progress_height", "Inline export job progress stroke"),
+    ("metrics.progress_ring_stroke", "Progress ring stroke"),
     (
         "metrics.sheet_body_max",
         "Tallest sheet option body before it scrolls",

@@ -3848,10 +3848,9 @@ fn add_items(popup: &NSPopUpButton, options: &[Value]) {
 /// A row's second line (a quality's promise, a sky's look): the menu item's
 /// own subtitle, under its title, as in System Settings.
 fn subtitle(item: &NSMenuItem, option: &Value) {
-    let Some(detail) = option.get("detail").and_then(Value::as_str) else {
-        return;
-    };
-    let _: () = unsafe { msg_send![item, setSubtitle: &*NSString::from_str(detail)] };
+    // A row that has lost its line (a check that is done) loses it here too.
+    let detail = option.get("detail").and_then(Value::as_str).map(NSString::from_str);
+    let _: () = unsafe { msg_send![item, setSubtitle: detail.as_deref()] };
 }
 /// Rows marked `checked` show a checkmark: a pull-down that reports several
 /// settings at once (the viewer's collapsed 3D menu).

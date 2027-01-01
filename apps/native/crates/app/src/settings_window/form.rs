@@ -160,11 +160,11 @@ impl Page {
             Self::Export => "export",
         }
     }
-    /// The node whose children the form shows.
-    fn root(self) -> &'static str {
+    /// The node whose children the form shows: the sheet marks it.
+    fn shows(self, node: &Node) -> bool {
         match self {
-            Self::Settings => "settings.detail",
-            Self::Export => crate::export_form::PAGE,
+            Self::Settings => semantic(node) == Some("settings.detail"),
+            Self::Export => crate::v4_compile::is_form(node),
         }
     }
     /// Room above the first card and under the last.
@@ -199,6 +199,8 @@ pub(crate) struct Form {
     scroll_observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     lazy_groups: Vec<Id>,
     app_icon: agent_app_icons::AppIcon,
+    /// The node shown: another one starts at its top.
+    shown: Option<Id>,
 }
 
 impl Drop for Form {
@@ -305,6 +307,7 @@ impl Form {
             scroll_observers,
             lazy_groups: Vec::new(),
             app_icon: agent_app_icons::installed_app_icon,
+            shown: None,
         }
     }
 
@@ -464,7 +467,13 @@ impl Form {
         let detail = surface
             .nodes()
             .values()
-            .find(|node| semantic(node) == Some(self.of.root()));
+            .find(|node| self.of.shows(node));
+        if let Some(id) = detail.map(|node| node.id)
+            && self.shown.replace(id).is_some_and(|before| before != id)
+            && self.of == Page::Export
+        {
+            self.scroll.contentView().scrollToPoint(NSPoint::new(0., 0.));
+        }
         let prev_revision = self
             .publication
             .as_ref()
@@ -3266,7 +3275,7 @@ impl Render<'_, '_> {
             Widget::Control(control) => {
                 let (kind, value, options) = control_value(self.surface, node, component);
                 control.update(&value, &options, disabled(node));
-                if matches!(kind, Some(Kind::Push)) && layout != "detailChevron" {
+                if matches!(kind, Some(Kind::Push)) && !matches!(layout, "detailChevron" | "rowAction") {
                     let title = button_title(self.surface, node);
                     control.set_title(&title);
                     if !created {
@@ -3735,6 +3744,20 @@ impl Render<'_, '_> {
             constraints(&[
                 button.widthAnchor().constraintEqualToConstant(20.),
                 button.heightAnchor().constraintEqualToConstant(20.),
+            ]);
+        }
+        // What a row does, as its symbol alone: its tip and its name say it.
+        if layout(node) == "rowAction"
+            && let Some(button) = view.downcast_ref::<NSButton>()
+        {
+            button.setBordered(false);
+            button.setTitle(&NSString::from_str(""));
+            button.setImagePosition(NSCellImagePosition::ImageOnly);
+            button.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            let side = pm_shell::scale().metrics.hit as f64;
+            constraints(&[
+                button.widthAnchor().constraintEqualToConstant(side),
+                button.heightAnchor().constraintEqualToConstant(side),
             ]);
         }
         // A filter field's width is its line's (`line_frames`).
