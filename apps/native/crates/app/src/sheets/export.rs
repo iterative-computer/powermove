@@ -94,6 +94,11 @@ impl Card for ExportCard {
         }
     }
 }
+/// As tall as what is in it, in the very frame that lays it out; where that is
+/// more than `most` its settings scroll.
+pub(crate) fn ground(most: Size<Pixels>, body: AnyElement) -> Div {
+    div().w(most.width).max_h(most.height).flex().flex_col().child(body)
+}
 /// More than any window has.
 const STOPS: usize = 500;
 
@@ -109,27 +114,24 @@ impl Render for ExportCard {
         let (tokens, fits, body) = self.owner.update(cx, |v, cx| {
             let t = v.surface_tokens(PANEL);
             let m = t.metrics;
-            let edge = 2. * t.space.lg;
-            let view = v.builtins.views.get(PANEL).map(|view| view.read(cx));
-            let tall = view.map_or(0., |view| view.sheet_height.get().0);
-            let tall = if tall > 0.5 { tall } else { m.settings_height };
-            let height = tall.min(super::room(window, &t));
+            let room = super::room(window, &t);
             let bounds = pm_shell::layout::Rect {
                 x: 0.,
                 y: 0.,
-                w: m.sheet_width_wide.min(wide - edge),
-                h: height + m.header,
+                w: m.sheet_width_wide.min(wide - 2. * t.space.lg),
+                h: room + m.header,
             };
             // Closed, the panel has nothing more to draw: nor has its card.
             let body = open.then(|| v.builtin_panel(PANEL, bounds, window, cx)).flatten();
-            (t, size(px(bounds.w), px(height)), body)
+            (t, size(px(bounds.w), px(room)), body)
         });
         self.tokens = tokens;
         let t = &self.tokens;
-        if !open {
+        // Nor has it a card before its panel has something to show.
+        let Some(body) = body else {
             return div().into_any_element();
-        }
-        div()
+        };
+        ground(fits, body)
             .id("export-sheet")
             .track_focus(&self.focus)
             .role(Role::Dialog)
@@ -141,12 +143,9 @@ impl Render for ExportCard {
                     this.answer(&e.keystroke, window, cx);
                 }
             }))
-            .w(fits.width)
-            .h(fits.height)
             .corner(t, t.radius.xl)
             .bg(rgb(t.colors.panel))
             .elevated(t, Elevation::Sheet)
-            .children(body)
             .into_any_element()
     }
 }

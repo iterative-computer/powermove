@@ -21,27 +21,14 @@ pub(crate) struct ExportForm {
 /// Where the settings stand among the sheet's own parts.
 pub(crate) struct Place {
     owner: WeakEntity<Controller>,
-    /// How tall all of them are: the sheet shows as much as it has room for.
-    pub tall: f32,
 }
 impl Render for Place {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let place = cx.weak_entity();
         let form = self.owner.update(cx, |v, cx| {
             let tokens = base_tokens(&v.host.borrow().tokens);
-            let form = &mut v.builtins.export_form.as_mut()?.form;
-            // As the last frame laid it out: a new height asks for a frame.
-            let tall = form.height();
-            cx.defer(move |cx| {
-                let _ = place.update(cx, |place, cx| {
-                    if tall > 0. && place.tall != tall {
-                        place.tall = tall;
-                        cx.notify();
-                    }
-                });
-            });
-            Some(form.render(&tokens, window, cx))
+            Some(v.builtins.export_form.as_mut()?.form.render(&tokens, window, cx))
         });
+        // As tall as its rows, less where the sheet has no room for them all.
         div().size_full().flex().flex_col().children(form.ok().flatten())
     }
 }
@@ -54,7 +41,7 @@ impl Controller {
         }
         if self.builtins.export_form.is_none() {
             let owner = cx.weak_entity();
-            let place = cx.new(|_| Place { owner, tall: pm_shell::scale().metrics.sheet_body_max });
+            let place = cx.new(|_| Place { owner });
             self.builtins.natives.views.borrow_mut().insert(PAGE.into(), place.clone().into());
             self.builtins.export_form = Some(ExportForm { form: Form::new(Page::Export), place });
         }

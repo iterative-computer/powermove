@@ -2163,6 +2163,77 @@ fn a_reopened_sheet_shows_what_was_published_while_it_was_closed(cx: &mut TestAp
     });
 }
 
+/// Off the Mac the Export sheet takes the height of what is in it in the same
+/// frame, and in a small window its settings give way, never its buttons.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn the_export_card_fits_its_content_at_once(cx: &mut TestAppContext) {
+    /// Stands for the settings, which scroll (`export_form::Place`).
+    struct Rows(f32);
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let page = div().id("rows").min_h_0().flex().flex_col().overflow_y_scroll();
+            div().size_full().flex().flex_col().child(page.child(div().flex_none().h(px(self.0))))
+        }
+    }
+    struct Over(Entity<SurfaceView>);
+    impl Render for Over {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |v, cx| v.attach(window, cx));
+            let most = size(px(600.), px(crate::sheets::room(window, &tokens())));
+            let body = div().relative().flex().flex_col().min_h_0().child(self.0.clone());
+            div().size_full().child(
+                crate::sheets::export::ground(most, body.into_any_element())
+                    .debug_selector(|| "card".into()),
+            )
+        }
+    }
+    let rig = rig("export", 1);
+    let ticket = rig.runtime.show("export").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ticket.try_take().is_none() {
+        assert!(Instant::now() < deadline, "export realm did not settle");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let natives = Natives::default();
+    let rows = cx.new(|_| Rows(300.));
+    natives.views.borrow_mut().insert(crate::export_form::PAGE.into(), rows.clone().into());
+    let (view, _) = window(cx, &rig, publication(&rig), natives);
+    view.update(cx, |v, _| v.grows = true);
+    let (_, vcx) = cx.add_window_view(|_, _| Over(view.clone()));
+    vcx.simulate_resize(size(px(1000.), px(800.)));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while vcx.debug_bounds("export.footer").is_none() {
+        assert!(Instant::now() < deadline, "the sheet never showed");
+        for p in rig.runtime.take_publications() {
+            view.update(vcx, |v, cx| v.publish(p, cx));
+        }
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut at = |vcx: &mut VisualTestContext, tall: f32| {
+        rows.update(vcx, |rows, cx| {
+            rows.0 = tall;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        ["card", "export.options", "export.footer"].map(|name| bounds(vcx, name))
+    };
+    let [card, options, footer] = at(vcx, 300.);
+    assert_eq!(options.size.height, px(300.));
+    let under = card.bottom() - footer.bottom();
+    assert!(under > px(0.) && under < px(40.), "{under:?} under the buttons");
+    let [shorter, ..] = at(vcx, 120.);
+    assert_eq!(card.size.height - shorter.size.height, px(180.));
+    let [taller, _, footer] = at(vcx, 300.);
+    assert_eq!((taller, taller.bottom() - footer.bottom()), (card, under));
+    vcx.simulate_resize(size(px(1000.), px(320.)));
+    let [card, options, footer] = at(vcx, 400.);
+    assert_eq!(card.size.height, vcx.update(|window, _| px(crate::sheets::room(window, &tokens()))));
+    assert!(options.size.height < px(300.));
+    assert_eq!(card.bottom() - footer.bottom(), under);
+}
+
 /// Cancel reaches the app however the export began: Export Video, the
 /// refusal naming offline clips, Export Without Them, then Cancel while it
 /// renders sends `export.cancel` (the sheet closed and the export ran on).

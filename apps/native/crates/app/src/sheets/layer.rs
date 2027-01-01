@@ -214,22 +214,21 @@ impl Layer {
         window.refresh();
     }
     fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((card, below)) = self.cards.split_last() else { return false };
-        // A sheet's first field asks for the keyboard as it is drawn, which
-        // may be after the question over it did: the topmost has it.
-        let below = below.iter().any(|card| card.focus.contains_focused(window, cx));
-        if below {
+        let Some(card) = self.cards.last() else { return false };
+        // The topmost has the keyboard, except from a menu open over it. It may
+        // be elsewhere: with a card below, whose first field asks for it as it
+        // is drawn, or with a control that is no longer drawn.
+        let stray = !card.focus.contains_focused(window, cx);
+        if stray {
+            if pm_shell::menu_open(window) {
+                return false;
+            }
             card.focus.focus(window, cx);
-        }
-        // An open menu has the keyboard to itself.
-        let own = window.focused(cx).is_none_or(|f| f == self.focus) || card.focus.contains_focused(window, cx);
-        if !own && !below {
-            return false;
         }
         // The window below keeps its shortcuts to itself: only those that
         // edit a field are let through.
         (card.key)(key, window, cx)
-            || below
+            || stray
             || (key.modifiers.secondary() || key.modifiers.alt)
                 && key.key_char.is_none()
                 && !matches!(
@@ -265,5 +264,69 @@ impl Render for Layer {
                     )
             }))
             .child(overlay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Card, Layer};
+    // By name: among all of GPUI's, its `test` would stand for Rust's.
+    use gpui::{
+        App, AppContext, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke, Render,
+        Styled, TestAppContext, Window, div,
+    };
+    use pm_design::Tokens;
+    struct Asks {
+        tokens: Tokens,
+        focus: FocusHandle,
+        heard: Vec<String>,
+    }
+    impl Focusable for Asks {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus.clone()
+        }
+    }
+    impl Render for Asks {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_10().track_focus(&self.focus)
+        }
+    }
+    impl Card for Asks {
+        fn tokens(&self) -> &Tokens {
+            &self.tokens
+        }
+        fn key(&mut self, key: &Keystroke, _: &mut Window, _: &mut Context<Self>) -> bool {
+            self.heard.push(key.key.clone());
+            key.key == "escape"
+        }
+    }
+    /// A tab chosen in the Export sheet took the control in use away, and
+    /// Escape no longer closed the sheet.
+    #[gpui::test]
+    fn keys_reach_the_topmost_card_from_a_control_that_is_gone(cx: &mut TestAppContext) {
+        let (layer, cx) = cx.add_window_view(|window, cx| Layer::new(window.window_handle(), cx));
+        let card = layer.update_in(cx, |layer, window, cx| {
+            let card = cx.new(|cx| Asks {
+                tokens: pm_shell::scale().clone(),
+                focus: cx.focus_handle(),
+                heard: vec![],
+            });
+            layer.push(1, card.clone(), window, cx);
+            card
+        });
+        cx.run_until_parked();
+        let gone = cx.update(|window, cx| {
+            let gone = cx.focus_handle();
+            gone.focus(window, cx);
+            gone
+        });
+        cx.run_until_parked();
+        for (key, taken) in [("escape", true), ("escape", true), ("x", false)] {
+            let key = Keystroke::parse(key).unwrap();
+            assert_eq!(layer.update_in(cx, |layer, window, cx| layer.key(&key, window, cx)), taken);
+            cx.run_until_parked();
+        }
+        card.read_with(cx, |card, _| assert_eq!(card.heard, ["escape", "escape", "x"]));
+        cx.update(|window, _| assert!(!gone.is_focused(window)));
     }
 }

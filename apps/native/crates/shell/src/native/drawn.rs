@@ -71,11 +71,17 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
 }
+/// The window has the keyboard, as far as it last drew. A tab behind another
+/// draws no more and may still think so.
+fn in_front(window: AnyWindowHandle, active: &Cell<bool>) -> bool {
+    let number = tabs::number(window);
+    active.get() && tabs::group_of(number).front == number
+}
 /// The editor windows that are still there, the one in front first.
 fn open<T>(of: impl Fn(&Open) -> Option<T>) -> Vec<T> {
     OPEN.with_borrow_mut(|open| {
         open.retain(|one| one.host.strong_count() > 0);
-        let (front, rest): (Vec<_>, Vec<_>) = open.iter().partition(|one| one.active.get());
+        let (front, rest): (Vec<_>, Vec<_>) = open.iter().partition(|one| in_front(one.window, &one.active));
         front.into_iter().chain(rest).filter_map(of).collect()
     })
 }
@@ -730,7 +736,7 @@ impl Host {
         self.fullscreen.get()
     }
     pub fn is_key(&self) -> bool {
-        self.active.get()
+        in_front(self.window.handle(), &self.active)
     }
     pub fn set_window_id(&self, id: u64) {
         self.id.set(id);
@@ -1050,7 +1056,7 @@ pub fn send_menu_command(name: &str) {
         args: parts.map(serde_json::Value::from).collect(),
         token: None,
     };
-    if let Some(sender) = open(|one| one.active.get().then(|| one.sender.clone())).first() {
+    if let Some(sender) = open(|one| in_front(one.window, &one.active).then(|| one.sender.clone())).first() {
         let _ = sender.try_send(command);
     }
 }
@@ -1113,7 +1119,7 @@ pub fn apply_tabs_mode(tabs: bool) {
 pub fn editor_window_tabbing(_window: &OsWindowRef) {}
 /// The session id of the editor window in front, if one is.
 pub fn front_window_id() -> Option<u64> {
-    open(|one| one.active.get().then(|| one.id.get())).first().copied()
+    open(|one| in_front(one.window, &one.active).then(|| one.id.get())).first().copied()
 }
 /// The session ids of the editor windows open now.
 pub fn live_window_ids() -> Vec<u64> {

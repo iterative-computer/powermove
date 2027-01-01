@@ -3105,6 +3105,11 @@ impl Window {
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
         self.scale_factor = self.platform_window.scale_factor();
+        if self.outer_margin && let Some(margin) = self.client_inset {
+            // X11's desktop hears from us how much of it is there now: none
+            // once the window is maximized.
+            self.platform_window.set_client_inset(margin);
+        }
         self.measure();
         self.display_id = self.platform_window.display().map(|display| display.id());
         self.mouse_position = self.platform_window.mouse_position() - self.origin();
