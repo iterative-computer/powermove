@@ -9,11 +9,11 @@ const SUMMARY = `${HEADLINE}. ${MALLEABLE} Powermove is free and open source (AG
 
 const FACTS = [
   'Powermove is a native Rust and Metal video and motion editor for Apple silicon Macs, with layers, keyframes, easing curves, and GPU effects on a timeline.',
-  'Works with Powermove’s built-in Aero agent (Aerolite plan, $9.99/month, 1,000 AI credits monthly) as well as your own Claude Code or Codex.',
+  'Aerolite is Powermove’s subscription tier for access to included ChatGPT and Anthropic models ($9.99/month, 1,000 AI credits monthly). You can also connect your own Claude Code or Codex account for free.',
   'A deliberately tiny kernel (project store, typed edits, undo, compositor). Panels, effects, transitions, themes, and keymaps are extensions, and the agent can write new ones on the spot.',
   'Extensions can be turned off in Settings and back on when needed. Examples include motion tracking and audio-reactive visuals.',
   'Export MP4, WebM, or ProRes video with audio, still frames, PNG sequences, or a self-contained editable project with every layer and its media.',
-  'Projects, media, and renders stay local on your Mac. Prompts go only to the AI provider you choose.',
+  'Projects, media, and renders stay local on your Mac. For included models, Powermove forwards prompts to the selected model provider. Claude Code and Codex use your own accounts directly.',
   'Free and open source under AGPL-3.0. Runs natively on Apple silicon Macs (M1 and newer).',
 ];
 
@@ -27,6 +27,7 @@ ${FACTS.map((fact) => `- ${fact}`).join('\n')}
 ## Pages
 
 - [Home](${absolute('/')}): ${HEADLINE}. What Powermove is, what it does, and FAQs.
+- [Powermove Quanta](${absolute('/quanta')}): the built-in 3D renderer, its Fast and High modes, and timings against Blender Cycles.
 - [Help center and support](${HELP}): Powermove’s help articles, and Mallo, Powermove’s support agent.
 
 ## Get Powermove

@@ -1,203 +1,123 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { download, stars } from '$lib/download.svelte';
-  import { GITHUB } from '$lib/links';
+  import Download from '@lucide/svelte/icons/download';
+  import { download } from '$lib/download.svelte';
+  import AppPreview from './AppPreview.svelte';
 
-  let dotsCanvas = $state<HTMLCanvasElement | undefined>();
-  let bloomCanvas = $state<HTMLCanvasElement | undefined>();
-
-  onMount(() => {
-    if (!dotsCanvas || !bloomCanvas) return;
-    const dCtx = dotsCanvas.getContext('2d');
-    const bCtx = bloomCanvas.getContext('2d');
-    const stage = dotsCanvas.parentElement;
-    if (!dCtx || !bCtx || !stage) return;
-
-    const fract = (x: number) => x - Math.floor(x);
-    const hash = (x: number, y: number) => fract(Math.sin(x * 12.9898 + y * 78.233) * 43758.5453);
-    const noise = (x: number, y: number) => {
-      const ix = Math.floor(x), iy = Math.floor(y);
-      const fx = x - ix, fy = y - iy;
-      const ux = fx * fx * (3 - 2 * fx);
-      const uy = fy * fy * (3 - 2 * fy);
-      const a = hash(ix, iy);
-      const b = hash(ix + 1, iy);
-      const c = hash(ix, iy + 1);
-      const d = hash(ix + 1, iy + 1);
-      return (a + (b - a) * ux) * (1 - uy) + (c + (d - c) * ux) * uy;
-    };
-    const fbm = (x: number, y: number) => {
-      let qx = x, qy = y, v = 0, amp = 0.5;
-      for (let i = 0; i < 3; i++) {
-        v += amp * noise(qx, qy);
-        qx = qx * 2.03 + 11.7;
-        qy = qy * 2.03 + 11.7;
-        amp *= 0.5;
-      }
-      return v;
-    };
-
-    const GOLD = [255, 210, 122];
-    const ACCENT = [250, 99, 16];
-    const ROSE = [237, 93, 133];
-
-    let W = 728, H = 200, dpr = 2;
-    const PITCH = 6.5;
-    const RADIUS = 1.65;
-
-    function resize() {
-      const rect = stage!.getBoundingClientRect();
-      W = Math.max(320, Math.round(rect.width || 728));
-      H = Math.max(160, Math.round(rect.height || 200));
-      dpr = Math.min(window.devicePixelRatio || 1, 2);
-      dotsCanvas!.width = Math.round(W * dpr);
-      dotsCanvas!.height = Math.round(H * dpr);
-      dCtx!.setTransform(dpr, 0, 0, dpr, 0, 0);
-      bloomCanvas!.width = Math.max(64, Math.round(W / 4));
-      bloomCanvas!.height = Math.max(40, Math.round(H / 4));
-    }
-
-    function drawFrame(age: number) {
-      dCtx!.clearRect(0, 0, W, H);
-      const bw = bloomCanvas!.width, bh = bloomCanvas!.height;
-      bCtx!.clearRect(0, 0, bw, bh);
-
-      const cols = Math.ceil(W / PITCH);
-      const rows = Math.ceil(H / PITCH);
-      const PI2 = Math.PI * 2;
-
-      for (let row = 0; row < rows; row++) {
-        const py = row * PITCH + PITCH * 0.5;
-        const up = 1 - py / H;
-        for (let col = 0; col < cols; col++) {
-          const px = col * PITCH + PITCH * 0.5;
-          const xn = (px / W) * 2.35;
-
-          let swirl = 0, rise = 0;
-          for (let j = 0; j < 4; j++) {
-            const hem =
-              0.14 +
-              0.20 * j +
-              0.11 * Math.sin(xn * (1.55 + 0.65 * j) + age * (0.45 + 0.2 * j) + j * 1.95) +
-              0.08 * (fbm(xn * 1.6 + age * 0.12, j * 3.7) - 0.5);
-            const above = up - hem;
-            const curtain = above < 0
-              ? Math.exp(Math.max(above * 32, -40))
-              : 0.58 * Math.exp(-above * 2.1) + 0.42 * Math.exp(-above * 14);
-            const rays = fbm(xn * 14 + age * 0.22 + j * 5, j * 7 + up * 0.12 - age * 0.03);
-            const r = Math.min(1, Math.max(0, (rays - 0.14) / 0.48));
-            const rs = r * r * (3 - 2 * r);
-            const v =
-              1.65 *
-              curtain *
-              (0.24 + 0.76 * rs) *
-              (0.82 + 0.18 * Math.sin(xn * 9.5 - age * 2.1 + j * 1.3)) *
-              (1 - 0.06 * j);
-            if (v > swirl) {
-              swirl = v;
-              rise = Math.min(1, Math.max(0, above * 2.6));
-            }
-          }
-
-          const s = Math.min(1, Math.max(0, swirl));
-          const alpha = Math.min(1, 0.06 + 0.40 * s + 0.56 * Math.pow(s, 1.65));
-          if (alpha < 0.035) continue;
-
-          const t1 = Math.min(1, rise / 0.38);
-          const t2 = Math.min(1, Math.max(0, (rise - 0.38) / 0.62)) * 0.72;
-          let rr = (GOLD[0] * (1 - t1) + ACCENT[0] * t1) * (1 - t2) + ROSE[0] * t2;
-          let gg = (GOLD[1] * (1 - t1) + ACCENT[1] * t1) * (1 - t2) + ROSE[1] * t2;
-          let bb = (GOLD[2] * (1 - t1) + ACCENT[2] * t1) * (1 - t2) + ROSE[2] * t2;
-          if (s > 0.72) {
-            const hot = ((s - 0.72) / 0.28) * (1 - t1 * 0.7);
-            rr = Math.min(255, rr + hot * 56);
-            gg = Math.min(255, gg + hot * 42);
-            bb = Math.min(255, bb + hot * 26);
-          }
-
-          dCtx!.fillStyle = `rgba(${rr | 0},${gg | 0},${bb | 0},${alpha.toFixed(3)})`;
-          dCtx!.beginPath();
-          dCtx!.arc(px, py, RADIUS, 0, PI2);
-          dCtx!.fill();
-
-          if (s > 0.45) {
-            const ba = Math.min(0.26, Math.pow(s, 1.7) * 0.24);
-            bCtx!.fillStyle = `rgba(${rr | 0},${gg | 0},${bb | 0},${ba.toFixed(3)})`;
-            bCtx!.fillRect((px / W) * bw - 1.5, (py / H) * bh - 1.5, 3, 3);
-          }
-        }
-      }
-    }
-
-    resize();
-    drawFrame(2.1);
-
-    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    let raf = 0;
-    let visible = true;
-    const start = performance.now();
-    let last = 0;
-
-    function tick(now: number) {
-      if (!visible || document.hidden) {
-        raf = 0;
-        return;
-      }
-      if (now - last >= 33) {
-        last = now;
-        drawFrame(2.1 + ((now - start) / 1000) * 0.85);
-      }
-      raf = requestAnimationFrame(tick);
-    }
-
-    function sync() {
-      if (reduced) return;
-      if (visible && !document.hidden) {
-        if (!raf) raf = requestAnimationFrame(tick);
-      } else if (raf) {
-        cancelAnimationFrame(raf);
-        raf = 0;
-      }
-    }
-
-    const observer = new IntersectionObserver(([entry]) => {
-      visible = entry.isIntersecting;
-      sync();
-    });
-    observer.observe(stage);
-    document.addEventListener('visibilitychange', sync);
-    const onResize = () => { resize(); drawFrame(2.1); };
-    window.addEventListener('resize', onResize);
-    sync();
-
-    return () => {
-      if (raf) cancelAnimationFrame(raf);
-      observer.disconnect();
-      document.removeEventListener('visibilitychange', sync);
-      window.removeEventListener('resize', onResize);
-    };
-  });
+  const views = [
+    { name: 'editor', width: 3024, height: 1770 },
+    { name: 'mockup', width: 3024, height: 1770 },
+    { name: 'compositing', width: 3024, height: 1770 },
+    { name: 'grading', width: 3024, height: 1770 },
+    { name: 'lathe', width: 1440, height: 900 },
+    { name: 'virtual-camera', width: 1440, height: 900 },
+    { name: 'storyboard', width: 1440, height: 900 },
+  ];
 </script>
 
-<div class="aurora-stage" aria-hidden="true">
-  <canvas class="aurora-bloom" bind:this={bloomCanvas}></canvas>
-  <canvas class="aurora-dots" bind:this={dotsCanvas}></canvas>
-</div>
-<div class="hero-scrim" aria-hidden="true"></div>
-
-<section class="hero" aria-labelledby="headline">
-  <h1 id="headline" class="hero-headline">
-    The video editor that lets you do <em>anything</em>.
-  </h1>
-
-  <p class="hero-description">
-    <span class="strong">Make it yours while you edit.</span> Ask an agent to build any effect, tool, or panel right inside the app.
+<div class="hero">
+  <h1>The video editor that<br />morphs into <em>anything</em>.</h1>
+  <p>
+    <strong>Switch the whole interface.</strong> Edit video, then turn the app into a 3D mockup tool,
+    a compositor, or a color grading suite. Need a tool that doesn’t exist yet? Describe it and the agent makes it.
   </p>
+  <a class="pill" href={download.href} data-sveltekit-reload><Download size={17} />Download for Mac</a>
 
-  <div class="hero-cta">
-    <a class="pill light" href={download.href} data-sveltekit-reload>Download for Mac</a>
-    <a class="pill glass" href={GITHUB} target="_blank" rel="noopener">
-      Star on GitHub{#if stars.label} <span class="pill-count tabular">{stars.label}</span>{/if}
-    </a>
+  <div class="views">
+    <AppPreview label="Powermove switching between editing, device mockup, compositing, color grading, 3D modeling, virtual camera and storyboard interfaces">
+      {#each views as view, i (view.name)}
+        <img
+          src="/showcase/{view.name}.webp"
+          srcset="/showcase/{view.name}-small.webp 832w, /showcase/{view.name}.webp {view.width}w"
+          sizes="(max-width: 690px) calc(100vw - 40px), (max-width: 1106px) 94vw, 1040px"
+          alt=""
+          class:narrow={view.width === 1440}
+          width={view.width}
+          height={view.height}
+          fetchpriority={i < 2 ? 'high' : 'low'}
+          style:animation-delay="{i === 0 ? 0 : 610 + (i - 1) * 4000}ms"
+        />
+      {/each}
+      <div class="dots"></div>
+    </AppPreview>
   </div>
-</section>
+</div>
+
+<style>
+  .hero { padding-top: 73px; text-align: center; }
+  h1 { font-size: 56px; line-height: 1.06; letter-spacing: -0.036em; }
+  .hero p { max-width: 640px; margin: 20px auto 24px; color: var(--tx-2); }
+  strong { color: var(--tx); }
+  .pill { min-height: 44px; padding: 0 18px; gap: 8px; font-size: 15.5px; }
+  .views {
+    max-width: 1040px;
+    margin: 71.5px auto 0;
+    /* The last three windows are 16:10, so they leave this much page on each side. */
+    --side: 3.155%;
+    --preview-button-right: calc(var(--side) + 12px);
+  }
+  img { width: 100%; height: auto; aspect-ratio: 1040 / 609; object-fit: cover; border-radius: 11px; }
+  img.narrow { left: var(--side); width: calc(100% - 2 * var(--side)); height: 100%; aspect-ratio: auto; }
+  img + img, .dots, .dots::before, .dots::after {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+  }
+
+  .dots { visibility: var(--transition-visibility, visible); border-radius: 11px; }
+
+  /* Swap the interface behind the opaque midpoint of the dot transition. */
+  @media (prefers-reduced-motion: no-preference) {
+    img { animation: first 28s step-end infinite var(--play-state); }
+    img + img { animation-name: slide; }
+    .dots {
+      background: radial-gradient(circle at 2px 2px, #f07333e6 1.1px, transparent 1.9px) 0 0 / 20px 20px #100e0d;
+      animation: switch 28s ease-out infinite var(--play-state), shape 28s step-end infinite var(--play-state);
+    }
+    .dots::before, .dots::after {
+      content: '';
+      background: radial-gradient(circle at 2px 2px, #f0733399 0.9px, transparent 1.7px) 0 0 / 10px 10px;
+      animation: middle 28s ease-out infinite var(--play-state);
+    }
+    .dots::after {
+      background: radial-gradient(circle at 2px 2px, #f0733366 0.7px, transparent 1.5px) 0 0 / 5px 5px;
+      animation-name: fine;
+    }
+  }
+  /* Seven views in 28s. The opening switch takes 350–920ms. Later
+     switches start at 4090ms + 4s intervals and last 1140ms. */
+  @keyframes slide { 0% { opacity: 1; } 14.285714%, 100% { opacity: 0; } }
+  /* The first view leaves at 610ms and is back after the seventh, at 24610ms. */
+  @keyframes first { 0% { opacity: 1; } 2.178571% { opacity: 0; } 87.892857%, 100% { opacity: 1; } }
+  /* The dots take the shape of the window in view: narrow from 12610 to 24610ms. */
+  @keyframes shape {
+    0%, 87.892857%, 100% { clip-path: inset(0 round 11px); }
+    45.035714% { clip-path: inset(0 var(--side) round 11px); }
+  }
+  @keyframes switch {
+    0%, 1.25%, 14.607143%, 28.892857%, 43.178571%, 57.464286%, 71.75%, 86.035714% { opacity: 0; }
+    1.642857%, 15.392857%, 29.678571%, 43.964286%, 58.25%, 72.535714%, 86.821429% { opacity: 1; }
+    2.75%, 17.607143%, 31.892857%, 46.178571%, 60.464286%, 74.75%, 89.035714% { opacity: 1; }
+    3.285714%, 18.678571%, 32.964286%, 47.25%, 61.535714%, 75.821429%, 90.107143%, 100% { opacity: 0; }
+  }
+  @keyframes middle {
+    0%, 1.892857%, 15.892857%, 30.178571%, 44.464286%, 58.75%, 73.035714%, 87.321429% { opacity: 1; }
+    2.125%, 16.357143%, 30.642857%, 44.928571%, 59.214286%, 73.5%, 87.785714% { opacity: 0; }
+    2.267857%, 16.642857%, 30.928571%, 45.214286%, 59.5%, 73.785714%, 88.071429% { opacity: 0; }
+    2.5%, 17.178571%, 31.464286%, 45.75%, 60.035714%, 74.321429%, 88.607143%, 100% { opacity: 1; }
+  }
+  @keyframes fine {
+    0%, 1.642857%, 15.392857%, 29.678571%, 43.964286%, 58.25%, 72.535714%, 86.821429% { opacity: 1; }
+    1.892857%, 15.892857%, 30.178571%, 44.464286%, 58.75%, 73.035714%, 87.321429% { opacity: 0; }
+    2.5%, 17.178571%, 31.464286%, 45.75%, 60.035714%, 74.321429%, 88.607143% { opacity: 0; }
+    2.75%, 17.607143%, 31.892857%, 46.178571%, 60.464286%, 74.75%, 89.035714%, 100% { opacity: 1; }
+  }
+  @media (max-width: 800px) {
+    .hero { padding-top: 54px; }
+    .hero p { max-width: 540px; }
+  }
+  @media (max-width: 690px) {
+    h1 { font-size: clamp(26px, 8.9vw, 53px); }
+    .hero p { font-size: 16px; line-height: 23px; }
+    .views { margin-top: 48px; }
+  }
+</style>

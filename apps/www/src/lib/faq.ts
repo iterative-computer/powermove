@@ -1,38 +1,36 @@
 import type { Qa } from './site';
 
-/* Short, self-contained answers: each one should still make sense when an
-   answer engine quotes it on its own, so every answer names Powermove. */
 export const HOME_FAQ: Qa[] = [
   {
     q: 'What is Powermove?',
-    a: 'Powermove is a free, open-source video and motion editor for Apple silicon Macs that you can customize with AI. Use the built-in Aero agent, or connect your own Claude Code or Codex account, to add extensions, restyle the workspace, and build custom effects.',
+    a: 'Powermove is an open-source video and motion editor built for agents, on Apple silicon Macs. Describe what you want and the agent edits clips, animates layers, builds 3D scenes, and makes new effects, panels, and interfaces inside the app.',
   },
   {
-    q: 'What is a malleable video editor?',
-    a: 'A malleable editor is one you can shape while you work. In Powermove, panels, effects, transitions, themes, and keymaps are all extensions built on a small core. If the editor is missing a tool you need, ask the agent and it builds it on the spot.',
+    q: 'How do interface mods work?',
+    a: 'A mod can change the layout, tools, and panels you see without replacing your project. Open Settings → Mods & Extensions → Interface to choose a saved layout. Use the menu on a preview to rename it, go back to an earlier version, or delete it.',
   },
   {
-    q: 'Can I make motion graphics with Claude or Codex?',
-    a: 'Yes. Powermove works with its built-in Aero agent as well as Claude Code and Codex. Describe what you want in the agent panel and it edits layers, keyframes, and effects through the same undoable tools you use — and if an effect doesn’t exist yet, it can build one.',
+    q: 'Can an agent build tools while I edit?',
+    a: 'Yes. Ask your agent to change layers, add keyframes, create effects and shaders, or make a custom panel. Agent edits go through the same undo history as your own.',
   },
   {
-    q: 'Is Powermove free?',
-    a: 'Yes. The entire editor is free and open source under AGPL-3.0, with the source code on GitHub. You can bring your own Claude Code or Codex account at no extra cost, or subscribe to Aerolite ($9.99/month) for built-in AI with 1,000 monthly credits.',
+    q: 'Which agents can I use?',
+    a: 'Claude Code and Codex, with your own subscription. If you don’t have one, Aerolite gives you AI built into Powermove for $9.99 a month, with 1,000 AI credits.',
   },
   {
-    q: 'Is Powermove an After Effects alternative?',
-    a: 'For most motion graphics work, yes — Powermove gives you layers, keyframes, easing curves, and GPU effects on a native timeline. It doesn’t open After Effects project files or run After Effects plugins; instead, you can install community extensions or ask the agent to build the effect you need.',
+    q: 'Are these the actual After Effects and Resolve apps?',
+    a: 'No. The previews show custom interfaces inside Powermove. A mod can give you familiar controls and layouts, but it doesn’t run another app. Powermove doesn’t open After Effects project files or run its plug-ins.',
   },
   {
-    q: 'What can Powermove export?',
-    a: 'Powermove exports MP4, WebM, and ProRes video with audio, as well as still frames and PNG sequences. You can also save a self-contained project with every layer and its media.',
+    q: 'Which formats can I export?',
+    a: 'Export video with audio as MP4, WebM, or ProRes, save still frames or PNG sequences, or package a project with its layers and media.',
   },
   {
-    q: 'Which computers does Powermove run on?',
-    a: 'Powermove runs natively on Apple silicon Macs (M1 and newer). Windows and Linux aren’t supported yet.',
+    q: 'Which Macs are supported?',
+    a: 'The current Mac download requires Apple silicon (M1 or later) and macOS 26 or later. There’s no Windows or Linux version.',
   },
   {
-    q: 'Do my projects leave my Mac?',
-    a: 'No. Your projects, media, and renders stay local on your Mac. Only your prompts are sent to the AI provider you choose.',
+    q: 'What data leaves my Mac?',
+    a: 'Your projects are stored locally. Agents send prompts and the files or context they need to their providers. Requests paid with Aerolite credits go through Powermove. Cloud transcription sends audio to ElevenLabs. You can choose on-device transcription and local 3D grouping instead.',
   },
 ];

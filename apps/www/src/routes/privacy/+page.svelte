@@ -47,7 +47,7 @@
     With Claude Code or Codex, your prompts and the files the agent needs go from your Mac to Anthropic or OpenAI, with your own sign-in or key. We don’t see them. Keys you enter stay in your Mac’s Keychain.
   </p>
   <p>
-    With Aero, our own agent, your messages and what Aero reads for the task go through our servers to OpenAI or Anthropic. We don’t keep them, only which model ran, how much it used, and what it cost.
+    When you use a model included with Aerolite, your messages and the files the agent reads for the task go through our servers to OpenAI or Anthropic. We don’t keep them, only which model ran, how much it used, and what it cost.
   </p>
   <p>
     Speech is transcribed on your Mac if you choose one of the models that run there. With Powermove Cloud, the audio goes through our servers to ElevenLabs, and we keep only its length and cost. If Transcribe Speech on Import is on, that includes the clips you import.
@@ -74,7 +74,7 @@
 
   <h2>Usage and crash reports</h2>
   <p>
-    Powermove sends anonymous reports about which features are used, crashes, and speed to PostHog in the United States. They never include your projects, files, names, prompts, or email address. You can turn them off in Settings › Privacy. The <a href={`${GITHUB}/blob/main/docs/telemetry.md`} target="_blank" rel="noopener">full list</a> is public. Separately, our servers report how much each Aero request or transcription used and cost, under your account’s random id.
+    Powermove sends anonymous reports about which features are used, crashes, and speed to PostHog in the United States. They never include your projects, files, names, prompts, or email address. You can turn them off in Settings › Privacy. The <a href={`${GITHUB}/blob/main/docs/telemetry.md`} target="_blank" rel="noopener">full list</a> is public. Separately, our servers report how much each included model request or transcription used and cost, under your account’s random id.
   </p>
 
   <h2>Deleting your account</h2>
