@@ -4,7 +4,7 @@
 //! each frame [`run`] picks the engine's newest picture, and both views paint
 //! what belongs to it, so all of them are of one frame of the composition.
 use super::*;
-use crate::playhead;
+use crate::{playhead, review::flip};
 use gpui::{
     AnyWindowHandle, AppContext as _, Bounds, ContentMask, Context, Corners, DevicePixels, Entity,
     EntityId, IntoElement, PaintQuad, ParentElement as _, Pixels, Render, RenderImage, Styled as _,
@@ -14,8 +14,9 @@ use pm_engine_service::{PlaybackTick, Viewer, screen::ScreenPicture, trace};
 use pm_protocol::clock::{ClockSample, TransportState};
 use pm_shell::{ViewerPlace, layout};
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
+    path::PathBuf,
     rc::Rc,
     sync::{
         Arc,
@@ -57,12 +58,129 @@ impl FrameOutline {
     }
 }
 
+type Wake = async_channel::Sender<()>;
+
+/// A picture out of a file, once it is read: `None` when it can't be.
+type Read = Rc<OnceCell<Option<Arc<RenderImage>>>>;
+fn read(file: PathBuf, wake: Option<Wake>, cx: &Context<Controller>) -> Read {
+    let picture = Read::default();
+    let read = cx.background_spawn(async move {
+        let mut picture = image::open(file).ok()?.into_rgba8();
+        for p in picture.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+        Some(Arc::new(RenderImage::new([image::Frame::new(picture)])))
+    });
+    let to = picture.clone();
+    cx.spawn(async move |_, _| {
+        let _ = to.set(read.await);
+        if let Some(wake) = wake {
+            let _ = wake.try_send(());
+        }
+    })
+    .detach();
+    picture
+}
+
 /// The picture a project's viewer shows from when its viewer is bound until
 /// its first real frame (PM-384), as the viewer fits it.
-struct Placeholder {
+struct Poster {
     doc_id: u64,
-    /// Once it is read.
-    picture: Rc<OnceCell<Arc<RenderImage>>>,
+    picture: Read,
+}
+
+/// What stands in for a watcher's video until there is the video.
+pub(crate) struct Placeholder {
+    /// The file, and the part of it that is meant: where it begins, and its
+    /// size, 0 to 1 from the top left corner.
+    picture: Option<(PathBuf, [f64; 4], Read)>,
+    /// Why there is no picture, in an empty frame.
+    why: &'static str,
+}
+impl Placeholder {
+    /// `was`, the one until now, may have read the same file.
+    pub(crate) fn over(
+        picture: Option<(PathBuf, [f64; 4])>,
+        why: &'static str,
+        was: Option<&Self>,
+        wake: Option<Wake>,
+        cx: &Context<Controller>,
+    ) -> Self {
+        let was = was.and_then(|was| was.picture.as_ref());
+        let picture = picture.map(|(file, part)| {
+            let held = was.filter(|(was, ..)| *was == file);
+            let held = held.map(|(.., read)| read.clone());
+            let read = held.unwrap_or_else(|| read(file.clone(), wake, cx));
+            (file, part, read)
+        });
+        Self { picture, why }
+    }
+    /// What it shows, unless its file is still being read.
+    fn shows(&self) -> Option<Small> {
+        let Some((_, part, read)) = &self.picture else {
+            return Some(Small::Empty(self.why));
+        };
+        Some(match read.get()? {
+            Some(picture) => Small::Picture(picture.clone(), *part),
+            None => Small::Empty(self.why),
+        })
+    }
+}
+#[derive(Clone)]
+enum Small {
+    Picture(Arc<RenderImage>, [f64; 4]),
+    Empty(&'static str),
+}
+
+/// A viewer that the window shows, or shows again in a moment.
+#[derive(Default)]
+struct Sight {
+    viewer: Option<Viewer>,
+    /// What it was told of its place, and where its composition stood then.
+    output: Option<pm_engine_service::Output>,
+    at: Option<Bounds<Pixels>>,
+    /// The picture on screen and since when.
+    picture: Option<(ScreenPicture, Instant)>,
+}
+impl Sight {
+    fn of(viewer: &Viewer) -> Self {
+        Self { viewer: Some(viewer.clone()), ..Self::default() }
+    }
+    fn is_of(&self, viewer: &Viewer) -> bool {
+        self.viewer.as_ref().map(Viewer::identity) == Some(viewer.identity())
+    }
+    /// Has the picture drawn for its place from now on.
+    fn place(&mut self, place: &ViewerPlace, scale: f64) -> Option<pm_engine_service::Output> {
+        self.at = Some(canvas_of(place, scale));
+        // Zoomed past its slot, the picture is a window onto the canvas.
+        let output = pm_engine_service::Output {
+            width: place.pixels[0],
+            height: place.pixels[1],
+            display: 0,
+            headroom: 1.,
+            crop: place.crop.map(
+                |[x, y, canvas_width, canvas_height]| pm_engine_service::Crop {
+                    x,
+                    y,
+                    canvas_width,
+                    canvas_height,
+                },
+            ),
+        };
+        let viewer = self.viewer.as_ref()?;
+        if self.output.replace(output) == Some(output) {
+            return None;
+        }
+        let _ = viewer.configure(output);
+        Some(output)
+    }
+    fn paint(&self, canvas: Bounds<Pixels>, window: &mut Window) {
+        if let Some((picture, _)) = &self.picture {
+            let o = &picture.output;
+            let pixels = size(DevicePixels(o.width as i32), DevicePixels(o.height as i32));
+            window.paint_texture(part_of(canvas, o), picture.texture.clone(), pixels);
+        }
+    }
 }
 
 /// What the time in the interface says.
@@ -76,7 +194,7 @@ struct Shown {
 struct Stage {
     controller: WeakEntity<Controller>,
     views: [EntityId; 2],
-    wake: async_channel::Sender<()>,
+    wake: Wake,
     /// A frame is asked for, and when the last one ran.
     asked: bool,
     ran: Instant,
@@ -85,18 +203,25 @@ struct Stage {
     interval: f64,
     /// Where the next frame will be seen: not yet told the engine.
     phase: Option<(f64, f64)>,
-    /// The viewer bound, what it was told of its place, and what it last said.
-    viewer: Option<Viewer>,
-    output: Option<pm_engine_service::Output>,
+    /// The editor's own picture, a watcher's video, and whether that is the
+    /// one in front, with what stands in for it.
+    own: Sight,
+    film: Sight,
+    front: bool,
+    small: Option<Small>,
+    /// What the viewer that is looked at last said.
     clock: Option<ClockSample>,
     playing: bool,
+    /// The same of the editor's own viewer, as the app is told.
+    ran_own: bool,
     wants_display: bool,
-    /// The picture on screen and since when, and since when a newer one waits.
-    picture: Option<(ScreenPicture, Instant)>,
+    /// Since when a newer picture of the editor's own waits.
     waits: Option<(pm_protocol::common::Ticks, Instant)>,
-    placeholder: Option<Placeholder>,
+    placeholder: Option<Poster>,
     placeholder_shows: bool,
     shown: Option<Shown>,
+    /// Where the open edit's timeline has its time, from its panel's corner.
+    time_slot: Cell<Option<Bounds<Pixels>>>,
     meter: playhead::AudioMeter,
     told: Told,
 }
@@ -151,14 +276,22 @@ impl Stage {
             self.phase = Some((now + self.interval, self.interval));
         }
         v.sync_easing_preview(cx);
-        let Some(viewer) = v.viewer.clone() else {
+        // A watcher's video, or the editor's own picture.
+        let film = flip::shows_film(v);
+        let Some(viewer) = flip::viewer(v).cloned() else {
             // A closed project (Home stays in the window) leaves no playhead.
-            (self.viewer, self.output, self.clock) = (None, None, None);
-            (self.picture, self.waits, self.shown) = (None, None, None);
+            (self.own, self.film) = Default::default();
+            (self.front, self.small) = (false, None);
+            (self.clock, self.waits, self.shown) = (None, None, None);
             self.placeholder = None;
             return false;
         };
-        if self.viewer.as_ref().map(Viewer::identity) != Some(viewer.identity()) {
+        if !flip::film(v).is_some_and(|viewer| self.film.is_of(viewer)) {
+            self.film = Sight::default();
+        }
+        if film && !self.film.is_of(&viewer) {
+            self.film = Sight::of(&viewer);
+        } else if !film && !self.own.is_of(&viewer) {
             self.bind(&viewer, v, cx);
         }
         let seen = self.phase;
@@ -169,20 +302,26 @@ impl Stage {
         let mut falls = false;
         if let Some(sample) = heard {
             self.phase = None;
-            falls = self.hear(&sample, v, cx);
+            falls = self.hear(&sample, film, v, cx);
         }
-        let held = self.pick(&viewer, v, window);
+        let held = if film {
+            self.pick_film(&viewer, window);
+            false
+        } else {
+            self.pick(&viewer, v, window)
+        };
+        let turns = self.turn(v);
         self.place_time(seen.map(|(at, _)| at), v, cx);
         self.placeholder_shows = !crate::panels::ghost_shows(v, "viewer");
         // Nothing else tells when 3D has waited long enough to say so.
         let prepares = pm_engine_service::preparing::lasts().is_some();
-        busy || held || falls || prepares || self.wants_display
+        busy || held || falls || prepares || turns || self.wants_display
     }
 
     fn bind(&mut self, viewer: &Viewer, v: &mut Controller, cx: &mut Context<Controller>) {
         self.told.easing_skim = None;
-        self.viewer = Some(viewer.clone());
-        (self.picture, self.waits, self.output, self.clock) = (None, None, None, None);
+        self.own = Sight::of(viewer);
+        (self.waits, self.clock) = (None, None);
         // The opening project's last picture stands in until its first frame,
         // also across a viewer bound again for the same document before that
         // frame (PM-384).
@@ -199,26 +338,8 @@ impl Stage {
         let Some((poster, doc_id)) = poster.zip(doc) else {
             return;
         };
-        let picture = Rc::<OnceCell<_>>::default();
-        self.placeholder = Some(Placeholder {
-            doc_id,
-            picture: picture.clone(),
-        });
-        let read = cx.background_spawn(async move {
-            let mut picture = image::open(poster).ok()?.into_rgba8();
-            for p in picture.pixels_mut() {
-                p.0.swap(0, 2);
-            }
-            Some(Arc::new(RenderImage::new([image::Frame::new(picture)])))
-        });
-        let wake = self.wake.clone();
-        cx.spawn(async move |_, _| {
-            if let Some(read) = read.await {
-                let _ = picture.set(read);
-                let _ = wake.try_send(());
-            }
-        })
-        .detach();
+        let picture = read(poster, Some(self.wake.clone()), cx);
+        self.placeholder = Some(Poster { doc_id, picture });
     }
 
     /// Takes in what the engine says and passes it on; whether the meter
@@ -226,9 +347,61 @@ impl Stage {
     fn hear(
         &mut self,
         sample: &PlaybackTick,
+        film: bool,
         v: &mut Controller,
         cx: &mut Context<Controller>,
     ) -> bool {
+        let status = &sample.status;
+        if !film {
+            self.hear_own(sample, v, cx);
+        }
+        self.wants_display = status.wants_display;
+        self.clock = if flip::is_on(v) {
+            flip::tick(v, sample, status.clock, cx).or(self.clock)
+        } else {
+            if self.has_drawn(status) {
+                flip::own_drew(v, sample);
+            }
+            status.clock
+        };
+        self.playing = false;
+        if let Some(clock) = self.clock {
+            // Shuttling is a run too: the live timecode shows at every speed.
+            self.playing = status.wants_display && clock.state != TransportState::Stopped;
+            let playing = if film { sample.playing } else { self.ran_own };
+            if !film {
+                v.sync_easing_skim(&mut self.told.easing_skim, self.playing || playing, cx);
+            }
+            self.tell_time(&clock, playing, film, v, cx);
+        }
+        let peaks = meter_peaks(status);
+        self.say_unheard(status.audio_without_device, peaks, v, cx);
+        let Some(timeline) = flip::timeline(v).cloned() else {
+            return false;
+        };
+        self.meter.step(
+            peaks,
+            self.playing,
+            timeline.read(cx).audio_meter_reset_gen(),
+        )
+    }
+    /// Whether the window has the picture of the frame the engine last drew.
+    fn has_drawn(&self, status: &pm_engine_service::ViewerStatus) -> bool {
+        status.frame.as_ref().is_some_and(|frame| {
+            self.own.picture.as_ref().is_some_and(|(p, _)| {
+                (p.stamp.doc_id, p.stamp.revision, p.time)
+                    == (frame.stamp.doc_id, frame.stamp.revision, frame.time)
+            })
+        })
+    }
+
+    /// What is of the editor's own edit alone.
+    fn hear_own(
+        &mut self,
+        sample: &PlaybackTick,
+        v: &mut Controller,
+        cx: &mut Context<Controller>,
+    ) {
         let status = &sample.status;
         let frame = status.frame.as_ref();
         let doc = v.published.as_ref().map(|p| p.snapshot.doc_id);
@@ -244,27 +417,11 @@ impl Stage {
         }
         report_layer_failures(status, v);
         self.told.updates.say(sample, v, cx);
-        self.clock = status.clock;
-        self.wants_display = status.wants_display;
-        self.playing = false;
+        self.ran_own = false;
         if let Some(clock) = status.clock {
-            let playing = v.watch_run(&clock, sample);
+            self.ran_own = v.watch_run(&clock, sample);
             v.flush_change_cards(cx);
-            // Shuttling is a run too: the live timecode shows at every speed.
-            self.playing = status.wants_display && clock.state != TransportState::Stopped;
-            v.sync_easing_skim(&mut self.told.easing_skim, self.playing || playing, cx);
-            self.tell_time(&clock, playing, v, cx);
         }
-        let peaks = meter_peaks(status);
-        self.say_unheard(status.audio_without_device, peaks, v, cx);
-        let Some(timeline) = v.builtins.timeline.clone() else {
-            return false;
-        };
-        self.meter.step(
-            peaks,
-            self.playing,
-            timeline.read(cx).audio_meter_reset_gen(),
-        )
     }
 
     /// A computer without a sound device plays in silence: said once, when
@@ -296,12 +453,13 @@ impl Stage {
         &mut self,
         clock: &ClockSample,
         playing: bool,
+        film: bool,
         v: &mut Controller,
         cx: &mut Context<Controller>,
     ) {
         let ticks = clock.media_time.get();
         let told = &mut self.told;
-        let turned = told.playing.replace(playing) != Some(playing);
+        let turned = !film && told.playing.replace(playing) != Some(playing);
         if told.activity.replace(ticks) != Some(ticks) || playing || turned {
             let now = told.activity_gen.fetch_add(1, Ordering::AcqRel) + 1;
             if !playing {
@@ -311,7 +469,7 @@ impl Stage {
         if turned {
             playback_event(v, clock, playing);
         }
-        time_event(v, clock, playing, false, &mut told.time);
+        time_event(v, clock, playing, film, &mut told.time);
     }
 
     /// Takes the engine's newest picture, with the outline that belongs to
@@ -322,6 +480,7 @@ impl Stage {
             return false;
         };
         if self
+            .own
             .picture
             .as_ref()
             .is_some_and(|(old, _)| Arc::ptr_eq(&old.texture, &new.texture))
@@ -345,8 +504,44 @@ impl Stage {
         {
             self.placeholder = None;
         }
-        (self.picture, self.waits) = (Some((new, Instant::now())), None);
+        (self.own.picture, self.waits) = (Some((new, Instant::now())), None);
         false
+    }
+    /// The same of a watcher's video, which nothing is drawn over that would
+    /// have to fit it.
+    fn pick_film(&mut self, viewer: &Viewer, window: &Window) {
+        let context = gpui_wgpu::WgpuContextHandle::from_window(window);
+        let new = context.and_then(|context| viewer.screen_picture(context.device()));
+        let old = self.film.picture.as_ref();
+        if let Some(new) = new
+            && old.is_none_or(|(old, _)| !Arc::ptr_eq(&old.texture, &new.texture))
+        {
+            self.film.picture = Some((new, Instant::now()));
+        }
+    }
+    /// Has the side be in front that is looked at, as soon as there is
+    /// something of it to see; whether that is still to come.
+    fn turn(&mut self, v: &Controller) -> bool {
+        if !flip::covers(v) {
+            (self.front, self.small) = (false, None);
+            return false;
+        }
+        if !flip::is_on(v) {
+            // On the way back: what is there stays until the editor's own
+            // picture is the one of the edit as it is now.
+            return true;
+        }
+        if let Some(small) = flip::small(v) {
+            // The one until now stays while this one is read, which wakes.
+            self.small = small.shows().or(self.small.take());
+            self.front |= self.small.is_some();
+            return false;
+        }
+        let begins = |(picture, _): &(ScreenPicture, _)| flip::begins_with(v, picture.time);
+        if (!self.front || self.small.is_some()) && self.film.picture.as_ref().is_some_and(begins) {
+            (self.front, self.small) = (true, None);
+        }
+        !self.front || self.small.is_some()
     }
 
     /// The time the head and the times show: with a run, that of the picture
@@ -358,22 +553,23 @@ impl Stage {
             return;
         };
         let playing = self.playing;
-        let asked = v
-            .builtins
-            .scrubbing
+        let looks = flip::is_on(v);
+        let asked = (v.builtins.scrubbing && !looks)
             .then_some(v.builtins.scrub_time)
             .flatten();
         let clock = scrub_shown(clock, playing, asked);
         let ticks = clock.media_time_at(shown_at(&clock, seen, playing)).get();
-        let picture = self
+        let sight = if looks { &self.film } else { &self.own };
+        let picture = sight
             .picture
             .as_ref()
             .filter(|_| playing)
             .map(|(p, since)| (p.time.get(), since.elapsed()));
-        let ticks = over_picture(ticks, picture, v.rate);
+        let (_, rate) = flip::measures(v);
+        let ticks = over_picture(ticks, picture, rate);
         let seconds = ticks as f64 / TICKS_PER_SECOND as f64;
-        let format = pm_time::timecode::TimecodeFormat::for_rate(v.rate);
-        let easing = v.builtins.timeline.clone().and_then(|t| {
+        let format = pm_time::timecode::TimecodeFormat::for_rate(rate);
+        let easing = flip::timeline(v).cloned().and_then(|t| {
             let covered = meter_covered(v, &t, v.builtins.timeline_place, cx);
             t.update(cx, |t, cx| {
                 t.set_native_audio_meter(true);
@@ -386,7 +582,7 @@ impl Stage {
         });
         self.shown = Some(Shown {
             seconds,
-            code: format.format(v.rate.frame_of(ticks)).to_string(),
+            code: format.format(rate.frame_of(ticks)).to_string(),
             playing,
             easing,
         });
@@ -406,28 +602,19 @@ impl Stage {
         let slot = bounds(place.slot);
         let surround = rgb(host.tokens.viewer_surround());
         window.paint_quad(PaintQuad::new(slot).background(surround));
-        let Some(viewer) = &self.viewer else { return };
-        // Zoomed past its slot, the picture is a window onto the canvas.
-        let output = pm_engine_service::Output {
-            width: place.pixels[0],
-            height: place.pixels[1],
-            display: 0,
-            headroom: 1.,
-            crop: place.crop.map(
-                |[x, y, canvas_width, canvas_height]| pm_engine_service::Crop {
-                    x,
-                    y,
-                    canvas_width,
-                    canvas_height,
-                },
-            ),
-        };
-        if self.output != Some(output) {
-            self.output = Some(output);
+        // The side that is looked at has the place. Until it is in front, the
+        // other stays where it was.
+        let looks = flip::is_on(v);
+        let has = if looks { &mut self.film } else { &mut self.own };
+        if let Some(output) = has.place(&place, scale) {
             v.main_output.set(Some(output));
-            let _ = viewer.configure(output);
         }
-        let canvas = canvas_of(&place, scale);
+        let sight = if self.front { &self.film } else { &self.own };
+        if self.own.viewer.is_none() {
+            return;
+        }
+        let canvas = sight.at.unwrap_or_else(|| canvas_of(&place, scale));
+        let mut says = None;
         window.with_content_mask(
             Some(ContentMask {
                 bounds: slot,
@@ -438,25 +625,33 @@ impl Stage {
                     let frame = canvas.dilate(px(width));
                     window.paint_quad(PaintQuad::new(frame).background(rgb(colour)));
                 }
-                if let Some((picture, _)) = &self.picture {
-                    let o = &picture.output;
-                    let pixels = size(DevicePixels(o.width as i32), DevicePixels(o.height as i32));
-                    window.paint_texture(part_of(canvas, o), picture.texture.clone(), pixels);
+                match self.small.as_ref().filter(|_| self.front) {
+                    Some(Small::Picture(picture, part)) => {
+                        paint_part(canvas, picture, *part, window);
+                    }
+                    Some(Small::Empty(why)) => {
+                        window.paint_quad(PaintQuad::new(canvas).background(rgb(host.tokens.colors.fill_strong)));
+                        says = Some((*why, host.tokens.clone()));
+                    }
+                    None => sight.paint(canvas, window),
+                }
+                if self.front {
+                    return;
                 }
                 if let Some(poster) = self.placeholder.as_ref().filter(|_| self.placeholder_shows)
-                    && let Some(poster) = poster.picture.get()
+                    && let Some(Some(poster)) = poster.picture.get()
                 {
-                    let pixels = poster.size(0).map(|side| i32::from(side) as f32);
-                    let fits = (f32::from(canvas.size.width) / pixels.width)
-                        .min(f32::from(canvas.size.height) / pixels.height);
-                    let at =
-                        Bounds::centered_at(canvas.center(), pixels.map(|side| px(side * fits)));
-                    let square = Corners::default();
-                    let _ = window.paint_image(at, at, square, 0., poster.clone(), 0, false);
+                    paint_part(canvas, poster, [0., 0., 1., 1.], window);
                 }
-                v.gizmo_lock.paint(canvas, window);
+                if !looks {
+                    v.gizmo_lock.paint(canvas, window);
+                }
             },
         );
+        drop(host);
+        if let Some((why, tokens)) = says {
+            write_why(canvas, why, &tokens, window, cx);
+        }
     }
 
     /// The playhead, the times, the skimmer and the meter, where the panels
@@ -470,7 +665,7 @@ impl Stage {
         let tokens = host.tokens.clone();
         let metrics = tokens.metrics;
         let scale = f64::from(window.scale_factor());
-        let timeline = v.builtins.timeline.clone();
+        let timeline = flip::timeline(v).cloned();
         let place = v.builtins.timeline_place;
         let scoped = v.published.as_ref().is_some_and(|p| {
             v.builtins
@@ -506,10 +701,23 @@ impl Stage {
         let mut times = vec![];
         if column > 0.5
             && let Some((r, _)) = place
-            && let Some(at) = views.get("timeline").and_then(|view| {
-                view.read(cx)
-                    .timeline_timecode_bounds(px(r.x + r.w), px(slot.w))
-            })
+            && let Some(at) = {
+                let head = point(px(r.x), px(r.y));
+                if flip::is_on(v) {
+                    // A watcher's timeline has no slot of its own: the time
+                    // stays where the open edit's shows it, as far as the
+                    // outline is wide enough.
+                    let at = self.time_slot.get().map(|at| at + head);
+                    at.filter(|at| f32::from(at.left()) + slot.w <= r.x + column as f32)
+                } else {
+                    let at = views.get("timeline").and_then(|view| {
+                        view.read(cx)
+                            .timeline_timecode_bounds(px(r.x + r.w), px(slot.w))
+                    });
+                    self.time_slot.set(at.map(|at| at - head));
+                    at
+                }
+            }
         {
             let left = (at.center().x - px(slot.w / 2.)).max(at.left());
             times.push(point(left, at.center().y - px(slot.h / 2.)));
@@ -673,6 +881,52 @@ fn part_of(canvas: Bounds<Pixels>, output: &pm_engine_service::Output) -> Bounds
     )
 }
 
+/// Where `part` of a picture of `all` pixels stands in the middle of `canvas`,
+/// as large as there is room for, and where all of it would be then.
+fn part_in(
+    canvas: Bounds<Pixels>,
+    all: gpui::Size<f32>,
+    part: [f64; 4],
+) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    let [x, y, w, h] = part.map(|side| side as f32);
+    let pixels = size(all.width * w, all.height * h);
+    let fits = (f32::from(canvas.size.width) / pixels.width)
+        .min(f32::from(canvas.size.height) / pixels.height);
+    let at = Bounds::centered_at(canvas.center(), pixels.map(|side| px(side * fits)));
+    let all = all.map(|side| side * fits);
+    let begins = at.origin - point(px(all.width * x), px(all.height * y));
+    (at, Bounds::new(begins, all.map(px)))
+}
+/// `part` of a picture, as large as `canvas` has room for it.
+fn paint_part(canvas: Bounds<Pixels>, picture: &Arc<RenderImage>, part: [f64; 4], window: &mut Window) {
+    let (at, whole) = part_in(canvas, picture.size(0).map(|side| i32::from(side) as f32), part);
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: at,
+            ..Default::default()
+        }),
+        |window| {
+            let square = Corners::default();
+            let _ = window.paint_image(whole, whole, square, 0., picture.clone(), 0, false);
+        },
+    );
+}
+/// Why there is no picture, in the middle of the empty frame.
+fn write_why(
+    canvas: Bounds<Pixels>,
+    why: &'static str,
+    t: &pm_design::Tokens,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let ink = gpui::rgb_to_hsla(rgb(t.colors.secondary));
+    let line = playhead::figures(why, t.typography.body, 400., ink, window.text_system());
+    let high = t.metrics.hit;
+    let middle = canvas.center();
+    let at = point(middle.x - line.width() / 2., middle.y - px(high / 2.));
+    playhead::write(&line, at, high, window, cx);
+}
+
 /// The picture and its box.
 struct Under(Rc<RefCell<Stage>>);
 impl Render for Under {
@@ -755,16 +1009,19 @@ pub fn install(entity: &Entity<Controller>, cx: &mut gpui::App) {
         frame: None,
         interval: 1. / 60.,
         phase: None,
-        viewer: None,
-        output: None,
+        own: Default::default(),
+        film: Default::default(),
+        front: false,
+        small: None,
         clock: None,
         playing: false,
+        ran_own: false,
         wants_display: false,
-        picture: None,
         waits: None,
         placeholder: None,
         placeholder_shows: false,
         shown: None,
+        time_slot: Cell::default(),
         meter: Default::default(),
         told: Default::default(),
     }));
@@ -812,6 +1069,17 @@ mod tests {
             "a stall runs on"
         );
         assert_eq!(over_picture(7, None, rate), 7);
+    }
+
+    /// One small frame of a sheet of them fills the viewer, and no other.
+    #[test]
+    fn a_part_of_a_picture_stands_where_all_of_one_would() {
+        let of = |x, y, w, h| bounds(layout::Rect { x, y, w, h });
+        // Four across and two down, each of 200 by 150.
+        let part = [0.25, 0.5, 0.25, 0.5];
+        let (at, whole) = part_in(of(10., 20., 500., 300.), size(800., 300.), part);
+        assert_eq!(at, of(60., 20., 400., 300.));
+        assert_eq!(whole, of(-340., -280., 1600., 600.));
     }
 
     /// A picture of an older zoom stands on its own part of the composition.

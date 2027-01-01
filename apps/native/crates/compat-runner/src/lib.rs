@@ -37,6 +37,13 @@ mod store_runtime;
 #[cfg(not(target_os = "macos"))]
 #[path = "pixels_linux.rs"]
 mod pixels;
+/// A picture's width, height and straight sRGB pixels as it is shown: upright,
+/// and its first frame if it moves.
+#[cfg(not(target_os = "macos"))]
+pub fn read_picture(file: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let picture = pixels::picture(file)?;
+    Some((picture.width(), picture.height(), picture.bytes().to_vec()))
+}
 pub mod video;
 pub mod workspace_line;
 pub use store_dispatch::KernelStoreDispatch;

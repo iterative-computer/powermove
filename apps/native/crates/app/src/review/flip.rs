@@ -18,7 +18,6 @@ mod film;
 pub(crate) mod look;
 mod stills;
 
-#[cfg(target_os = "macos")]
 use crate::playback::Placeholder;
 use crate::{gizmo::ViewPlacement, review::{files, links}, session::Controller};
 use film::{Frames, Screen, seconds};
@@ -28,10 +27,6 @@ use pm_engine_service::{PlaybackTick, Viewer};
 use pm_kernel::Looks;
 use pm_protocol::{clock::{ClockSample, SeekMode, TransportCommand, TransportState}, common::PlaybackRate};
 use std::{cell::Cell, rc::Rc, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
-
-/// Only the Mac has layers to stand a picture over the viewer in.
-#[cfg(not(target_os = "macos"))]
-enum Placeholder {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picture {
@@ -137,8 +132,7 @@ pub fn state(v: &Controller) -> Option<Flip> {
 /// Turns to the watcher's side, at `frame`; without one, at the moment that
 /// was looked at. From another video it goes there.
 pub fn enter(v: &mut Controller, review: &Review, video: &ReviewVideo, frame: Option<u32>, cx: &mut Context<Controller>) {
-    // A client's video comes with an account.
-    if cfg!(not(target_os = "macos")) || v.session.is_none() || v.published.is_none() {
+    if v.session.is_none() || v.published.is_none() {
         return;
     }
     if v.flip.on.as_ref().is_some_and(|on| on.video.id == video.id) {
@@ -541,7 +535,10 @@ fn stand(v: &mut Controller, cx: &mut Context<Controller>) {
     let note = note.and_then(|note| links::still(&on.review.id, &note, cx)).map(|file| (file, stills::WHOLE));
     let picture = note.or_else(|| stills::kept(&v.profile, &on.video).of(&on.video, on.frame));
     #[cfg(not(target_os = "macos"))]
-    let small = picture.and(None::<Placeholder>);
+    let small = {
+        let was = on.small.as_ref();
+        Some(Placeholder::over(picture, on.picture.why(), was, v.playback_wake.clone(), cx))
+    };
     #[cfg(target_os = "macos")]
     let (layer, tokens) = (v.host.borrow().viewer_layer(), v.host.borrow().tokens.clone());
     #[cfg(target_os = "macos")]
@@ -581,6 +578,29 @@ fn put_away(v: &mut Controller) {
     if let Some(screen) = &mut v.flip.screen {
         screen.layer = layer;
     }
+}
+/// Whether the watcher's side is what the viewer has to show: its own picture
+/// stays until there is one of theirs, and theirs until there is its own.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn covers(v: &Controller) -> bool {
+    v.flip.on.as_ref().is_some_and(|on| on.seen) || v.flip.back.is_some()
+}
+/// The film's viewer, kept from one turn to the next.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn film(v: &Controller) -> Option<&Viewer> {
+    v.flip.screen.as_ref().map(|screen| &screen.viewer)
+}
+/// What stands in for it.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn small(v: &Controller) -> Option<&Placeholder> {
+    v.flip.on.as_ref()?.small.as_ref()
+}
+/// Whether a picture of the film of this moment is one to begin with: that of
+/// the frame gone to, and any while it plays.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn begins_with(v: &Controller, at: pm_protocol::common::Ticks) -> bool {
+    let of = |on: &On| on.plays || on.frames.is_some_and(|frames| frames.at(at) == on.frame);
+    v.flip.on.as_ref().is_some_and(of)
 }
 fn uncover(v: &mut Controller) {
     v.flip.back = None;

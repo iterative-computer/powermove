@@ -170,6 +170,8 @@ pub(super) struct Chrome {
     /// The control whose menu is open.
     open: Option<SharedString>,
     places: Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>,
+    /// The same of the frame before, for who asks while this one is laid out.
+    were: HashMap<SharedString, Bounds<Pixels>>,
     /// The toolbar's items and the controls each is made of.
     shown: Vec<(String, Vec<String>)>,
     /// The left button is down on the bar itself: moving, it takes the window.
@@ -198,6 +200,7 @@ impl Chrome {
             last: None,
             open: None,
             places: Rc::default(),
+            were: HashMap::new(),
             shown: vec![],
             held: false,
             turning: None,
@@ -317,7 +320,8 @@ impl Chrome {
 
     /// Where a control was last drawn.
     pub fn place(&self, id: &str) -> Option<Bounds<Pixels>> {
-        self.places.borrow().get(id).copied()
+        let places = self.places.borrow();
+        if places.is_empty() { &self.were } else { &*places }.get(id).copied()
     }
     /// Where the toolbar's items stand, by their own names.
     pub fn items(&self) -> Vec<(String, Bounds<Pixels>)> {
@@ -492,6 +496,8 @@ impl Chrome {
         let radius = high / 2.;
         let front = window.is_window_active();
         let lit = b.lit || self.open.as_ref() == Some(&id);
+        // Over what it opened its tip would only be in the way.
+        let asks = self.host.upgrade().is_some_and(|host| host.borrow().versions_open());
         let over = if b.enabled { kit.hovered(hover) } else { 0. };
         let color = match loud && front {
             true => 0xffffff,
@@ -529,7 +535,7 @@ impl Chrome {
             .aria_label(b.name.clone())
             .when(b.lit, |d| d.aria_toggled(Toggled::True))
             .track_focus(&focus)
-            .tooltip(kit.tooltip(spelled(&b.tip)))
+            .when(!asks, |d| d.tooltip(kit.tooltip(spelled(&b.tip))))
             .children((seat == Seat::Alone && fill.is_none()).then(|| capsule(div(), t).absolute().inset_0()))
             .children(fill.map(|fill| div().absolute().inset_0().rounded(px(radius)).bg(fill)))
             .when(lit, |d| {
@@ -803,7 +809,10 @@ impl Render for Chrome {
             .with_controls(&host.controls);
         self.stops.clear();
         self.turns = false;
-        self.places.borrow_mut().clear();
+        let places = self.places.take();
+        if !places.is_empty() {
+            self.were = places;
+        }
         let control = t.metrics.control;
         let whole = f32::from(window.viewport_size().width);
         let buttons = cx.button_layout().unwrap_or_else(WindowButtonLayout::linux_default);
