@@ -398,8 +398,8 @@ pub fn app_name() -> &'static str {
     APP.get().map_or("Powermove", |(name, _)| name)
 }
 /// Commands of what this system doesn't have yet: accounts and sharing, the
-/// intro and a viewer in a window of its own. They have no row here or in the
-/// palette, and the app does nothing for their keys (`Controller::command`).
+/// intro. They have no row here or in the palette, and the app does nothing
+/// for their keys (`Controller::command`).
 #[cfg(target_os = "macos")]
 const ABSENT: [&str; 0] = [];
 #[cfg(not(target_os = "macos"))]
@@ -416,7 +416,6 @@ const ABSENT: &[&str] = &[
     "reviewLink",
     "share",
     "sync",
-    "viewer.popout",
     "welcomeIntro",
     "workspaceSettings",
 ];

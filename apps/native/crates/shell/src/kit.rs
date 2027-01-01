@@ -1556,9 +1556,12 @@ impl Kit {
     }
     /// Shared chrome for secondary windows. Content is inset 24 pt; callers
     /// supply rows and content so commands stay owned by the view.
+    /// `reach` is how far the window's own buttons stand in its title's line
+    /// (`side_window::buttons_reach`); none do under a bar of their own.
     pub fn utility_window(
         &self,
         title: &str,
+        reach: [f32; 2],
         content: AnyElement,
         footer: Vec<AnyElement>,
     ) -> Div {
@@ -1577,14 +1580,14 @@ impl Kit {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.utility_toolbar(title))
+                    .child(self.utility_toolbar(title, reach))
                     .child(self.utility_content().child(content))
                     .when(!footer.is_empty(), |d| {
                         d.child(self.utility_footer().children(footer))
                     }),
             )
     }
-    fn utility_toolbar(&self, title: &str) -> Div {
+    fn utility_toolbar(&self, title: &str, [left, right]: [f32; 2]) -> Div {
         let t = &self.t;
         div()
             .flex()
@@ -1592,7 +1595,8 @@ impl Kit {
             .items_center()
             .gap(px(t.space.md))
             .min_h(px(t.metrics.toolbar))
-            .px(px(t.space.xxl))
+            .pl(px(t.space.xxl.max(left)))
+            .pr(px(t.space.xxl.max(right)))
             .child(
                 div()
                     .flex_1()

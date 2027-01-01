@@ -2,7 +2,11 @@
 //! export's, that playback puts every frame there, and what a heavy frame
 //! costs the window. The window here is a device of its own without a screen.
 #![cfg(target_os = "linux")]
-use pm_engine_service::{screen::ScreenPicture, trace::now, *};
+use pm_engine_service::{
+    screen::{ScreenPicture, Second},
+    trace::now,
+    *,
+};
 use pm_export::render::{ExportJob, MediaPaths, Unrestricted, plan_export_for, render_frame_reusing};
 use pm_protocol::{
     clock::{SeekMode, TransportCommand as C},
@@ -14,7 +18,10 @@ use pm_protocol::{
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -362,6 +369,8 @@ impl Window {
 struct Seen {
     /// The frames of the composition, each at its first showing.
     frames: Vec<i64>,
+    /// Those of a second window.
+    beside: Vec<i64>,
     /// From a window frame's start until the card had drawn it, in ms.
     took: Vec<f64>,
 }
@@ -374,6 +383,20 @@ impl Seen {
 }
 /// Draws the window `hz` times a second, as the app does, until `until`.
 fn look(viewer: &Viewer, window: &Window, hz: u32, fps: u32, until: impl Fn(&Seen) -> bool) -> Seen {
+    look_at(viewer, window, None, hz, fps, until)
+}
+/// And a second window, as often.
+fn look_at(
+    viewer: &Viewer,
+    window: &Window,
+    second: Option<&Second>,
+    hz: u32,
+    fps: u32,
+    until: impl Fn(&Seen) -> bool,
+) -> Seen {
+    let frame_of = |picture: &ScreenPicture| {
+        (picture.time.get() * i64::from(fps) + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND
+    };
     let interval = 1. / f64::from(hz);
     let (mut seen, mut next) = (Seen::default(), now());
     let limit = now() + 40.;
@@ -389,12 +412,18 @@ fn look(viewer: &Viewer, window: &Window, hz: u32, fps: u32, until: impl Fn(&See
         assert!(start < limit, "{} frames in 40 s", seen.frames.len());
         viewer.try_playback_tick(Some((next + interval, interval)));
         if let Some(picture) = viewer.screen_picture(&window.gpu.device) {
-            let frame = (picture.time.get() * i64::from(fps) + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND;
+            let frame = frame_of(&picture);
             if seen.frames.last() != Some(&frame) {
                 seen.frames.push(frame);
             }
             window.draw(&picture);
             seen.took.push((now() - start) * 1e3);
+        }
+        if let Some(picture) = second.and_then(|second| second.picture(&window.gpu.device)) {
+            let frame = frame_of(&picture);
+            if seen.beside.last() != Some(&frame) {
+                seen.beside.push(frame);
+            }
         }
     }
     seen
@@ -419,6 +448,65 @@ fn the_windows_picture_is_the_exports() {
         assert!(worst <= 1, "frame {frame}");
     }
 }
+/// The popout's picture is the one a viewer of its size has, whatever the
+/// editor's shows of it. Left alone, it is no longer drawn for.
+#[test]
+fn a_second_window_shows_the_viewers_picture() {
+    let (size, small, fps) = (Size::new(1920, 1080), Size::new(960, 540), 30);
+    let project = project(size, fps);
+    let (service, window) = (service(), Window::new());
+    let time = ticks(37, fps);
+    let alone = |size| window.read(&settled(&viewer(&service, &project, size, fps), &window, time));
+    let (large, little) = (alone(size), alone(small));
+    let worst = |a: &[u8], b: &[u8]| {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    };
+    let viewer = viewer(&service, &project, small, fps);
+    let second = Second::default();
+    let beside = || Some(second.sized(output(size), OverlayGeometry::default()));
+    viewer.beside(beside()).unwrap();
+    let theirs = |shown: &ScreenPicture| {
+        let start = Instant::now();
+        loop {
+            match second.picture(&window.gpu.device) {
+                Some(picture) if picture.stamp == shown.stamp => break window.read(&picture),
+                _ => assert!(start.elapsed() < Duration::from_secs(5), "nothing for the popout"),
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let both = || taking(&second, &window, || settled(&viewer, &window, time));
+    let shown = both();
+    keep("beside-viewer", small, &window.read(&shown));
+    keep("beside-popout", size, &theirs(&shown));
+    assert!(worst(&theirs(&shown), &large) <= 1, "the popout's");
+
+    // Zoomed in, the editor's is the middle of the same picture.
+    let crop = Crop { x: 480, y: 270, canvas_width: 1920, canvas_height: 1080 };
+    viewer.configure(Output { crop: Some(crop), ..output(small) }).unwrap();
+    let shown = both();
+    let middle: Vec<u8> = (270..810)
+        .flat_map(|y| &large[(y * 1920 + 480) * 4..(y * 1920 + 1440) * 4])
+        .copied()
+        .collect();
+    keep("beside-zoomed", small, &window.read(&shown));
+    assert!(worst(&window.read(&shown), &middle) <= 1, "the zoomed viewer's");
+    assert!(worst(&theirs(&shown), &large) <= 1, "the popout's beside a zoomed viewer");
+
+    // Nobody takes its next picture: the one after is the viewer's alone.
+    viewer.configure(output(small)).unwrap();
+    settled(&viewer, &window, ticks(12, fps));
+    std::thread::sleep(Duration::from_millis(400));
+    let shown = settled(&viewer, &window, time);
+    assert!(second.missed());
+    assert!(worst(&window.read(&shown), &little) <= 1, "the viewer's alone");
+    viewer.beside(beside()).unwrap();
+    assert!(!second.missed());
+    assert!(worst(&theirs(&both()), &large) <= 1, "woken");
+    viewer.beside(None).unwrap();
+    assert!(worst(&window.read(&settled(&viewer, &window, time)), &little) <= 1, "closed");
+}
 /// A PNG in `PM_SCREEN_OUT`, for eyes.
 fn keep(name: &str, size: Size, rgba: &[u8]) {
     let Some(out) = std::env::var_os("PM_SCREEN_OUT") else { return };
@@ -428,14 +516,38 @@ fn keep(name: &str, size: Size, rgba: &[u8]) {
     png.write_header().unwrap().write_image_data(rgba).unwrap();
 }
 
-/// Five seconds of playback: every frame comes to the window, in order.
-fn plays(size: Size, fps: u32, hz: u32) {
+/// `then`, while a second window of `window`'s device takes its pictures.
+fn taking<T>(second: &Second, window: &Window, then: impl FnOnce() -> T) -> T {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                second.picture(&window.gpu.device);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let then = then();
+        done.store(true, Ordering::Relaxed);
+        then
+    })
+}
+
+/// Five seconds of playback: every frame comes to the window, in order. And
+/// to a `popout` of the composition's size, beside a viewer half as large.
+fn plays(size: Size, fps: u32, hz: u32, popout: bool) {
     let (service, window) = (service(), Window::new());
-    let viewer = viewer(&service, &project(size, fps), size, fps);
-    settled(&viewer, &window, Ticks::ZERO);
+    let shown = if popout { Size::new(size.width / 2, size.height / 2) } else { size };
+    let viewer = viewer(&service, &project(size, fps), shown, fps);
+    let second = popout.then(Second::default);
+    if let Some(second) = &second {
+        viewer.beside(Some(second.sized(output(size), OverlayGeometry::default()))).unwrap();
+        taking(second, &window, || settled(&viewer, &window, Ticks::ZERO));
+    } else {
+        settled(&viewer, &window, Ticks::ZERO);
+    }
     viewer.command(C::Play { rate: PlaybackRate::NORMAL }).unwrap();
     let last = 5 * i64::from(fps);
-    let mut seen = look(&viewer, &window, hz, fps, |s| s.frames.last().is_some_and(|f| *f >= last));
+    let mut seen = look_at(&viewer, &window, second.as_ref(), hz, fps, |s| s.frames.last().is_some_and(|f| *f >= last));
     let status = viewer.status();
     assert_eq!(status.error, None);
     println!(
@@ -447,14 +559,23 @@ fn plays(size: Size, fps: u32, hz: u32) {
         seen.worst()
     );
     assert_eq!(seen.frames, (0..=last).collect::<Vec<_>>());
+    if second.is_some() {
+        // Its last one may still be under way.
+        seen.beside.truncate(last as usize);
+        assert_eq!(seen.beside, (0..last).collect::<Vec<_>>());
+    }
 }
 #[test]
 fn five_seconds_of_hd_play_without_a_frame_left_out() {
-    plays(Size::new(1920, 1080), 30, 60);
+    plays(Size::new(1920, 1080), 30, 60, false);
 }
 #[test]
 fn five_seconds_of_4k_play_without_a_frame_left_out() {
-    plays(Size::new(3840, 2160), 30, 60);
+    plays(Size::new(3840, 2160), 30, 60, false);
+}
+#[test]
+fn five_seconds_play_in_two_windows_without_a_frame_left_out() {
+    plays(Size::new(3840, 2160), 30, 60, true);
 }
 
 /// By hand, alone on the card: what the window's frames take at 120 Hz while

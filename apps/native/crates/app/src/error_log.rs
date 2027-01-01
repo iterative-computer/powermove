@@ -389,7 +389,8 @@ impl Render for ErrorLogWindow {
                     ),
             );
         }
-        kit.utility_window(LOG_TITLE, body.into_any_element(), footer)
+        let reach = side_window::buttons_reach(window, cx);
+        kit.utility_window(LOG_TITLE, reach, body.into_any_element(), footer)
     }
 }
 
@@ -402,7 +403,9 @@ pub fn open(log: Shared, cx: &mut App) {
         side_window::options(WindowOptions::new(), cx.active_window())
             .titlebar(Some(TitlebarOptions {
                 title: Some(LOG_TITLE.into()),
-                appears_transparent: true,
+                // The Mac has its title bar over the page, as Background Tasks:
+                // its buttons would stand on the page's title.
+                appears_transparent: cfg!(not(target_os = "macos")),
                 ..Default::default()
             }))
             .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
