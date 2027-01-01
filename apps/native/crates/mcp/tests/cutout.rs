@@ -26,7 +26,8 @@ impl EngineHook for Scissors {
         progress: &dyn Fn(f64),
         _: &Stop,
     ) -> Result<Cutout> {
-        assert_eq!(request.asset.as_ref().unwrap()["id"], "talk");
+        let asset = request.asset.as_ref().unwrap();
+        assert_eq!(out.extension().unwrap(), if asset["kind"] == "image" { "png" } else { "mov" });
         std::fs::write(out, "movie").unwrap();
         progress(1.);
         self.0.lock().unwrap().push((from, to, subject.into()));
@@ -37,7 +38,8 @@ impl EngineHook for Scissors {
 struct Shelf;
 impl MediaImporter for Shelf {
     fn import(&self, r: &MediaImport) -> Result<ImportedMedia> {
-        assert_eq!(r.path.file_name().unwrap(), "talk cutout.mov");
+        let name = r.path.file_name().unwrap().to_str().unwrap();
+        assert!(["talk cutout.mov", "photo cutout.png"].contains(&name), "{name}");
         assert_eq!(std::fs::read(&r.path).unwrap(), b"movie");
         let FrozenProject { revision, .. } = r.frozen;
         Ok(ImportedMedia {
@@ -78,8 +80,11 @@ fn a_title_goes_behind_the_speaker() {
             "sourcePath":format!("/synthetic/{id}.mp4"),"fingerprint":id});
         MediaCommand::AddAsset { asset_id: id.into(), asset: pm_model::json::parse(&record.to_string()).unwrap() }.into()
     };
+    let record = json!({"id":"photo","name":"photo.heic","kind":"image","w":800,"h":600,"persisted":true,
+        "sourcePath":"/synthetic/photo.heic","fingerprint":"photo"});
+    let photo = MediaCommand::AddAsset { asset_id: "photo".into(), asset: pm_model::json::parse(&record.to_string()).unwrap() }.into();
     let r = host.revision(&id).unwrap();
-    host.apply_commands(&id, vec![asset("talk"), asset("talk-cutout")], "Synthetic fixture", Origin::Mcp, r, 1).unwrap();
+    host.apply_commands(&id, vec![asset("talk"), asset("talk-cutout"), photo], "Synthetic fixture", Origin::Mcp, r, 1).unwrap();
     let scissors = Arc::new(Scissors::default());
     host.engine = Some(scissors.clone());
     host.media_importer = Some(Arc::new(Shelf));
@@ -112,5 +117,23 @@ fn a_title_goes_behind_the_speaker() {
     assert_eq!((&cutout["name"], &cutout["d"]["asset"]), (&json!("Talk cutout"), &json!("talk-cutout")));
     let number = |v: &Value| v["v"].as_f64().or(v.as_f64()).unwrap();
     assert_eq!([&cutout["from"], &cutout["dur"], &cutout["d"]["trim"], &cutout["d"]["speed"]].map(number), [4., 3., 34., 2.]);
+
+    // A still has no seconds to choose: the whole picture is cut out.
+    ok(s.call("apply_commands", json!({"commands":[
+        {"type":"add_layer","id":"still","layerType":"image","name":"Photo","from":0,"duration":5,"content":{"asset":"photo"}}]})));
+    let out = ok(s.call("run_script", json!({"script":r#"
+        return await pm.media.cutout("still" as LayerId);
+    "#})));
+    let reply: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(scissors.0.lock().unwrap()[1].0, 0.);
+    let doc = host.lock().unwrap().read_document(&id).unwrap();
+    let names: Vec<_> = doc["layers"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap()).collect();
+    let at = names.iter().position(|n| *n == "Photo cutout").unwrap();
+    assert_eq!(names[at + 1], "Photo", "{names:?}");
+
+    // A title is neither.
+    let out = s.call("run_script", json!({"script":r#"return await pm.media.cutout("title" as LayerId);"#}));
+    assert!(out.to_string().contains("is not a video or an image"), "{out}");
     let _ = std::fs::remove_dir_all(root);
 }

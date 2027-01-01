@@ -10190,22 +10190,23 @@
           const at = "pm.media.cutout";
           const all = strips();
           const s = all.find((x) => x.id === clip) ?? fail(`${at}: no layer "${clip}".`);
-          if (s.type !== "video" || !s.assetId) fail(`${at}: ${s.name} is not a video clip.`);
+          const { content } = await getLayers(clip);
+          const media = s.assetId ?? content.asset;
+          if (!["video", "image"].includes(s.type) || !media) fail(`${at}: ${s.name} is not a video or an image.`);
           if (o.subject !== undefined && !["person", "object"].includes(o.subject)) fail(`${at}: subject is "person" or "object" (default: people, else what stands out).`);
           const behind = [o.behind ?? []].flat();
           const under = behind.map((id) => all.find((x) => x.id === id) ?? fail(`${at}: no layer "${id}" to put behind.`));
           const from = Math.max(s.from, o.start ?? (under.length ? Math.min(...under.map((x) => x.from)) : s.from));
           const to = Math.min(s.end, o.end ?? (under.length ? Math.max(...under.map((x) => x.end)) : s.end));
           if (!(to > from)) fail(`${at}: ${s.name} plays ${s.from}–${s.end} s, outside the time asked.`);
-          const { content } = await getLayers(clip);
           const plain = (t) => s.sourceIn + (t - s.from) * (s.speed ?? 1);
           // A remapped clip may show any of its media at any time.
           const remapped = (content.timeRemap?.v ?? content.timeRemap) === true;
           const keys = (content.sourceTime?.kf ?? []).map((k) => k.v);
-          const shown = remapped ? (keys.length ? keys : [content.sourceTime?.v ?? content.sourceTime ?? 0]) : [plain(from), plain(to)];
+          const shown = s.type === "image" ? [0] : remapped ? (keys.length ? keys : [content.sourceTime?.v ?? content.sourceTime ?? 0]) : [plain(from), plain(to)];
           read.clear();
           const r = JSON.parse(raw("script.cutout", JSON.stringify({
-            assetId: s.assetId, subject: o.subject ?? "auto",
+            assetId: media, subject: o.subject ?? "auto",
             start: Math.max(0, Math.min(...shown) - 0.1), end: Math.max(...shown) + 0.1,
           })));
           const [layer] = await pm.timeline.duplicate([clip], { at: s.from });
