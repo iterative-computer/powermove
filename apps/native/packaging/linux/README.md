@@ -1,7 +1,21 @@
 # Linux folder
 
 Powermove requires x86-64 Linux with glibc 2.39 or later (Ubuntu 24.04,
-Debian 13, Fedora 40 or newer).
+Debian 13, Fedora 40 or newer). Downloading speech models requires
+`/usr/bin/curl` and the system CA certificates.
+
+For local captions install Clang, CMake, Ninja, glslc, libvulkan-dev and
+spirv-headers in the build environment. From the repository root run
+
+```sh
+engine/tools/linux/transcribe.sh "$PWD/out" "$PWD/work"
+export PM_TRANSCRIBE_RUNTIME="$PWD/out/transcribe"
+```
+
+The distribution requires this bundle. It includes the CPU modules and
+Vulkan, picked automatically at runtime. Set `TRANSCRIBE_BACKENDS=cpu`
+before starting the app to keep the speech runtime off the graphics driver.
+A local desktop test without the bundle cannot generate captions.
 
 Use an x86-64 Ubuntu 24.04 build environment with Python 3, binutils and
 patchelf. Install libvulkan1, libwayland-client0, libwayland-server0,
