@@ -13,8 +13,8 @@ pub fn options(mut options: WindowOptions, asked: Option<AnyWindowHandle>) -> Wi
 }
 
 /// How far the window's own buttons reach into the title line from the left and
-/// from the right, in a window whose content goes up to its edge. The Mac's
-/// stand where such a window has its sidebar.
+/// from the right, in a window whose content goes up to its edge. The Mac's are
+/// not counted.
 pub fn buttons_reach(window: &Window, cx: &App) -> [f32; 2] {
     #[cfg(target_os = "macos")]
     let reach = {
