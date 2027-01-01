@@ -608,6 +608,13 @@ fn empties<T>(tail: [(T, f64); 2], drawn: f64, length: f64) -> impl Iterator<Ite
     })
 }
 
+/// Where a cutout up to `to` goes empty: when its last picture stops (`end`),
+/// or at `to` when that one is held longer. Another at the video's end, as a
+/// movie ends a frame (`gap`) after its last sample.
+fn tail(end: CMTime, to: CMTime, whole: CMTime, gap: CMTime) -> [CMTime; 2] {
+    unsafe { [end.maximum(to), whole.subtract(gap)] }
+}
+
 /// A multiple of the source's `ticks` a second fine enough for a clip whose 0
 /// is a time of its sound.
 fn fine(ticks: i32) -> i32 {
@@ -655,7 +662,9 @@ fn write(
         Subject::Auto => {
             // At another rate than the file's, as far into the file.
             let stretch = played.rate.map_or(1.0, |_| played.pictures / length);
-            let middle = (from + to) / 2.0 * stretch;
+            // The sound may go on after the last picture.
+            let seen = if played.rate.is_some() { to } else { to.min(played.pictures).max(from) };
+            let middle = (from + seen) / 2.0 * stretch;
             let frame = Reader::new(&asset, &track, read_as, span(middle, to * stretch))?.next()?;
             match frame {
                 // A face on a poster is no one to cut out.
@@ -774,8 +783,7 @@ fn write(
     // The clip holds its last picture for as long as it lasts, and so does
     // the cutout when it has that picture.
     if played.rate.is_none() && to < played.pictures - 1e-3 {
-        // Two, as a movie ends a frame after its last sample.
-        let tail = [end, unsafe { whole.subtract(gap) }];
+        let tail = tail(end, time(to), whole, gap);
         let drawn = before.map_or(0.0, |at| unsafe { at.seconds() });
         for at in empties(tail.map(|at| (at, unsafe { at.seconds() })), drawn, unsafe { whole.seconds() }) {
             writer.append(&masked(&last, None, &pool)?, at, stop)?;
@@ -805,6 +813,15 @@ mod tests {
         assert_eq!(times([5.0, 9.9], 4.9, 10.0), [5.0, 9.9]);
         // Almost up to its last frame: nothing fits after.
         assert!(times([10.0, 9.9], 9.9, 10.0).is_empty());
+    }
+
+    #[test]
+    fn a_held_picture_stays_cut_out_for_as_long_as_it_was_asked_for() {
+        let time = |s| unsafe { CMTime::with_seconds(s, 600) };
+        let empty = |end, to| tail(time(end), time(to), time(10.0), time(0.1)).map(|t| unsafe { t.seconds() });
+        // A screen recording holds its picture from 1 s on; the cut ends at 5 s.
+        assert_eq!(empty(1.1, 5.0), [5.0, 9.9]);
+        assert_eq!(empty(5.1, 5.05), [5.1, 9.9]);
     }
 
     /// Cut out a real video: `PM_CUTOUT_IN=clip.mov PM_CUTOUT_OUT=new.mov`,
