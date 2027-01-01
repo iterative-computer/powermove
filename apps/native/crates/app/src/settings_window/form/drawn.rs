@@ -8,10 +8,14 @@ use pm_shell::{
     native_control::{ControlSpec, NativeControl},
     text::{TextEvent, TextField, TextKind},
 };
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap, rc::Rc};
+
+mod rows;
 
 #[derive(Default)]
 pub(crate) struct Form {
+    of: Page,
+    height: Rc<Cell<f32>>,
     pub(super) publication: Option<Publication>,
     changed: bool,
     controls: HashMap<Id, Entity<NativeControl>>,
@@ -25,9 +29,22 @@ pub(crate) struct Form {
 }
 
 impl Form {
+    pub(crate) fn new(of: Page) -> Self {
+        Self {
+            of,
+            ..Self::default()
+        }
+    }
+
+    /// The height of the cards together, even when only part of them fits.
+    pub(crate) fn height(&self) -> f32 {
+        self.height.get()
+    }
+
     pub(crate) fn reset(&mut self) {
         let reveal = self.reveal.take();
         *self = Self {
+            of: self.of,
             reveal,
             ..Default::default()
         };
@@ -86,7 +103,7 @@ impl Form {
 
     pub(crate) fn refresh_panel_previews(&self, _: &Controller, _: &mut Context<Controller>) {}
 
-    pub(in crate::settings_window) fn render(
+    pub(crate) fn render(
         &mut self,
         t: &Tokens,
         window: &mut Window,
@@ -100,18 +117,29 @@ impl Form {
             self.appearance = Some(appearance);
         }
         let s = t.settings;
+        let of = self.of;
+        let height = self.height.clone();
         let mut page = div()
-            .id("settings-detail")
+            .id(of.root())
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .gap(px(s.section_gap))
-            .px(px(s.page_inset))
-            .pt(px(s.page_top))
-            .pb(px(s.page_bottom))
+            .when(of == Page::Settings, |page| {
+                page.px(px(s.page_inset))
+                    .pt(px(s.page_top))
+                    .pb(px(s.page_bottom))
+            })
             .track_scroll(&self.scroll)
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .scroll_edge_fade_y(px(pm_design::DOCK_SCROLL_FADE))
+            .on_prepaint(move |info, window, _| {
+                let measured = f32::from(info.content_size.height).ceil();
+                if height.replace(measured) != measured && of == Page::Export {
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            });
         if let Some((message, retry)) = &self.status {
             page = page.child(message.clone());
             if *retry {
@@ -153,10 +181,10 @@ impl Form {
                 .surface
                 .nodes()
                 .values()
-                .find(|n| semantic(n) == Some(Page::Settings.root()))
+                .find(|n| semantic(n) == Some(of.root()))
         {
             let previous = self.recorder.take();
-            let narrow = pm_shell::settings_window::compact(window, &s);
+            let narrow = of == Page::Settings && pm_shell::settings_window::compact(window, &s);
             let mut draw = Draw {
                 previous_focus: self.focused.take(),
                 form: self,
@@ -197,12 +225,15 @@ impl Draw<'_, '_> {
         let Some(node) = self.surface.node(id) else {
             return div().into_any_element();
         };
+        let style = layout(node);
+        if let Some(row) = self.row_kind(node, style) {
+            return row;
+        }
         let component = Component::of(node);
         let (kind, value, options) = control_value(self.surface, node, component);
         let t = self.t;
         let s = t.settings;
         let c = &t.colors;
-        let style = layout(node);
         if let Some(kind) = kind {
             let (control, focus) = if matches!(kind, Kind::Search) {
                 self.field(node, value.as_str().unwrap_or_default())
@@ -218,9 +249,17 @@ impl Draw<'_, '_> {
             .flex_none()
             .min_w_0();
         if self.form.reveal.is_some() && self.form.reveal.as_deref() == semantic(node) {
-            let anchor = ScrollAnchor::for_handle(self.form.scroll.clone());
+            let scroll = self.form.scroll.clone();
+            let anchor = ScrollAnchor::for_handle(scroll.clone());
             anchor.scroll_to(self.window, self.cx);
-            self.window.on_next_frame(|window, _| window.refresh());
+            // The anchor puts a row at the very top. Keep the row out of
+            // the fade that marks more content above it.
+            self.window.on_next_frame(move |window, _| {
+                let mut offset = scroll.offset();
+                offset.y = (offset.y + px(pm_design::DOCK_SCROLL_FADE)).min(px(0.));
+                scroll.set_offset(offset);
+                window.refresh();
+            });
             view = view.anchor_scroll(Some(anchor));
             self.form.reveal = None;
         }
@@ -315,7 +354,7 @@ impl Draw<'_, '_> {
             return view;
         }
         let scroll = self.form.scroll.clone();
-        let margin = px(self.t.settings.row_padding);
+        let margin = px(pm_design::DOCK_SCROLL_FADE);
         view.on_prepaint(move |info, window, _| {
             let viewport = scroll.bounds();
             let above = viewport.top() + margin - info.bounds.top();
@@ -330,7 +369,7 @@ impl Draw<'_, '_> {
     }
 
     fn field(&mut self, node: &Node, value: &str) -> (Div, FocusHandle) {
-        let (id, generation, t) = (node.id, self.generation, self.t);
+        let (of, id, generation, t) = (self.form.of, node.id, self.generation, self.t);
         let field = self.form.fields.entry(id).or_insert_with(|| {
             let field = self.cx.new(|cx| {
                 let mut field = TextField::new(
@@ -351,7 +390,7 @@ impl Draw<'_, '_> {
             self.cx
                 .subscribe(&field, move |owner, _, event, cx| {
                     if let TextEvent::Changed(value) = event {
-                        owner.form_control(Page::Settings, generation, id, Kind::Search, json!(value), cx);
+                        owner.form_control(of, generation, id, Kind::Search, json!(value), cx);
                     }
                 })
                 .detach();
@@ -377,7 +416,7 @@ impl Draw<'_, '_> {
         value: &Value,
         options: Vec<Value>,
     ) -> (Div, FocusHandle) {
-        let (id, generation, t) = (node.id, self.generation, self.t);
+        let (of, id, generation, t) = (self.form.of, node.id, self.generation, self.t);
         let title = if matches!(kind, Kind::Push) {
             button_title(self.surface, node)
         } else {
@@ -424,7 +463,7 @@ impl Draw<'_, '_> {
             });
             self.cx
                 .subscribe(&control, move |owner, _, value, cx| {
-                    owner.form_control(Page::Settings, generation, id, kind, value.clone(), cx);
+                    owner.form_control(of, generation, id, kind, value.clone(), cx);
                 })
                 .detach();
             control

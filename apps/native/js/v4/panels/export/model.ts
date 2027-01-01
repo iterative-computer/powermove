@@ -147,6 +147,8 @@ export interface Asking {
   };
 }
 export interface ExportSnapshot {
+  /** The system it runs on, where that isn't macOS. */
+  system?: "linux";
   queue?: QueueJob[];
   ask?: Asking;
   /** Where a review link could go; absent with nothing to send. */

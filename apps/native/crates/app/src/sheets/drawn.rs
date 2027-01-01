@@ -1,12 +1,13 @@
 //! The sheet Powermove draws itself. What the person does reaches its caller
 //! as the same ids as the Mac's: `changed:{id}` as a field is typed in, `{id}`
 //! when an edit ends, a choice is made or a button is pressed.
-use super::*;
+use super::{view::SheetView, *};
+pub use layer::{install, spawn};
 use crate::dialogs::{
     NativePiece, Surface,
     sheet_layout::native::{Control, Label, Sheet},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 pub type SheetParts = (Sheet, BTreeMap<String, Label>);
 
@@ -18,15 +19,15 @@ pub struct OpenSheet {
     /// Each field's description line, which can change while the sheet is open.
     descriptions: BTreeMap<String, Label>,
     pub actions: async_channel::Receiver<String>,
+    id: u64,
 }
 impl OpenSheet {
     pub fn present(
         (sheet, descriptions): SheetParts,
-        _owner: &pm_shell::OsWindowRef,
-        _first: Option<&str>,
+        owner: &pm_shell::OsWindowRef,
+        first: Option<&str>,
     ) -> Self {
         let (tx, actions) = async_channel::unbounded();
-        let _ = tx.try_send("cancel".into());
         let seeded = sheet.model.read(|m| {
             m.parts
                 .iter()
@@ -36,7 +37,19 @@ impl OpenSheet {
                 })
                 .collect()
         });
-        Self { sheet, seeded, descriptions, actions }
+        let (model, first, dismissed) = (sheet.model.clone(), first.map(str::to_owned), tx.clone());
+        let send = Rc::new(move |id| {
+            let _ = tx.try_send(id);
+        });
+        let id = layer::stand(
+            owner,
+            false,
+            move || {
+                let _ = dismissed.try_send("cancel".into());
+            },
+            move |window, cx| SheetView::new(model, first, send, window, cx),
+        );
+        Self { sheet, seeded, descriptions, actions, id }
     }
     /// The drawn sheet always hears Return and Escape itself.
     pub fn use_sheet_keys(&self) {}
@@ -59,11 +72,8 @@ impl OpenSheet {
     }
     pub fn text(&self, id: &str) -> String {
         self.control(id, |control| match control {
-            Control::Text { value, .. } | Control::Number(value) | Control::Editor { value, .. } => {
-                Some(value.clone())
-            }
             Control::Switch(on) => Some(on.to_string()),
-            _ => None,
+            _ => control.text().map(str::to_owned),
         })
         .unwrap_or_default()
     }
@@ -104,7 +114,7 @@ impl OpenSheet {
     }
     pub fn set_text(&self, id: &str, text: &str) {
         self.change(id, |control| {
-            if let Control::Text { value, .. } | Control::Number(value) = control {
+            if let Some(value) = control.text_mut() {
                 *value = text.into();
             }
         });
@@ -125,23 +135,9 @@ impl OpenSheet {
         })?;
         (self.seeded.get(id) != Some(&Some(now))).then(|| format!("#{now:06X}"))
     }
-    pub fn close(&self) {}
-}
-thread_local! {
-    /// The app, for sheets asked for where only their window is at hand.
-    static APP: std::cell::RefCell<Option<gpui::AsyncApp>> = const { std::cell::RefCell::new(None) };
-}
-/// Lets sheets and questions be shown. Once, as the app starts.
-pub fn install(cx: &mut gpui::App) {
-    APP.set(Some(cx.to_async()));
-}
-/// Runs `work` on the app's own thread; without an app, never.
-pub fn spawn(work: impl Future<Output = ()> + 'static) {
-    APP.with_borrow(|app| {
-        if let Some(app) = app {
-            app.spawn(async move |_| work.await).detach();
-        }
-    });
+    pub fn close(&self) {
+        layer::leave(self.id);
+    }
 }
 /// `Surface` forms: labelled controls in spec order and its footer buttons.
 /// A multi-value number field makes one field per value: `{id}.0`, `{id}.1`.

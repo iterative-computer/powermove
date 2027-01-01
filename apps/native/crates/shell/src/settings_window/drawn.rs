@@ -27,7 +27,7 @@ pub fn remember_section(id: &str) {
 
 /// The page's ground as a colour: what a window GPUI draws has behind a form.
 pub fn page_colour(scheme: Scheme) -> u32 {
-    Tokens::new(scheme, crate::tokens().accessibility).colors.panel
+    Tokens::new(scheme, crate::tokens().accessibility).colors.window
 }
 
 /// Below the usual width, narrow the sidebar and stack the row controls.

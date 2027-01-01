@@ -22,6 +22,7 @@ import {
   hevc,
   kindOf,
   listedRate,
+  localWords,
   profiles,
   qualities,
   rateOptions,
@@ -382,7 +383,10 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
           label="Rendered By"
           detail={
             asking
-              ? "They see your version and these settings, and say yes with Touch ID. The video comes back here."
+              ? localWords(
+                  "They see your version and these settings, and say yes with Touch ID. The video comes back here.",
+                  s.system,
+                )
               : undefined
           }
         >
@@ -392,7 +396,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
             value={model.by}
             disabled={busy}
             options={[
-              { id: "here", label: "This Mac" },
+              { id: "here", label: localWords("This Mac", s.system) },
               { id: "someone", label: "Ask Someone" },
             ]}
             onChange={(by) => model.renderBy(by as "here" | "someone")}
@@ -515,7 +519,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
               key="studioTime"
               name="studioTime"
               note={
-                estimateNotes[p.studio.state ?? "guess"] +
+                localWords(estimateNotes[p.studio.state ?? "guess"], s.system) +
                 (p.studio.denoiser === "guided" ? ` ${guidedDenoiseNote}` : "")
               }
             >
