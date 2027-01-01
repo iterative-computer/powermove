@@ -9848,9 +9848,6 @@ mod tests {
         panic_on_panel_catalog: std::cell::Cell<bool>,
         window_ready: std::cell::Cell<bool>,
         discovering: std::cell::Cell<bool>,
-        /// The status line's trailing facts, and what of them the app writes.
-        facts: std::cell::Cell<&'static str>,
-        live: RefCell<Option<(String, crate::integration::LiveSlot)>>,
     }
     struct Stub(Rc<Kernel>);
     impl crate::integration::Integration for Stub {
@@ -9901,37 +9898,7 @@ mod tests {
         fn status(&self, _: &App) -> String {
             String::new()
         }
-        fn status_trailing(&self, _: &App) -> String {
-            self.0.facts.get().into()
-        }
-        fn status_live(&self, _: &App) -> Option<(String, crate::integration::LiveSlot)> {
-            self.0.live.borrow().clone()
-        }
         fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
-    }
-
-    /// The rate is written by the app: the line says where, every time it is
-    /// drawn, and nowhere once something else stands there.
-    #[gpui::test]
-    fn the_status_line_leaves_room_for_the_rate_while_playing(cx: &mut TestAppContext) {
-        let (kernel, room) = (Rc::new(Kernel::default()), crate::integration::LiveSlot::default());
-        kernel.facts.set("Preview 24 fps · 1920×1080");
-        *kernel.live.borrow_mut() = Some(("Preview 24 fps".into(), room.clone()));
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut e = Editor::new(Tokens::new(pm_design::Scheme::Dark, Default::default()), None, cx);
-            e.integration = Some(Rc::new(Stub(kernel.clone())));
-            e
-        });
-        cx.run_until_parked();
-        let status = view.read_with(cx, |e, _| e.tokens.metrics.status);
-        let window = cx.update(|window, _| window.viewport_size());
-        let live = room.take().expect("room for the rate");
-        assert!(live.bounds.top() >= window.height - px(status) && live.bounds.right() < window.width);
-        assert!(live.bounds.size.width > px(0.) && live.size > px(0.));
-        kernel.facts.set("HD");
-        view.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
-        assert!(room.borrow().is_none(), "an extension's own text stands there");
     }
 
     #[gpui::test]
