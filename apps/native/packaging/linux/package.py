@@ -42,6 +42,15 @@ def bundle(root, app, compiler, ffmpeg, oidn, *, local=False):
     binaries = [root / "bin/powermove-native.bin", root / "bin/pm-glsl-compiler"]
     copy(app, binaries[0])
     copy(compiler, binaries[1])
+    # The editor looks for the matched pair beside its own executable.
+    # Some development builds of FFmpeg contain only its shared libraries.
+    tools = [ffmpeg / "bin" / name for name in ("ffmpeg", "ffprobe")]
+    if any(tool.is_file() for tool in tools):
+        for tool in tools:
+            if not tool.is_file() or not os.access(tool, os.X_OK):
+                raise SystemExit(f"Missing executable: {tool}")
+            binaries.append(root / "bin" / tool.name)
+            copy(tool, binaries[-1])
     # OIDN loads the selected device at run time, outside DT_NEEDED.
     devices = list((oidn / "lib").glob("libOpenImageDenoise_device_*.so.*"))
     if not devices or not (ffmpeg / "lib/libavcodec.so").exists():
