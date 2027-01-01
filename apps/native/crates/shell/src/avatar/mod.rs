@@ -162,6 +162,18 @@ fn one(avatar: &Avatar, side: u32) -> Option<Pixmap> {
     }
     Some(out)
 }
+
+/// The ground under a stack's count.
+fn badge(side: u32) -> Option<Pixmap> {
+    let mut out = Pixmap::new(side, side)?;
+    let s = side as f32;
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    // Of its own, so white reads on it whatever it stands on.
+    paint.set_color_rgba8(104, 100, 95, 255);
+    out.fill_path(&square(0., 0., s, s * CORNER)?, &paint, FillRule::Winding, Transform::identity(), None);
+    Some(out)
+}
+
 /// The first two of `of` and how many more there are, each over the end of the
 /// one before with a gap cut round it, so the stack stands on any ground.
 fn stack(of: &[Avatar], side: f64, scale: f64) -> Option<Pixmap> {
