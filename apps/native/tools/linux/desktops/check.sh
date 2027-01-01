@@ -250,7 +250,7 @@ has_keyboard() { look "$1" && [[ $STATE = *focus=true* ]]; }
 part_edges() {
   rm -f "$HOME/profile/store/openProjectsIn.json"
   local side across down x y w h by=-40
-  place "$APP" 200 30
+  place "$APP" 200 60
   until_so "it doesn't come to rest" rests
   for side in "-1 0" "1 0" "0 -1" "0 1" "-1 -1" "1 -1" "-1 1" "1 1"; do
     step "resize it from just outside, at $side"
