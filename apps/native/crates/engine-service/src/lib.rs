@@ -4275,7 +4275,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 v.status.layer_failures = f.submission.failures.to_vec();
                 v.status.presented += 1;
-                v.status.moments.show(f.spec.time);
+                // One the screen never answered for was not shown. It is given up
+                // after the pictures that followed it, as a step back in time.
+                if t.display_callback > 0. {
+                    v.status.moments.show(f.spec.time);
+                }
                 // A captured frame's pixels stay with its stamp and time: a
                 // re-present of the same picture (no readback) keeps them.
                 let kept = v
