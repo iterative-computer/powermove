@@ -19,7 +19,8 @@ struct View {
 }
 struct Window {
   dims: vec4u,        // width, height, flags: rows run bottom up, there is a frame
-                      // before, and one after, whole paths, orthographic
+                      // before, and one after, whole paths, all of one
+                      // instant, orthographic
   k: vec4f,           // x: noise multiple kept, y: smallest band, z: how much
                       // stronger than chance the frames must agree on detail,
                       // w: what two frames are of all laid so far, these included
@@ -332,6 +333,16 @@ fn apart(there: Both, own: vec4f, lines: f32) -> array<u32, 3> {
   return array<u32, 3>(pack2x16float(change.xy * UNIT), pack2x16float(change.zw * UNIT), pack2x16float(vec2f(1.0, soft * UNIT)));
 }
 const JUDGED = 2;
+// The least of either: the denoiser adds a little of its own, most of it on lines.
+const SHARED = 0.1;
+const SINGLE = 1.0;
+// What is left of a frame's noise, in steps of its picture: what the pixels
+// around share (x), and the most that each has by itself (y), which its rays had.
+// As traced.wgsl leaves it.
+fn noise_of(kept: Kept) -> vec2f {
+  let q = vec2u(extractBits(kept.object_noise, 16u, 8u), kept.object_noise >> 24u);
+  return select(exp2((vec2f(q) - 128.0) / 16.0), vec2f(0.0), q == vec2u(0u));
+}
 @compute @workgroup_size(8, 8)
 fn judge(@builtin(global_invocation_id) g: vec3u) {
   if (any(g.xy >= Q.dims.xy)) { return; }
@@ -342,6 +353,7 @@ fn judge(@builtin(global_invocation_id) g: vec3u) {
   var wide = vec4f(0.0);
   var squares = 0.0;
   var chances = vec2f(0.0);
+  var alike = vec2f(0.0);
   var count = vec2f(0.0);
   var sigma = 0.0;
   var change = vec4f(0.0);
@@ -353,32 +365,42 @@ fn judge(@builtin(global_invocation_id) g: vec3u) {
       let there = laid[i].detail;
       if (unpack2x16float(there[2]).x <= 0.0) { continue; }
       let d = vec4f(unpack2x16float(there[0]), unpack2x16float(there[1]));
-      let s = unpack2x16float(now[i].object_noise).y + 0.3;
-      // Of this frame, and of the mean of two.
-      let v = 1.5 * s * s;
+      let parts = noise_of(now[i]) + vec2f(SHARED, SINGLE);
+      let v = parts.y * parts.y;
       wide += d;
       chances.y += v;
+      alike.y += parts.x;
       count.y += 1.0;
       if (max(abs(x), abs(y)) < 2) {
         close += d;
         squares += dot(d.xyz, d.xyz) / 3.0 + d.w * d.w;
         chances.x += v;
+        alike.x += parts.x;
         count.x += 1.0;
       }
-      if (x == 0 && y == 0) { sigma = s; change = d; }
+      if (x == 0 && y == 0) { sigma = parts.x; change = d; }
     }
   }
   let at = vec2i(vec2u(g.x, u32(row(i32(g.y)))));
   let own = textureLoad(picture, at, 0) + rest(now[index]);
-  let noise = sigma * sigma;
   let all = vec3f(1.0 / 3.0);
+  // Noise of its own makes each pixel differ from the next. Light that slides by
+  // does not, or far less: so much of it there is, and no more.
+  let varies = squares - (dot(close.xyz * close.xyz, all) + close.w * close.w) / count.x;
+  let single = clamp(varies / max(count.x - 1.0, 1.0) / 1.5, SINGLE * SINGLE, max(chances.x / count.x, SINGLE * SINGLE));
+  let noise = sigma * sigma + single;
+  sigma = sqrt(noise);
+  let each = 1.5 * count.x * noise;
+  // Of this frame, and of the mean of two.
+  chances = 1.5 * (min(chances, count * single) + alike * alike);
   var bias = max(dot(close.xyz * close.xyz, all) + close.w * close.w - chances.x, 0.0) / (count.x * count.x);
   bias = max(bias, max(dot(wide.xyz * wide.xyz, all) + wide.w * wide.w - chances.y, 0.0) / (count.y * count.y));
-  bias = max(bias, max(squares - Q.k.y * chances.x, 0.0) / count.x);
+  bias = max(bias, max(squares - Q.k.y * each, 0.0) / count.x);
   bias = max(bias, 0.5 * found.y * found.y);
   let far = max(max(abs(change.x), abs(change.y)), max(abs(change.z), abs(change.w)));
-  var counts = (1.0 - smoothstep(3.0, 6.0, far / sigma)) * noise / (noise + 2.0 * bias);
-  if (stray(at, own, own + change / UNIT, sigma / UNIT)) { counts = 1.0; }
+  var counts = (1.0 - smoothstep(3.0, 6.0, far / sigma)) * noise / (noise + 4.0 * bias);
+  // Takes of one instant differ by nothing but noise.
+  if ((Q.dims.z & 16u) != 0u || stray(at, own, own + change / UNIT, sigma / UNIT)) { counts = 1.0; }
   var out = vec4f(unpack2x16float(laid[index].rg), unpack2x16float(laid[index].ba));
   laid[index].spread = pack2x16float(add(&out, unpack2x16float(laid[index].spread), own + change / UNIT, counts));
   laid[index].rg = pack2x16float(out.xy);

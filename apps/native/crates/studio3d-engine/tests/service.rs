@@ -2570,13 +2570,14 @@ fn native_video_hands_over_its_background_without_changing_the_frame() {
     assert!(background > 20_000, "{background}");
 }
 
-/// A still is several takes averaged, as a video's frames are. Whatever is left
-/// of the noise in it shows between two stills with other rays.
+/// A High still is several takes averaged, as a video's frames are. A Fast one is a
+/// single take, which leaves it less steady, but not so that it shows. Whatever is
+/// left of the noise in them shows between two stills with other rays.
 #[cfg(all(feature = "oidn", target_os = "macos"))]
 #[test]
-fn a_still_is_as_steady_as_a_video_frame() {
+fn stills_are_steady() {
     use pm_studio3d_engine::extract::FinalQuality;
-    struct Product { inner: Source }
+    struct Product { inner: Source, high: bool }
     impl SceneSource for Product {
         fn scene(&self, req: &SceneRequest) -> Result<SceneInput, String> {
             let mut input = self.inner.scene(req)?;
@@ -2587,27 +2588,30 @@ fn a_still_is_as_steady_as_a_video_frame() {
             Ok(input)
         }
         fn final_quality(&self, _: &SceneRequest) -> Result<Option<FinalQuality>, String> {
-            Ok(Some(FinalQuality {
+            let fast = FinalQuality {
                 sampling: Default::default(),
                 min_samples: 8, max_samples: 128, noise_threshold: 0.12, max_bounces: 8,
                 caustics: true, denoise: true, half_resolution_guides: true,
                 custom: false, high: false,
-            }))
+            };
+            Ok(Some(if self.high { FinalQuality { min_samples: 32, max_samples: 256, noise_threshold: 0.02, high: true, ..fast } } else { fast }))
         }
     }
-    let source = Product { inner: Source::new() };
-    let [one, other] = [1, 4001].map(|salt| {
-        let mut service = StudioService::for_image_comparison();
-        let at = SceneRequest { width: 320, height: 180, ..request() };
-        let still = service.render_bottom_up_combined(&source, at, Tier::Final { samples: 128, salt, denoise: Denoise::Oidn }, &["left", "right"]).unwrap();
-        still.hardware_rt.then(|| pixels(&service, &still).remove(0))
-    });
-    let (Some(one), Some(other)) = (one, other) else { return };
-    let apart: f32 = one.iter().zip(&other).map(|(a, b)| (f32::from(*a) - f32::from(*b)).powi(2)).sum::<f32>();
-    let apart = (apart / one.len() as f32).sqrt();
-    println!("two stills are {apart:.3} levels apart");
-    // 0.51, and 0.94 when all the rays were taken at once.
-    assert!(apart < 0.7, "two stills are {apart:.3} levels apart");
+    // Fast: 0.94, and 0.51 from three takes, which take three times as long.
+    for (high, limit) in [(false, 1.2), (true, 0.7)] {
+        let source = Product { inner: Source::new(), high };
+        let [one, other] = [1, 4001].map(|salt| {
+            let mut service = StudioService::for_image_comparison();
+            let at = SceneRequest { width: 320, height: 180, ..request() };
+            let still = service.render_bottom_up_combined(&source, at, Tier::Final { samples: 128, salt, denoise: Denoise::Oidn }, &["left", "right"]).unwrap();
+            still.hardware_rt.then(|| pixels(&service, &still).remove(0))
+        });
+        let (Some(one), Some(other)) = (one, other) else { return };
+        let apart: f32 = one.iter().zip(&other).map(|(a, b)| (f32::from(*a) - f32::from(*b)).powi(2)).sum::<f32>();
+        let apart = (apart / one.len() as f32).sqrt();
+        println!("high={high}: two stills are {apart:.3} levels apart");
+        assert!(apart < limit, "high={high}: two stills are {apart:.3} levels apart");
+    }
 }
 
 #[cfg(all(feature = "metalfx", target_os = "macos"))]

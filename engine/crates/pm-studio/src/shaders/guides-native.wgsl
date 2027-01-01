@@ -399,6 +399,44 @@ fn guides_native(
     }
   }
 
+  // Light far brighter than white shows where only the skirt of the window lies
+  // on it, and hardly one of the rays above lands there.
+  if (P.counts.z > 1u && has_film) {
+    var sharp = vec3f(0.);
+    var blurred = vec3f(0.);
+    var weight = 0.;
+    var first = vec3f(0.);
+    var rays = RIM_LOOKS;
+    for (var k = 0u; k < rays; k++) {
+      let look = rim_look(k);
+      var aperture = vec2f(0.);
+      if (P.cam_pos.w > 0.) { aperture = rim_aperture(idx, k); }
+      let ray = project_camera(vec2f(gid.xy) + look.xy, aperture, P.cam_pos.w > 0.);
+      let hit = trace_primary(ray[0], ray[1]);
+      var found = vec3f(0.);
+      if (hit.tri >= 0 && hit.t <= floor_t(ray[0], ray[1])) {
+        let sf = guide_surface(hit, ray[1], blur_radius_pixels(dot(ray[0] - P.cam_pos.xyz + hit.t * ray[1], P.cam_fwd.xyz)));
+        found = sf.emission;
+        sharp += look.z * found;
+        blurred += look.z * sf.blurred;
+      }
+      weight += look.z;
+      if (k == 0u) { first = found; }
+      else if (rays == RIM_LOOKS && any(abs(found - first) * P.env_zenith.w > vec3f(.05))) {
+        // What these looks met made the choice, so they must not count as well.
+        rays = k + 1u + RIM_RAYS;
+        weight = 0.;
+        sharp = vec3f(0.);
+        blurred = vec3f(0.);
+      }
+    }
+    // All alike: a few looks through a lens cannot rule out a little of the rest.
+    if (rays > RIM_LOOKS) {
+      emit_sum = sharp * (f32(taken) / weight);
+      defocused_emit = blurred * (f32(taken) / weight);
+    }
+  }
+
   if (light_only) {
     ebuf[idx] = vec4f(emit_sum / f32(taken) * P.env_zenith.w, ebuf[idx].w);
     let seen = f32(taken);
