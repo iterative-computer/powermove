@@ -314,3 +314,49 @@ pub(crate) type QuitGuard = objc2::rc::Retained<QuitDelegate>;
 mod date;
 #[cfg(target_os = "linux")]
 pub(crate) use date::{Date, date};
+
+const MEDIA_REFUSED: &str = "That file isn’t an image, video or sound, so it wasn’t opened.";
+fn media_file(path: &std::path::Path) -> Result<PathBuf, &'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    const MOVED: &str = "That file couldn’t be found. It may have moved.";
+    let resolved = std::fs::canonicalize(path).map_err(|_| MOVED)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
+        return Err(MEDIA_REFUSED);
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn local_link(resolved: &std::path::Path) -> LocalLink {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(metadata) = std::fs::symlink_metadata(resolved) else {
+        return LocalLink::Reveal;
+    };
+    if metadata.is_dir() {
+        #[cfg(target_os = "macos")]
+        return mac::directory_link(resolved);
+        #[cfg(target_os = "linux")]
+        return LocalLink::Folder;
+    }
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
+        return LocalLink::Reveal;
+    }
+    let end = resolved
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let listed = LINKS
+        .iter()
+        .find(|(_, ends)| ends.split_whitespace().any(|e| e == end))
+        .map(|(link, _)| *link);
+    match listed {
+        Some(LocalLink::Text) if !is_text(resolved) => {}
+        Some(link) => return link,
+        None => {}
+    }
+    if media_document(resolved).is_ok() {
+        LocalLink::Document
+    } else {
+        LocalLink::Reveal
+    }
+}
