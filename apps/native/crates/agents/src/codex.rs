@@ -406,16 +406,21 @@ impl Client {
     pub(crate) fn sequence(&self) -> u64 {
         self.next
     }
-    /// The process already initialized and loaded this exact thread. Retain
-    /// its RPC sequence so a late response cannot answer a new request.
-    pub(crate) fn loaded(&mut self, thread: &str, next: u64) -> Effects {
+    /// The process already initialized. Retain its RPC sequence so a late
+    /// response cannot answer a new request. A saved thread still needs to
+    /// be resumed, now that the person has sent the message.
+    pub(crate) fn loaded(&mut self, thread: Option<&str>, next: u64) -> Effects {
         self.ready = true;
         self.pending.clear();
         self.next = next;
         let run = self.admission[0].clone();
-        self.turns.get_mut(&run).unwrap().thread = Some(thread.into());
         let mut effects = Effects::default();
         effects.events.push(Event::Ready);
+        let Some(thread) = thread else {
+            self.start_thread(&run, 0, &mut effects);
+            return effects;
+        };
+        self.turns.get_mut(&run).unwrap().thread = Some(thread.into());
         effects.events.push(Event::Session {
             run: run.clone(),
             id: thread.into(),

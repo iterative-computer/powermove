@@ -218,7 +218,6 @@ impl Warm {
         }
         let mut pipes = Pipes::open(&spec)?;
         if let Some(run) = run {
-            let (method, params) = crate::codex::Client::thread_request(&run);
             pipes.send(
                 json!({"id":1,"method":"initialize","params":crate::protocol::initialize()}),
             )?;
@@ -227,17 +226,20 @@ impl Warm {
                 return Ok(());
             }
             pipes.send(json!({"method":"initialized","params":{}}))?;
-            pipes.send(json!({"id":2,"method":method,"params":params}))?;
-            let response = pipes.response(2, &ticket)?;
-            let session = response["thread"]["id"]
-                .as_str()
-                .filter(|id| crate::workspace::valid_session_id(id))
-                .ok_or_else(|| crate::error("Could not load the thread"))?;
-            if self.expected.as_ref().is_some_and(|s| s != session) {
-                return Err(crate::error("The thread changed"));
+            self.next = 1;
+            // Typing can start the server, but the account can change before
+            // Send. Leave a saved thread to the launch-time sign-in check.
+            if self.expected.is_none() {
+                let (method, params) = crate::codex::Client::thread_request(&run);
+                pipes.send(json!({"id":2,"method":method,"params":params}))?;
+                let response = pipes.response(2, &ticket)?;
+                let session = response["thread"]["id"]
+                    .as_str()
+                    .filter(|id| crate::workspace::valid_session_id(id))
+                    .ok_or_else(|| crate::error("Could not load the thread"))?;
+                self.next = 2;
+                self.session = Some(session.into());
             }
-            self.next = 2;
-            self.session = Some(session.into());
         } else {
             pipes.send(json!({"type":"control_request","request_id":"prepare","request":{"subtype":"initialize"}}))?;
         }
@@ -266,7 +268,7 @@ impl Warm {
             warm.token = std::mem::take(&mut self.token);
             warm.bridge.begin(warm.token.clone());
             if let Machine::Codex(client) = machine {
-                *initial = client.loaded(warm.session.as_deref().unwrap(), warm.next);
+                *initial = client.loaded(warm.session.as_deref(), warm.next);
             }
             *self = warm;
             return Ok(parked.pipes);

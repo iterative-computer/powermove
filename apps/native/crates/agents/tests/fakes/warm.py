@@ -33,6 +33,7 @@ for line in sys.stdin:
     method = request.get("method")
     if codex:
         if method == "initialize":
+            Path("initialized").write_text(str(os.getpid()))
             send(id=request["id"], result={})
         if method in ("thread/start", "thread/resume"):
             connect(request["params"]["config"]["mcp_servers"]["powermove"])

@@ -98,6 +98,25 @@ fn done(h: Handle) {
     assert!(completed);
 }
 #[test]
+fn typing_starts_codex_but_only_send_resumes_a_saved_thread() {
+    let dir = Temp::new();
+    let (env, req) = fixture(&dir, Provider::Chatgpt);
+    let saved = Resume {
+        session: "fixture-thread".into(),
+        prompt: String::new(),
+        sign_in: String::new(),
+    };
+    launch::prewarm(&env, req.clone(), Some(saved), reserve(&req)).unwrap();
+    let pid = fs::read_to_string(req.workspace.join("initialized")).unwrap();
+    let log = req.workspace.join("log");
+    assert!(!log.exists());
+    done(start(&env, &req, true));
+    let records = fs::read_to_string(log).unwrap();
+    assert_eq!(records, format!("{pid} resume\n{pid} follow\n"));
+    transport::warm::forget(&req.workspace);
+}
+
+#[test]
 fn preparing_sends_no_prompt_and_each_provider_reuses_only_a_matching_session() {
     for provider in [Provider::Chatgpt, Provider::Claude] {
         let dir = Temp::new();
