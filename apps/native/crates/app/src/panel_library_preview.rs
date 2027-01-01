@@ -1,6 +1,15 @@
 //! Library-owned, bounded raster covers. One shared headless renderer & font
 //! system per capture pass; no native window, no recurring timer, and
 //! progressive per-panel streaming so covers appear immediately.
+#[cfg(target_os = "linux")]
+use crate::text_host::interface_text_system as cover_text_system;
+#[cfg(target_os = "macos")]
+use objc2::rc::autoreleasepool;
+#[cfg(target_os = "linux")]
+fn autoreleasepool<T>(f: impl FnOnce(()) -> T) -> T {
+    f(())
+}
+
 use super::panel_library::{Origin, PanelCard, panel_size};
 use crate::v4_view::{Natives, SurfaceView};
 use gpui::{prelude::*, *};
@@ -81,7 +90,6 @@ pub(super) fn capture_streaming(
         .and_then(|thread| thread.join().ok());
 }
 
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn capture_covers(
     kernel: pm_kernel::KernelHandle,
@@ -135,7 +143,7 @@ fn capture_covers(
     // Phase 2: share ONE Builtins runtime, ONE cached ParleyTextSystem, and
     // ONE HeadlessAppContext across all cold panels instead of recreating
     // fonts, Metal, and JS for every card.
-    objc2::rc::autoreleasepool(|_| {
+    autoreleasepool(|_| {
         let mut runtime = match project.as_deref() {
             Some(project) => Builtins::new(kernel.clone(), project, || {}).ok(),
             None => Builtins::application(kernel.clone(), || {}, None).ok(),
@@ -177,6 +185,9 @@ fn capture_covers(
             cover_text_system(),
             Arc::new(()),
             || {
+                #[cfg(target_os = "linux")]
+                return Some(Box::new(gpui_wgpu::WgpuHeadlessRenderer::new().ok()?));
+                #[cfg(target_os = "macos")]
                 Some(Box::new(
                     gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
                 ))
@@ -187,7 +198,7 @@ fn capture_covers(
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let png = objc2::rc::autoreleasepool(|_| -> Option<Vec<u8>> {
+            let png = autoreleasepool(|_| -> Option<Vec<u8>> {
                 let first = publication
                     .clone()
                     .or_else(|| initial_pubs.remove(&card.id))
@@ -269,19 +280,6 @@ fn capture_covers(
         runtime.close();
     });
 }
-#[cfg(not(target_os = "macos"))]
-fn capture_covers(
-    _: pm_kernel::KernelHandle,
-    _: Option<String>,
-    _: Vec<PanelCard>,
-    _: HashMap<String, Publication>,
-    _: pm_design::Tokens,
-    _: PathBuf,
-    _: Arc<std::sync::atomic::AtomicBool>,
-    _: impl FnMut(String, Vec<u8>),
-) {
-}
-
 struct Frame {
     view: Entity<SurfaceView>,
     fill: u32,
