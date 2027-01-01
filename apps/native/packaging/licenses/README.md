@@ -7,7 +7,8 @@ compare its notices with these copies.
 * FFmpeg, zlib, Opus, dav1d and libvpx come from the archives named and
   hashed in `engine/third_party/ffmpeg/sources.lock`. OpenEXR, Imath and
   libjpeg-turbo come from `engine/crates/pm-media/native/sources.lock`.
-  OpenH264 and the Vulkan headers come from the Linux lock below.
+  The headers of OpenH264 and Vulkan come from the Linux lock below; OpenH264
+  itself is not in the package.
   The NVIDIA header notices are the opening comments of the files in
   `include/ffnvcodec` from `engine/tools/linux/sources.lock`.
 * Rust licences come from the repository root at the revision recorded

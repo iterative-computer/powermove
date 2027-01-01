@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { HostClient } from "../../src/host-api";
-import { SettingsModel, type Publication } from "./model";
+import { SettingsModel, type ExtensionCategory, type Publication } from "./model";
 import { fixture, publication, extension, profileFor } from "./fixtures";
 
 for (const project of [undefined, { id: "p", name: "Fixture" }])
@@ -689,6 +689,20 @@ test("drawn Settings searches local speech models and leaves out cloud services"
   expect([...model.matches.rows]).toEqual(["speech.nano"]);
 });
 
+test("the drawn window lists a theme and a fork with the panels and effects", () => {
+  const made = (id: string, type: ExtensionCategory) => ({ ...extension(), id, name: id, type });
+  const extensions = [made("glow", "Effects"), made("night", "Appearance"), made("timeline", "Built-in Forks")];
+  const drawn = fixture({ drawn: true, extensions }).model;
+  drawn.show("extensions");
+  expect(drawn.extensionCounts.all).toBe(3);
+  expect(drawn.categories.filter((type) => drawn.pageOf(type) === "extensions")).toHaveLength(3);
+  drawn.openExtension("timeline");
+  expect([drawn.active, drawn.detail?.id]).toEqual(["extensions", "timeline"]);
+  const mac = fixture({ extensions }).model;
+  expect(mac.extensionCounts.all).toBe(1);
+  expect(mac.pageOf("Appearance")).toBe("interface");
+});
+
 test("drawn Settings reuses Playback rows, bindings and profile values across mounts", async () => {
   const patch = {
     drawn: true,
@@ -700,7 +714,7 @@ test("drawn Settings reuses Playback rows, bindings and profile values across mo
     }],
   } satisfies Partial<Publication>;
   const { host, model, actions, window, effects } = fixture(patch);
-  expect(model.availableSections).toEqual(["general", "playback", "shortcuts", "agents"]);
+  expect(model.availableSections).toEqual(["general", "playback", "shortcuts", "agents", "extensions"]);
   expect(model.showRow("settings.row.timeline.skimming")).toBe(true);
   expect(effects.at(-1)).toEqual(["scroll", {
     section: "settings.row.timeline.skimming", reduceMotion: true,
@@ -724,6 +738,8 @@ test("drawn Settings reuses Playback rows, bindings and profile values across mo
   await reopened.search("scrub");
   expect(reopened.visibleSections).toEqual(["playback"]);
   await reopened.search("Fixture effect");
+  expect(reopened.visibleSections).toEqual(["extensions"]);
+  await reopened.search("No such thing");
   expect(reopened.matches.count).toBe(0);
   reopened.show("account");
   expect(reopened.active).toBe("general");
