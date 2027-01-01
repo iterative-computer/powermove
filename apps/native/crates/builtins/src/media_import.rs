@@ -1403,11 +1403,11 @@ impl Builtins {
             folder: request.folder.clone(),
             new_folders: folders,
         };
-        let names: Vec<String> = items
+        let mut names: Vec<String> = items
             .iter()
             .filter_map(|item| Some(item.metadata.get("name")?.as_str()?.to_owned()))
             .collect();
-        let assets: Vec<String> = match &request.replace {
+        let mut assets: Vec<String> = match &request.replace {
             Some(id) => vec![id.clone()],
             None => items.iter().map(|item| item.id.to_string()).collect(),
         };
@@ -1424,6 +1424,22 @@ impl Builtins {
             // A cutout whose layer is gone by now has nowhere to go.
             if !above.is_empty() {
                 let root = published.snapshot.root().ok_or(SWITCHED)?;
+                // One locked by now can't be copied, and doesn't cost the others.
+                above.retain(|(layer, asset)| {
+                    let locked = pm_kernel::model::find_layer(root, layer)
+                        .is_some_and(|at| pm_kernel::model::is_locked(root, &at));
+                    if locked && let Some(at) = items.iter().position(|item| item.id.to_string() == *asset) {
+                        let item = items.remove(at);
+                        let name = item.metadata.get("name").and_then(Value::as_str).unwrap_or_default();
+                        names.retain(|n| n != name);
+                        assets.retain(|a| a != asset);
+                        outcome.failed.push((name.to_owned(), LAYER_LOCKED.into()));
+                    }
+                    !locked
+                });
+                if above.is_empty() {
+                    return Err(LAYER_LOCKED.into());
+                }
                 let gone = |asset: &str| {
                     above.iter().any(|(layer, a)| a == asset && layer_name(root, layer).is_none())
                 };
@@ -1546,6 +1562,7 @@ impl Builtins {
 }
 
 const LAYER_GONE: &str = "The layer was deleted while its subject was being cut out";
+const LAYER_LOCKED: &str = "The layer was locked while its subject was being cut out";
 
 fn layer_name(root: &pm_model::Node, layer: &str) -> Option<String> {
     let at = pm_kernel::model::find_layer(root, layer)?;
@@ -4703,7 +4720,7 @@ mod tests {
             comp["layers"].as_array().unwrap().clone()
         };
         let before = layers();
-        let cut_out = |source: serde_json::Value| {
+        let cut_out = |source: serde_json::Value, second: &str| {
             let staged = tempfile::tempdir().unwrap();
             let request = ImportRequest {
                 // The second's layer is deleted by the time it is added.
@@ -4713,14 +4730,14 @@ mod tests {
                 ],
                 cutouts: vec![
                     CutoutOf { layer: "clip".into(), source },
-                    CutoutOf { layer: "gone".into(), source: json!({}) },
+                    CutoutOf { layer: second.into(), source: json!({}) },
                 ],
                 staged: Some(staged),
                 ..Default::default()
             };
             f.runtime.import_media(document(&f), &f.root, request, &AtomicBool::new(false)).unwrap()
         };
-        let outcome = cut_out(source.clone());
+        let outcome = cut_out(source.clone(), "gone");
         let after = layers();
         let names: Vec<_> = after.iter().map(|l| l["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["Title", "Talk cutout", "Talk", "Under"]);
@@ -4749,9 +4766,21 @@ mod tests {
         // Its folder deleted while it was made: it is still added.
         let mut source = source;
         source["folder"] = json!("deleted");
-        let outcome = cut_out(source);
+        let outcome = cut_out(source.clone(), "gone");
         assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
         assert_eq!(layers().len(), before.len() + 1);
+        // One locked while it was made doesn't cost the other.
+        let patch = pm_kernel::commands::layers::LayerPatch { locked: Some(true), ..Default::default() };
+        let lock = pm_kernel::Call::Transact {
+            label: None,
+            expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![LayerCommand::Set { layer_id: "under".into(), patch }.into()]),
+        };
+        kernel.call("p", Request::new(Caller::native(), lock)).wait().unwrap().unwrap();
+        let outcome = cut_out(source, "under");
+        assert_eq!(outcome.failed, [("gone cutout.png".to_owned(), LAYER_LOCKED.to_owned())]);
+        assert_eq!((outcome.assets.len(), outcome.imported.len()), (1, 1));
+        assert_eq!(layers().len(), before.len() + 2);
     }
 
     #[test]
