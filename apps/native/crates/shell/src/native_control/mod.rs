@@ -314,3 +314,57 @@ mod variant_click_tests {
         assert!(!opens_variant_menu(-1., WIDTH, true, true, true));
     }
 }
+
+impl NativeControl {
+    /// A native search with the same height as the kit's header buttons.
+    pub fn header_search(
+        label: &str,
+        id: &str,
+        value: &str,
+        t: &pm_design::Tokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        let shortcut = "⌘F";
+        #[cfg(not(target_os = "macos"))]
+        let shortcut = "Ctrl+F";
+        Self::header_search_with_shortcut(label, id, value, shortcut, t, window, cx)
+    }
+
+    /// The search field in a sidebar whose focus shortcut differs from Find.
+    pub fn header_search_with_shortcut(
+        label: &str,
+        id: &str,
+        value: &str,
+        shortcut: &str,
+        t: &pm_design::Tokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut control = Self::new(
+            ControlSpec {
+                kind: Kind::Search,
+                label,
+                identifier: id,
+                value: &Value::String(value.to_owned()),
+                options: vec![],
+                disabled: false,
+                default: false,
+                destructive: false,
+                inline: false,
+                quiet: false,
+                pull: false,
+                tint: None,
+                symbol: None,
+                glass: true,
+                well: false,
+            },
+            t,
+            window,
+            cx,
+        );
+        Self::style_header_search(&mut control, value, shortcut, t);
+        control
+    }
+}
