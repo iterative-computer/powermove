@@ -2975,7 +2975,7 @@ impl GizmoSurface {
         if self.studio_flying() {
             let dy = f32::from(event.delta.pixel_delta(line).y) as f64;
             let notches = match event.delta {
-                ScrollDelta::Lines(l) => l.y as f64,
+                ScrollDelta::Lines(l) => f64::from(l.y / studio3d::NOTCH_LINES),
                 ScrollDelta::Pixels(_) => dy / 20.,
             };
             self.studio_fly_scroll(notches);
