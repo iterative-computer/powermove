@@ -82,11 +82,17 @@ pub struct Scene {
     flat_boundaries: Vec<bool>,
     render_plan: ScenePlan,
     is_finished: bool,
+    /// Where the window's origin stands on its surface: past the margin its
+    /// shadow is drawn in (`Window::set_outer_margin`). Everything recorded
+    /// stays in the window's coordinates; only what `finish` hands to the
+    /// renderer moves.
+    pub(crate) origin: Point<ScaledPixels>,
 }
 
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
+        self.origin = Point::default();
         self.paint_operations.clear();
         self.primitive_bounds.clear();
         self.layer_stack.clear();
@@ -525,9 +531,72 @@ impl Scene {
         self.filter_boundaries
             .sort_by_key(|boundary| (boundary.order, !boundary.is_start));
         self.flatten_opacity_groups();
+        self.place();
         let commands = std::mem::take(&mut self.render_plan.commands);
         self.render_plan = ScenePlan::build(self, commands);
         self.is_finished = true;
+    }
+
+    /// Moves what the renderer draws to the window's place on its surface.
+    fn place(&mut self) {
+        let by = std::mem::take(&mut self.origin);
+        if by == Point::default() {
+            return;
+        }
+        use crate::scroll_layer::{shift_bounds, shift_mask};
+        // A turned sprite is turned about a point of the surface.
+        let turned = |transformation: &mut TransformationMatrix| {
+            let [[a, b], [c, d]] = transformation.rotation_scale;
+            transformation.translation[0] += by.x.0 - (a * by.x.0 + b * by.y.0);
+            transformation.translation[1] += by.y.0 - (c * by.x.0 + d * by.y.0);
+        };
+        for s in &mut self.shadows {
+            shift_bounds(&mut s.bounds, by);
+            shift_bounds(&mut s.element_bounds, by);
+            shift_mask(&mut s.content_mask, by);
+        }
+        for q in &mut self.quads {
+            shift_bounds(&mut q.bounds, by);
+            shift_mask(&mut q.content_mask, by);
+        }
+        for p in &mut self.paths {
+            shift_bounds(&mut p.bounds, by);
+            shift_mask(&mut p.content_mask, by);
+            for v in &mut p.vertices {
+                v.xy_position += by;
+                shift_mask(&mut v.content_mask, by);
+            }
+        }
+        for u in &mut self.underlines {
+            shift_bounds(&mut u.bounds, by);
+            shift_mask(&mut u.content_mask, by);
+        }
+        for s in &mut self.monochrome_sprites {
+            shift_bounds(&mut s.bounds, by);
+            shift_mask(&mut s.content_mask, by);
+            turned(&mut s.transformation);
+        }
+        for s in &mut self.subpixel_sprites {
+            shift_bounds(&mut s.bounds, by);
+            shift_mask(&mut s.content_mask, by);
+            turned(&mut s.transformation);
+        }
+        for s in &mut self.polychrome_sprites {
+            shift_bounds(&mut s.bounds, by);
+            shift_mask(&mut s.content_mask, by);
+        }
+        for s in &mut self.surfaces {
+            shift_bounds(&mut s.bounds, by);
+            shift_mask(&mut s.content_mask, by);
+        }
+        for f in &mut self.backdrop_filters {
+            shift_bounds(&mut f.bounds, by);
+            shift_mask(&mut f.content_mask, by);
+        }
+        for b in &mut self.filter_boundaries {
+            shift_bounds(&mut b.bounds, by);
+            shift_mask(&mut b.content_mask, by);
+        }
     }
 
     #[cfg_attr(
@@ -1702,6 +1771,46 @@ mod tests {
     fn batches(scene: &mut Scene) -> Vec<PrimitiveBatch> {
         scene.finish();
         scene.batches().collect()
+    }
+
+    #[test]
+    fn a_window_past_its_margin_moves_only_what_is_drawn() {
+        let mut scene = Scene::default();
+        scene.origin = point(scaled(24.0), scaled(12.0));
+        scene.insert_primitive(quad());
+        let turn = TransformationMatrix {
+            rotation_scale: [[0.0, -1.0], [1.0, 0.0]],
+            translation: [50.0, 7.0],
+        };
+        let polychrome = polychrome_sprite(0);
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            padding: 0,
+            bounds: polychrome.bounds,
+            content_mask: polychrome.content_mask,
+            color: Default::default(),
+            tile: polychrome.tile,
+            transformation: turn,
+        });
+        scene.finish();
+
+        assert_eq!(scene.quads[0].bounds.origin, point(scaled(24.0), scaled(12.0)));
+        assert_eq!(scene.quads[0].content_mask.bounds.origin, scene.quads[0].bounds.origin);
+        // A corner of the turned sprite, moved as far as the window is.
+        let place = |t: &TransformationMatrix, x: f32, y: f32| {
+            let [[a, b], [c, d]] = t.rotation_scale;
+            (a * x + b * y + t.translation[0], c * x + d * y + t.translation[1])
+        };
+        let (x, y) = place(&turn, 10.0, 20.0);
+        let moved = &scene.monochrome_sprites[0].transformation;
+        assert_eq!(place(moved, 34.0, 32.0), (x + 24.0, y + 12.0));
+
+        // The recording stays in the window, for the next frame to copy.
+        let mut next = Scene::default();
+        next.origin = point(scaled(24.0), scaled(12.0));
+        next.replay(0..scene.len(), &scene);
+        next.finish();
+        assert_eq!(next.quads[0].bounds, scene.quads[0].bounds);
     }
 
     #[test]

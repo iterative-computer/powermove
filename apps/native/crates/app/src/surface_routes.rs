@@ -37,6 +37,7 @@ impl Controller {
         }
         match name {
             "newProject" => self.new_project(cx),
+            #[cfg(target_os = "macos")]
             "newExtension" => {
                 let (owner, tokens) = {
                     let host = self.host.borrow();
@@ -78,7 +79,7 @@ impl Controller {
             }
             // Development builds: the app's appearance as Settings › General
             // › Appearance sets it (`reviewAppearance:light|dark|system`).
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, target_os = "macos"))]
             command if command.starts_with("reviewAppearance:") => {
                 use crate::appearance::{Mode, apply_later};
                 apply_later(match &command["reviewAppearance:".len()..] {
@@ -170,6 +171,7 @@ impl Controller {
             }
             "bringSignIns" => self.bring_sign_ins(cx),
             "migrationReport" => crate::migration_report::open(self.profile.clone(), cx),
+            #[cfg(target_os = "macos")]
             "welcomeIntro" => crate::first_run_stage::replay(cx),
             "contactSupport" => crate::cloud::contact_support(cx),
             "errorLog" => crate::error_log::open(self.errors.clone(), cx),
@@ -198,6 +200,7 @@ impl Controller {
                 crate::cloud::open_sign_in(window, cx)
             }
             "cloudSignOut" => crate::cloud::sign_out(cx),
+            #[cfg(target_os = "macos")]
             "accountPicture" => self.account_picture(cx),
             // Settings › Transcription's Buy Aerolite: Checkout for the plan offered.
             "cloudSubscribeOffered" => crate::cloud::subscribe_offered(cx),

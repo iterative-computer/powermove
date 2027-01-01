@@ -32,7 +32,8 @@ pub use probes::{
 use crate::rolling::{Lead, Pill, Rolling, pill_in};
 use coedit_presence::CoeditPresence;
 pub use comment_press::click_through;
-use tab_scroll::{TabLayout, TabScroll};
+use super::tab_layout::{DRAG_EDGE, TabLayout, wheel_delta};
+use tab_scroll::TabScroll;
 
 use super::shared::*;
 use crate::{
@@ -66,7 +67,7 @@ use pm_design::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -16376,7 +16377,8 @@ mod tab_layout_tests {
     /// library; its menu shows it (Finder or Home), copies the path, renames.
     #[test]
     fn a_tab_tells_where_its_project_is() {
-        use crate::native::{Tab, tab_place_items, tab_tooltip};
+        use super::tab_place_items;
+        use crate::native::{Tab, tab_tooltip};
         let tab = |file: Option<&str>| Tab {
             window: 1,
             title: "Paper".into(),

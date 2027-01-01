@@ -8,6 +8,7 @@ use crate::comments::{CommentsSurface, kept_place};
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_kernel::CommentPlace;
+#[cfg(target_os = "macos")]
 use pm_shell::os_window;
 use std::time::Duration;
 
@@ -34,8 +35,18 @@ impl Layer {
     /// card is open.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(comments) = self.comments.upgrade() else { return };
-        let Some(own) = os_window(window) else { return };
         let taking = !comments.read(cx).lets_through();
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            self.taking = taking;
+        }
+        #[cfg(target_os = "macos")]
+        self.follow_parent(taking, window);
+    }
+    #[cfg(target_os = "macos")]
+    fn follow_parent(&mut self, taking: bool, window: &Window) {
+        let Some(own) = os_window(window) else { return };
         own.setIgnoresMouseEvents(!taking);
         let Some(parent) = own.parentWindow() else { return };
         if own.frame() != parent.frame() {
@@ -75,7 +86,9 @@ fn sync(controller: &WeakEntity<Controller>, cx: &mut App) {
         // Its pointer changes.
         let _ = shell.update(cx, |_, cx| cx.notify());
     }
-    let wanted = commenting || comments.read(cx).engaged();
+    // Nothing stands above what the window draws but its own bar; comments
+    // on the interface itself are the Mac's for now.
+    let wanted = cfg!(target_os = "macos") && (commenting || comments.read(cx).engaged());
     if let Some(layer) = layer {
         let shown = layer.update(cx, |layer, window, cx| {
             if wanted && layer.comments.upgrade().is_some() {
@@ -117,12 +130,13 @@ fn open(
     let mut options = WindowOptions::new()
         .kind(WindowKind::PopUp)
         .window_bounds(Some(WindowBounds::Windowed(bounds)))
-        .titlebar(None)
-        .macos_window_background(MacosWindowBackground::Transparent);
+        .titlebar(None);
+    options = crate::gpui_system::see_through(options);
     options.parent = Some(parent);
     options.focus = false;
     let (controller, comments) = (controller.downgrade(), comments.clone());
     cx.open_window(options, move |window, cx| {
+        #[cfg(target_os = "macos")]
         if let Some(own) = os_window(window) {
             own.setOpaque(false);
             own.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
@@ -162,6 +176,7 @@ impl Controller {
         cx.defer(move |cx| sync(&this, cx));
     }
     /// `interfaceComment.drag` and `.mark`, from the window's own monitor.
+    #[cfg(target_os = "macos")]
     pub(crate) fn interface_comment(&mut self, name: &str, args: &[serde_json::Value], cx: &mut Context<Self>) {
         let area: Option<Vec<f64>> = args.first().and_then(|v| serde_json::from_value(v.clone()).ok());
         let Some(&[x, y, w, h]) = area.as_deref() else { return };
@@ -209,6 +224,8 @@ impl Controller {
             comments.update(cx, |c, cx| c.begin_at(area, native, cx));
         });
     }
+    #[cfg(not(target_os = "macos"))]
+pub(crate) fn interface_comment(&mut self, _: &str, _: &[serde_json::Value], _: &mut Context<Self>) {}
 }
 
 /// The comment feature's own controls: the list's rows and buttons, and the
@@ -285,6 +302,7 @@ pub(crate) fn placed(controller: &Entity<Controller>, place: &CommentPlace, cx: 
 }
 /// `gizmo::Host::window_still` for a controller: the window server's picture
 /// of its window, whose pixels are read later, off the main thread.
+#[cfg(target_os = "macos")]
 pub(crate) fn still(controller: &Entity<Controller>, cx: &App) -> Option<crate::gizmo::Still> {
     let number = u32::try_from(controller.read(cx).host.borrow().window.windowNumber()).ok()?;
     let picture = pm_shell::window_capture::picture(number, None, false)?;
@@ -297,6 +315,10 @@ pub(crate) fn still(controller: &Entity<Controller>, cx: &App) -> Option<crate::
         let height = (u64::from(full.height()) * u64::from(most) / u64::from(full.width())).max(1) as u32;
         Some(image::imageops::resize(&full, most, height, image::imageops::FilterType::Triangle))
     }))
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn still(_: &Entity<Controller>, _: &App) -> Option<crate::gizmo::Still> {
+    None
 }
 
 #[cfg(test)]

@@ -841,8 +841,36 @@ completion or Mac/application conformance claim.
   its staged sources; the same connection can start a new run. No old snapshot
   is restored into the replacement. The stdio bridge rereads the descriptor and
   credentials on the next explicit request after a broken connection, creates
-  a new server session, and never replays the failed mutation. Connection
-  teardown runs on error and preserves the original failure over cleanup errors.
+  a new server session, and never replays the failed mutation. A host found
+  closed before a call is sent fails that call and every later one, saying it
+  was not sent, until the client opens or creates a project or starts a session
+  with context "app", because a new session otherwise acts on whichever project
+  the app shows; it refuses again once that session ends. Listing projects,
+  reading the Store and reading what a script can use (`run_script` with only
+  `types`) pass. An agent run of the app works in its thread's project on any
+  host and is told once. The app's own `--powermove-mcp` helpers then go on as
+  the library's host themselves until the app opens again, except those of the
+  app's own agent runs. An app that opens while such a helper is working on a
+  call or an export waits up to 60 s for it, saying so, then reports that the agent
+  is still working and can try again. A helper that exports beside its calls
+  answers `busy` and serves on until the export is done; one that agreed holds
+  `mcp/handoff.lock` until it has let go of the library, which it does after its
+  call and any export that call started. The app never stops such a helper by
+  itself. When the person confirms Stop Agent and Open, it names the helper's
+  PID in `mcp/handoff.stop`: the running script halts and rolls back, exports
+  are cancelled, calls the client sent behind them are refused, and the helper
+  goes on with its client. Clients that joined a helper are treated alike: once
+  it agrees, or its own client leaves, the call each is in is finished and
+  answered, no other begins, and the stop halts theirs too. (A helper that is
+  signalled halts those calls instead, and the app never waits for calls when it
+  quits.) A helper that doesn't answer at all, as a frozen one, is waited for
+  the same way, so it can be stopped too. A
+  helper that hasn't let go 10 s later is ended, and its project then offers
+  recovery, as after a crash. As with every handover, edits
+  of a session the client hasn't finished are undone. A helper whose client
+  is gone (its input ended and nobody reads its output) halts the script it
+  runs, which rolls back, and finishes its exports. Connection teardown runs on
+  error and preserves the original failure over cleanup errors.
 - `validate_effect` now follows main's typed inputs, generated-uniform
   collisions, contextual defaults, sampling, temporal/source/grid/path/LUT
   declarations, revision history and action validation, with direct source

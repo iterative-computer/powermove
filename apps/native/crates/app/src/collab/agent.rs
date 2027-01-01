@@ -773,7 +773,7 @@ fn show(project: String, window: WeakEntity<Controller>, told: Told, open: Opens
                 cx.update(|cx| open(Open { at, told, window }, cx));
                 break;
             }
-            told.waits(match at.window.attachedSheet().is_some() {
+            told.waits(match crate::alert::sheet_shown(&at.window) {
                 true => "Another sheet is open in that window. This one opens when it is closed.",
                 false => "Powermove isn’t in front. The sheet opens when the person comes to it.",
             });

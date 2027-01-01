@@ -123,12 +123,15 @@ fn install_local_panic_log(profile: &Path, app_version: &str, build: &str) {
     }));
 }
 
+/// The bytes the app holds on the graphics card, where they can be asked for.
+pub type CardBytes = Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>;
+
 /// The mode telemetry runs in this session.
 pub fn init(
     profile: &Path,
     info_plist: Option<&str>,
     development: bool,
-    device: &metal::Device,
+    metal_bytes: CardBytes,
 ) -> pm_telemetry::Mode {
     let marked = info_plist.is_some_and(|plist| {
         plist.contains("<key>PMRequireProfile</key>") || plist.contains("<key>PMLaneProfile</key>")
@@ -140,6 +143,9 @@ pub fn init(
         let end = after[start..].find("</string>")?;
         Some(after[start..start + end].trim().to_owned())
     };
+    #[cfg(not(target_os = "macos"))]
+    let displays = (1, 1.);
+    #[cfg(target_os = "macos")]
     let displays = objc2::MainThreadMarker::new()
         .map(|mtm| {
             let screens = objc2_app_kit::NSScreen::screens(mtm);
@@ -154,7 +160,6 @@ pub fn init(
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
     let build = env!("PM_BUILD_COMMIT").to_owned();
     install_local_panic_log(profile, &app_version, &build);
-    let device = device.clone();
     pm_telemetry::init(pm_telemetry::Config {
         profile: profile.to_owned(),
         app_version,
@@ -164,7 +169,7 @@ pub fn init(
         development: development || marked,
         debug_build: cfg!(debug_assertions),
         displays,
-        metal_bytes: Some(std::sync::Arc::new(move || device.current_allocated_size())),
+        metal_bytes,
     })
 }
 
@@ -215,7 +220,7 @@ pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
         }
     })
     .detach();
-    follow_activity();
+    follow_activity(cx);
     let first_window_ms = pm_telemetry::since_process_start_ms();
     window.on_next_frame(move |window, _| {
         // The frame after the first one: the first has been presented.
@@ -260,7 +265,21 @@ fn force(failure: &str) {
     }
 }
 
-fn follow_activity() {
+#[cfg(not(target_os = "macos"))]
+fn follow_activity(cx: &mut gpui::App) {
+    let timer = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        loop {
+            let front = cx.update(|cx| cx.active_window().is_some());
+            crate::gpui_system::note_front(front);
+            pm_telemetry::set_active(front);
+            timer.timer(Duration::from_millis(250)).await;
+        }
+    })
+    .detach();
+}
+#[cfg(target_os = "macos")]
+fn follow_activity(_: &mut gpui::App) {
     use objc2_app_kit::{
         NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification,
     };

@@ -1,3 +1,4 @@
+// Powermove modified: see vendor/gpui-ce/POWERMOVE.md.
 use crate::{
     ColorGlyphKind, FontStore, GlyphRasterizer, SwashGlyphRasterizer, SystemFonts,
     catalog::{family_names, new_font_context, register_font_blobs, resolve_face},
@@ -2281,12 +2282,20 @@ fn face_families<'a>(
         name
     };
 
-    is_system_font
-        .then_some(FontFamilyName::Generic(GenericFamily::SystemUi))
+    let generic = is_system_font.then_some(FontFamilyName::Generic(GenericFamily::SystemUi));
+    // A platform that names its interface font (Inter on Linux) wants that one,
+    // and the system's only where it is missing. A name with a dot is the system's.
+    let (before, after) = if system_font_fallback.starts_with('.') {
+        (generic, None)
+    } else {
+        (None, generic)
+    };
+    before
         .into_iter()
         .chain(std::iter::once(FontFamilyName::Named(Cow::Borrowed(
             family,
         ))))
+        .chain(after)
 }
 
 impl PlatformTextSystem for ParleyTextSystem {

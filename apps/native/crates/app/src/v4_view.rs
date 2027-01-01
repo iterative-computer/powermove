@@ -266,6 +266,43 @@ impl Outline {
         }
         false
     }
+    /// A row inside a layer clicked by its name: it is selected, and a double
+    /// click also opens or closes it. True when nothing is left to do.
+    fn select_row(&self, id: &str, detail: &EventDetail, cx: &mut App) -> bool {
+        use pm_panel_timeline::{RowId, v4::parse_row};
+
+        let Some(key) = id.strip_prefix("timeline:heading:").or_else(|| id.strip_prefix("timeline:row:")) else {
+            return false;
+        };
+        let Ok(row) = parse_row(key) else { return false };
+        if matches!(row, RowId::Layer(_)) {
+            return false;
+        }
+        let Some(surface) = self.surface.borrow().as_ref().and_then(WeakEntity::upgrade) else {
+            return false;
+        };
+        let modifiers = Modifiers {
+            shift: detail.shift_key == Some(true),
+            alt: detail.alt_key == Some(true),
+            platform: detail.meta_key == Some(true),
+            control: detail.ctrl_key == Some(true),
+            ..Default::default()
+        };
+        // The panel's own model also follows a plain click on a property.
+        let property = matches!(row, RowId::Property { .. }) && id.starts_with("timeline:row:");
+        let folds = matches!(
+            row,
+            RowId::Text(_) | RowId::Transform(_) | RowId::Animator { .. } | RowId::Section { .. }
+        );
+        surface.update(cx, |s, cx| {
+            if folds && detail.click_count == Some(2) {
+                s.toggle_disclosure(row, cx);
+            } else {
+                s.select_row(row, modifiers, cx);
+            }
+        });
+        !property || modifiers.shift || modifiers.platform || modifiers.control
+    }
     /// A layer name pressed: the surface may lift it into a reorder (the
     /// row still takes the click).
     fn press_layer(&self, layer: &str, at: Point<Pixels>, cx: &mut App) {
@@ -490,7 +527,7 @@ pub(crate) fn read_number(typed: &str, held: &str) -> Option<String> {
     let held = held.trim().parse().unwrap_or(0.);
     pm_surface::controls::numeric_draft(sum, held).map(|n| n.to_string())
 }
-pub(crate) fn number_reader() -> gpui_macos::native_text::NumberReader {
+pub(crate) fn number_reader() -> pm_shell::text::NumberReader {
     Rc::new(read_number)
 }
 /// A number field's value after an arrow key: the typed text (else the
@@ -1969,8 +2006,10 @@ impl SurfaceView {
                         );
                     }
                 }
-                // Segmented controls own their Tab stop in the kit.
-                if !view.disabled
+                // Segmented controls own their Tab stop in the kit, and off the
+                // Mac every control does.
+                if cfg!(target_os = "macos")
+                    && !view.disabled
                     && view.tab_index.is_none_or(|t| t >= 0)
                     && !matches!(
                         kind,
@@ -4082,7 +4121,8 @@ impl SurfaceView {
         }
         if self.prepared.panel.timeline_outline
             && let Some(semantic) = self.prepared.node(id).and_then(|node| node.semantic.as_deref())
-            && self.natives.outline.toggle_disclosure(semantic, cx)
+            && (self.natives.outline.toggle_disclosure(semantic, cx)
+                || self.natives.outline.select_row(semantic, &detail, cx))
         {
             return;
         }
@@ -5847,7 +5887,7 @@ impl SurfaceView {
             let child = if node.well && control.read(cx).is_popup() {
                 div()
                     .w_full()
-                    .ml(px(-t.space.hair))
+                    .when(cfg!(target_os = "macos"), |d| d.ml(px(-t.space.hair)))
                     .child(control.clone())
                     .into_any_element()
             } else if overhang > 0. {
@@ -8371,6 +8411,8 @@ impl SurfaceView {
             wrapper = wrapper.track_focus(focus).tab_index(0);
         }
         if node.number.is_some() {
+            #[cfg(not(target_os = "macos"))]
+            let pressed = field.clone();
             wrapper = wrapper
                 .on_scroll_wheel(
                     cx.listener(move |v, event, window, cx| v.wheel_number(id, event, window, cx)),
@@ -8378,6 +8420,15 @@ impl SurfaceView {
                 .cursor_col_resize()
                 .capture_any_mouse_down(cx.listener(
                     move |v, event: &MouseDownEvent, window, cx| {
+                        // A drawn field has its caret, selection and stepper
+                        // from these presses; the Mac's own take theirs first.
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let field = pressed.read(cx);
+                            if field.has_stepper() || field.is_editing() {
+                                return;
+                            }
+                        }
                         if event.button == MouseButton::Left {
                             v.scrub_press(id, event, window, cx);
                             cx.stop_propagation();
