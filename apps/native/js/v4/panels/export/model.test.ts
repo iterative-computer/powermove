@@ -206,7 +206,7 @@ test("preset save is guarded, acknowledged, app-wide and never includes destinat
   f.model.namePreset("  Delivery  ");
   await f.model.savePreset();
   expect(f.model.state.presets).toHaveLength(1);
-  expect(f.model.chosenPreset).toBe("fixture-preset-1");
+  expect(f.model.preset).toBe("fixture-preset-1");
   const op = f.requests.at(-1)!.operation;
   expect(op).toMatchObject({
     type: "command",

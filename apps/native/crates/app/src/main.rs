@@ -44,6 +44,7 @@ mod entry;
 mod effect_lab;
 mod error_log;
 mod export_coordinator;
+mod export_form;
 mod extension_exports;
 mod render_queue;
 mod render_request;

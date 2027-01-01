@@ -99,7 +99,7 @@ pub use native::{
     composer_passes, front_restoring, restore_arranging, set_front_restoring, window_shown,
 };
 #[cfg(target_os = "macos")]
-pub use native::agent_chooser::Spec as ChooserSpec;
+pub use native::agent_chooser::{Spec as ChooserSpec, soft_ends};
 pub use native::{note_card, note_switch, click_versions_button, hold_versions_button, play_changes, step_through_changes, step_through_versions, versions};
 #[cfg(target_os = "macos")]
 pub use native::{

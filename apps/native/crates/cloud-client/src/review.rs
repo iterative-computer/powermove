@@ -1,4 +1,4 @@
-//! Brings a finished video to a client's link. The same again goes on with
+//! Brings a finished video to a review link. The same again goes on with
 //! the parts that are up.
 use crate::{
     Cloud, Error, FileError, Problem, Result,

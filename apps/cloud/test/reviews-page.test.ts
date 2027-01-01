@@ -179,7 +179,7 @@ test('a round is over after five quiet minutes, and says so once', at(async (r) 
   await r.later(QUIET_MS - 60_000);
   expect(await rounds(r)).toEqual([]);
   await r.later(61_000); await r.done();
-  expect(await rounds(r)).toEqual([{ id: link.id, documentId: 'own-film', client: 'Nova', title: 'Spring', videoId: video, number: 1, notes: 2, answer: null }]);
+  expect(await rounds(r)).toEqual([{ id: link.id, documentId: 'own-film', title: 'Spring', videoId: video, number: 1, notes: 2, answer: null }]);
   await r.later(QUIET_MS * 3);
   expect(await rounds(r)).toHaveLength(1);
   // A note changed later is a round of its own; one written and taken back is none.
@@ -243,10 +243,10 @@ test('the app hears of every change by the live line, and nobody else', at(async
 }));
 
 test('nothing a visitor gets says who else is behind the link', at(async (r, data) => {
-  const link = await r.link(r.member, { client: 'Secret client', projectId: r.film, documentId: 'film' }), video = await r.send(link), nova = await r.visitor(link, 'Nova');
+  const link = await r.link(r.member, { projectId: r.film, documentId: 'film' }), video = await r.send(link), nova = await r.visitor(link, 'Nova');
   await nova.write(video);
   const page = JSON.stringify(await nova.page()), stored = JSON.stringify(rowsOf(await data.db.execute(sql`select * from reviews, review_visitors`)));
-  for (const secret of ['Secret client', '@example.com', r.member.id, r.workspace, r.film, link.id, 'film']) expect(page).not.toContain(secret);
+  for (const secret of ['@example.com', r.member.id, r.workspace, r.film, link.id, 'film']) expect(page).not.toContain(secret);
   // Neither the link's secret nor a visitor's token is kept as it is.
   expect(stored).not.toContain(nova.secret); expect(stored).not.toContain(nova.keeps['X-Visitor']!);
 }));

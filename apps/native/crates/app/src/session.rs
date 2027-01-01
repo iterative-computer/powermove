@@ -357,7 +357,7 @@ pub struct Controller {
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
     pub agent_changes: crate::agent_changes::State,
-    /// The edit with what an agent did about a client's note, while it is
+    /// The edit with what an agent did about a watcher's note, while it is
     /// looked at.
     pub fix_preview: crate::review::fix::Preview,
     pub transcript: crate::transcript_panel::State,
@@ -402,7 +402,7 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
-    /// The client's side of the viewer and the timeline (`review::flip`).
+    /// The watcher's side of the viewer and the timeline (`review::flip`).
     pub(crate) flip: crate::review::flip::Side,
     /// The agent overwrites the showing toast offers to undo, and that toast:
     /// another one lands in the same toast while it is still up.
@@ -1300,7 +1300,7 @@ impl pm_shell::integration::Integration for Bridge {
         if c.published.is_none() {
             return String::new();
         }
-        // Of what is looked at: a client's video too.
+        // Of what is looked at: a watcher's video too.
         let film = crate::review::flip::state(c);
         let presented = crate::review::flip::viewer(c).map_or(0, |v| v.status().presented);
         let playing = film.as_ref().map_or_else(|| c.playing(), |film| film.plays);
@@ -1949,7 +1949,7 @@ impl Controller {
                                     v.notice(notice, cx);
                                 }
                                 // An edit of theirs while they look at what the
-                                // client saw: it wasn't made.
+                                // watcher saw: it wasn't made.
                                 KernelEvent::LooksOnly { project }
                                     if v.session.as_ref().is_some_and(|s| s.project == project) =>
                                 {
@@ -5005,7 +5005,7 @@ impl Controller {
             }
         }
         crate::review::flip::follow_shown(self, shown);
-        // The editor's own draws nothing while the client's side is looked at.
+        // The editor's own draws nothing while the watcher's side is looked at.
         let seen = shown && !crate::review::flip::is_on(self);
         let Some(viewer) = &self.viewer else {
             return;

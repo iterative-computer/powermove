@@ -694,7 +694,7 @@ async fn handle(
                     c.update(cx, |ctrl, cx| begin_agent_interface(ctrl, cx));
                 }
                 let revision = c.read(cx).published.as_ref().map(|p| p.revision());
-                // While the person looks at what the client saw, it is still
+                // While the person looks at what the watcher saw, it is still
                 // for their own edit, which takes it until this has settled.
                 let agent = c.update(cx, |v, _| {
                     v.flip.commanded = flip::is_on(v);
@@ -2397,7 +2397,7 @@ fn grab(
     let stride = frame.width();
     let mut frame = frame.into_raw();
     if panel != AGENT && crate::review::veil::cover(&mut frame, stride, window, cx) {
-        omitted.push("A client's note is on the screen and covered here.");
+        omitted.push("A review comment is on the screen and covered here.");
     }
     Ok(Grab {
         panel: panel.into(),

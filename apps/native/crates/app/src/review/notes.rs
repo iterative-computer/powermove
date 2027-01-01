@@ -1,11 +1,11 @@
-//! A client's comments in the editor. The switch in the viewer's header turns
+//! A watcher's comments in the editor. The switch in the viewer's header turns
 //! to the review link, the very video they watched ([`super::flip`]), with
 //! what they drew on its picture and their comments at their moments on the
 //! timeline ([`super::pins`]). The one that is open is a sheet of glass over
 //! the picture ([`NoteCard`]), which comes along to the editor's own edit and
 //! says nothing there about where in it the comment would be.
-use super::{fix::{self, Agent, Fix}, flip::{self, Flip, Picture}, links, sending::{self, Sending, Stage}, stand_in, veil::veil};
-use crate::{collab, comments::CommentsSurface, session::Controller, takes_panel::document_id};
+use super::{fix::{self, Agent, Fix}, flip::{self, Flip, Picture}, links, sending::{self, Sending, Stage, own_id}, stand_in, veil::veil};
+use crate::{collab, comments::CommentsSurface, session::Controller};
 use gpui::{prelude::*, *};
 use pm_cloud_client::wire::{Uuid, reviews::{May, NoteState, Review, ReviewNote, ReviewVideo, Visitor}};
 use pm_protocol::clock::TransportCommand;
@@ -59,7 +59,7 @@ impl Now {
     fn sends(&self) -> bool {
         self.review.may == May::Send
     }
-    /// The client is at an older video than their last.
+    /// The watcher is at an older video than their last.
     fn newest(&self) -> bool {
         links::seen(&self.review).first().is_some_and(|newest| newest.id == self.video.id)
     }
@@ -71,7 +71,7 @@ impl Now {
     }
 }
 
-pub struct ClientNotes {
+pub struct LinkNotes {
     editor: WeakEntity<Controller>,
     host: Rc<dyn crate::gizmo::Host>,
     /// The editor's own comments, which belong to their own edit.
@@ -83,7 +83,7 @@ pub struct ClientNotes {
     video: Option<Uuid>,
     newest: Option<Uuid>,
     open: Option<Uuid>,
-    /// All is seen to: what the client will be told.
+    /// All is seen to: what the watcher will be told.
     ending: bool,
     card: Option<(Entity<NoteCard>, Subscription)>,
     does: Vec<Do>,
@@ -116,7 +116,7 @@ pub(super) fn person(of: &Visitor) -> Person {
     let Visitor { name, face, colour, .. } = of;
     Person { name: name.clone(), avatar: Avatar::Face { face: face.clone(), colour: colour.clone() } }
 }
-/// Where in the video a comment is, as the client's page has it: `0:02`.
+/// Where in the video a comment is, as the watcher's page has it: `0:02`.
 pub fn moment(seconds: f64) -> String {
     let s = (seconds + 0.001).max(0.) as u64;
     let (hours, minutes, seconds) = (s / 3600, s / 60 % 60, s % 60);
@@ -133,16 +133,16 @@ fn stand_at(v: &mut Controller, seconds: f64, cx: &mut Context<Controller>) {
 }
 
 /// The links with a video of the composition that is looked at: the open one,
-/// or the one the client's video was made of.
+/// or the one the watcher's video was made of.
 fn sent(editor: &Controller, flip: Option<&Flip>, cx: &App) -> Vec<Review> {
     let Some(published) = editor.published.as_deref() else { return vec![] };
     let looked_at = flip.and_then(|flip| links::review(&flip.review, cx)).map(|review| review.comp);
     let Some(comp) = looked_at.or_else(|| published.snapshot.open_comp().map(|comp| comp.to_string())) else { return vec![] };
-    let mut links = document_id(published).map(|document| links::of(&document, cx)).unwrap_or_default();
+    let mut links = links::of(own_id(published), cx);
     links.retain(|review| review.comp == comp && !links::seen(review).is_empty());
     links
 }
-/// Whether the open composition was sent to a client.
+/// Whether the open composition was sent to a watcher.
 pub fn linked(editor: &Controller, cx: &App) -> bool {
     !sent(editor, flip::state(editor).as_ref(), cx).is_empty()
 }
@@ -152,7 +152,7 @@ fn newest(links: &[Review]) -> Option<Uuid> {
     links.iter().flat_map(links::seen).max_by_key(|video| video.at.0).map(|video| video.id.clone())
 }
 
-impl ClientNotes {
+impl LinkNotes {
     pub fn new(editor: WeakEntity<Controller>, host: Rc<dyn crate::gizmo::Host>, own: Entity<CommentsSurface>, tokens: Tokens, cx: &mut Context<Self>) -> Self {
         cx.observe_global::<links::Links>(|s, cx| {
             s.hear(cx);
@@ -194,7 +194,7 @@ impl ClientNotes {
         Some(Now { review, video, notes, flip, links })
     }
     /// Whether the frame of `note` is what the viewer shows, or is about to:
-    /// the client's video, or the note's own picture where there is none.
+    /// the watcher's video, or the note's own picture where there is none.
     fn pictured(now: &Now, note: &ReviewNote, cx: &mut App) -> bool {
         let Some(flip) = &now.flip else { return false };
         flip.picture == Picture::There || note.frame == Some(flip.frame) && links::still(&now.review.id, note, cx).is_some()
@@ -209,9 +209,9 @@ impl ClientNotes {
         let editor = self.editor.clone();
         cx.defer(move |cx| drop(editor.update(cx, |v, cx| flip::fetch_ahead(v, &now.review, &now.video, cx))));
     }
-    /// Says once that a client wrote, and has stopped for now.
+    /// Says once that a watcher wrote, and has stopped for now.
     fn hear(&mut self, cx: &mut Context<Self>) {
-        let Some(document) = self.editor.upgrade().and_then(|editor| document_id(editor.read(cx).published.as_deref()?)) else { return };
+        let Some(document) = self.editor.upgrade().and_then(|editor| Some(own_id(editor.read(cx).published.as_deref()?).to_owned())) else { return };
         let Some(lists) = collab::lists(cx) else { return };
         let of = |notice: &&pm_cloud_client::wire::people::Notice| {
             notice.kind == "review_round" && notice.read_at.is_none() && notice.detail.review.as_ref().is_some_and(|round| round.document_id == document)
@@ -237,7 +237,7 @@ impl ClientNotes {
             });
         });
     }
-    /// Turns to what the client saw, at the comment that is open or the first
+    /// Turns to what the watcher saw, at the comment that is open or the first
     /// one nobody saw to: to `of`, a link and its video, or the last looked at.
     pub fn look(&mut self, of: Option<(&Uuid, &Uuid)>, cx: &mut Context<Self>) {
         self.put_away(cx);
@@ -396,7 +396,7 @@ impl ClientNotes {
         let _ = self.editor.update(cx, |v, cx| stand_in::start(v, &now.review.id, &open, &agent, cx));
         cx.notify();
     }
-    /// What the client will be shown as done with the next video, and what of
+    /// What the watcher will be shown as done with the next video, and what of
     /// it they won't: these, and any of an earlier video they weren't told yet.
     fn ends(&self, now: &Now, cx: &App) -> Vec<ReviewNote> {
         let told = links::told(&now.review);
@@ -408,7 +408,7 @@ impl ClientNotes {
     }
     /// The next video for this client, on its way from this Mac.
     fn new_one(&self, now: &Now, cx: &App) -> Option<Sending> {
-        let document = document_id(self.editor.upgrade()?.read(cx).published.as_deref()?)?;
+        let document = own_id(self.editor.upgrade()?.read(cx).published.as_deref()?).to_owned();
         sending::under_way(&document, cx).into_iter().rfind(|sending| sending.review == now.review.id)
     }
     /// What stands on the card, and what its buttons do.
@@ -437,7 +437,7 @@ impl ClientNotes {
         let does = |all: &[(Do, bool)]| all.iter().map(|(what, _)| *what).collect::<Vec<_>>();
         if self.ending {
             let (all, detail) = match self.new_one(now, cx) {
-                None => (vec![(Do::Send, true)], format!("{} sees these with V{}", now.review.client, now.next_number())),
+                None => (vec![(Do::Send, true)], format!("The page says so with V{}", now.next_number())),
                 Some(Sending { number, stage: Stage::Stopped(_), .. }) => (vec![(Do::Again, true)], format!("V{number} wasn’t sent")),
                 Some(sending) => (vec![], format!("V{} is on its way", sending.number)),
             };
@@ -721,7 +721,7 @@ fn stroke(strokes: &[Vec<Point<Pixels>>], there: f32, from: Point<Pixels>, line:
         left -= own;
     }
 }
-impl Render for ClientNotes {
+impl Render for LinkNotes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(editor) = self.editor.upgrade() {
             self.tokens = editor.read(cx).host.borrow().tokens.clone();
@@ -736,7 +736,7 @@ impl Render for ClientNotes {
         }, |_, _, _, _| {}).absolute().inset_0();
         let now = self.now(cx);
         let theirs = now.as_ref().is_some_and(|now| now.flip.is_some());
-        let root = div().id("client-notes").size_full().relative().overflow_hidden().font_family(pm_design::TEXT_FONT).child(place)
+        let root = div().id("review-notes").size_full().relative().overflow_hidden().font_family(pm_design::TEXT_FONT).child(place)
             .children((!theirs).then(|| self.own.clone()));
         let bounds = self.bounds.get();
         let Some((now, frame)) = now.zip(self.host.frame(bounds, cx)).filter(|_| bounds.size.width > px(0.)) else {
@@ -843,7 +843,7 @@ impl Render for ClientNotes {
             let [x, y] = self.place.value;
             let margin = NoteCard::MARGIN;
             div().absolute().left(px(x - margin)).top(px(y - margin))
-                .child(div().id("client-card").absolute().left(px(margin)).top(px(margin)).w(px(wide)).h(px(high)).occlude().child(veil()))
+                .child(div().id("review-card").absolute().left(px(margin)).top(px(margin)).w(px(wide)).h(px(high)).occlude().child(veil()))
                 .child(card)
         }))
     }
@@ -856,7 +856,7 @@ const NARROW: f32 = 500.;
 
 /// Mine | Review Link in the viewer's header, where there is a link.
 pub struct Switch {
-    notes: Entity<ClientNotes>,
+    notes: Entity<LinkNotes>,
     /// The header has a place for it.
     linked: bool,
     control: Option<Entity<NoteSwitch>>,
@@ -866,7 +866,7 @@ pub struct Switch {
     laid: f32,
 }
 impl Switch {
-    pub fn new(notes: Entity<ClientNotes>, cx: &mut Context<Self>) -> Self {
+    pub fn new(notes: Entity<LinkNotes>, cx: &mut Context<Self>) -> Self {
         cx.observe(&notes, |s, _, cx| s.hear(cx)).detach();
         cx.observe_global::<links::Links>(|s, cx| s.hear(cx)).detach();
         Self { notes, linked: false, control: None, of: vec![], laid: 0. }
@@ -910,15 +910,15 @@ impl Render for Switch {
             self.control = None;
             return div();
         };
-        // Whose it is, where there is more than one client.
+        // Which link's, where there is more than one.
         let several = now.links.len() > 1;
         let room = f32::from(notes.bounds.get().size.width);
         let short = room < NARROW;
-        let name = if several && !short { format!("{} V{}", now.review.client, now.video.number) } else { format!("V{}", now.video.number) };
+        let name = if several && !short { format!("{} V{}", now.review.title, now.video.number) } else { format!("V{}", now.video.number) };
         let (mut rows, mut of) = (vec![], vec![]);
         for link in &now.links {
             if several {
-                rows.push(Row::Client(link.client.clone()));
+                rows.push(Row::Link(link.title.clone()));
                 of.push(None);
             }
             let notes = fix::notes(&link.id, cx);

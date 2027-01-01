@@ -107,7 +107,7 @@ pub(crate) fn toolbar_activity(job: Option<&Run>, tasks: &BackgroundTasks) -> Op
             continue;
         }
         count += 1;
-        // One for a client is an export until it is drawn.
+        // One for a watcher is an export until it is drawn.
         sends &= task.kind == TaskKind::Send && task.unit == Some(ProgressUnit::Bytes);
         let task_percent = match local {
             Some((Some(id), progress)) if id == task.id => progress.checked_sub(2),
@@ -1784,7 +1784,7 @@ impl Controller {
         }
     }
 
-    /// Goes on with the exports somebody had render while a client's video
+    /// Goes on with the exports somebody had render while a watcher's video
     /// was being drawn.
     pub(crate) fn render_waiting(&mut self, cx: &mut Context<Self>) {
         let asked = crate::render_queue::store(&self.profile).submit(|queue| Ok(queue.take_asked()));

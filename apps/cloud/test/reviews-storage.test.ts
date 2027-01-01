@@ -195,12 +195,12 @@ test('without Aero nothing new is made or sent; what there is can still be read 
   for (const plan of ['aerolite', null]) {
     await data.db.update(subscriptions).set(plan ? { plan } : { status: 'canceled', currentPeriodEnd: new Date(Date.now() - 1) });
     const refused = [
-      await r.member.ask('POST', `/v2/workspaces/${r.workspace}/reviews`, { id: crypto.randomUUID(), documentId: 'x', comp: 'main', client: 'x', title: 'y' }), await r.member.ask('POST', `/v2/reviews/${link.id}/uploads`, { kind: 'review', sha: 'b'.repeat(64), size: 5000 }),
+      await r.member.ask('POST', `/v2/workspaces/${r.workspace}/reviews`, { id: crypto.randomUUID(), documentId: 'x', comp: 'main', title: 'y' }), await r.member.ask('POST', `/v2/reviews/${link.id}/uploads`, { kind: 'review', sha: 'b'.repeat(64), size: 5000 }),
       await r.member.ask('POST', `/v2/reviews/${link.id}/videos`, { id: crypto.randomUUID(), width: 64, height: 36, frameRate: { num: 24, den: 1 }, frames: 1, audio: false, commit: null, comp: 'main', range: { start: 0, end: 1 }, done: [] }),
     ];
     expect(refused.map(({ status, body }) => [status, body.error.code])).toEqual(Array(3).fill([402, 'plan_required']));
     expect((await r.member.ask('GET', `/v2/reviews/${link.id}`)).body.state).toBe('lapsed');
-    // The client watches and writes as before.
+    // Whoever has the link watches and writes as before.
     expect((await nova.play((await nova.page()).videos[0]!.src!)).status).toBe(206);
     await nova.write(v1);
   }
@@ -212,7 +212,7 @@ test('without Aero nothing new is made or sent; what there is can still be read 
 async function sent(t: Studio, data: Data, gb: number) {
   const files = t.s.env.REVIEWS as unknown as FakeR2, [review, video, poster, still] = Array.from({ length: 4 }, () => crypto.randomUUID()) as [string, string, string, string], v = crypto.randomUUID(), hash = crypto.randomUUID();
   for (const id of [video, poster, still]) await files.put(`review/${id}`, 'bytes');
-  await data.db.execute(sql`insert into reviews (id, workspace_id, document_id, comp, client, title, secret_hash, secret_locked, download, by) values (${review}::uuid, ${t.id}::uuid, 'film', 'main', 'Nova', 'Spring', ${hash}, 'x', false, ${t.s.user.id})`);
+  await data.db.execute(sql`insert into reviews (id, workspace_id, document_id, comp, title, secret_hash, secret_locked, download, by) values (${review}::uuid, ${t.id}::uuid, 'film', 'main', 'Spring', ${hash}, 'x', false, ${t.s.user.id})`);
   await data.db.execute(sql`insert into review_files (id, review_id, kind, key, sha256, size, by) values (${video}::uuid, ${review}::uuid, 'video', ${`review/${video}`}, ${'a'.repeat(64)}, ${gb * GB}, ${t.s.user.id}), (${poster}::uuid, ${review}::uuid, 'poster', ${`review/${poster}`}, null, 1000, ${t.s.user.id}), (${still}::uuid, ${review}::uuid, 'still', ${`review/${still}`}, null, 1000, ${t.s.user.id})`);
   await data.db.execute(sql`insert into review_videos (review_id, id, number, state, comp, range_start, range_end, width, height, rate_num, rate_den, frames, audio, by, ready_at, file_id, poster_id) values (${review}::uuid, ${v}::uuid, 1, 'ready', 'main', 0, 1, 64, 36, 24, 1, 48, true, ${t.s.user.id}, now(), ${video}::uuid, ${poster}::uuid)`);
   await data.db.execute(sql`with who as (insert into review_visitors (review_id, token_hash, name, face, colour) values (${review}::uuid, 'x', 'Nova', 'pip', 'red') returning id) insert into review_notes (review_id, id, video_id, visitor_id, frame, text, ink, still_id) select ${review}::uuid, gen_random_uuid(), ${v}::uuid, id, 3, 'Longer', '[]', ${still}::uuid from who`);
