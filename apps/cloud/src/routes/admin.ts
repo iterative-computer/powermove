@@ -194,7 +194,7 @@ export const adminRoutes = new Hono<Env>()
       }
       return p.avatarKey;
     });
-    await dropIcon(c.var.data.db, c.env.ICONS, avatarKey);
+    await dropIcon(c.var.data, c.env.ICONS, avatarKey);
     return c.json(await publisherById(c, publisherId));
   })
   .get('/extensions', async (c) => {

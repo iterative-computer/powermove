@@ -99,6 +99,24 @@ test('a profile keeps what an edit leaves out, clears what it empties, and drops
     expect(row).toMatchObject({ name: null, bio: null, link: null, avatarKey: null });
   }));
 
+test('a picture someone else is just storing outlives the edit that drops it', () =>
+  withData(async (data) => {
+    const env = makeEnv(data), { send, profile, save } = client(data, env);
+    const alice = await publisher(data, env, 'alice'), bob = await publisher(data, env, 'bob');
+    await save(alice.headers, { avatarPng: iconPng() });
+    // Bob saves the same bytes after Alice's removal found nobody showing them, before they are gone.
+    const remove = env.ICONS.delete.bind(env.ICONS);
+    let bobs: ReturnType<typeof save> | undefined;
+    env.ICONS.delete = async (key) => {
+      bobs ??= save(bob.headers, { avatarPng: iconPng() });
+      await Promise.race([bobs, Bun.sleep(200)]);
+      await remove(key);
+    };
+    expect((await save(alice.headers, { avatarPng: null })).status).toBe(200);
+    expect((await bobs!).status).toBe(200);
+    expect((await send('GET', (await profile('bob')).avatarUrl!)).status).toBe(200);
+  }));
+
 test('a profile takes only plain lines, https pages and a name that is not Powermove', () =>
   withData(async (data) => {
     const env = makeEnv(data), { profile, save } = client(data, env);

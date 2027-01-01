@@ -223,17 +223,14 @@ fn a_profile_nobody_has_and_a_store_nobody_can_reach_say_so() {
     assert_eq!(view.read_with(cx, |v, _| v.back_title()), "Extensions");
 }
 
-#[::core::prelude::v1::test]
-fn your_own_profile_opens_from_the_sidebar_and_saves_who_you_are() {
-    let account = Arc::new(Mutex::new(Account::default()));
-    account.lock().unwrap().sessions.insert("mine".into());
-    let f = fixture_with(account.clone());
+/// The Store as its "mine" session sees it.
+fn signed_in(f: &Fixture) -> Services {
     let origin = f.origin;
     let sealed = json!({"origin":origin,"token":"mine","expiresAt":"2099-01-01T00:00:00.000Z"})
         .to_string()
         .into_bytes();
     let path = f.profile.path().to_owned();
-    let signed_in = Services {
+    Services {
         account: Arc::new(move || {
             crate::cloud::Http::new(
                 origin,
@@ -241,10 +238,17 @@ fn your_own_profile_opens_from_the_sidebar_and_saves_who_you_are() {
                 path.clone(),
             )
         }),
-        ..services(&f, true)
-    };
+        ..services(f, true)
+    }
+}
+
+#[::core::prelude::v1::test]
+fn your_own_profile_opens_from_the_sidebar_and_saves_who_you_are() {
+    let account = Arc::new(Mutex::new(Account::default()));
+    account.lock().unwrap().sessions.insert("mine".into());
+    let f = fixture_with(account.clone());
     let mut cx = TestAppContext::single();
-    let (view, cx) = open(&mut cx, signed_in);
+    let (view, cx) = open(&mut cx, signed_in(&f));
     view.update(cx, |v, _| v.store_capture_account());
     shown(cx, "store-row-soft-glow");
     click(cx, "store-row-soft-glow");
@@ -293,6 +297,95 @@ fn your_own_profile_opens_from_the_sidebar_and_saves_who_you_are() {
         let (listing, _) = v.detail.as_ref().unwrap();
         assert_eq!(listing.owner_name.as_deref(), Some("Mara"));
         assert_eq!(listing.avatar_url, None);
+    });
+}
+
+/// A picture still on its way when another page opens over the profile: Back
+/// finds the profile ready to change again, whether it saved or not.
+#[::core::prelude::v1::test]
+fn a_picture_saved_from_under_another_page_leaves_the_profile_ready() {
+    let account = Arc::new(Mutex::new(Account::default()));
+    account.lock().unwrap().sessions.insert("mine".into());
+    let f = fixture_with(account);
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, signed_in(&f));
+    view.update(cx, |v, _| v.store_capture_account());
+    view.update(cx, |v, cx| v.open_profile("fixture", cx));
+    settle(&view, cx, "own profile", |v| profile(v).is_some());
+    let missing = f.profile.path().join("missing.png");
+    for path in [None, Some(missing)] {
+        let refused = path.is_some();
+        view.update(cx, |v, cx| {
+            v.save_picture(path, cx);
+            assert!(v.profile.as_ref().unwrap().saving());
+            v.screen_action("open", GLOW_REPO, cx).unwrap();
+            assert_eq!(v.screen_page(), "detail");
+        });
+        settle(&view, cx, "picture answered", |v| {
+            !v.saving_under() && v.message.is_some() == refused
+        });
+        view.update(cx, |v, cx| v.back(cx));
+        view.read_with(cx, |v, _| {
+            assert!(profile(v).is_some(), "as it was left");
+            assert!(!v.profile.as_ref().unwrap().saving());
+        });
+    }
+}
+
+/// Files still coming for the listing just left never stand in for those of
+/// the one Back returns to.
+#[::core::prelude::v1::test]
+fn files_coming_for_another_listing_leave_the_restored_ones_alone() {
+    let f = super::fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    shown(cx, "store-row-soft-glow");
+    click(cx, "store-row-soft-glow");
+    settle(&view, cx, "files ahead", |v| v.source_ready());
+    let had = view.read_with(cx, |v, _| v.source_held());
+    view.update(cx, |v, cx| v.open_profile("fixture", cx));
+    settle(&view, cx, "profile", |v| profile(v).is_some());
+    click(cx, "store-row-shot-notes");
+    view.update(cx, |v, cx| {
+        v.source_asked("another-release");
+        v.back(cx);
+        v.back(cx);
+        v.source_answered("another-release", cx);
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(open_listing(v).as_deref(), Some("Soft Glow"));
+        assert_eq!(v.source_held(), had);
+    });
+}
+
+/// An interface mod is told a profile is open, and whose, and opens what
+/// they share.
+#[::core::prelude::v1::test]
+fn a_screen_mod_sees_the_open_profile() {
+    let f = super::fixture();
+    let mut cx = TestAppContext::single();
+    let (view, cx) = open(&mut cx, services(&f, true));
+    settle(&view, cx, "storefront", |v| ready(&v.shelves));
+    view.update(cx, |v, cx| {
+        v.open_profile("fixture", cx);
+        let state = v.screen_state();
+        assert_eq!((&state["page"], &state["profile"]), (&json!("profile"), &json!("fixture")));
+        assert_eq!(state["busy"], true);
+    });
+    settle(&view, cx, "profile", |v| profile(v).is_some());
+    view.update(cx, |v, cx| {
+        let state = v.screen_state();
+        assert_eq!(state["busy"], false);
+        assert_eq!(state["items"][0]["openable"], true);
+        let id = state["items"][0]["id"].as_str().unwrap().to_owned();
+        v.screen_action("open", "missing", cx).unwrap();
+        assert_eq!(v.screen_page(), "profile");
+        v.screen_action("open", &id, cx).unwrap();
+        assert_eq!(v.screen_state()["detail"], id);
+        v.screen_action("back", "", cx).unwrap();
+        assert_eq!(v.screen_page(), "profile");
+        v.screen_action("back", "", cx).unwrap();
+        assert_eq!(v.screen_page(), "extensions");
     });
 }
 

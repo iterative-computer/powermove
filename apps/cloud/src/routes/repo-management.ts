@@ -1,9 +1,10 @@
 import { Hono } from 'hono';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { ApiError, Publish, Store } from '@powermove/registry/wire';
-import { storeIcon } from '../objects/icon';
+import { readIcon, storeIcon } from '../objects/icon';
 import type { Env } from '../env';
 import { extensions, moderationLog, publishers, releases, repos, reports } from '../db/schema';
+import type { Db } from '../db/client';
 import { lineageFor, toListing, toRelease } from '../dto';
 import { requirePublisher, rateAuth } from './session';
 import { canViewDetail } from '../lifecycle';
@@ -44,9 +45,11 @@ export const repoManagement = new Hono<Env>()
    const body=Publish.PatchRepo.Req.shape.body.parse(await c.req.json().catch(()=>null));
    const {owner,repo}=await owned(c,handle,slug);
    await enforce(c,'listing_patch_user',owner.userId!);
-   const iconKey=await storeIcon(c.env.ICONS,body.iconPng);
+   const icon=await readIcon(body.iconPng);
    const [updated]=await c.var.data.db.update(repos).set({...(body.visibility?{visibility:body.visibility}:{}),updatedAt:new Date()}).where(eq(repos.id,repo.id)).returning();
-   if (body.listing || iconKey) await c.var.data.db.update(extensions).set({...body.listing,...(iconKey?{iconKey}:{})}).where(eq(extensions.repoId,repo.id));
+   const describe=(db:Db)=>db.update(extensions).set({...body.listing,...(icon?{iconKey:icon.key}:{})}).where(eq(extensions.repoId,repo.id));
+   if (icon) await storeIcon(c.var.data,c.env.ICONS,icon,describe);
+   else if (body.listing) await describe(c.var.data.db);
    return c.json(await listing(c,updated!,owner));
  })
  .delete('/:handle/:slug',async c=>{

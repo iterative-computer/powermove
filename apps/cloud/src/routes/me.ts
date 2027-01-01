@@ -5,9 +5,10 @@ import { and, eq, sql } from 'drizzle-orm';
 import type { Env } from '../env';
 import { user } from '../db/auth-schema';
 import { extensions, installs, publishers, userSettings } from '../db/schema';
+import type { Db } from '../db/client';
 import { apiOf, listingQuery, onlyNewer } from './store';
 import { isReserved, isReservedName } from '../handles';
-import { dropIcon, storeIcon } from '../objects/icon';
+import { dropIcon, readIcon, storeIcon } from '../objects/icon';
 import { lineagesFor, toListing, toPublisher } from '../dto';
 import { canViewDetail } from '../lifecycle';
 import { requirePublisher, requireSession } from './session';
@@ -84,16 +85,24 @@ export const me = new Hono<Env>()
       throw new ApiError({ error: 'name_reserved' });
     }
     await enforce(c, 'profile_patch_user', owner.userId!);
-    const avatarKey = avatarPng === null ? null : await storeIcon(c.env.ICONS, avatarPng);
+    const icon = avatarPng === null ? undefined : await readIcon(avatarPng);
+    const avatarKey = avatarPng === null ? null : icon?.key;
     const shown = Object.fromEntries(Object.entries({ ...fields, avatarKey }).filter(([, value]) => value !== undefined).map(([key, value]) => [key, value || null]));
-    const db = c.var.data.db;
-    const [publisher] = Object.keys(shown).length
-      ? await db.update(publishers).set(shown).where(eq(publishers.id, owner.id)).returning()
-      : [owner];
-    if (avatarKey !== undefined && owner.avatarKey !== avatarKey) {
-      await dropIcon(db, c.env.ICONS, owner.avatarKey);
+    const data = c.var.data;
+    if (!Object.keys(shown).length) {
+      return c.json({ publisher: toPublisher(owner) });
     }
-    return c.json({ publisher: toPublisher(publisher!) });
+    const save = async (tx: Db) => {
+      // The picture this edit takes the place of, which another edit may have changed since `owner` was read.
+      const [was] = await tx.select({ avatarKey: publishers.avatarKey }).from(publishers).where(eq(publishers.id, owner.id)).for('update');
+      const [publisher] = await tx.update(publishers).set(shown).where(eq(publishers.id, owner.id)).returning();
+      return { was: was!.avatarKey, publisher: publisher! };
+    };
+    const { was, publisher } = await (icon ? storeIcon(data, c.env.ICONS, icon, save) : data.tx(save));
+    if (was !== publisher.avatarKey) {
+      await dropIcon(data, c.env.ICONS, was);
+    }
+    return c.json({ publisher: toPublisher(publisher) });
   })
   .patch(
     '/settings',
@@ -154,7 +163,7 @@ export const me = new Hono<Env>()
       await leaveNews(tx, s.userId);
       await tx.delete(user).where(eq(user.id, s.userId));
     });
-    await dropIcon(c.var.data.db, c.env.ICONS, was?.avatarKey ?? null);
+    await dropIcon(c.var.data, c.env.ICONS, was?.avatarKey ?? null);
     return c.body(null, 204);
   })
   .get('/repos', async (c) => {

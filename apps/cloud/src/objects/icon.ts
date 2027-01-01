@@ -1,7 +1,7 @@
 import { ApiError } from '@powermove/registry/wire';
 import { sha256Hex } from '@powermove/registry/git';
-import { eq } from 'drizzle-orm';
-import type { Db } from '../db/client';
+import { eq, sql } from 'drizzle-orm';
+import type { Data, Db } from '../db/client';
 import { extensions, publishers } from '../db/schema';
 
 /** The most pixels a side of a Store icon may have. Apps draw icons far smaller; a decoder allocates by these numbers, not by the file's size. */
@@ -35,20 +35,26 @@ export async function readIcon(base64?: string): Promise<Icon | undefined> {
   if (bytes.length > 256 * 1024 || !isIconPng(bytes)) throw new ApiError({error: 'bad_request', detail: 'invalid PNG'});
   return {key: `${await sha256Hex(bytes)}.png`, bytes};
 }
-export async function putIcon(bucket: R2Bucket, icon: Icon): Promise<void> {
-  await bucket.put(`icons/${icon.key}`, icon.bytes, {onlyIf: {etagDoesNotMatch: '*'}, httpMetadata: {contentType: 'image/png'}});
+/** One picture's storing and deleting take turns: whoever deletes it sees every row that named it first. Until `tx` ends. */
+async function lockIcon(tx: Db, key: string): Promise<void> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`icon:${key}`}))`);
 }
-export async function storeIcon(bucket: R2Bucket, base64?: string): Promise<string | undefined> {
-  const icon = await readIcon(base64);
-  if (icon) await putIcon(bucket, icon);
-  return icon?.key;
+/** Stores a picture together with the row that shows it (`refer`), so `dropIcon` never deletes it in between. */
+export async function storeIcon<T>(data: Data, bucket: R2Bucket, icon: Icon, refer: (tx: Db) => Promise<T>): Promise<T> {
+  return data.tx(async (tx) => {
+    await lockIcon(tx, icon.key);
+    await bucket.put(`icons/${icon.key}`, icon.bytes, {onlyIf: {etagDoesNotMatch: '*'}, httpMetadata: {contentType: 'image/png'}});
+    return refer(tx);
+  });
 }
 /** Deletes a picture its person took away, once nothing shows it: the same bytes can be another's, or an extension's icon. */
-export async function dropIcon(db: Db, bucket: R2Bucket, key: string | null): Promise<void> {
+export async function dropIcon(data: Data, bucket: R2Bucket, key: string | null): Promise<void> {
   if (!key) return;
-  const [person, extension] = await Promise.all([
-    db.select({id: publishers.id}).from(publishers).where(eq(publishers.avatarKey, key)).limit(1),
-    db.select({id: extensions.repoId}).from(extensions).where(eq(extensions.iconKey, key)).limit(1),
-  ]);
-  if (!person.length && !extension.length) await bucket.delete(`icons/${key}`).catch(e => console.error('icon delete failed', e));
+  // The person's change stands either way: a picture left behind shows nowhere.
+  await data.tx(async (tx) => {
+    await lockIcon(tx, key);
+    const [person] = await tx.select({id: publishers.id}).from(publishers).where(eq(publishers.avatarKey, key)).limit(1);
+    const [extension] = await tx.select({id: extensions.repoId}).from(extensions).where(eq(extensions.iconKey, key)).limit(1);
+    if (!person && !extension) await bucket.delete(`icons/${key}`);
+  }).catch(e => console.error('icon delete failed', e));
 }
