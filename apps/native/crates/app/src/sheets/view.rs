@@ -327,16 +327,15 @@ impl SheetView {
                 .child(words.text.clone());
         }
         // Both lie in one place, so it is as high as the higher of them.
+        let place = || div().col_start(1).row_start(1).min_w_0();
         let hidden = (words.reserve != words.text && !words.reserve.is_empty())
-            .then(|| div().invisible().child(words.reserve.clone()));
+            .then(|| place().invisible().child(words.reserve.clone()));
         div()
             .text_size(px(words.size))
             .line_height(px((words.size * 1.4).round()))
             .text_color(rgb(words.rgb))
             .map(|d| match hidden {
-                Some(hidden) => d.child(
-                    div().relative().child(hidden).child(div().absolute().inset_0().child(words.text.clone())),
-                ),
+                Some(hidden) => d.grid().grid_cols(1).child(hidden).child(place().child(words.text.clone())),
                 None => d.child(words.text.clone()),
             })
     }
@@ -368,8 +367,14 @@ impl SheetView {
                 }
                 Shows::Control(control) => {
                     if matches!(part.control, Control::Popup { .. }) {
-                        let width = (l.value_column as f32).min(sides / 2.);
-                        control.update(cx, |control, _| control.wide(width));
+                        // Words under the title need their half of the row.
+                        let most = if row.notes.is_empty() { sides } else { sides / 2. };
+                        let width = (l.value_column as f32).min(most);
+                        control.update(cx, |control, _| {
+                            if control.width() > width {
+                                control.popup_width(Some(width), None);
+                            }
+                        });
                     }
                     control.clone().into_any_element()
                 }
@@ -378,7 +383,8 @@ impl SheetView {
             });
         }
         if let Some(fact) = &row.fact {
-            controls = controls.child(div().text_color(rgb(t.colors.secondary)).child(fact.clone()));
+            let fact = div().max_w(px(l.value_column as f32)).whitespace_nowrap().text_fade(px(t.space.lg)).child(fact.clone());
+            controls = controls.child(fact.text_color(rgb(t.colors.secondary)));
         }
         if row.numeric && unit > 0. {
             controls = controls.child(div().w(px(unit)).flex().map(|d| match &row.unit {
