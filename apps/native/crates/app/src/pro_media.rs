@@ -623,6 +623,10 @@ struct State {
     /// Runtime facts, independent of the saved project and user proxy intent.
     preview_checked: HashSet<String>,
     preview_large: HashSet<String>,
+    /// Only sources for which hardware already declined and the processor
+    /// encoder was unavailable. Other clips still get to try the card.
+    #[cfg(target_os = "linux")]
+    preview_deferred: HashSet<String>,
     /// Contents whose generated movie renditions from before the proxy
     /// recipe that tags colour were checked this run ([`earlier_recipe`]).
     recipe_checked: HashSet<String>,
@@ -1156,22 +1160,44 @@ impl Inner {
         }
     }
 
+    /// A preview is optional. Leave the original playing without a
+    /// failed task when the processor encoder cannot be installed.
+    #[cfg(target_os = "linux")]
+    fn defer_preview(&self, ticket: Ticket, content: &str) {
+        let mut tasks = self.tasks.lock().unwrap();
+        if tasks.worker_state(ticket) != Ok(TaskState::Running) {
+            return;
+        }
+        let _ = tasks.cancel(ticket.id);
+        let _ = tasks.settle_control(ticket);
+        let _ = tasks.retire(ticket.id);
+        let mut state = self.state.lock().unwrap();
+        state.jobs.remove(&ticket.id);
+        state.preview_deferred.insert(content.to_owned());
+    }
+
     fn generate_video(
         &self,
         request: pm_proxy::GenerationRequest<'_>,
+        _preview: Option<(Ticket, &str)>,
     ) -> Result<pm_proxy::GeneratedProxy, pm_proxy::ProxyError> {
         #[cfg(target_os = "linux")]
         {
             let cancel = request.control.cancel;
             let pause = request.control.on_pause;
             let library = || {
-                let file =
-                    pm_builtins::delivery::openh264::for_proxy(&self.profile, cancel, &|n| {
-                        pause(Some(pm_proxy::PauseReason::GettingOpenH264(n)));
-                    });
+                let file = pm_builtins::delivery::openh264::for_proxy(
+                    &self.profile,
+                    _preview.is_some(),
+                    cancel,
+                    &|n| pause(Some(pm_proxy::PauseReason::GettingOpenH264(n))),
+                );
                 pause(None);
                 file.map_err(|e| {
                     if cancel.load(Ordering::Relaxed) {
+                        pm_proxy::ProxyError::Cancelled
+                    } else if let Some((ticket, content)) = _preview {
+                        self.defer_preview(ticket, content);
                         pm_proxy::ProxyError::Cancelled
                     } else {
                         pm_proxy::ProxyError::InvalidMedia(e.to_string())
@@ -1790,21 +1816,24 @@ impl Inner {
             }
         };
         let generated = self
-            .generate_video(pm_proxy::GenerationRequest {
-                source: &source,
-                source_hash: &hash,
-                format,
-                size,
-                ffmpeg: &ffmpeg,
-                ffprobe: &ffprobe,
-                store: &store,
-                control: pm_proxy::GenerationControl {
-                    cancel: &stop,
-                    pause: &pause,
-                    on_pause: &on_pause,
-                    on_progress: &on_progress,
+            .generate_video(
+                pm_proxy::GenerationRequest {
+                    source: &source,
+                    source_hash: &hash,
+                    format,
+                    size,
+                    ffmpeg: &ffmpeg,
+                    ffprobe: &ffprobe,
+                    store: &store,
+                    control: pm_proxy::GenerationControl {
+                        cancel: &stop,
+                        pause: &pause,
+                        on_pause: &on_pause,
+                        on_progress: &on_progress,
+                    },
                 },
-            })
+                automatic.then_some((ticket, &content)),
+            )
             .map_err(|e| failure(classify(&e), reason(&e)))?;
         // A file changed while encoding is not this rendition's source.
         if Source::of(&source).as_ref() != Some(&before_source) {
@@ -1969,7 +1998,15 @@ impl Inner {
                     .and_then(|r| r.proxy.as_ref())
                     .is_some_and(|proxy| state.present.contains(&proxy.path));
                 if state.preview_large.contains(&content) && !original_only && !ready {
+                    #[cfg(target_os = "linux")]
+                    let deferred = state.preview_deferred.contains(&content);
                     drop(state);
+                    #[cfg(target_os = "linux")]
+                    if deferred
+                        && !pm_builtins::delivery::openh264::preview_available(&inner.profile)
+                    {
+                        continue;
+                    }
                     let original = (asset.clone(), "Prepare HD preview".into(), path.clone());
                     if inner.baseline.load(Ordering::Acquire) {
                         previews.push(original);
@@ -2087,6 +2124,8 @@ impl ProMedia {
                     preview_checked: HashSet::new(),
                     recipe_checked: HashSet::new(),
                     preview_large: HashSet::new(),
+                    #[cfg(target_os = "linux")]
+                    preview_deferred: HashSet::new(),
                     watched: HashMap::new(),
                 }),
                 profile,
@@ -2480,7 +2519,7 @@ impl ProMedia {
         };
         let made = match sound {
             true => pm_proxy::generate_sound(request),
-            false => inner.generate_video(request).map(Some),
+            false => inner.generate_video(request, None).map(Some),
         };
         Ok(made.map_err(|e| reason(&e))?.map(|made| made.stored.path))
     }
@@ -4674,6 +4713,46 @@ mod tests {
         reopened.decorate("existing", &mut catalog, &["a".into()]);
         assert!(catalog.proxies.contains_key("a"));
         assert!(catalog.automatic_proxies.contains("a"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_encoder_leaves_no_failed_preview_or_repeated_jobs() {
+        use pm_builtins::delivery::openh264;
+        let (_dir, media) = service();
+        let inner = &media.inner;
+        inner.first_frame_ready.store(false, Ordering::Release);
+        openh264::set_enabled(&inner.profile, false).unwrap();
+        let originals = [
+            ("a", media.objects().join("a.mov")),
+            ("b", media.objects().join("b.mov")),
+        ];
+        for (asset, path) in &originals {
+            std::fs::write(path, asset).unwrap();
+            let content = inner.content_of(path, &AtomicBool::new(false)).unwrap();
+            let mut state = inner.state.lock().unwrap();
+            state.preview_checked.insert(content.clone());
+            state.preview_large.insert(content);
+        }
+        let clips = [
+            ("a", originals[0].1.as_path()),
+            ("b", originals[1].1.as_path()),
+        ];
+        identify(&media, "p", &clips);
+        for _ in 0..2 {
+            let ticket = inner.tasks.lock().unwrap().start_next().unwrap();
+            let path = inner.state.lock().unwrap().jobs[&ticket.id].source.clone();
+            let content = inner.content_of(&path, &AtomicBool::new(false)).unwrap();
+            inner.defer_preview(ticket, &content);
+        }
+        for _ in 0..3 {
+            identify(&media, "p", &clips);
+            assert!(inner.tasks.lock().unwrap().all().is_empty());
+            assert!(inner.state.lock().unwrap().jobs.is_empty());
+        }
+        openh264::set_enabled(&inner.profile, true).unwrap();
+        identify(&media, "p", &clips);
+        assert_eq!(inner.tasks.lock().unwrap().all().len(), 2);
     }
 
     #[test]
