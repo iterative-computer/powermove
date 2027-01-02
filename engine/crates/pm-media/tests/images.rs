@@ -37,6 +37,10 @@ fn px8(f: &DecodedFrame, x: usize, y: usize) -> [u8; 4] {
     [b[i], b[i + 1], b[i + 2], b[i + 3]]
 }
 
+const MAC: bool = cfg!(target_os = "macos");
+/// Who reads HEIC here.
+const HEIC: ImageBackend = if MAC { ImageBackend::ImageIo } else { ImageBackend::Ffmpeg };
+
 #[test]
 fn e2e_still_fixtures() {
     let pool = FramePool::new(0);
@@ -61,7 +65,7 @@ fn e2e_still_fixtures() {
     for (name, backend) in [
         ("still.tiff", ImageBackend::ImageCrate),
         ("still.webp", ImageBackend::ImageCrate),
-        ("still.heic", ImageBackend::ImageIo),
+        ("still.heic", HEIC),
         ("still.avif", ImageBackend::Dav1d),
     ] {
         let s = image::read(&f.join(name), &pool).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -339,13 +343,30 @@ fn heic_profiles_are_classified() {
     let pool = FramePool::new(0);
     let s = image::read(&fixtures_dir().join("still.heic"), &pool).unwrap();
     // `sips` writes an sRGB or Display P3 profile; either way it is recognized.
-    assert!(
-        matches!(
-            s.color.icc_class,
-            Some(IccClass::Srgb) | Some(IccClass::DisplayP3)
-        ),
-        "{:?}",
-        s.color.icc_class
+    // This file holds no profile, only unspecified code points: ImageIO makes
+    // one up for it, and without ImageIO it stays without.
+    if MAC {
+        assert!(
+            matches!(
+                s.color.icc_class,
+                Some(IccClass::Srgb) | Some(IccClass::DisplayP3)
+            ),
+            "{:?}",
+            s.color.icc_class
+        );
+    } else {
+        assert_eq!((s.color.icc_class, s.color.cicp), (None, Some([2, 2, 6, 1])));
+    }
+    // Everywhere it is a picture in sRGB.
+    let reading = pm_media::interpret::interpret_still(
+        &s.color,
+        false,
+        &pm_media::interpret::Interpretation::default(),
+    )
+    .reading;
+    assert_eq!(
+        (reading.primaries.value, reading.transfer.value),
+        (pm_protocol::color::Primaries::Bt709, Transfer::DisplayE)
     );
 }
 
@@ -664,10 +685,21 @@ fn px16(f: &DecodedFrame, x: usize) -> [u16; 4] {
     [at(0), at(1), at(2), at(3)]
 }
 
+/// As [`px16`] of a Y'CbCr still whose pixels there are grey: R', G' and B' are
+/// then the luma, whatever the matrix.
+fn grey16(f: &DecodedFrame, x: usize) -> [u16; 4] {
+    let (ya, chroma) = f.reference().unwrap();
+    let ([y, alpha], [cb, cr]) = (ya[18 * f.format.width + x], chroma[9 * (f.format.width / 2) + x / 2]);
+    assert!(cb.abs() < 0.002 && cr.abs() < 0.002, "at {x}: {cb}, {cr}");
+    let code = |v: f32| (v * 65535.).round() as u16;
+    [code(y), code(y), code(y), code(alpha)]
+}
+
 /// HDR HEIC stills (`engine/fixtures/hdr-stills`, a picture whose left half
 /// is 18 % grey and whose right half is three times SDR white) are read
-/// with their BT.2100 transfer: the PQ or HLG codes as stored, at 16 bits,
-/// with their H.273 description, not flattened to SDR light.
+/// with their BT.2100 transfer: the PQ or HLG codes as stored, with their
+/// H.273 description, not flattened to SDR light. ImageIO gives RGB at 16 bits;
+/// without it they are the file's own 10-bit Y'CbCr, as the file describes it.
 #[test]
 fn hdr_heic_stills_are_read_with_their_transfer() {
     let pool = FramePool::new(0);
@@ -686,11 +718,15 @@ fn hdr_heic_stills_are_read_with_their_transfer() {
                 s.color.icc_class,
                 s.color.alpha
             ),
-            (16, false, Some(cicp), None, AlphaMode::Opaque),
+            if MAC {
+                (16, false, Some(cicp), None, AlphaMode::Opaque)
+            } else {
+                (10, false, Some([9, cicp[1], 1, 1]), None, AlphaMode::Opaque)
+            },
             "{name}"
         );
         for (x, code) in [(8, codes[0]), (56, codes[1])] {
-            let got = px16(&s.frame, x);
+            let got = if MAC { px16(&s.frame, x) } else { grey16(&s.frame, x) };
             assert!(
                 got[..3].iter().all(|v| v.abs_diff(code) <= 96) && got[3] == u16::MAX,
                 "{name} at {x}: {got:?}, {code} expected"
@@ -755,7 +791,8 @@ fn a_heic_in_tiles_is_one_picture_in_its_own_colours() {
 /// JPEG and AVIF) are read as HDR: ImageIO applies the map at the headroom
 /// it describes and gives BT.709 PQ codes, SDR white at 203 cd/m², the
 /// content peak the headroom. Read for their SDR base only, they are the
-/// base image their own decoder gives.
+/// base image their own decoder gives. Without ImageIO nobody applies the map:
+/// they are that base either way, and still say that they have one.
 #[test]
 fn gain_map_stills_read_as_hdr_or_as_their_sdr_base() {
     let pool = FramePool::new(0);
@@ -764,7 +801,7 @@ fn gain_map_stills_read_as_hdr_or_as_their_sdr_base() {
         (
             "still-gainmap.heic",
             ImageFormat::Heif,
-            ImageBackend::ImageIo,
+            HEIC,
         ),
         (
             "still-gainmap.jpg",
@@ -776,22 +813,31 @@ fn gain_map_stills_read_as_hdr_or_as_their_sdr_base() {
         let path = dir.join(name);
         assert!(image::has_gain_map(&path).unwrap(), "{name}");
         let hdr = image::read(&path, &pool).unwrap();
-        assert_eq!(
-            (hdr.format, hdr.backend, hdr.bit_depth, hdr.color.cicp),
-            (format, ImageBackend::ImageIo, 16, Some([1, 16, 0, 1])),
-            "{name}"
-        );
         assert!(hdr.color.gain_map, "{name}");
-        let peak = hdr.color.mastering_peak.unwrap_or_default();
-        assert!((peak - 609.0).abs() < 3.0, "{name}: peak {peak}");
-        for (x, code) in [(8, 26970u16), (56, 45740)] {
-            let got = px16(&hdr.frame, x);
-            assert!(
-                got[..3].iter().all(|v| v.abs_diff(code) <= 96),
-                "{name} at {x}: {got:?}, {code} expected"
-            );
-        }
         let base = image::read_with(&path, &pool, image::Rendition::SdrBase).unwrap();
+        if MAC {
+            assert_eq!(
+                (hdr.format, hdr.backend, hdr.bit_depth, hdr.color.cicp),
+                (format, ImageBackend::ImageIo, 16, Some([1, 16, 0, 1])),
+                "{name}"
+            );
+            let peak = hdr.color.mastering_peak.unwrap_or_default();
+            assert!((peak - 609.0).abs() < 3.0, "{name}: peak {peak}");
+            for (x, code) in [(8, 26970u16), (56, 45740)] {
+                let got = px16(&hdr.frame, x);
+                assert!(
+                    got[..3].iter().all(|v| v.abs_diff(code) <= 96),
+                    "{name} at {x}: {got:?}, {code} expected"
+                );
+            }
+        } else {
+            assert_eq!(
+                (hdr.backend, hdr.bit_depth, hdr.color.cicp, hdr.color.mastering_peak),
+                (base.backend, base.bit_depth, base.color.cicp, None),
+                "{name}"
+            );
+            assert_eq!(hdr.frame.md5_hex().unwrap(), base.frame.md5_hex().unwrap(), "{name}");
+        }
         assert_eq!(
             (base.format, base.backend, base.bit_depth),
             (format, base_backend, 8),
@@ -814,7 +860,7 @@ fn gain_map_stills_read_as_hdr_or_as_their_sdr_base() {
     }
     // A JPEG or HEIC without a map reads as before.
     let plain = image::read(&fixtures_dir().join("still.heic"), &pool).unwrap();
-    assert!(!plain.color.gain_map && plain.color.cicp.is_none());
+    assert!(!plain.color.gain_map && plain.color.cicp == (!MAC).then_some([2, 2, 6, 1]));
     for plain in ["still.heic", "still.avif", "still-red.png"] {
         assert!(
             !image::has_gain_map(&fixtures_dir().join(plain)).unwrap(),
