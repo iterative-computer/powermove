@@ -180,7 +180,7 @@ impl AtomicOutput {
         }
         let temp = match overwrite {
             Overwrite::InPlace => parent.join(format!("{name}.{}.partial", unique_suffix())),
-            _ => parent.join(format!(".{name}.{}.partial", unique_suffix())),
+            _ => parent.join(format!(".{}.{}.partial", shortened(&name), unique_suffix())),
         };
         let ledger = record(&temp, true);
         if let Err(e) = create_private_dir(&temp) {
@@ -356,6 +356,27 @@ impl AtomicOutput {
         forget(self.ledger.take().as_deref());
         Ok(self.destination.clone())
     }
+}
+
+/// Moves the finished files of one export into place, in order. When one can't
+/// be, those already moved are taken away again, unless they may have replaced a
+/// file ([`Overwrite::Replace`]): that one is in the archive, and the new one stays.
+pub fn commit_all(outputs: Vec<AtomicOutput>) -> Result<(), Error> {
+    let mut placed = vec![];
+    for output in outputs {
+        let new = output.overwrite == Overwrite::Fail && !output.folder;
+        match output.commit() {
+            Ok(path) if new => placed.push(path),
+            Ok(_) => {}
+            Err(error) => {
+                for path in placed {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes `bytes`, which may be none, as the file at `destination`: whole or not
@@ -974,6 +995,41 @@ mod tests {
         assert_eq!(archived.len(), 1);
         assert_eq!(fs::read(&archived[0]).unwrap(), b"first");
         assert_eq!(archived[0].extension().unwrap(), "srt");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_a_long_name_is_written() {
+        let dir = scratch("long-folder");
+        let dest = dir.join("影".repeat(82));
+        let out = AtomicOutput::folder(&dest, Overwrite::Fail, None).unwrap();
+        fs::write(out.temp_path().join("f_00000.png"), b"frame").unwrap();
+        assert_eq!(out.commit().unwrap(), dest);
+        assert_eq!(fs::read(dest.join("f_00000.png")).unwrap(), b"frame");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_of_one_export_land_together_or_not_at_all() {
+        let dir = scratch("together");
+        let (mix, stem) = (dir.join("mix.wav"), dir.join("stem.wav"));
+        let outputs = |overwrite| {
+            [&mix, &stem]
+                .map(|path| {
+                    let out = AtomicOutput::new(path, overwrite, None).unwrap();
+                    fs::write(out.temp_path(), b"new").unwrap();
+                    out
+                })
+                .into()
+        };
+        let made: Vec<_> = outputs(Overwrite::Fail);
+        fs::write(&stem, b"raced user file").unwrap();
+        assert!(matches!(commit_all(made), Err(Error::Exists(_))));
+        assert!(!mix.exists());
+        assert_eq!(fs::read(&stem).unwrap(), b"raced user file");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing temporary is left");
+        commit_all(outputs(Overwrite::Replace)).unwrap();
+        assert_eq!((fs::read(&mix).unwrap(), fs::read(&stem).unwrap()), (b"new".to_vec(), b"new".to_vec()));
         fs::remove_dir_all(dir).unwrap();
     }
 

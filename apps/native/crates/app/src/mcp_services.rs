@@ -1558,9 +1558,7 @@ impl EngineJobs {
             if request.cancel.load(Ordering::Acquire) {
                 return Err(export_cancelled());
             }
-            for output in outputs {
-                output.commit().map_err(failed)?;
-            }
+            pm_export::atomic::commit_all(outputs).map_err(failed)?;
             Ok(pm_mcp::services::VideoDelivered {
                 path: mix,
                 size: None,
