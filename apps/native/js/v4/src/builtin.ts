@@ -267,6 +267,8 @@ export interface ToolbarDeclarationItem
   /** Overrides the placement's centering behavior, not the array order. */
   centered?: boolean;
   visible?: boolean;
+  /** Native item background. Omit for the system default. Excludes spaces and Settings. */
+  material?: "auto" | "glass" | "liquidGlass" | "tintedGlass" | "flat" | "solid" | "transparent";
   items?: ToolbarDeclarationAction[];
 }
 

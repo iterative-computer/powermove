@@ -7,6 +7,7 @@ import { publication } from "./validation";
 export interface AgentRegistration {
   read: string;
   dispatch: string;
+  writeClipboard?(text: string): Promise<void>;
   /** Native coordinator forwards run/model publications, also at unchanged document revisions. */
   subscribe(publish: (publication: Publication) => void): () => void;
 }
@@ -71,11 +72,17 @@ export class HostAgentModel implements AgentModel {
     };
   }
   async dispatch(action: Action) {
-    const data = json(action);
-    // Capture at invocation, not when a queued operation happens to execute.
     if (this.error) throw this.error;
     if (this.retired || !this.current)
       throw new Error("Agent publication unavailable");
+    // Copy belongs to the window. A project edit must neither delay it nor
+    // reject it for a stale revision, and only the pasteboard can confirm it.
+    if (action.type === "copy") {
+      if (!this.registration.writeClipboard) throw new Error("Clipboard unavailable");
+      return this.registration.writeClipboard(action.text);
+    }
+    // Capture at invocation, not when a queued operation happens to execute.
+    const data = json(action);
     const { sequence, snapshot: s } = this.current;
     const target = { project: s.projectId, thread: s.threadId, run: s.runId };
     const operation = this.queue.then(async () => {

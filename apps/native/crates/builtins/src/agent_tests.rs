@@ -2618,6 +2618,44 @@ fn reply_folder_discloses_its_clips_and_routes_their_native_actions() {
 }
 
 #[test]
+fn copy_message_asks_the_window_to_write_the_original_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    let prompt = "Keep **these** words 🎬\nSecond line";
+    panel.send(prompt);
+    panel.wait(idle);
+    panel.text();
+    let publication = panel.surface();
+    let (&target, _) = publication
+        .surface
+        .nodes()
+        .iter()
+        .find(|(_, node)| node.props.get("label").and_then(Value::as_str) == Some("Copy message"))
+        .expect("message copy button");
+    let (generation, revision) = (publication.generation, publication.surface.revision());
+    finish(
+        panel
+            .panels
+            .activate(
+                "agent",
+                generation,
+                revision,
+                target,
+                None,
+                "click",
+                EventDetail::default(),
+            )
+            .unwrap(),
+    );
+    let request = panel.request("ext.clipboard.writeText");
+    assert_eq!(request.input, json!({"text": prompt}));
+    panel.panels.platform_reply(request.id, Ok(Value::Null));
+    panel.panels.close();
+}
+
+#[test]
 fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
