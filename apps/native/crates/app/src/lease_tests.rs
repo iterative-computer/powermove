@@ -1,0 +1,266 @@
+//! The editor window as the app puts it together: the shell's Editor, the
+//! Controller behind its `Bridge`, the surfaces and the panels' runtime. GPUI
+//! ends the app when an entity is read or updated inside its own update, and
+//! a stand-in for the Controller can't show that.
+use super::*;
+use crate::{
+    mcp::Host as McpHost,
+    session::{Bridge, Controller},
+};
+use gpui::{
+    AppContext as _, Entity, ExternalPaths, FileDropEvent, Modifiers, PlatformInput, TestAppContext, VisualTestContext,
+    point, px,
+};
+use pm_kernel::{KernelActor, KernelConfig, session::SessionSource};
+use pm_shell::{Command, view::Editor};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+struct Desk {
+    editor: Entity<Editor>,
+    controller: Entity<Controller>,
+    commands: async_channel::Receiver<Command>,
+    vcx: VisualTestContext,
+    actor: Option<KernelActor>,
+    _profile: tempfile::TempDir,
+}
+
+fn project() -> Value {
+    json!({
+        "id": "film", "name": "Synthetic", "compId": "c", "w": 320, "h": 180, "fps": 30, "dur": 2,
+        "bg": "#000000", "assets": {}, "comps": {},
+        "layers": [{
+            "id": "plate", "type": "solid", "name": "Plate", "on": true, "from": 0, "dur": 2,
+            "blend": "normal", "masks": [], "fx": [], "d": {"w": 32, "h": 32, "color": "#ffffff"},
+            "p": {
+                "position.x": {"v": 0, "kf": []}, "position.y": {"v": 0, "kf": []},
+                "anchor.x": {"v": 0, "kf": []}, "anchor.y": {"v": 0, "kf": []},
+                "scale.x": {"v": 100, "kf": []}, "scale.y": {"v": 100, "kf": []},
+                "rotation": {"v": 0, "kf": []}, "opacity": {"v": 100, "kf": []},
+            },
+        }],
+        "comments": [{
+            "id": "note", "comp": "c", "time": 0, "area": [10, 10, 0, 0], "created": 1,
+            "items": [{"id": "i", "author": "Synthetic", "text": "Wider", "at": 1}],
+            "interface": {"panel": "timeline", "name": "Timeline", "box": [4, 4, 20, 20], "size": [400, 200]},
+        }],
+    })
+}
+
+impl Desk {
+    fn new(cx: &mut TestAppContext) -> Self {
+        // The kernel, the engine and V8 answer from threads of their own.
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let actor = KernelActor::spawn(KernelConfig {
+            journal_root: Some(profile.join("journals")),
+            ..Default::default()
+        });
+        mcp::attach(&actor.handle(), &profile).unwrap();
+        let mcp = McpHost::new(actor.handle(), profile.clone());
+        let model = pm_model::json::parse(&project().to_string()).unwrap();
+        mcp.open("film".into(), SessionSource::New(model)).unwrap();
+        let session = mcp.current().unwrap();
+        let engine = Arc::new(pm_engine_service::EngineService::start(pm_gpu::Gpu::new("lease").unwrap()).unwrap());
+        let tokens = crate::v4_view_tests::tokens();
+        let kernel = actor.handle();
+        let mut made = None;
+        let (editor, vcx) = cx.add_window_view(|window, cx| {
+            let (host, commands) = pm_shell::Host::install(window, tokens.clone(), cx);
+            let controller =
+                cx.new(|cx| Controller::new(kernel, engine, profile.clone(), None, mcp.clone(), host.clone(), cx));
+            lifecycle::install(&controller, window, cx);
+            viewer2::install(&controller, cx);
+            playback::install(&controller, cx);
+            // As in `main`, but for the account: it reads the keyring, and
+            // without it nobody is signed in and nothing goes online.
+            collab::init(&profile, cx);
+            sharing::init(cx);
+            collab::renders::init(cx);
+            review::sending::init(cx);
+            review::fix::init(mcp.kernel.clone(), &profile, cx);
+            library_sync::init(mcp.kernel.clone(), cx);
+            live::init(cx);
+            providers::init(profile.clone(), cx);
+            let bridge = Rc::new(Bridge(controller.clone()));
+            // Made without the host: it then keeps no session of the person's.
+            let mut editor = Editor::new(tokens, None, cx);
+            editor.host = Some(host);
+            pm_shell::integration::Integration::observe(&*bridge, cx);
+            editor.integration = Some(bridge);
+            made = Some((controller, commands));
+            editor
+        });
+        let (controller, commands) = made.unwrap();
+        let mut desk = Self { editor, controller, commands, vcx: vcx.clone(), actor: Some(actor), _profile: root };
+        desk.vcx.update(|_, cx| {
+            desk.controller.update(cx, |c, cx| c.apply_pending(entry::Pending::Session(session), cx))
+        });
+        desk.until("the project's surfaces", |c| c.builtins.gizmos.is_some() && c.published.is_some());
+        desk
+    }
+    /// Runs the window until `ready` holds.
+    fn until(&mut self, what: &str, ready: impl Fn(&Controller) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.settle();
+            if self.controller.read_with(&self.vcx, |c, _| ready(c)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "waited for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// What waits, and the commands it sent, as the window's own loop runs them.
+    fn settle(&mut self) {
+        self.vcx.run_until_parked();
+        while let Ok(command) = self.commands.try_recv() {
+            self.run(command);
+        }
+    }
+    /// The middle of the picture, once the window has drawn it.
+    fn viewer(&mut self) -> gpui::Point<gpui::Pixels> {
+        self.until("the viewer's place", |c| c.host.borrow().viewer_rect.get().is_some());
+        let slot = self.controller.read_with(&self.vcx, |c, _| c.host.borrow().viewer_rect.get().unwrap());
+        point(px(slot.x + slot.w / 2.), px(slot.y + slot.h / 2.))
+    }
+    fn shows(&self, panel: &str) -> bool {
+        self.editor.read_with(&self.vcx, |e, _| e.layout.open_panels().contains(&panel))
+    }
+    fn run(&mut self, command: Command) {
+        self.vcx.update(|window, cx| self.editor.update(cx, |e, cx| e.command(command, window, cx)));
+        self.vcx.run_until_parked();
+    }
+    fn command(&mut self, name: &str, args: Vec<Value>) {
+        self.run(Command { name: name.into(), args, token: None });
+        self.settle();
+    }
+    /// What the app answers an extension's `operation`.
+    fn ask(&mut self, operation: &str, input: Value) -> Result<(), String> {
+        let runtime = self.controller.read_with(&self.vcx, |c, _| c.builtins.runtime.clone().unwrap());
+        let source = format!(
+            "export function activate({{ commands }}) {{
+                commands.register({{ id: 'ask', title: 'Ask' }}, async () => {{
+                    const id = runtime.engine('platform.enqueue', {{ operation: '{operation}', input: {input} }});
+                    for (;;) {{
+                        const said = runtime.engine('platform.poll', id);
+                        if (said?.accepted) return;
+                        if (said) throw Error(said.error);
+                        await new Promise((resolve) => setTimeout(resolve, 2));
+                    }}
+                }});
+            }}"
+        );
+        let graph = json!({
+            "confined": false,
+            "sources": {"powermove:bundle": "export * from './index.tsx';", "index.tsx": source},
+            "edges": {"powermove:bundle": {"./index.tsx": "index.tsx"}},
+        });
+        self.wait(runtime.mount_extension("lease", &graph, None).unwrap()).unwrap();
+        self.wait(runtime.run_command("lease", "ask", &[]).unwrap())
+    }
+    fn wait(&mut self, ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.settle();
+            if let Some(result) = ticket.try_take() {
+                return result.map(drop).map_err(|e| e.to_string());
+            }
+            assert!(Instant::now() < deadline, "the extension got no answer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.actor.take().unwrap().shutdown();
+    }
+}
+
+/// An extension's layout request asks the shell, which asks the Controller
+/// for its panels.
+#[gpui::test]
+fn an_extension_may_ask_for_the_layout(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.ask("ext.layout.get", json!({})).unwrap();
+}
+#[gpui::test]
+fn an_extension_is_told_of_a_replacement_nobody_registered(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    let said = desk.ask("ext.panels.replace", json!({"builtinId": "assets", "replacementId": "nobody.panel"}));
+    assert!(said.unwrap_err().contains("Unknown replacement panel: nobody.panel"));
+}
+#[gpui::test]
+fn a_comment_on_the_interface_resolves_and_opens(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    let resolved = |c: &Controller| {
+        let comments = c.published.as_ref()?.snapshot.root()?.get("comments")?.to_value();
+        Some(comments.as_array()?[0].get("status")?.as_str()? == "resolved")
+    };
+    desk.command("comment.resolve", vec![json!("note")]);
+    desk.until("the comment to be resolved", |c| resolved(c) == Some(true));
+    desk.command("comment.reopen", vec![json!("note")]);
+    desk.until("the comment to be open again", |c| resolved(c) == Some(false));
+    desk.command("panel:close:timeline", vec![]);
+    assert!(!desk.shows("timeline"));
+    desk.command("comment.open", vec![json!("note")]);
+    assert!(desk.shows("timeline"), "its panel comes with it");
+}
+#[gpui::test]
+fn a_layout_an_extension_asks_for_is_set(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    assert!(desk.shows("inspector"));
+    desk.command("workspaceSetLayout", vec![json!({"openPanels": ["viewer", "timeline"]})]);
+    assert!(desk.shows("viewer") && !desk.shows("inspector"));
+}
+/// In a process of its own: the tab is a real window, which keeps its session,
+/// and whether projects open as tabs is the whole program's.
+#[gpui::test]
+fn a_recent_project_opens_in_a_tab(cx: &mut TestAppContext) {
+    const ALONE: &str = "PM_LEASE_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let state = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lease_tests::a_recent_project_opens_in_a_tab", "--nocapture"])
+            .env(ALONE, "1")
+            .env("PM_NATIVE_SHELL_STATE", state.path().join("layouts.json"))
+            .status()
+            .unwrap();
+        // The state says that it ran, and where it wrote.
+        assert!(status.success() && state.path().join("session.json").is_file());
+        return;
+    }
+    let mut desk = Desk::new(cx);
+    pm_shell::set_tabs_mode(true);
+    desk.command("openRecentProject:other", vec![]);
+    assert_eq!(desk.vcx.update(|_, cx| cx.windows().len()), 2);
+    pm_shell::session::flush().unwrap();
+}
+#[gpui::test]
+fn a_project_dropped_on_the_viewer_opens(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    let position = desk.viewer();
+    let paths = ExternalPaths([PathBuf::from("/synthetic/other.pmv")].into_iter().collect());
+    desk.vcx.update(|window, cx| {
+        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }), cx);
+        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit { position }), cx);
+    });
+    desk.until("the project shown to close", |c| c.close_pending || c.session.is_none());
+}
+/// Space let go over the viewer hovers what is under the pointer: it draws,
+/// and asks the Controller for the frame.
+#[gpui::test]
+fn space_let_go_over_the_viewer_draws_it(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    let position = desk.viewer();
+    desk.vcx.simulate_mouse_move(position, None, Modifiers::none());
+    let gizmos = desk.controller.read_with(&desk.vcx, |c, _| c.builtins.gizmos.clone().unwrap());
+    gizmos.update(&mut desk.vcx, |g, cx| g.arm_space(cx));
+    desk.command("viewer.spaceUp", vec![]);
+}
