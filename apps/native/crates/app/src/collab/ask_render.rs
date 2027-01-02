@@ -1,6 +1,7 @@
 //! Asking someone in a shared project to render it, from the Export sheet:
 //! who can, how far they are, and the video they send back. The sheet shows
 //! what [`Asking::shown`] says and sends what is pressed back here.
+use pm_environment::{here, words::COMPUTER};
 use super::{render_sheet::{self, listed}, settings::sure, told::Told};
 use crate::{
     alert::Button,
@@ -75,20 +76,20 @@ pub(super) fn lacks(person: &RenderPerson, people: &RenderPeople) -> Vec<String>
 }
 fn seen(at: LastSeen) -> &'static str {
     match at {
-        LastSeen::Now => "Powermove is open on their Mac.",
+        LastSeen::Now => here!("Powermove is open on their Mac."),
         LastSeen::Day => "They had Powermove open in the last day.",
         LastSeen::Week => "They had Powermove open this week.",
     }
 }
 fn why_failed(why: RenderFailure) -> &'static str {
     match why {
-        RenderFailure::FilesMissing => "Some footage isn’t on their Mac.",
-        RenderFailure::FontsMissing => "Their Mac doesn’t have one of the fonts.",
-        RenderFailure::ExtensionMissing => "Their Mac couldn’t get one of the extensions.",
+        RenderFailure::FilesMissing => here!("Some footage isn’t on their Mac."),
+        RenderFailure::FontsMissing => here!("Their Mac doesn’t have one of the fonts."),
+        RenderFailure::ExtensionMissing => here!("Their Mac couldn’t get one of the extensions."),
         RenderFailure::ExtensionFailed => "One of the extensions stopped working there.",
         RenderFailure::DiskFull => "Their disk is full.",
         RenderFailure::Stopped => "They stopped it.",
-        RenderFailure::Failed => "Something went wrong on their Mac.",
+        RenderFailure::Failed => here!("Something went wrong on their Mac."),
     }
 }
 fn percent(share: f64) -> String {
@@ -113,7 +114,7 @@ impl Asking {
             let (at, lacks) = (person.seen?, lacks(person, people));
             let note = match &lacks[..] {
                 [] => seen(at).to_owned(),
-                names => format!("Their Mac doesn’t have {}.", listed(names)),
+                names => format!("Their {COMPUTER} doesn’t have {}.", listed(names)),
             };
             Some(json!({ "id": person.user.id, "name": person.user.name, "note": note, "can": lacks.is_empty() }))
         });
@@ -624,7 +625,7 @@ mod tests {
         let shown = asking.people();
         assert_eq!(shown.as_array().unwrap().len(), 2, "who wasn't there lately isn't offered: {shown}");
         assert_eq!((&shown[0]["can"], &shown[1]["can"]), (&json!(true), &json!(false)));
-        assert_eq!(shown[1]["note"], "Their Mac doesn’t have “Boat.mov”.");
+        assert_eq!(shown[1]["note"], pm_environment::here!("Their Mac doesn’t have “Boat.mov”."));
         // Not in the cloud, nor here to send: this account's own file.
         let asking = Asking { people: Some(Ok(people(json!([file("me")])))), ..Default::default() };
         assert!(asking.people().as_array().unwrap().iter().all(|person| person["can"] == false));

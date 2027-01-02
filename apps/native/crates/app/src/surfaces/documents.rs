@@ -692,7 +692,7 @@ mod write_failure_tests {
         assert!(alert.informative.contains("left files next to it"));
         if cfg!(target_os = "macos") {
             assert!(alert.informative.contains("Shift-Command-Period"));
-            assert_eq!(alert.labels(), ["OK", "Show in Finder"]);
+            assert_eq!(alert.labels(), ["OK", pm_environment::here!("Show in Finder")]);
         } else {
             assert!(alert.informative.contains("Show Hidden Files"));
             assert_eq!(alert.labels(), ["OK", "Show in Folder"]);

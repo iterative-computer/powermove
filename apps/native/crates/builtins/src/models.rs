@@ -118,6 +118,7 @@ pub(crate) struct Models {
     /// The checks' worker reports here: the stamp last asked for, and the
     /// last finished check with its stamp.
     pub export_probe: std::sync::Arc<std::sync::Mutex<Probe>>,
+    export_checks: crate::export_checks::Checks,
     /// The Export sheet is open (PM-376): only then does its subscription
     /// plan the export and check the encoders, which opened audio decoders
     /// and held the panels' thread half a second on every edit and undo.
@@ -241,6 +242,7 @@ impl Models {
             originals: Default::default(),
             export_probe_stamp: String::new(),
             export_probe: Default::default(),
+            export_checks: Default::default(),
             export_open: false,
         })
     }
@@ -2342,6 +2344,16 @@ impl Backend {
         let planned = self.native.export_open;
         self.export_projection(planned)
     }
+    /// Nobody looks at the sheet: its check ends before the next encoder, and
+    /// the sheet asks again when it opens.
+    #[cfg(target_os = "linux")]
+    fn stop_export_checks(&mut self) {
+        self.native.export_checks.stop();
+        let done = &self.native.export_probe.lock().unwrap().done;
+        if done.as_ref().is_none_or(|(key, _)| *key != self.native.export_probe_stamp) {
+            self.native.export_probe_stamp.clear();
+        }
+    }
     /// The Export sheet's whole projection, planned (its commands, and the
     /// sheet as it opens).
     pub(crate) fn export_snapshot(&mut self) -> Result<Value, String> {
@@ -2673,21 +2685,21 @@ impl Backend {
                 self.time(),
                 self.native.originals.clone(),
             );
-            std::thread::Builder::new()
-                .name("pm-export-checks".into())
-                .spawn(move || {
-                    let found =
-                        crate::delivery::capabilities(&snapshot, &checked, time, &originals);
-                    let mut probe = probe.lock().unwrap();
-                    // A newer check was asked meanwhile: it reports instead.
-                    if probe.asked == key {
-                        probe.done = Some((key, found));
-                        probe.unpublished = true;
-                        drop(probe);
-                        crate::wakers::wake_all();
-                    }
-                })
-                .map_err(|e| e.to_string())?;
+            self.native.export_checks.start(move |stopped| {
+                let Some(found) =
+                    crate::delivery::capabilities(&snapshot, &checked, time, &originals, stopped)
+                else {
+                    return;
+                };
+                let mut probe = probe.lock().unwrap();
+                // A newer check was asked meanwhile: it reports instead.
+                if probe.asked == key {
+                    probe.done = Some((key, found));
+                    probe.unpublished = true;
+                    drop(probe);
+                    crate::wakers::wake_all();
+                }
+            })?;
         }
         let probe = self.native.export_probe.lock().unwrap();
         if let Some((key, found)) = &probe.done
@@ -3882,7 +3894,12 @@ impl Backend {
             "export.reveal" | "export.dismiss" => {
                 self.native.export_open = command == "export.reveal";
                 self.native.platform.push((command.into(), args.clone()));
-                self.export_snapshot()?
+                let snapshot = self.export_snapshot()?;
+                #[cfg(target_os = "linux")]
+                if !self.native.export_open {
+                    self.stop_export_checks();
+                }
+                snapshot
             }
             "export.begin" | "export.retry" | "export.without" => {
                 self.native.export_probe_stamp.clear();

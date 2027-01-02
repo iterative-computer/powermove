@@ -487,7 +487,7 @@ fn publishing_links_the_extensions_history_to_the_release() {
     let you = pm_ext_history::Author::person(None);
     // Edited and recorded here before the first publish.
     history
-        .record(&key, &folder, &you, "Edited on this Mac")
+        .record(&key, &folder, &you, pm_ext_history::EDITED)
         .unwrap();
     publish(&mut s, &profile, "0.9.0").unwrap();
     let first = commit(0);
@@ -718,7 +718,7 @@ fn a_restored_fork_published_at_its_own_version_keeps_its_edits_through_the_orig
     let history = pm_ext_history::History::new(&profile);
     let key = pm_ext_history::store_key(GLOW_REPO, "soft-glow");
     let saved = history
-        .record(&key, &folder, &pm_ext_history::Author::person(None), "Edited on this Mac")
+        .record(&key, &folder, &pm_ext_history::Author::person(None), pm_ext_history::EDITED)
         .unwrap()
         .unwrap();
     let updated = install(GLOW_NEW, "1.1.0", &network).unwrap();

@@ -589,12 +589,15 @@ fn mac_only(reason: &str) -> Value {
     json!({"available":false,"never":true,"reason":reason})
 }
 
+/// Which formats can be exported, and why the others can't. `None` once it is
+/// `stopped`, which it asks before each encoder.
 pub fn capabilities(
     snapshot: &Snapshot,
     options: &Options,
     time: f64,
     originals: &BTreeMap<String, PathBuf>,
-) -> Value {
+    stopped: &dyn Fn() -> bool,
+) -> Option<Value> {
     let mut result = json!({});
     for (name, format) in [
         ("prores", Format::Prores),
@@ -611,6 +614,9 @@ pub fn capabilities(
         let mut no_hevc = false;
         let mut needs_cpu = false;
         let mut check = |codec: Codec| -> Result<(), String> {
+            if stopped() {
+                return Err(String::new());
+            }
             let mut options = options.clone();
             (options.format, options.codec) = (format, codec);
             let planned = plan(snapshot, &options, time)?;
@@ -653,7 +659,7 @@ pub fn capabilities(
             let plan = pm_export::render::plan_export_with(&job, &probe_check)
                 .map_err(|e| e.to_string())?;
             use pm_export::CardLacks::{Encoder, Hevc, TenBit};
-            match pm_export::OutputSink::new(&plan.spec) {
+            match pm_export::OutputSink::check(&plan.spec, stopped) {
                 // A previous recording may have loaded the codec here.
                 #[cfg(target_os = "linux")]
                 Ok(pm_export::OutputSink::Movie(sink)) => {
@@ -709,7 +715,7 @@ pub fn capabilities(
             }
         }
     }
-    result
+    (!stopped()).then_some(result)
 }
 
 /// What the sheet can know before an export starts. The export job draws
@@ -866,7 +872,7 @@ mod tests {
             fixture(""),
             fixture(r#","color":{"mode":"hdr"},"colorDepth":32"#),
         ] {
-            let found = capabilities(&project, &o, 0., &BTreeMap::new());
+            let found = capabilities(&project, &o, 0., &BTreeMap::new(), &|| false).unwrap();
             for format in FORMATS {
                 assert_eq!(found[format]["available"], made_here(format), "{format}: {found}");
             }
@@ -890,7 +896,7 @@ mod tests {
             .unwrap(),
         )
         .snapshot();
-        let found = capabilities(&project, &options(), 0., &BTreeMap::new());
+        let found = capabilities(&project, &options(), 0., &BTreeMap::new(), &|| false).unwrap();
         for format in FORMATS {
             assert_eq!(found[format]["available"], made_here(format), "{format}: {found}");
         }
@@ -901,10 +907,10 @@ mod tests {
     fn the_sheet_checks_hevc_even_when_h264_works() {
         let mut o = options();
         let project = fixture("");
-        let h264 = capabilities(&project, &o, 0., &BTreeMap::new());
+        let h264 = capabilities(&project, &o, 0., &BTreeMap::new(), &|| false).unwrap();
         assert_eq!(h264["mp4"]["available"], true, "{h264}");
         o.codec = Codec::Hevc;
-        let hevc = capabilities(&project, &o, 0., &BTreeMap::new());
+        let hevc = capabilities(&project, &o, 0., &BTreeMap::new(), &|| false).unwrap();
         if hevc["mp4"]["available"] == false {
             assert_eq!(hevc["mp4"]["codec"], "h264", "{hevc}");
             assert_eq!(h264["mp4"]["noHevc"], true, "{h264}");

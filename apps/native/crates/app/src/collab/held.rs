@@ -4,6 +4,7 @@
 //! its own ([`pm_ext_history::registry`]); the library's stays as it is. This
 //! says which there are; going there is
 //! [`pm_cloud_client::shared::Shared::go_back`].
+use pm_environment::words::HERE;
 use super::history_sheet::Entry;
 use crate::extension_history::FROM_A_WORKSPACE;
 use pm_ext_history::{
@@ -44,7 +45,7 @@ pub fn versions(profile: &Path, extension: &Locked, limit: usize) -> Said<(Vec<E
         }
         let (by, what) = match version.time {
             0 => ("", FROM_A_WORKSPACE),
-            _ => (version.author.as_str(), version.message.lines().next().unwrap_or_default().trim()),
+            _ => (version.author.as_str(), pm_ext_history::said(&version.message).trim()),
         };
         shown.push(Entry {
             id: version.id.to_string(),
@@ -89,7 +90,7 @@ pub fn then(profile: &Path, project: &str, now: &ExtensionLock, list: &Value) ->
             }
             // It came inside the project's file, and comes back with it.
             _ if history.head(&format!("{cloud_id}~{id}")).map_err(said)?.is_some() => {}
-            _ => then.not.push(format!("“{}” isn’t on this Mac.", super::extensions::called(id))),
+            _ => then.not.push(format!("“{}” isn’t on {HERE}.", super::extensions::called(id))),
         }
     }
     for extension in now.entries.iter().chain(&others) {
@@ -112,7 +113,7 @@ pub fn then(profile: &Path, project: &str, now: &ExtensionLock, list: &Value) ->
         let log = history.log(&extension.key, usize::MAX).map_err(said)?;
         match log.iter().find(|version| version.tree.to_string() == tree) {
             Some(version) => then.back.push((extension.clone(), version.id)),
-            None => then.not.push(format!("“{id}” was different, and that version isn’t on this Mac.")),
+            None => then.not.push(format!("“{id}” was different, and that version isn’t on {HERE}.")),
         }
     }
     Ok(then)
@@ -185,7 +186,7 @@ mod tests {
         // As it is now: nothing to say.
         assert!(then(dir.path(), "p1", &now, &list(&glow.tree.to_string())).unwrap().back.is_empty());
         let found = then(dir.path(), "p1", &now, &list(&"1".repeat(40))).unwrap();
-        assert!(found.back.is_empty() && found.not[0].contains("isn’t on this Mac"));
+        assert!(found.back.is_empty() && found.not[0].contains(pm_environment::here!("isn’t on this Mac")));
     }
     /// Nothing in the project uses them now; the version it goes back to does.
     #[test]
@@ -201,7 +202,7 @@ mod tests {
         }});
         let found = then(dir.path(), "p1", &now, &list(&tree(two))).unwrap();
         assert_eq!(found.back, [(glow.clone(), two)]);
-        assert_eq!(found.not, ["“Rays” isn’t on this Mac."]);
+        assert_eq!(found.not, [pm_environment::here!("“Rays” isn’t on this Mac.")]);
         assert!(then(dir.path(), "p1", &now, &list(&glow.tree.to_string())).unwrap().back.is_empty());
 
         // From the copy the project has, not the Library's.

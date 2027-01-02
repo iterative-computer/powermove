@@ -6,6 +6,7 @@
 //! must hash to the registry's record and its files to the record's git tree.
 //! Either way it must name the extension, release and version the person
 //! chose, and an update must be newer than the one installed.
+use pm_environment::here;
 use crate::{
     KernelStoreAdapter, StoreAuthority,
     ext_write::{self, After, Commit, Version, Who},
@@ -162,7 +163,7 @@ fn refusal(error: pm_store_host::Error) -> Error {
         }
         other => {
             eprintln!("[store] install refused: {other}");
-            "The release couldn't be saved on this Mac, so it wasn't installed. Try again.".into()
+            here!("The release couldn't be saved on this Mac, so it wasn't installed. Try again.").into()
         }
     })
 }
@@ -826,7 +827,7 @@ fn locked<'a>(
 /// would have no version to come back to.
 fn record_edits(history: &History, key: &str, folder: &Path) -> Result<()> {
     history
-        .record(key, folder, &Author::person(None), "Edited on this Mac")
+        .record(key, folder, &Author::person(None), pm_ext_history::EDITED)
         .map(drop)
         .map_err(|_| {
             Error::Host(
@@ -1304,7 +1305,7 @@ pub fn archive(kernel: &dyn StoreAuthority, profile: &Path, id: &str) -> Result<
     roots.retain(|root| fs::symlink_metadata(root.join(id)).is_ok());
     // The one that loads is the last.
     let Some((root, under)) = roots.split_last() else {
-        return Err(Error::Host("That extension isn’t on this Mac.".into()));
+        return Err(Error::Host(here!("That extension isn’t on this Mac.").into()));
     };
     let folder = root.join(id);
     if crate::store_host::marker(&folder).is_some() {
@@ -1720,11 +1721,11 @@ fn link_held(
     // release, which is those edits.
     let (author, message) = if head.is_some() {
         history
-            .record(&key, &folder, &Author::person(None), "Edited on this Mac")
+            .record(&key, &folder, &Author::person(None), pm_ext_history::EDITED)
             .map_err(failed)?;
         (Author::app(), "Linked to the Store")
     } else {
-        (Author::person(None), "Edited on this Mac")
+        (Author::person(None), pm_ext_history::EDITED)
     };
     history
         .link(held, &key, &folder, commit, &author, message)
@@ -1746,7 +1747,7 @@ mod tests {
         let full = refusal(pm_store_host::Error::Io("No space left on device (os error 28)".into()));
         assert_eq!(
             said(full, "Try again."),
-            "The release couldn't be saved on this Mac, so it wasn't installed. Try again."
+            pm_environment::here!("The release couldn't be saved on this Mac, so it wasn't installed. Try again.")
         );
         assert_eq!(said(Error::Closed, "Try again."), "Try again.");
         let history: pm_ext_history::Error = std::io::Error::other("Permission denied (os error 13)").into();
@@ -2559,7 +2560,7 @@ mod tests {
         );
         assert_eq!(head.trailer("Version"), Some("1.1.0"));
         let edit = history.version(&key, head.parent.unwrap()).unwrap();
-        assert_eq!(edit.message, "Edited on this Mac");
+        assert_eq!(edit.message, pm_ext_history::EDITED);
         assert_eq!(history.merge_base(&key, head.id, two).unwrap(), Some(two));
         // Nothing to record: History's newest version is the folder.
         assert_eq!(
@@ -2654,7 +2655,7 @@ mod tests {
         let edited = history.version(&key, head.parent.unwrap()).unwrap();
         assert_eq!(
             (edited.author.as_str(), edited.message.as_str()),
-            ("You", "Edited on this Mac")
+            ("You", pm_ext_history::EDITED)
         );
         assert_eq!(edited.tree, head.tree);
         assert_eq!(
@@ -2701,7 +2702,7 @@ mod tests {
         let key = pm_ext_history::key(&folder, "synthetic-store");
         // The folder's difference from the release is the person's edits.
         let head = history.head(&key).unwrap().unwrap();
-        assert_eq!(head.message, "Edited on this Mac");
+        assert_eq!(head.message, pm_ext_history::EDITED);
         assert_eq!(head.author, "You");
         assert_eq!(head.parent, Some(commit));
         assert_eq!(
@@ -3270,7 +3271,7 @@ mod tests {
             let restore = |turn: usize| {
                 let history = History::new(&profile);
                 let held = history.lock().unwrap();
-                history.record(&key, &live, &Author::person(None), "Edited on this Mac").unwrap();
+                history.record(&key, &live, &Author::person(None), pm_ext_history::EDITED).unwrap();
                 let chosen = history.tag(&key, "1.0.0").unwrap().unwrap();
                 let fill = |staged: &Path| {
                     history.write_tree(&key, chosen, staged).unwrap();

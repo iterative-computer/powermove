@@ -7,6 +7,7 @@
 //!
 //! The key is a [`Key`]: the real one is [`Enclave`] or `Kept`, and everything
 //! that isn't a shipped app uses `Pretend`, so no test asks a person anything.
+use pm_environment::here;
 use crate::{
     Cloud, Error,
     wire::{
@@ -410,14 +411,13 @@ impl From<NoKey> for NoYes {
 }
 impl std::fmt::Display for NoYes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const THIS: &str = if cfg!(target_os = "macos") { "This Mac" } else { "This computer" };
         f.write_str(match self {
             Self::Key(NoKey::Refused) => "Nothing was approved.",
             Self::Key(NoKey::Unavailable) if cfg!(not(any(target_os = "macos", target_os = "linux"))) => {
                 "This needs your approval, and Powermove can’t ask for that on this computer yet. Do it on a Mac."
             }
-            Self::Key(NoKey::Unavailable) => return write!(f, "{THIS} can’t approve things for your account."),
-            Self::Key(NoKey::Gone) => return write!(f, "{THIS} has to be approved again."),
+            Self::Key(NoKey::Unavailable) => return here!("This Mac can’t approve things for your account.").fmt(f),
+            Self::Key(NoKey::Gone) => return here!("This Mac has to be approved again.").fmt(f),
             #[cfg(target_os = "linux")]
             Self::Key(NoKey::NoKeyring) => return crate::keyring::Closed::Missing.fmt(f),
             #[cfg(target_os = "linux")]
@@ -431,7 +431,7 @@ impl std::fmt::Display for NoYes {
             Self::Key(NoKey::NobodyAsked) => {
                 "This needs your password, and this system is set up to approve without asking. Nothing was approved."
             }
-            Self::NotApproved { .. } => return write!(f, "{THIS} can’t approve things for your account yet."),
+            Self::NotApproved { .. } => return here!("This Mac can’t approve things for your account yet.").fmt(f),
             Self::Different => "The cloud asked for something else than what you saw. Nothing was approved.",
             Self::Cloud(error) => return error.fmt(f),
         })

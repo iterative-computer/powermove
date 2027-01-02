@@ -1452,7 +1452,7 @@ fn keychain_status_copy_explains_the_next_step_without_private_data() {
         (-25293, "declined or cancelled"),
         (-128, "declined or cancelled"),
         (-25291, "unavailable"),
-        (-1, "couldn’t read"),
+        (-1, pm_environment::here!("couldn’t read", "couldn’t be read")),
     ] {
         let error = KeychainError(status);
         assert!(error.message().contains(expected));

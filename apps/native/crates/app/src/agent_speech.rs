@@ -4,6 +4,7 @@
 //! the same arguments (or the caption job's id) keeps waiting. Transcripts
 //! are kept for paging; caption results become one `add_captions` command
 //! that the session applies inside the run's own transaction.
+use pm_environment::words::HERE;
 use crate::{
     captions_generate::{self, Outcome},
     transcription::{self, Failure, MODEL_MISSING, Transcript},
@@ -216,7 +217,7 @@ impl<T: Clone + Send + 'static> Job<T> {
 /// marks the step and puts an Open Transcription Settings button on it.
 fn model_required(what: &str) -> Error {
     let message = format!(
-        "No speech model that can {what} is on this Mac yet. Tell the user plainly that you need one: the Open Transcription Settings button on this step opens Settings › Transcription, where they can download it (or use a copy another app already has). Ask them to tell you when it is ready, then call again. Do not retry before then."
+        "No speech model that can {what} is on {HERE} yet. Tell the user plainly that you need one: the Open Transcription Settings button on this step opens Settings › Transcription, where they can download it (or use a copy another app already has). Ask them to tell you when it is ready, then call again. Do not retry before then."
     );
     Error {
         code: MODEL_MISSING.into(),

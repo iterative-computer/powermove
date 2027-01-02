@@ -416,7 +416,7 @@ fn the_sheet_says_what_an_extension_in_a_project_can_do() {
         .unwrap()
     };
     let local = open("local");
-    assert!(local.line.contains(&format!("can read your files and run programs on this {COMPUTER}")));
+    assert!(local.line.contains(&format!("can read your files and run programs on {HERE}")));
     assert_eq!(local.rows[0].detail.as_deref(), Some("Unknown author · Local extension"));
     // A Store extension runs with the Store's limits in a project too.
     assert!(!open("store").line.contains("run programs"));

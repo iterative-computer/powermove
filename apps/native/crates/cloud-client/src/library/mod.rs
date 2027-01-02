@@ -20,6 +20,7 @@ mod known;
 mod lines;
 mod store;
 
+use pm_environment::here;
 pub use known::{Memory, Removed, ThisMac};
 
 use crate::{
@@ -120,8 +121,8 @@ impl Kept {
             Self::Secrets(_) => "Something in it looks like a password or a key.",
             Self::GuestChange => "It has a guest’s change that isn’t accepted yet.",
             Self::Blocked(_) => "An owner blocked this version, or one it was made from.",
-            Self::StoreHasName => "The Store’s of this name is on this Mac, so this one stays away.",
-            Self::TakenOut => "It was removed from the workspace. Yours stays on this Mac.",
+            Self::StoreHasName => here!("The Store’s of this name is on this Mac, so this one stays away."),
+            Self::TakenOut => here!("It was removed from the workspace. Yours stays on this Mac."),
             Self::Because(why) => why,
         }
     }
@@ -340,7 +341,7 @@ impl Syncing<'_> {
     /// The person's signature on exactly `action`, asked for now.
     fn signed(&self, action: &Action, reason: &str) -> Result<crate::person::Proof> {
         let person = self.person.ok_or_else(|| {
-            Error::Here("Only a person at this Mac can approve this, with Touch ID or its password.".into())
+            Error::Here(here!("Only a person at this Mac can approve this, with Touch ID or its password.").into())
         })?;
         person.yes(action, reason).map_err(|why| match why {
             NoYes::Cloud(error) => error,
@@ -426,7 +427,7 @@ impl Syncing<'_> {
     /// signs. The same again goes on where a question or a no at the Mac
     /// stopped it.
     pub fn bring(&self, own: &ExtensionCloudId, together: bool, answers: &Answers) -> Result<Brought> {
-        let absent = || Error::Here("This extension isn’t on this Mac.".into());
+        let absent = || Error::Here(here!("This extension isn’t on this Mac.").into());
         let registry = Registry::read(self.profile)?;
         let folder = registry.library_folder(None, own.as_str()).ok_or_else(absent)?;
         let name = folder.file_name().and_then(|name| name.to_str()).and_then(ExtensionId::new).ok_or_else(absent)?;

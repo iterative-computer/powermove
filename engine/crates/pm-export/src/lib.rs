@@ -87,6 +87,17 @@ impl OutputSink {
     /// format takes the engine's own conversion from the working frames
     /// (`convert`: matrix, siting-aware chroma, dither) and f32 audio.
     pub fn new(spec: &ExportSpec) -> Result<OutputSink, Error> {
+        Self::check(spec, &|| false)
+    }
+
+    /// What `new` opens, for a check that may be called off: off the Mac a
+    /// movie asks `stopped` before each encoder and ends with
+    /// [`Error::Cancelled`].
+    pub fn check(
+        spec: &ExportSpec,
+        #[cfg_attr(any(not(feature = "engine"), target_os = "macos"), allow(unused_variables))]
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<OutputSink, Error> {
         match spec.container {
             Container::Mov | Container::Mp4 => {
                 #[cfg(all(feature = "engine", target_os = "macos"))]
@@ -97,7 +108,9 @@ impl OutputSink {
                 }
                 #[cfg(all(feature = "engine", not(target_os = "macos")))]
                 {
-                    Ok(OutputSink::Movie(Box::new(movie::MovieSink::new(spec)?)))
+                    Ok(OutputSink::Movie(Box::new(movie::MovieSink::check(
+                        spec, stopped,
+                    )?)))
                 }
                 #[cfg(not(feature = "engine"))]
                 {

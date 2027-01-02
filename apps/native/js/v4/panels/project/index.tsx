@@ -32,6 +32,7 @@ import {
   type ViewMode,
 } from "./presentation";
 import { ProjectService } from "./service";
+import { here } from "../../src/ui";
 
 /** Trailing status ink. On a selected row (`selected_fill`) `muted` and
  * `danger` drop under 4.5:1, so the selection-aware tokens take over. */
@@ -625,7 +626,7 @@ export function ProjectView(props: ProjectViewProps) {
       role: "cell",
       label: accessibleName(row),
       title: f.folder?.link
-        ? `Linked to ${f.folder.link.path}. Changes in Finder appear here. Renaming it here doesn't rename the folder on disk.`
+        ? `Linked to ${f.folder.link.path}. ${here("Changes in Finder appear here.", "Changes to it on disk appear here.")} Renaming it here doesn't rename the folder on disk.`
         : null,
       tabIndex: -1,
       "aria-selected": row.selected,

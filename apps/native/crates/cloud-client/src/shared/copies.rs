@@ -1,6 +1,7 @@
 //! The versions of extensions each branch of a project has: the copies the
 //! project keeps of its own. There is one folder of each here, whose history
 //! has every branch's, and it holds what the branch this Mac is on says.
+use pm_environment::words::HERE;
 use super::{
     Answers, Loaded, Shared,
     ask::{Conflicts, Extension},
@@ -168,7 +169,7 @@ impl Shared<'_> {
             let here = |id: ObjectId| Ok::<_, Error>(history.lacks(&at.key, &[id])?.is_empty());
             if !here(ours.tree.0)? || !here(theirs.tree.0)? {
                 return Err(Error::Here(format!(
-                    "Both branches changed “{}”, and one of its versions isn’t on this Mac. Go online, then merge again.",
+                    "Both branches changed “{}”, and one of its versions isn’t on {HERE}. Go online, then merge again.",
                     entry.id
                 )));
             }

@@ -1778,7 +1778,7 @@ fn docs(registry: &crate::script::Registry, op: &str, args: &Value) -> Result<Va
     TOPICS
         .iter()
         .find(|(topic, _, _)| *topic == name)
-        .map(|(topic, _, body)| json!({"topic":topic,"body":body}))
+        .map(|(topic, _, body)| json!({"topic":topic,"body":pm_environment::words::local(body)}))
         .ok_or_else(|| Error::invalid("Unknown API pack topic. Call docs list."))
 }
 

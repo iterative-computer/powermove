@@ -2,7 +2,7 @@ import type { ComponentChildren } from "preact";
 import * as UI from "../../src/components";
 import { clockDate, clockTime, daysAgo } from "../../src/clock";
 import type { ExportModel, QueueJob } from "./model";
-import { localWords } from "./spec";
+import { here } from "../../src/ui";
 const actionsByStatus = {
   Pending: ["moveUp", "moveDown", "cancel"],
   Rendering: ["cancel"],
@@ -59,7 +59,7 @@ const icons = {
   moveDown: ["chevron.down", "Move Down"],
   cancel: ["xmark", "Cancel"],
   retry: ["arrow.clockwise", "Try Again"],
-  finder: ["magnifyingglass", "Show in Finder"],
+  finder: ["magnifyingglass", here("Show in Finder")],
   remove: ["xmark", "Remove"],
 } as const;
 function JobRow({
@@ -123,8 +123,7 @@ function JobRow({
           </text>
         ) : null}
         {actions.map((action) => {
-          const [symbol, words] = icons[action];
-          const label = localWords(words, model.state.system);
+          const [symbol, label] = icons[action];
           return (
             <UI.PushButton
               key={action}

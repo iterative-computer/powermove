@@ -1,6 +1,7 @@
 //! What only the person at this Mac may do: Touch ID or the Mac's password,
 //! then the call it was for. The first time, this Mac is approved for the
 //! account: by an emailed code, or from a Mac that already is.
+use pm_environment::{here, words::COMPUTER};
 use super::form::Form;
 use crate::{
     dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId},
@@ -162,7 +163,7 @@ pub fn fingerprint(text: &str) -> String {
     digits.chunks(4).map(String::from_iter).collect::<Vec<_>>().join(" ")
 }
 
-const WHY: &str = "Inviting, joining and sharing code need Touch ID or this Mac’s password, so nothing else can do them for you. Your extensions stay the same on all the computers you approve.";
+const WHY: &str = here!("Inviting, joining and sharing code need Touch ID or this Mac’s password, so nothing else can do them for you. Your extensions stay the same on all the computers you approve.");
 /// `brings`, what comes to this Mac with the yes, before [`WHY`].
 fn why(brings: &str) -> String {
     format!("{brings}\n\n{WHY}").trim_start().to_owned()
@@ -173,14 +174,14 @@ fn code_surface(email: &str, brings: &str) -> Surface {
     let mut code = Field::new("code", "Code", NativePiece::TextField, vec![String::new()]);
     code.placeholder = Some("123456");
     code.description = Some(format!("Sent to {email}."));
-    let mut sheet = sheet("Approve This Mac", vec![code], "Approve");
+    let mut sheet = sheet(here!("Approve This Mac"), vec![code], "Approve");
     sheet.line = Some(why(brings));
     enable(&mut sheet, false);
     sheet
 }
 /// The sheet for a Mac that another has to let in.
 fn wait_surface(mac: &Mac, brings: &str) -> Surface {
-    let mut sheet = sheet("Approve This Mac", vec![], "Check Again");
+    let mut sheet = sheet(here!("Approve This Mac"), vec![], "Check Again");
     let here = format!(
         "On a computer you already use, open Settings › Account and, under Approved Computers, approve “{}” if it shows {}.",
         mac.name,
@@ -188,7 +189,7 @@ fn wait_surface(mac: &Mac, brings: &str) -> Surface {
     );
     let line = match mac.usable_at.filter(|_| mac.state == MacState::Waiting) {
         Some(at) => format!(
-            "This Mac can approve things from {}. To use it sooner, approve it on a computer you already use.",
+            "This {COMPUTER} can approve things from {}. To use it sooner, approve it on a computer you already use.",
             super::day(at)
         ),
         None => here,
@@ -304,7 +305,7 @@ fn wait_sheet<F: FnOnce(bool, &mut App) + 'static>(at: At, mac: Mac, brings: Rc<
                         finish(&done, true, cx);
                     }
                     Ok(Some(_)) => form.failed("apply", "It isn’t approved yet."),
-                    Ok(None) => form.failed("apply", "This Mac was refused."),
+                    Ok(None) => form.failed("apply", here!("This Mac was refused.")),
                     Err(error) => form.failed("apply", &super::why(&error)),
                 }
             });

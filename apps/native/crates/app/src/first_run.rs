@@ -8,6 +8,7 @@
 //! later launch never waits on the original app and shows no window for it
 //! (`pm_first_launch::later` holds the rule); newer work there comes in only
 //! when the person asks, with its progress in this window.
+use pm_environment::{here, words::HERE};
 use crate::extension_transfer::Update;
 use anyhow::Result;
 use pm_first_launch::{
@@ -1743,7 +1744,7 @@ pub(crate) fn step_frame(
         Onboard::Account => {
             let mut frame = Frame {
                 back: Some("Back".into()),
-                line: "Use your extensions on every Mac, and publish your own."
+                line: here!("Use your extensions on every Mac, and publish your own.")
                     .into(),
                 scene: Some(scene(Page::Account)),
                 ..base
@@ -1827,7 +1828,7 @@ pub(crate) fn step_frame(
                 scene: Some(Scene {
                     sources: vec![
                         source("cloud", "Cloud", pm_builtins::speech::CLOUD_LINE, "cloud.fill"),
-                        source("local", "Local", "On this Mac. Your audio is never uploaded.", "laptopcomputer"),
+                        source("local", "Local", here!("On this Mac. Your audio is never uploaded."), "laptopcomputer"),
                     ],
                     ..scene(Page::Speech)
                 }),
@@ -1998,7 +1999,7 @@ fn recent_frame(recent: &Recent) -> Frame {
             title: "Recent work couldn’t come in".into(),
             line: match low_disk {
                 Some((needed, available)) => format!(
-                    "It needs {needed} free on this Mac, and there’s {available}. Nothing in the original app changed. You can try again from Settings › Storage."
+                    "It needs {needed} free on {HERE}, and there’s {available}. Nothing in the original app changed. You can try again from Settings › Storage."
                 ),
                 None => format!(
                     "{reason} Nothing in the original app changed. You can try again from Settings › Storage."
@@ -2130,7 +2131,7 @@ fn classify(result: Result<Outcome>) -> Finished {
             error
                 .downcast_ref::<pm_first_launch::secrets::KeychainError>()
                 .map_or(
-                    "macOS couldn’t read the sign-in key. Try again, or continue and sign in here.",
+                    here!("macOS couldn’t read the sign-in key. Try again, or continue and sign in here.", "The sign-in key couldn’t be read. Try again, or continue and sign in here."),
                     |e| e.message(),
                 )
                 .into(),

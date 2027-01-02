@@ -31,6 +31,8 @@ fn main() {
         println!("cargo:rerun-if-changed={}", source.join(file).display());
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("builtins.js");
+    // `here` in src/words.ts.
+    let system = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let status = Command::new("bun")
         .current_dir(&source)
         .args([
@@ -39,6 +41,7 @@ fn main() {
             "--target=browser",
             "--format=iife",
         ])
+        .args((system != "macos").then(|| format!("--define=globalThis.powermoveSystem={system:?}")))
         .arg("--outfile")
         .arg(output)
         .status()

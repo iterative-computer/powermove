@@ -5,6 +5,7 @@ mod maintenance;
 mod retention;
 mod worker;
 
+use pm_environment::words::HERE;
 pub(crate) use worker::start as install_cleanup;
 
 use crate::pro_media::bytes;
@@ -524,7 +525,7 @@ fn recent_row(recent: &RecentWork) -> Value {
     if let Some(failure) = &recent.failure {
         detail.push_str(&match failure.low_disk {
             Some(l) => format!(
-                " The last try stopped: it needs {} free on this Mac, and there was {}.",
+                " The last try stopped: it needs {} free on {HERE}, and there was {}.",
                 bytes(l.needed),
                 bytes(l.available)
             ),
@@ -892,7 +893,7 @@ mod tests {
             stopped["detail"]
                 .as_str()
                 .unwrap()
-                .contains("it needs 8.0 GB free on this Mac, and there was 6.0 GB")
+                .contains(pm_environment::here!("it needs 8.0 GB free on this Mac, and there was 6.0 GB"))
         );
         assert_eq!(stopped["disabled"], false);
         let asked = recent_row(&RecentWork {

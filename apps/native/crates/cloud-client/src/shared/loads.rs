@@ -289,7 +289,7 @@ impl Shared<'_> {
         }
         let history = self.extensions();
         let held = history.lock()?;
-        history.record(&at.key, &at.folder, &Author::person(None), "Edited on this Mac")?;
+        history.record(&at.key, &at.folder, &Author::person(None), pm_ext_history::EDITED)?;
         drop(held);
         Ok(history.head(&at.key)?.map(|head| head.tree))
     }

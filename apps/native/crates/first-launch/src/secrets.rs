@@ -1,5 +1,6 @@
 //! Explicit consent boundary for Chromium/macOS safeStorage. Never called by
 //! default first launch. Plaintext exists only in zeroizing buffers and Keychain.
+use pm_environment::here;
 use crate::disk;
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use anyhow::{Result, ensure};
@@ -29,7 +30,7 @@ impl KeychainError {
             -25291 => {
                 "Your Keychain is unavailable. Unlock your login Keychain in Keychain Access, then try again."
             }
-            _ => "macOS couldn’t read the sign-in key. Try again, or continue and sign in here.",
+            _ => here!("macOS couldn’t read the sign-in key. Try again, or continue and sign in here.", "The sign-in key couldn’t be read. Try again, or continue and sign in here."),
         }
     }
 }
@@ -40,7 +41,10 @@ impl std::fmt::Display for KeychainError {
 }
 impl std::error::Error for KeychainError {}
 
-pub const PROMPT: &str = "Powermove can keep your extension secrets and sign-ins. Continue to allow one macOS Keychain request for Powermove Safe Storage. Your original app stays unchanged.";
+pub const PROMPT: &str = here!(
+    "Powermove can keep your extension secrets and sign-ins. Continue to allow one macOS Keychain request for Powermove Safe Storage. Your original app stays unchanged.",
+    "Powermove can keep your extension secrets and sign-ins. Your original app stays unchanged."
+);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecretStep {
@@ -302,10 +306,10 @@ impl MacKeychain {
 #[cfg(not(target_os = "macos"))]
 impl SecretAccess for MacKeychain {
     fn legacy_password(&mut self) -> Result<Zeroizing<Vec<u8>>> {
-        anyhow::bail!("macOS Keychain required")
+        anyhow::bail!("The original app’s sign-ins can’t be read on this computer")
     }
     fn put_native(&mut self, _: &str, _: &[u8]) -> Result<()> {
-        anyhow::bail!("macOS Keychain required")
+        anyhow::bail!("The original app’s sign-ins can’t be read on this computer")
     }
 }
 

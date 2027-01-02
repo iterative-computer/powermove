@@ -1,6 +1,7 @@
 //! Share…: who has a project, and inviting more; and inviting someone to a
 //! team. An invite needs the person's own yes, so nothing else can let
 //! anyone in.
+use pm_environment::here;
 use super::{
     ask_sheet::{self, Row, Said, Words},
     extensions::called,
@@ -485,7 +486,7 @@ pub fn remove_guest(
 ) {
     let alert = sure(
         format!("Remove {name} from “{project}”?"),
-        "They can’t open it in the cloud any more. What is already on their Mac stays there.",
+        here!("They can’t open it in the cloud any more. What is already on their Mac stays there."),
         "Remove",
     );
     ask(window, alert, cx, then);
@@ -493,7 +494,7 @@ pub fn remove_guest(
 pub(super) fn leave(project: Project, told: Told, at: At, cx: &mut App) {
     let alert = sure(
         format!("Leave “{}”?", project.name),
-        "You can’t get its new versions any more. What is on this Mac stays here, among your own projects.",
+        here!("You can’t get its new versions any more. What is on this Mac stays here, among your own projects."),
         "Leave",
     );
     let window = at.window.clone();
@@ -506,7 +507,7 @@ pub(super) fn leave(project: Project, told: Told, at: At, cx: &mut App) {
 pub(super) fn delete(project: Project, told: Told, at: At, cx: &mut App) {
     let alert = sure(
         format!("Stop sharing “{}”?", project.name),
-        "It leaves the cloud, and nobody can push or pull it. Every Mac that has it keeps its copy. You can restore it from the Trash for 30 days.",
+        here!("It leaves the cloud, and nobody can push or pull it. Every Mac that has it keeps its copy. You can restore it from the Trash for 30 days."),
         "Stop Sharing",
     );
     let window = at.window.clone();

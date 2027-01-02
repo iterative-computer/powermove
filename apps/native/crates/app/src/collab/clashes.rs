@@ -3,6 +3,7 @@
 //! looks with the one's and with the other's, and the person presses the one to
 //! keep. Nothing is chosen until it is pressed, and what was stays chosen when
 //! the panel is closed and opened again.
+use pm_environment::here;
 use super::{
     asking,
     changes_panel::called,
@@ -41,7 +42,7 @@ impl Naming<'_> {
             return [you, called(&people)];
         }
         if self.me.as_ref().is_some_and(|me| theirs.contains(&me.name)) {
-            return ["This Mac".into(), "Your Other Computer".into()];
+            return [here!("This Mac").into(), "Your Other Computer".into()];
         }
         [you, if self.by.is_empty() { "Someone".into() } else { called(self.by) }]
     }
@@ -391,7 +392,7 @@ pub(super) mod tests {
         };
         assert_eq!(called(&naming, &[], &["Kit"]), ["You", "Kit"]);
         assert_eq!(called(&naming, &[], &["Kit", "Robin", "Ana"]), ["You", "Kit and Ana"]);
-        assert_eq!(called(&naming, &[], &["Robin"]), ["This Mac", "Your Other Computer"]);
+        assert_eq!(called(&naming, &[], &["Robin"]), [pm_environment::here!("This Mac"), "Your Other Computer"]);
         assert_eq!(called(&naming, &[], &[]), ["You", "Ana and Kit"]);
         naming.branches = Some(["Main".into(), "Warm Evening".into()]);
         assert_eq!(called(&naming, &["Ana"], &["Nobody"]), ["Main", "Warm Evening"]);

@@ -1,6 +1,7 @@
 //! Error types of the core. `Display` is a sentence for the person who
 //! clicked; where the old app threw a message, it is the same sentence.
 
+use pm_environment::here;
 use std::fmt;
 
 use pm_model::container::ContainerError;
@@ -203,56 +204,12 @@ pub enum ProjectIoError {
 
 /// [`ProjectIoError::StillCopying`]'s text, which the app finds in a
 /// failure's message.
-pub const STILL_COPYING: &str = if cfg!(target_os = "macos") {
+pub const STILL_COPYING: &str = here!(
     "This project file is still being copied to this Mac. Wait until the copy or sync is done, \
      then open it again."
-} else {
-    "This project file is still being copied to this computer. Wait until the copy or sync is \
-     done, then open it again."
-};
+);
 
-/// The computer the app runs on, within a sentence.
-pub const HERE: &str = if cfg!(target_os = "macos") {
-    "this Mac"
-} else {
-    "this computer"
-};
-
-/// A sentence or a title written for the Mac, as another system has it.
-pub fn local(words: &str) -> std::borrow::Cow<'_, str> {
-    const WORDS: [(&str, &str); 11] = [
-        ("Touch ID or this Mac’s password", "your password"),
-        ("this Mac", "this computer"),
-        ("This Mac", "This Computer"),
-        // Never "a Mac" alone: that may be what another computer is. What means
-        // all of a person's computers says so itself, on a Mac too.
-        ("Your Mac", "Your Computer"),
-        ("your Mac", "your computer"),
-        // What somebody else has may be either.
-        ("their Mac", "their computer"),
-        ("Their Mac", "Their computer"),
-        ("people’s Macs", "people’s computers"),
-        ("Every Mac", "Every computer"),
-        ("whose Mac", "whose computer"),
-        ("Keychain", "keyring"),
-    ];
-    if cfg!(target_os = "macos") || !(words.contains("Mac") || words.contains("Keychain")) {
-        return words.into();
-    }
-    let here = WORDS.iter().fold(words.to_owned(), |text, (mac, here)| text.replace(mac, here));
-    // A title has every word large; a sentence begins with it.
-    const THIS: &str = "This Computer";
-    let mut out = String::with_capacity(here.len());
-    for (index, part) in here.split(THIS).enumerate() {
-        if index > 0 {
-            let starts = out.is_empty() || out.ends_with('\n') || out.ends_with(". ") || out.ends_with(": ");
-            let goes_on = part.trim_start_matches("’s").trim_start().starts_with(char::is_lowercase);
-            out.push_str(if starts && goes_on { "This computer" } else { THIS });
-        }
-        out.push_str(part);
-    }
-    out.into()
-}
+pub use pm_environment::words::{HERE, local};
 
 /// How a recovery choice refused because the chosen version was replaced
 /// as it was placed begins, which the app finds in a failure's message.
@@ -345,27 +302,5 @@ pub(crate) fn io_err(path: &std::path::Path, source: std::io::Error) -> ProjectI
     ProjectIoError::Io {
         path: path.display().to_string(),
         source,
-    }
-}
-
-#[cfg(all(test, not(target_os = "macos")))]
-mod local_tests {
-    use super::local;
-    #[test]
-    fn the_macs_words_are_this_computers() {
-        for (mac, here) in [
-            ("Approve This Mac", "Approve This Computer"),
-            ("This Mac was refused.", "This computer was refused."),
-            ("Studio isn’t here. This Mac’s is used.", "Studio isn’t here. This computer’s is used."),
-            ("Undo on This Mac", "Undo on This Computer"),
-            ("Kept on this Mac", "Kept on this computer"),
-            ("Saved in your Keychain.", "Saved in your keyring."),
-            ("Share Files from Your Mac?", "Share Files from Your Computer?"),
-            ("Copies on people’s Macs stay.", "Copies on people’s computers stay."),
-            ("Safari on a Mac", "Safari on a Mac"),
-            ("Ana’s MacBook", "Ana’s MacBook"),
-        ] {
-            assert_eq!(local(mac), here);
-        }
     }
 }

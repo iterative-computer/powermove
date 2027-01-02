@@ -1,5 +1,6 @@
 //! What this Mac remembers of each Library it keeps in step, and how it signs
 //! what it moves there.
+use pm_environment::{here, words::HERE};
 use crate::{
     Error, Result,
     person::{Keys, NoKey, base64url},
@@ -134,8 +135,8 @@ impl Memory {
 }
 impl From<NoKey> for Error {
     fn from(why: NoKey) -> Self {
-        eprintln!("[library] this Mac's key: {why:?}");
-        Self::Here("This Mac can’t keep a key of its own, so extensions can’t sync here.".into())
+        eprintln!("[library] {HERE}'s key: {why:?}");
+        Self::Here(here!("This Mac can’t keep a key of its own, so extensions can’t sync here.").into())
     }
 }
 #[cfg(test)]

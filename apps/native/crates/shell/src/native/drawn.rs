@@ -35,7 +35,7 @@ mod title_bar;
 mod toolbar;
 mod viewer_slot;
 pub use changes::film::FilmSides;
-pub(crate) use popup::show_choices;
+pub(crate) use popup::{refresh_choices, show_choices};
 pub(crate) use side_window::{buttons_reach, frame as side_window_frame};
 pub use popup::{PopupAt, is_open as menu_open, menu_overlay, popup, show_popup, show_popup_with_icons};
 pub use preferences::{set_viewer_preference, viewer_preference};
@@ -1189,7 +1189,8 @@ pub fn opens_in_place(command: &str) -> bool {
 pub fn set_quit_hook(hook: impl Fn() + 'static) {
     QUIT_HOOK.set(Some(Rc::new(hook)));
 }
-fn quit(app: &AsyncApp) {
+/// Quit was chosen: the menu bar's, Ctrl+Q, or Ctrl+Q over a sheet.
+pub fn quit(app: &AsyncApp) {
     match QUIT_HOOK.with_borrow(Clone::clone) {
         Some(hook) => hook(),
         None => app.spawn(async move |cx| cx.update(|cx| cx.quit())).detach(),

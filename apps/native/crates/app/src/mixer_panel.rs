@@ -10,6 +10,7 @@
 //! Channels effect's, added on the first pan). Master reads its integrated
 //! loudness and true peak as it plays. The quick fixes for the selected clip
 //! lead the strips (`crate::audio_fixes`). Properties edits the same chains.
+use pm_environment::here;
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_engine_service::audio::GainPreview;
@@ -1416,7 +1417,7 @@ fn strip_view(
         let soloed = v.mixer.listening.solo.contains(&s.id);
         buttons = buttons.child(
             toggle("solo", "S", format!("Solo {name}"), soloed, true)
-                .tooltip(pm_shell::view::tooltip(t, "Option-click to hear only this"))
+                .tooltip(pm_shell::view::tooltip(t, here!("Option-click to hear only this", "Alt-click to hear only this")))
                 .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
                     v.mixer.listening.toggle(&solo, e.modifiers().alt);
                     v.mixer_monitor();

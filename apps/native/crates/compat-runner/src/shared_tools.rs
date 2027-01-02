@@ -1,6 +1,7 @@
 //! What an agent gets of a shared project (`pm_mcp::sharing`): the same push
 //! and pull the person's buttons run, with nobody there to sign. A question
 //! that isn't a conflict is handed back for the person.
+use pm_environment::here;
 use pm_cloud_client::{
     Error,
     library::{self, Kept, Standing, Syncing},
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Why an agent gets no further.
-const PERSON: &str = "Only the person can do this, in the app, with Touch ID or their Mac’s password.";
+const PERSON: &str = here!("Only the person can do this, in the app, with Touch ID or their Mac’s password.");
 
 /// `shared` has no [`person`](Shared::person): it is refused with one.
 pub fn call(shared: &Shared<'_>, tool: &str, args: &Value) -> pm_mcp::Result<Value> {
@@ -414,8 +415,8 @@ pub fn library(library: &Syncing<'_>, args: &Value) -> pm_mcp::Result<Value> {
         }
         Kept::GuestChange => json!("holds a guest’s change that the person adds or undoes"),
         Kept::Blocked(_) => json!("this version was blocked"),
-        Kept::StoreHasName => json!("the Store’s extension of that name is on this Mac"),
-        Kept::TakenOut => json!("someone removed it from the workspace; it stays on this Mac"),
+        Kept::StoreHasName => json!(here!("the Store’s extension of that name is on this Mac")),
+        Kept::TakenOut => json!(here!("someone removed it from the workspace; it stays on this Mac")),
         Kept::Because(why) => json!(why),
     };
     let (conflicts, others): (Vec<_>, Vec<_>) = (synced.asks.iter())

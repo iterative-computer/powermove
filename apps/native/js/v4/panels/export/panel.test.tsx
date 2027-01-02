@@ -1510,11 +1510,16 @@ test("a format this kind of computer never makes is left out, unless it is the c
 test("off the Mac nothing speaks of a Mac", async () => {
   const seed = { ...initial(), system: "linux" as const };
   seed.run = { phase: "done", path: "/tmp/film.mp4" };
-  const f = await mounted(seed);
-  const said = JSON.stringify([...f.root.host.nodes.values()].map((n) => n.props));
-  expect(said).toContain("Show in Folder");
-  expect(said).not.toMatch(/\bMac\b|in Finder|Touch ID/);
-  await f.root.dispose();
+  globalThis.powermoveSystem = "linux";
+  try {
+    const f = await mounted(seed);
+    const said = JSON.stringify([...f.root.host.nodes.values()].map((n) => n.props));
+    expect(said).toContain("Show in Folder");
+    expect(said).not.toMatch(/\bMac\b|in Finder|Touch ID/);
+    await f.root.dispose();
+  } finally {
+    globalThis.powermoveSystem = undefined;
+  }
 });
 
 test("Dolby Vision is a switch on a Mac alone", async () => {

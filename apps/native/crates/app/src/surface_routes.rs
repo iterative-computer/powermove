@@ -1,6 +1,7 @@
 //! Menu commands that open a surface. Each route captures the document it was
 //! opened for, does kernel and scratch-store work off main, and refuses a stale
 //! target instead of guessing. Other lanes add their own commands in `session.rs`.
+use pm_environment::here;
 use crate::{
     dialogs::{
         CompositionDraft, DialogId, WindowId,
@@ -1111,10 +1112,10 @@ impl Controller {
         use pm_first_launch::{Config, KeychainDenied, SecretRetryOutcome, secrets};
         let window = self.account_window(cx);
         let Some(electron_profile) = self.electron.clone() else {
-            self.message = "There’s no original app on this Mac.".into();
+            self.message = here!("There’s no original app on this Mac.").into();
             let rx = Alert::new(
                 "No Original App Found",
-                "There’s no original Powermove app profile on this Mac to copy sign-ins from.",
+                here!("There’s no original Powermove app profile on this Mac to copy sign-ins from."),
                 vec![Button::new("OK", ()).default()],
             )
             .sheet(&window);
@@ -1162,8 +1163,8 @@ impl Controller {
                         "Quit the original app, then try again.",
                     ),
                     Err(error) if error.downcast_ref::<KeychainDenied>().is_some() => (
-                        "Keychain Access Wasn’t Allowed",
-                        "Keychain access wasn’t allowed. Your sign-ins stay in the original app.",
+                        here!("Keychain Access Wasn’t Allowed"),
+                        here!("Keychain access wasn’t allowed. Your sign-ins stay in the original app."),
                     ),
                     Err(_) => (
                         "Couldn’t Copy Sign-Ins",

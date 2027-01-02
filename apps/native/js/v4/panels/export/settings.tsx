@@ -22,7 +22,6 @@ import {
   hevc,
   kindOf,
   listedRate,
-  localWords,
   profiles,
   qualities,
   rateOptions,
@@ -31,6 +30,7 @@ import {
   sidecars,
   studioRenders,
 } from "./spec";
+import { here } from "../../src/ui";
 type Watch = (job: Promise<unknown>) => void;
 type Name = keyof typeof rows;
 /** What its name does not say by itself: on ⓘ beside it, as in Settings. */
@@ -423,9 +423,8 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
           label="Rendered By"
           detail={
             asking
-              ? localWords(
+              ? here(
                   "They see your version and these settings, and say yes with Touch ID. The video comes back here.",
-                  s.system,
                 )
               : undefined
           }
@@ -436,7 +435,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
             value={model.by}
             disabled={busy}
             options={[
-              { id: "here", label: localWords("This Mac", s.system) },
+              { id: "here", label: here("This Mac") },
               { id: "someone", label: "Ask Someone" },
             ]}
             onChange={(by) => model.renderBy(by as "here" | "someone")}
@@ -560,7 +559,7 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
               key="studioTime"
               name="studioTime"
               note={
-                localWords(estimateNotes[p.studio.state ?? "guess"], s.system) +
+                estimateNotes[p.studio.state ?? "guess"] +
                 (p.studio.denoiser === "guided" ? ` ${guidedDenoiseNote}` : "")
               }
             >

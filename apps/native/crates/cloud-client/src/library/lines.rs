@@ -1,5 +1,6 @@
 //! One round of a sync. Each extension goes by itself: one that waits for an
 //! answer, or that the cloud won't take, keeps no other back.
+use pm_environment::here;
 use super::{
     Answers, Asked, Kept, Question, Standing, Step, Stop, Synced, Syncing, TRIES, known::{Known, now}, own_folders,
     store::plan,
@@ -552,7 +553,7 @@ impl Syncing<'_> {
                     out.kept.insert(name.clone(), Kept::StoreHasName);
                 }
             } else if asked {
-                let why = "Another extension of this name is on this Mac, from another workspace.";
+                let why = here!("Another extension of this name is on this Mac, from another workspace.");
                 out.kept.insert(name.clone(), Kept::Because(why.into()));
             }
             out.elsewhere.insert(line.id.clone());

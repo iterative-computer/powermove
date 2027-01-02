@@ -4,6 +4,7 @@
 //! a time, as main's transcription process does. Media audio is decoded with
 //! FFmpeg and resampled to 16 kHz mono on that thread. Everything here blocks:
 //! call [`transcribe`] off the main thread.
+use pm_environment::words::HERE;
 use pm_transcribe::{
     lifetime,
     pipeline::{self, Audio, Recognizer, Segment, Timing},
@@ -759,7 +760,7 @@ pub fn resolve(word_timestamps: bool, language: Option<&str>, project: Option<&s
             };
             return resolve_local(store, word_timestamps, language)
                 .inspect(|_| fell_back(&why))
-                .map_err(|_| Failure::ModelMissing(format!("{why} Or download a model in Settings › Transcription to transcribe on this Mac.")));
+                .map_err(|_| Failure::ModelMissing(format!("{why} Or download a model in Settings › Transcription to transcribe on {HERE}.")));
         }
         _ => {}
     }
@@ -799,8 +800,8 @@ fn resolve_local(
 /// Powermove Cloud wasn't used and this Mac's model stood in: Settings ›
 /// Transcription says so quietly, until the cloud transcribes again.
 fn fell_back(why: &str) {
-    eprintln!("[transcription] cloud fell back to this Mac: {why}");
-    pm_builtins::speech::set_note(Some(format!("{why} The last transcription ran on this Mac.")));
+    eprintln!("[transcription] cloud fell back to {HERE}: {why}");
+    pm_builtins::speech::set_note(Some(format!("{why} The last transcription ran on {HERE}.")));
 }
 /// A file's audio as 16 kHz mono: `spans` of source seconds (all of it when
 /// empty), one after another. `None`: the file has no audio stream.
@@ -864,7 +865,7 @@ pub fn transcribe(
                 Err(CloudFailure::Fallback(why)) => {
                     let store = store().ok_or_else(|| Failure::Failed(why.clone()))?;
                     let local = resolve_local(store, word_timestamps, wanted.as_deref()).map_err(|_| {
-                        Failure::Failed(format!("{why} Download a model in Settings › Transcription to transcribe on this Mac."))
+                        Failure::Failed(format!("{why} Download a model in Settings › Transcription to transcribe on {HERE}."))
                     })?;
                     fell_back(&why);
                     transcribe_locally(request, local, cancel, |_| {})

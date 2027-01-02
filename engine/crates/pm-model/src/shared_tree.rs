@@ -760,8 +760,9 @@ impl<'a> Sort<'a> {
             Step::Item { .. } => None,
         });
         format!(
-            "{} (a place on this Mac)",
-            keys.collect::<Vec<_>>().join(".")
+            "{} (a place on this {})",
+            keys.collect::<Vec<_>>().join("."),
+            if cfg!(target_os = "macos") { "Mac" } else { "computer" }
         )
     }
 }

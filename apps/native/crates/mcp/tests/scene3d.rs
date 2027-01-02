@@ -56,19 +56,20 @@ fn error(s: &mut McpSession, args: Value) -> Value {
 }
 #[test]
 fn only_pinned_native_overlays_change_the_frozen_catalog() {
+    use pm_environment::words::local;
     let original: Value =
-        serde_json::from_str(include_str!("../fixtures/catalog-main-c7f46a056.json")).unwrap();
+        serde_json::from_str(&local(include_str!("../fixtures/catalog-main-c7f46a056.json"))).unwrap();
     let source: Value =
-        serde_json::from_str(include_str!("../fixtures/studio3d-native-catalog.json")).unwrap();
+        serde_json::from_str(&local(include_str!("../fixtures/studio3d-native-catalog.json"))).unwrap();
     let projects: Value =
-        serde_json::from_str(include_str!("../fixtures/project-native-catalog.json")).unwrap();
+        serde_json::from_str(&local(include_str!("../fixtures/project-native-catalog.json"))).unwrap();
     let speed: Value =
-        serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json")).unwrap();
+        serde_json::from_str(&local(include_str!("../fixtures/mcp-speed-catalog.json"))).unwrap();
     let extensions: Value =
-        serde_json::from_str(include_str!("../fixtures/extension-session-native-catalog.json"))
+        serde_json::from_str(&local(include_str!("../fixtures/extension-session-native-catalog.json")))
             .unwrap();
     let viewer: Value =
-        serde_json::from_str(include_str!("../fixtures/viewer-handles-native-catalog.json"))
+        serde_json::from_str(&local(include_str!("../fixtures/viewer-handles-native-catalog.json")))
             .unwrap();
     assert_eq!(catalog::tools().len(), 67);
     for tool in catalog::tools() {
@@ -217,7 +218,7 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
         } else if ["import_media", "import_media_to_timeline", "replace_media"].contains(&name) {
             // The media importer takes an image sequence (additive).
             let media: Value =
-                serde_json::from_str(include_str!("../fixtures/media-native-catalog.json")).unwrap();
+                serde_json::from_str(&local(include_str!("../fixtures/media-native-catalog.json"))).unwrap();
             assert_eq!(
                 tool,
                 media["tools"]

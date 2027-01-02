@@ -1,5 +1,6 @@
 //! Explicit native registration, never launch-time setup. Review is read-only;
 //! Claude Desktop changes require a host consent decision before any write.
+use pm_environment::here;
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::os::{
@@ -123,7 +124,7 @@ const SPECS: &[Spec] = &[
         detail: if cfg!(target_os = "linux") {
             "Models on this computer, in LM Studio’s chat."
         } else {
-            "Models on this Mac, in LM Studio’s chat."
+            here!("Models on this Mac, in LM Studio’s chat.")
         },
         config: ".lmstudio/mcp.json",
         format: Format::Servers,

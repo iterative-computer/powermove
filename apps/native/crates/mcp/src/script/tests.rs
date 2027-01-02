@@ -304,7 +304,7 @@ fn the_overview_is_short_and_names_the_catalog() {
 /// still marked not built is named only in a skill that says so.
 #[test]
 fn every_pm_call_a_skill_names_is_declared() {
-    let dts = API_DTS;
+    let dts: &str = &API_DTS;
     let declared = |namespace: Option<&str>, name: &str| -> Option<bool> {
         if let Some(ns) = namespace
             && !dts.contains(&format!("namespace {ns} {{"))

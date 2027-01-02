@@ -5,6 +5,7 @@
 //! `enc:`), and a sealed value is the Keychain item first launch wrote for it
 //! (registered in the profile's secret locators). Read per activation, off the
 //! main thread; a value this Mac cannot open is absent, as the shipped app left it.
+use pm_environment::here;
 use std::{collections::BTreeMap, path::Path};
 
 /// Reads Keychain items: (service, account) to bytes.
@@ -166,7 +167,7 @@ fn save_with(
         .map_err(|_| "Powermove couldn’t save extension settings.")?;
     let account = store_account(profile, id, publisher(profile, id).as_deref());
     let read =
-        read(&account).map_err(|()| "Powermove couldn’t open extension settings in Keychain.")?;
+        read(&account).map_err(|()| here!("Powermove couldn’t open extension settings in Keychain."))?;
     let mut saved: BTreeMap<String, String> = match read {
         Some(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| "Powermove couldn’t read extension settings.")?,
@@ -176,7 +177,7 @@ fn save_with(
     let bytes =
         serde_json::to_vec(&saved).map_err(|_| "Powermove couldn’t read extension settings.")?;
     write(&account, &bytes)
-        .map_err(|()| "Powermove couldn’t save extension settings in Keychain.")?;
+        .map_err(|()| here!("Powermove couldn’t save extension settings in Keychain."))?;
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 /** Copy and semantic values only; geometry and materials belong to the kit. */
 import type { Asset, Availability, Command, Row, SmallCopy } from "./contract";
+import { here } from "../../src/ui";
 export function clock(seconds: number) {
   const s = Math.max(0, Math.round(seconds));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
@@ -205,7 +206,7 @@ export function commandLabel(command: Command, row?: Row, count = 0): string {
       row.data.Asset[1].availability === "Offline"
       ? "Locate File…"
       : "Replace File…";
-  if ("Reveal" in command) return "Show in Finder";
+  if ("Reveal" in command) return here("Show in Finder");
   if ("InterpretFootage" in command) return "Interpret Footage…";
   if ("Download" in command) return "Download from Cloud";
   if ("ImportFolder" in command)
@@ -278,7 +279,7 @@ export function cardActions(row: Row, compositions: number): CardAction[] {
   if (r.availability === "Ready") {
     if (a.source_path)
       result.push({
-        label: "Show in Finder",
+        label: here("Show in Finder"),
         symbol: "folder",
         input: { Invoke: { Reveal: a.id } },
       });

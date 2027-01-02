@@ -3,6 +3,7 @@
 //! and what the others have; on an extension's page where it is at home, and
 //! what is asked and told of what came of either. What it stands on is
 //! [`crate::library_sync`].
+use pm_environment::{here, words::HERE};
 use super::{
     ask_sheet::{self, Part, Pick, Row, Said, Words},
     asking,
@@ -37,7 +38,7 @@ const ANOTHER: &str = "Changes from Another Computer";
 /// The rows' ids and actions start so; in an id the workspace is next.
 const ID: &str = "workspaces.library.";
 /// In place of the workspace, for what is about none.
-const HERE: &str = "mac";
+const HOME: &str = "mac";
 
 /// What the rows wait for, and what the window told of.
 #[derive(Default)]
@@ -105,7 +106,7 @@ fn nowhere(status: &Status) -> Option<String> {
     };
     let has = |library: &Library| library.extensions.iter().any(|line| line.removed.is_none());
     let none = all.all(|of| of.library().is_some_and(|library| !has(library)));
-    none.then(|| format!("There are none on this Mac or in {whose}. Anything people add to your workspaces shows up here."))
+    none.then(|| format!("There are none on {HERE} or in {whose}. Anything people add to your workspaces shows up here."))
 }
 /// `row` as it waits, and with why it couldn't.
 pub(super) fn noted(row: &mut Value, cx: &App) {
@@ -164,7 +165,7 @@ impl Shown<'_> {
         let mut rows = vec![self.switch()];
         if let Some(synced) = self.of.synced.as_ref() {
             if synced.approve {
-                let row = on(&self.workspace.id, "approve", EXTENSIONS, "Approve This Mac", brought(&synced.waits));
+                let row = on(&self.workspace.id, "approve", EXTENSIONS, here!("Approve This Mac"), brought(&synced.waits));
                 rows.push(press(row, "approve", "Approve…", Value::Null));
             }
             rows.extend(synced.asks.iter().map(|asked| asks(&self.workspace.id, asked)));
@@ -207,10 +208,10 @@ impl Shown<'_> {
         let row = row(&format!("library.{}.all", self.workspace.id), EXTENSIONS, &conflict_sheet::counted(all, "Extension"), "status");
         let line = match self.away() {
             0 => String::new(),
-            1 if all == 1 => "It isn’t on this Mac.".into(),
-            1 => "One of them isn’t on this Mac.".into(),
-            away if away == all => "They aren’t on this Mac.".into(),
-            away => format!("{away} of them aren’t on this Mac."),
+            1 if all == 1 => here!("It isn’t on this Mac.").into(),
+            1 => here!("One of them isn’t on this Mac.").into(),
+            away if away == all => here!("They aren’t on this Mac.").into(),
+            away => format!("{away} of them aren’t on {HERE}."),
         };
         press(said(row, line), "extensions", "Show Extensions", Value::Null)
     }
@@ -285,10 +286,10 @@ fn offer(synced: &Synced, line: &LibraryLine, here: &library_sync::Homes, row: V
     }
     synced.elsewhere.contains(&line.id).then(|| {
         if here.contains_key(&line.extension_id) {
-            return said(row, "That is another extension than the one on this Mac.");
+            return said(row, here!("That is another extension than the one on this Mac."));
         }
         let whose = if own { "another of your computers" } else { whose };
-        press(said(row, format!("From {whose}. It isn’t on this Mac.")), "take", "Add", target)
+        press(said(row, format!("From {whose}. It isn’t on {HERE}.")), "take", "Add", target)
     })
 }
 /// Those of the Library `of` that aren't on this Mac, nor another of the name.
@@ -374,10 +375,10 @@ fn at_home(status: &Status, name: &ExtensionId, id: &ExtensionCloudId, home: Opt
         }
         // What it is kept together with is said by itself.
         None if linked(status, id) => {}
-        None => rows.push(on(HERE, &format!("home.{id}"), "", ONLY_HERE, "It’s in none of your workspaces.")),
+        None => rows.push(on(HOME, &format!("home.{id}"), "", ONLY_HERE, "It’s in none of your workspaces.")),
     }
     if !could_go(status, name).is_empty() {
-        let row = on(HERE, &format!("bring.{id}"), "", "Another Workspace", "Everyone there can use it then.");
+        let row = on(HOME, &format!("bring.{id}"), "", "Another Workspace", "Everyone there can use it then.");
         rows.push(press(row, "bring", "Add to Workspace…", id.as_str()));
     }
     rows.into_iter().map(|row| on_page_of(name, row)).collect()
@@ -392,10 +393,10 @@ fn linked(status: &Status, id: &ExtensionCloudId) -> bool {
 pub(super) fn yours(rows: &mut [Value], theirs: &serde_json::Map<String, Value>) {
     let own = |row: &&mut Value| row["label"] == ONLY_HERE && row["extension"].as_str().is_some_and(|name| theirs.contains_key(name));
     for row in rows.iter_mut().filter(own) {
-        row["label"] = json!("Yours Is on This Mac Only");
+        row["label"] = json!(here!("Yours Is on This Mac Only"));
     }
 }
-const ONLY_HERE: &str = "On This Mac Only";
+const ONLY_HERE: &str = here!("On This Mac Only");
 /// The workspaces that have no extension called so.
 fn could_go<'a>(status: &'a Status, name: &ExtensionId) -> Vec<&'a Workspace> {
     let works = |x: &&Workspace| x.deleted_at.is_none() && !x.suspended;
@@ -416,7 +417,7 @@ fn asks(workspace: &Uuid, asked: &Asked) -> Value {
         let all: BTreeSet<_> = readers.iter().flat_map(|x| &x.extensions).map(|x| x.extension_id.clone()).collect();
         all.into_iter().collect()
     };
-    let waits = "They stay on this Mac until you say yes.";
+    let waits = here!("They stay on this Mac until you say yes.");
     let (label, detail, says) = match &asked.question {
         Question::Conflicts(all) => {
             let ids: Vec<_> = all.iter().map(|(extension, _)| extension.id.clone()).collect();
@@ -593,7 +594,7 @@ fn choose(who: For, workspace: Uuid, asked: Asked, mut answers: Answers, between
     });
 }
 fn settle<'a>(all: impl Iterator<Item = (&'a str, impl Iterator<Item = &'a str>)>) -> String {
-    let mut text = "Some extensions in my Library changed on this Mac and on another computer, in the same places. Sync my Library, read both sides of each conflict, and keep whichever fits best. Ask me when it isn’t clear.\n".to_owned();
+    let mut text = here!("Some extensions in my Library changed on this Mac and on another computer, in the same places. Sync my Library, read both sides of each conflict, and keep whichever fits best. Ask me when it isn’t clear.\n").to_owned();
     for (id, files) in all {
         text.push_str(&format!("\n{id}: {}", files.collect::<Vec<_>>().join(", ")));
     }
@@ -749,7 +750,7 @@ fn here(id: &ExtensionCloudId, cx: &App) -> Option<(ExtensionId, Option<Uuid>)> 
 /// whether the two are kept together.
 fn bring(who: For, id: ExtensionCloudId, to: Option<Workspace>, together: bool, at: At, cx: &mut App) {
     let Some((name, home)) = here(&id, cx) else {
-        return who.told().failed("That extension isn’t on this Mac.");
+        return who.told().failed(here!("That extension isn’t on this Mac."));
     };
     let could: Vec<Workspace> = library_sync::status(cx).map_or(vec![], |x| could_go(x, &name)).into_iter().cloned().collect();
     let to = to.or_else(|| Some(could.first()?.clone()).filter(|_| could.len() == 1));
@@ -810,7 +811,7 @@ fn remove(who: For, id: ExtensionCloudId, at: At, cx: &mut App) {
     let mut words = Words::new(format!("Remove “{}” from {}?", called(name.as_str()), workspace.name), text);
     if of.standing() == Standing::On {
         words.options = vec![
-            Pick { answer: true, title: "Keep It on This Mac".into(), note: "It’s then only here.".into() },
+            Pick { answer: true, title: here!("Keep It on This Mac").into(), note: "It’s then only here.".into() },
             Pick { answer: false, title: "Remove It from All Your Computers".into(), note: "It goes to each computer’s archive.".into() },
         ];
         words.yes = Some(("Remove", None));
@@ -1020,14 +1021,14 @@ fn named(id: &str, cx: &App) -> Option<ExtensionCloudId> {
 pub fn add_to(who: For, id: &str, workspace: Workspace, together: bool, at: At, cx: &mut App) {
     match named(id, cx) {
         Some(own) => bring(who, own, Some(workspace), together, at, cx),
-        None => who.told().failed("That extension isn’t on this Mac."),
+        None => who.told().failed(here!("That extension isn’t on this Mac.")),
     }
 }
 /// Remove…, for the extension `id`.
 pub fn remove_from(who: For, id: &str, at: At, cx: &mut App) {
     match named(id, cx) {
         Some(own) => remove(who, own, at, cx),
-        None => who.told().failed("That extension isn’t on this Mac."),
+        None => who.told().failed(here!("That extension isn’t on this Mac.")),
     }
 }
 /// `workspace`'s switch put to `on`, or the first of what waits for the person.
@@ -1056,11 +1057,11 @@ pub fn take_for_agent(who: For, id: &str, workspace: &Workspace, at: At, cx: &mu
         of.library()?.extensions.iter().filter(waits).find(|line| line.extension_id.as_str() == id)
     });
     let Some(line) = found.cloned() else {
-        return who.told().failed("That workspace has nothing new of that extension for this Mac.");
+        return who.told().failed(here!("That workspace has nothing new of that extension for this Mac."));
     };
     let mut words = Words::new(
         format!("Use {} “{}”?", super::whose(by(&line)), called(id)),
-        "It then runs on this Mac like your own extensions: it can read files and run programs.",
+        here!("It then runs on this Mac like your own extensions: it can read files and run programs."),
     );
     words.yes = Some(("Use It", Some(())));
     let (workspace, then) = (workspace.id.clone(), at.clone());
@@ -1073,7 +1074,7 @@ pub fn take_for_agent(who: For, id: &str, workspace: &Workspace, at: At, cx: &mu
 fn show_secrets(found: &[pm_cloud_client::shared::Secret], at: &At, cx: &mut App) {
     let mut words: Words<()> = Words::new(
         "This Looks Like a Password or a Key",
-        "The extension stays on this Mac until it’s taken out. Keep it in the extension’s settings instead. If it was ever shared, replace it.",
+        here!("The extension stays on this Mac until it’s taken out. Keep it in the extension’s settings instead. If it was ever shared, replace it."),
     )
     .rows("", asking::found(found));
     words.agent = true;
@@ -1265,7 +1266,7 @@ mod tests {
             ("approve", "Kinetic Type and Soft Glow then come here from another of your computers."),
             ("elsewhere", "Your extensions are then the same here as on your other computers."),
         ] {
-            assert_eq!(shown(state), ["Extensions | Approve This Mac | Approve…"]);
+            assert_eq!(shown(state), [pm_environment::here!("Extensions | Approve This Mac | Approve…")]);
             assert_eq!(rows(state)[1]["detail"], says);
         }
         assert_eq!(shown("readers"), ["Extensions | Guests Would See Changes to Soft Glow | Review…"]);
@@ -1319,7 +1320,7 @@ mod tests {
             studio.synced.as_mut().unwrap().library.as_mut().unwrap().extensions.clear();
             studio
         };
-        let says = |whose: &str| format!("There are none on this Mac or in {whose}. Anything people add to your workspaces shows up here.");
+        let says = |whose: &str| format!("There are none on {HERE} or in {whose}. Anything people add to your workspaces shows up here.");
         let mut status = Status::default();
         assert_eq!(nowhere(&status), None);
         status.all.insert(id(STUDIO), studio());
@@ -1339,7 +1340,7 @@ mod tests {
         };
         let others = status_of("others");
         assert_eq!(line(&others, "soft-glow").unwrap(), "Newer Version | Ana Reyes changed it. | Update");
-        assert_eq!(line(&others, "kinetic-type").unwrap(), "In Studio | From Ana Reyes. It isn’t on this Mac. | Add");
+        assert_eq!(line(&others, "kinetic-type").unwrap(), pm_environment::here!("In Studio | From Ana Reyes. It isn’t on this Mac. | Add"));
         assert_eq!((line(&others, "paper-tear"), line(&status_of("on"), "soft-glow")), (None, None));
         // The list has it, and says where everything is.
         let (at, away) = places(&others);
@@ -1350,7 +1351,7 @@ mod tests {
             let row = page(status, &Page::default(), |shown| shown.listed(all));
             [&row["label"], &row["detail"], &row["actionLabel"]].map(|v| v.as_str().unwrap().to_owned()).join(" | ")
         };
-        assert_eq!(all(&others, 3), "3 Extensions | One of them isn’t on this Mac. | Show Extensions");
+        assert_eq!(all(&others, 3), pm_environment::here!("3 Extensions | One of them isn’t on this Mac. | Show Extensions"));
         assert_eq!(all(&status_of("on"), 1), "1 Extension |  | Show Extensions");
         // One of that name is here already, and this isn't it.
         let mut status = status_of("others");
@@ -1374,7 +1375,7 @@ mod tests {
         };
         assert_eq!(on_page("on", "soft-glow"), ["Workspace | In Studio | Remove…"]);
         assert_eq!(on_page("others", "soft-glow"), ["Workspace | In Studio | Remove…", "Workspace | Newer Version | Update"]);
-        assert_eq!(on_page("on", "light-leaks"), ["Workspace | On This Mac Only | ", "Workspace | Another Workspace | Add to Workspace…"]);
+        assert_eq!(on_page("on", "light-leaks"), [pm_environment::here!("Workspace | On This Mac Only | "), "Workspace | Another Workspace | Add to Workspace…"]);
         assert_eq!(on_page("others", "kinetic-type"), ["Workspace | In Studio | Add"]);
         assert!(on_page("together", "soft-glow").contains(&"Workspace | Kept Together with Studio’s | Keep Separate…".into()));
         // One that is kept together with a workspace's copy isn't alone here.
@@ -1386,7 +1387,7 @@ mod tests {
         // Beside another workspace's of that name, it says whose it is.
         let mut rows = on_pages(&status_of("on"));
         yours(&mut rows, json!({"light-leaks": "Long Way"}).as_object().unwrap());
-        assert!(rows.iter().any(|row| row["extension"] == "light-leaks" && row["label"] == "Yours Is on This Mac Only"));
+        assert!(rows.iter().any(|row| row["extension"] == "light-leaks" && row["label"] == pm_environment::here!("Yours Is on This Mac Only")));
         assert!(on_page("stays-here", "old-grain").contains(&"Workspace | Not Synced | Allow…".into()));
     }
     #[test]

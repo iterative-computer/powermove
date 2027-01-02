@@ -2,6 +2,7 @@
 //! `maintenance::Performance`. It only observes: sampling runs at most twice a
 //! second and stops while the panel isn't painted, so the panel never costs
 //! what it measures. Counters the native engine doesn't report read `—`.
+use pm_environment::here;
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_services::{
@@ -19,7 +20,7 @@ use std::{
 const SAMPLE: Duration = Duration::from_millis(500);
 /// A panel that stops painting for this long stops sampling.
 const HIDDEN: Duration = Duration::from_secs(1);
-const NOT_REPORTED: &str = "Not available on this Mac.";
+const NOT_REPORTED: &str = here!("Not available on this Mac.");
 
 #[derive(Default)]
 pub struct State {

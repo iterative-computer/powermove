@@ -9,6 +9,7 @@
 //! confined, in a throwaway host (`trial_confined`). Upload is the registry's git protocol: ask which
 //! objects it lacks, send them as loose objects, then put the release.
 //! Worker threads only.
+use pm_environment::here;
 use crate::cloud::Http;
 use pm_services::surfaces::{
     publish_tree::{self, Input, Kind},
@@ -373,7 +374,7 @@ pub fn prepare(
     trial: Trial,
 ) -> Result<Prepared, String> {
     if !pm_compat_runner::manifest::extension_id(id) {
-        return Err("That extension isn’t on this Mac.".into());
+        return Err(here!("That extension isn’t on this Mac.").into());
     }
     let root = open_folder(profile, id)?;
     let inputs = read_folder(&root)?;
@@ -654,7 +655,7 @@ pub(crate) fn import_folder(profile: &Path, selected: &Path) -> Result<String, S
     )
     .is_ok()
     {
-        return Err("Only extensions made on this Mac can be published.".into());
+        return Err(here!("Only extensions made on this Mac can be published.").into());
     }
     let inputs = read_folder(&root)?;
     let manifest = manifest_of(&inputs).ok_or("This folder needs a valid manifest.json.")?;
@@ -674,7 +675,7 @@ pub(crate) fn import_folder(profile: &Path, selected: &Path) -> Result<String, S
         Ok(())
     });
     if !added.map_err(|_| UNREADABLE)? {
-        return Err("An extension with that id is already on this Mac.".into());
+        return Err(here!("An extension with that id is already on this Mac.").into());
     }
     pm_compat_runner::host::rescan_all();
     Ok(manifest["name"].as_str().unwrap_or(id).to_owned())
@@ -1004,7 +1005,7 @@ fn keep_saves(
             );
             let tree = history.store(&key, &folder, &files)?;
             history
-                .commit(&key, &folder, tree, &pm_ext_history::Author::person(None), "Saved on this Mac", false)
+                .commit(&key, &folder, tree, &pm_ext_history::Author::person(None), pm_ext_history::SAVED, false)
                 .map(drop)
         });
     }

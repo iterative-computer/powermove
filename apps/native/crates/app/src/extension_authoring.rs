@@ -186,7 +186,10 @@ impl ExtensionHost for AppExtensions {
     }
     fn api_pack(&self) -> Vec<(String, String)> {
         PACK.iter()
-            .map(|(n, t)| ((*n).into(), (*t).into()))
+            .map(|(n, t)| {
+                let text = if n.ends_with(".md") { pm_environment::words::local(t) } else { (*t).into() };
+                ((*n).into(), text.into_owned())
+            })
             .chain([("builtin-effects.json".into(), builtin_effects())])
             .collect()
     }

@@ -1,4 +1,5 @@
 //! Autonomous Codex CLI contract used when the App Server cannot initialize.
+use pm_environment::here;
 use crate::{
     Access, ApprovalMode, Effects, Event, RunResult, approvals::Authority, codex::tool_trace, text,
 };
@@ -179,7 +180,7 @@ impl Client {
             let progress = match kind.as_str() {
                 "command_execution" => Some("Working with project files and shell tools…"),
                 "web_search" => Some("Researching on the web…"),
-                "computer_use" => Some("Operating an application on this Mac…"),
+                "computer_use" => Some(here!("Operating an application on this Mac…")),
                 "image_generation" => Some("Generating a visual deliverable…"),
                 "file_change" => Some("Preparing project files…"),
                 _ => None,

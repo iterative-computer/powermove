@@ -19,6 +19,7 @@ import type {
 import { TimelineOptions, defaultColumns } from "./options";
 import { announcementText } from "./model";
 import { nativeEvent } from "./session";
+import { here } from "../../src/ui";
 
 /** Sends an intent; the session's promise settles once the host applied it
  * (a caller may return nothing). */
@@ -32,11 +33,11 @@ const line = { display: "flex", flexDirection: "row", alignItems: "center" };
 /** v1's empty composition offers these, in this order (Command / Shift /
  * Option shown as on the menus). */
 const EMPTY_ACTIONS = [
-  ["Text", "newText", "⌘T"],
-  ["Shape", "newShape", "⇧⌘Y"],
-  ["Solid", "newSolid", "⌘Y"],
-  ["Null", "newNull", "⌥⇧⌘Y"],
-  ["Import…", "import", "⌘I"],
+  ["Text", "newText", here("⌘T", "Ctrl+T")],
+  ["Shape", "newShape", here("⇧⌘Y", "Ctrl+Shift+Y")],
+  ["Solid", "newSolid", here("⌘Y", "Ctrl+Y")],
+  ["Null", "newNull", here("⌥⇧⌘Y", "Ctrl+Alt+Shift+Y")],
+  ["Import…", "import", here("⌘I", "Ctrl+I")],
 ] as const;
 /** Leading cluster + trailing cluster: replaces the flexible-spacer placeholder
  * (design review 2026-11-01; the validator accepts space-between). */

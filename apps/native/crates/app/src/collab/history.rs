@@ -1,5 +1,6 @@
 //! Project History…: the versions the app keeps of the open project's saves,
 //! and bringing one back as an edit.
+use pm_environment::here;
 use super::{
     extensions::called,
     held,
@@ -65,7 +66,7 @@ impl Loaded {
 /// Why saves don't become versions, as a person reads it.
 pub(super) fn trouble(why: &Error) -> String {
     let why = match why {
-        Error::Storage => "The project itself is saved. Check that your Mac has free space.".to_owned(),
+        Error::Storage => here!("The project itself is saved. Check that your Mac has free space.").to_owned(),
         why => why.to_string(),
     };
     format!("This project’s history can’t be saved. {why} Powermove keeps trying.")

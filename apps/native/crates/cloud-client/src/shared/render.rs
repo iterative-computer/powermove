@@ -2,6 +2,7 @@
 //! the request locked is set out as a profile of its own, with that version
 //! and nothing else in it: the person's own project, extensions and media
 //! are never in the picture, and theirs go on as they were.
+use pm_environment::here;
 use super::{
     Shared,
     lock::{Lock, canonical},
@@ -387,7 +388,7 @@ impl Renderer<'_> {
 }
 fn disk(error: std::io::Error) -> Error {
     eprintln!("[cloud] a render can't be set out: {error}");
-    Error::Here("There isn’t room for this render on this Mac’s disk.".into())
+    Error::Here(here!("There isn’t room for this render on this Mac’s disk.").into())
 }
 pub(crate) fn digest(path: &Path) -> std::io::Result<(Sha256, u64)> {
     let mut file = fs::File::open(path)?;

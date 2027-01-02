@@ -6,6 +6,7 @@
 mod audio;
 #[path = "timeline_easing.rs"]
 mod easing;
+use pm_environment::here;
 use crate::v4_view::{Outline, TimelineOutline};
 use gpui::{prelude::*, *};
 use pm_design::{ControlStyleRegistry, Tokens};
@@ -9742,7 +9743,7 @@ mod review_tests {
 }
 
 /// What the change bar's last button says of a pull that is pushed.
-const UNDO_SENT: &str = "Undo on This Mac";
+const UNDO_SENT: &str = here!("Undo on This Mac");
 
 /// Tracks narrower than this can't hold the change bar and what it says.
 const BAR_ROOM: f64 = 400.;
@@ -10434,7 +10435,7 @@ impl TimelineSurface {
         match self.review.came {
             Some(Came::Pulled) if self.review.sent => (["Done", UNDO_SENT], "The others keep it."),
             Some(Came::Pulled) => (["Done", "Undo Pull"], "You can pull it again."),
-            Some(Came::Merged { .. }) => (["Done", "Undo Merge"], "Takes it back on this Mac. You can merge it again. The others see that when you push."),
+            Some(Came::Merged { .. }) => (["Done", "Undo Merge"], here!("Takes it back on this Mac. You can merge it again. The others see that when you push.")),
             Some(Came::Restored(_)) => (["Done", "Undo Restore"], "Goes back to how it was before."),
             None => (["Keep All", "Undo All"], ""),
         }

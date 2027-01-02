@@ -56,7 +56,7 @@ pub fn ensure_rebased_async(profile: PathBuf) {
                     &history,
                     &roots,
                     (&app, "History started"),
-                    (&you, "Edited on this Mac"),
+                    (&you, pm_ext_history::EDITED),
                 )
             });
             let report = follow_all(&history, &roots, &builtins);
@@ -178,7 +178,7 @@ fn follow(
     for _ in 0..3 {
         // The person's edits are a version of their own first.
         history
-            .record(&key, folder, &Author::person(None), "Edited on this Mac")
+            .record(&key, folder, &Author::person(None), pm_ext_history::EDITED)
             .map_err(failed)?;
         let head = history
             .head(&key)
@@ -577,7 +577,7 @@ mod tests {
             history
                 .files(&key, v.tree)
                 .is_ok_and(|files| files.contains_key("notes.md"))
-                && v.message == "Edited on this Mac"
+                && v.message == pm_ext_history::EDITED
         }));
     }
 

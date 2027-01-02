@@ -233,7 +233,7 @@ impl Shared<'_> {
         let (history, workspace) = (self.extensions(), link.workspace.as_str());
         let own_folder = self.library(None, own, &line.extension_id)?;
         self.fetch_line(link, &own_folder.key, line.commit.0)?;
-        history.record(&own_folder.key, &own_folder.folder, &Author::person(None), "Edited on this Mac")?;
+        history.record(&own_folder.key, &own_folder.folder, &Author::person(None), pm_ext_history::EDITED)?;
         history.meet(&history.lock()?, &own_folder.key, workspace)?;
         let unsent = from_shelf(self.profile, &link.workspace, &line.id, &line.extension_id, &own_folder.key)?;
         Ok((Write::together(line, workspace, own, unsent.map(Sha1)), own_folder))
@@ -264,7 +264,7 @@ pub(crate) fn from_shelf(
         return Ok(None);
     }
     let key = pm_ext_history::key(&shelf, name.as_str());
-    history.record(&key, &shelf, &Author::person(None), "Edited on this Mac")?;
+    history.record(&key, &shelf, &Author::person(None), pm_ext_history::EDITED)?;
     let (Some(head), Some(had)) = (history.head(&key)?, history.line(&key, workspace)?) else {
         return Ok(None);
     };

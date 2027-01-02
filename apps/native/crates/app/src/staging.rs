@@ -3,6 +3,7 @@
 //! rest: Check for Updates, what is new since the last build, the server's
 //! build, who is signed in, and this app's own data. Compiled into staging
 //! only (the `staging` feature).
+use pm_environment::here;
 use crate::{
     alert::{Alert, Button},
     updates,
@@ -351,7 +352,7 @@ fn signed_in(cx: &App) -> Option<String> {
 fn confirm_alert() -> Alert<bool> {
     Alert::new(
         "Reset Powermove Staging?",
-        "Its library, settings and extensions on this Mac go to the Trash, and it opens as new. Projects you saved as files, everything in the cloud and your other Powermove stay as they are.",
+        here!("Its library, settings and extensions on this Mac go to the Trash, and it opens as new. Projects you saved as files, everything in the cloud and your other Powermove stay as they are."),
         vec![Button::new("Reset and Relaunch", true), Button::new("Cancel", false).cancel()],
     )
 }

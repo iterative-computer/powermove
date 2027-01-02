@@ -1,5 +1,6 @@
 //! View-only vector artwork. The tool state and the same evaluated paths
 //! drive the pointer hit targets, visible handles, and short keyboard hints.
+use pm_environment::here;
 use super::{
     Ghosts, GizmoSurface, Hover, PathAnimation, PathKey, PenPose, PointChange, PointerEdit, Side,
     Target, Tool, add, length, path_contours, sub, transform,
@@ -433,8 +434,8 @@ impl GizmoSurface {
                 ("", "Click to add a point"),
                 ("", "Drag to curve"),
                 ("", "Click the first point to close"),
-                ("⌥", "break handle"),
-                ("return", "finish"),
+                (here!("⌥", "Alt"), "break handle"),
+                (here!("return", "enter"), "finish"),
             ];
             let edit = [
                 (
@@ -446,7 +447,7 @@ impl GizmoSurface {
                     },
                 ),
                 ("", "Double-click a point: corner ↔ smooth"),
-                ("⇧", "click or marquee to multi-select"),
+                (here!("⇧", "Shift"), "click or marquee to multi-select"),
                 ("⌫", "delete"),
                 ("esc", "done"),
             ];
@@ -459,8 +460,8 @@ impl GizmoSurface {
                         Ghosts::Off => "Move points to add a keyframe",
                     },
                 ),
-                ("⌥← / ⌥→", "jump between keys"),
-                ("⇧G", "cycle ghosts"),
+                (here!("⌥← / ⌥→", "Alt+← / Alt+→"), "jump between keys"),
+                (here!("⇧G", "Shift+G"), "cycle ghosts"),
                 ("K", "key Path"),
                 ("esc", "done"),
             ];
@@ -568,7 +569,7 @@ impl GizmoSurface {
                 Some(Hover::Segment(_))
             )
         {
-            chips.push(self.pin_chip(frame, at, "Click to insert · ⌘-drag to bend"));
+            chips.push(self.pin_chip(frame, at, here!("Click to insert · ⌘-drag to bend", "Click to insert · Ctrl-drag to bend")));
         }
         if let Some(pair) = morph {
             let from = key_label(pair.from);

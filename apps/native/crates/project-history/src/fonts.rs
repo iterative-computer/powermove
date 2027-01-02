@@ -1,6 +1,7 @@
 //! The fonts a project's versions are set in: `fonts.lock` in every version,
 //! and the font files it names in the project's `fonts/` folder. Every
 //! version is kept, so every one of these files is.
+use pm_environment::here;
 use crate::media::{bring, cut_out, hashes, is_hash, keep_in};
 use crate::{
     At, FOLDER, Files, ProjectHistory, Result, SAVED_OUTSIDE, Unasked, all, keeper::put_lock,
@@ -76,7 +77,7 @@ impl KeptFonts<'_> {
                     cut_out(file, r.offset, r.length, to)
                 })
                 .map(drop),
-                None => Err(storage("it isn’t on this Mac")),
+                None => Err(storage(here!("it isn’t on this Mac"))),
             };
             if kept.is_err() {
                 eprintln!("[project history] the font {sha256} could not be kept");

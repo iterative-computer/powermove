@@ -30,6 +30,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+const SYNCED: &str = pm_environment::here!("Finder", "its folder on disk");
 /// A file's identity and version on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stat {
@@ -727,7 +728,7 @@ impl Builtins {
                 let s = tree.dirs[&tree.root];
                 let (known, _) = linked(&project);
                 if known.values().any(|f| f.path == tree.root) {
-                    outcome.notes.push(format!("“{name}” is already in sync with Finder"));
+                    outcome.notes.push(format!("“{name}” is already in sync with {SYNCED}"));
                     continue;
                 }
                 let id = pm_kernel::new_id("f");
@@ -773,7 +774,7 @@ impl Builtins {
                 }
                 outcome.assets.extend(done.assets);
                 outcome.failed.extend(done.failed);
-                outcome.notes.push(format!("“{name}” stays in sync with Finder"));
+                outcome.notes.push(format!("“{name}” stays in sync with {SYNCED}"));
                 names.push(name);
             }
             progress.set(total, total, "");

@@ -2,6 +2,7 @@
 //! catalog model with its facts, download progress and errors, the model in
 //! use, the spoken language and the space models take. The app installs the
 //! store once; each Settings host wakes when it changes.
+use pm_environment::here;
 use pm_agents::inference::Payer;
 use pm_transcribe::store::{Store, format_bytes};
 use serde_json::{Value, json};
@@ -394,8 +395,7 @@ pub(crate) fn rows(status: &Value, payer: &Payer) -> Vec<Value> {
     // With no model (and the cloud off) nothing runs: the row says so and
     // points at the models.
     let installed = active.is_some() || in_cloud;
-    let computer = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
-    let local_detail = format!("Transcription runs on this {computer} and your audio is never uploaded.");
+    let local_detail = here!("Transcription runs on this Mac and your audio is never uploaded.");
     let on_import = json!({"id":"speech.onImport","section":"transcription","group":"Import",
     "label":"Transcribe Speech on Import","control":"switch",
     "value": installed && status["transcribeOnImport"] != false,
@@ -417,7 +417,7 @@ pub(crate) fn rows(status: &Value, payer: &Payer) -> Vec<Value> {
             "detail":detail,"disabled":!in_cloud && (active.is_none() || active.is_some_and(|m| m["languages"] == "en"))}),
         json!({"id":"speech.storage","section":"transcription","group":"Storage",
             "label":"Downloaded Models","control":"status",
-            "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { format!("No models on this {computer} yet.") },
+            "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { here!("No models on this Mac yet.").to_owned() },
             "detail": if cloud {
                 "Your own ElevenLabs key is on: audio goes to ElevenLabs instead of these models."
             } else if in_cloud {
@@ -456,7 +456,7 @@ fn source_rows(status: &Value, plan: Plan, payer: &str) -> Vec<Value> {
     let detail = match (&note, segment) {
         (Some(note), _) => note.clone(),
         (None, "cloud") => line.to_owned(),
-        (None, _) => "Runs on this Mac. Your audio is never uploaded.".to_owned(),
+        (None, _) => here!("Runs on this Mac. Your audio is never uploaded.").to_owned(),
     };
     let mut choice = json!({"id":"speech.source","section":"transcription","group":"Source",
         "label":"Transcribe With","control":"choice","value":segment,
@@ -490,7 +490,7 @@ fn cloud_rows(on: bool) -> Vec<Value> {
             "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key.remove",
             "actionLabel":"Remove","target":masked,
             "detail":format!("{masked} · {} Billed to your ElevenLabs account.",
-                problem.as_deref().unwrap_or("Saved in your Keychain."))}),
+                problem.as_deref().unwrap_or(here!("Saved in your Keychain.")))}),
         None => json!({"id":"speech.cloudKey","section":"transcription","group":"Advanced",
             "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key",
             "actionLabel":"Add Key…",

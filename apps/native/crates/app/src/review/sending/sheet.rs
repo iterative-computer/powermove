@@ -1,6 +1,7 @@
 //! The export sheet set to a review link: which there are, what stands in the
 //! way and how out of it, and what Send freezes. The sheet shows what
 //! [`Controller::link_facts`] says and sends what is pressed back here.
+use pm_environment::words::HERE;
 use super::{Going, Order, account, film, go, here, off, own_id, queue, tell, took};
 use crate::{
     agent_changes::own_edit,
@@ -100,8 +101,8 @@ fn missing(clips: &[OfflineClip]) -> Option<Value> {
     let them = if clips.len() == 1 { "it" } else { "them" };
     let title = match clips {
         [] => return None,
-        [one] => format!("“{}” isn’t on this Mac.", one.name),
-        all => format!("{} clips aren’t on this Mac.", all.len()),
+        [one] => format!("“{}” isn’t on {HERE}.", one.name),
+        all => format!("{} clips aren’t on {HERE}.", all.len()),
     };
     let label = if clips.len() == 1 { "Send Without It" } else { "Send Without Them" };
     Some(problem(title, format!("Relink {them} in Media, or send the video without {them}."), &[("without", label)]))

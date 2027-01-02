@@ -1,5 +1,6 @@
 //! Owner-pinned main catalog with the two owner-selected Studio 3D contracts.
 //! Tagged data stays available as compatibility evidence.
+use pm_environment::{here, words::local};
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -20,14 +21,14 @@ pub fn catalog() -> &'static Value {
     static VALUE: OnceLock<Value> = OnceLock::new();
     VALUE.get_or_init(|| {
         let mut value: Value =
-            serde_json::from_str(include_str!("../fixtures/catalog-main-c7f46a056.json"))
+            serde_json::from_str(&local(include_str!("../fixtures/catalog-main-c7f46a056.json")))
                 .expect("frozen catalog");
-        replace_tools(&mut value, include_str!("../fixtures/studio3d-native-catalog.json"), "3D source catalog");
-        replace_tools(&mut value, include_str!("../fixtures/project-native-catalog.json"), "native project catalog");
+        replace_tools(&mut value, &local(include_str!("../fixtures/studio3d-native-catalog.json")), "3D source catalog");
+        replace_tools(&mut value, &local(include_str!("../fixtures/project-native-catalog.json")), "native project catalog");
         // The media importer takes image sequences as File ▸ Import Image
         // Sequence does (an additive `sequence` argument).
         let media: Value =
-            serde_json::from_str(include_str!("../fixtures/media-native-catalog.json"))
+            serde_json::from_str(&local(include_str!("../fixtures/media-native-catalog.json")))
                 .expect("native media catalog");
         for replacement in media["tools"].as_array().unwrap() {
             let tool = value["tools"]
@@ -357,7 +358,7 @@ pub fn served_tools() -> Vec<Value> {
 pub fn native_tools() -> &'static Vec<Value> {
     static NATIVE: OnceLock<Vec<Value>> = OnceLock::new();
     NATIVE.get_or_init(|| {
-        let mut tools: Vec<Value> = serde_json::from_str(include_str!("../fixtures/native-tools.json"))
+        let mut tools: Vec<Value> = serde_json::from_str(&local(include_str!("../fixtures/native-tools.json")))
             .expect("native tools");
         let ask = tools.iter_mut().find(|tool| tool["name"] == "ask_person").expect("ask_person");
         ask["inputSchema"]["properties"]["video"] = asked_video();
@@ -369,7 +370,7 @@ pub fn native_tools() -> &'static Vec<Value> {
                 "layerId": {"type": "string", "minLength": 1, "description": "The linked SVG group's layer ID."}
             }, "required": ["layerId"], "additionalProperties": false}
         }));
-        tools.push(serde_json::from_str(include_str!("../fixtures/effect-lab-native-tool.json"))
+        tools.push(serde_json::from_str(&local(include_str!("../fixtures/effect-lab-native-tool.json")))
             .expect("native effect lab tool"));
         tools
     })
@@ -393,7 +394,7 @@ fn asked_video() -> Value {
 }
 fn speed_catalog() -> &'static Value {
     static SPEED: OnceLock<Value> = OnceLock::new();
-    SPEED.get_or_init(|| serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json"))
+    SPEED.get_or_init(|| serde_json::from_str(&local(include_str!("../fixtures/mcp-speed-catalog.json")))
         .expect("MCP speed catalog"))
 }
 pub fn permits(subset: &str, name: &str) -> bool {
@@ -710,16 +711,16 @@ pub fn backing(name: &str) -> &'static str {
             "workspace editing state and external workspace Undo/Redo continuation host"
         }
         "get_workspace_state" => {
-            "macOS shell viewport, renderer diagnostics, projects-screen state and full extension-health records"
+            here!("macOS shell viewport, renderer diagnostics, projects-screen state and full extension-health records", "shell viewport, renderer diagnostics, projects-screen state and full extension-health records")
         }
         "capture_panel" => {
-            "macOS registered panel renderer, encoded pixels and stable capture target validation"
+            here!("macOS registered panel renderer, encoded pixels and stable capture target validation", "registered panel renderer, encoded pixels and stable capture target validation")
         }
         "computer_use_panel" => {
-            "macOS panel input/capture host, observed pixel bounds and stable target validation"
+            here!("macOS panel input/capture host, observed pixel bounds and stable target validation", "panel input/capture host, observed pixel bounds and stable target validation")
         }
         "open_panel" | "get_panel_state" | "interact_panel" => {
-            "macOS shell/remote-DOM panel host, fresh semantic refs and stable element IDs"
+            here!("macOS shell/remote-DOM panel host, fresh semantic refs and stable element IDs", "shell/remote-DOM panel host, fresh semantic refs and stable element IDs")
         }
         n if crate::sharing::TOOLS.contains(&n) => {
             "the app's project history and the signed-in account's cloud"

@@ -11,6 +11,7 @@ mod owner_page;
 mod publish_page;
 #[path = "store_readme.rs"]
 mod readme;
+use pm_environment::words::HERE;
 use pm_services::store::SourceChange;
 use publish_page::{PublishPage, PublishPhase};
 
@@ -2077,7 +2078,7 @@ pub(crate) fn replace_words(
 /// this Mac: it would replace that one, which is never done unasked.
 pub(crate) fn local_clash_text(name: &str, local: &str) -> String {
     format!(
-        "{name} can’t be installed beside the {local} you made on this Mac. Delete yours in Settings › Mods & Extensions first."
+        "{name} can’t be installed beside the {local} you made on {HERE}. Delete yours in Settings › Mods & Extensions first."
     )
 }
 /// "Forked from" as people read it: the original's name (the link to its

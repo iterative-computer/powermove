@@ -2,6 +2,7 @@
 //! show of each open one ([`Status`]), and the push, pull and look they ask
 //! for. The work itself is `pm_cloud_client::shared`, off the main thread;
 //! one thing at a time per project.
+use pm_environment::here;
 use crate::{
     collab::{
         agent::{self, Link},
@@ -1199,7 +1200,7 @@ impl pm_mcp::sharing::Sharing for ForAgents {
         }
         if tool == "library_sync" {
             let library = wanted(Wanted::Library).ok_or_else(|| {
-                pm_mcp::Error::invalid("Keeping the Library on all Macs needs a signed-in account.")
+                pm_mcp::Error::invalid(here!("Keeping the Library on all Macs needs a signed-in account."))
             })?;
             return crate::library_sync::for_agent(library, args);
         }

@@ -1427,6 +1427,7 @@ fn internal_project_or_full_access_run_does_not_downgrade_when_passing_editor_ac
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "pinned in the Mac's words; elsewhere the catalog has others")]
 fn served_catalog_output_is_pinned_for_every_client_kind() {
     use pm_mcp::transport::ToolConnection;
     let f = Fixture::new();

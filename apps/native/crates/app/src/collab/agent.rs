@@ -2,6 +2,7 @@
 //! read, and what it may only prepare. [`ask`] opens the sheet the person
 //! would open themselves, filled in, and hears through [`Told`] what they did
 //! with it: nothing here answers one.
+use pm_environment::words::{COMPUTER, HERE};
 use super::{
     ask_render,
     extensions::called,
@@ -503,7 +504,7 @@ impl Request<'_> {
                 let (takes, id, workspace) = (what == "takeExtension", self.text("extension")?, self.workspace()?);
                 let together = self.request["together"] == true;
                 let asks = match takes {
-                    true => format!("Use {} “{}” on this Mac", super::whose(&workspace.name), called(&id)),
+                    true => format!("Use {} “{}” on {HERE}", super::whose(&workspace.name), called(&id)),
                     false => format!("Add “{}” to {}", called(&id), workspace.name),
                 };
                 prepared(asks, move |to, cx| match takes {
@@ -595,7 +596,7 @@ impl Request<'_> {
         }
         match &ask_render::lacks(&one, &could)[..] {
             [] => {}
-            files => return Err(format!("{name}’s Mac doesn’t have {}.", render_sheet::listed(files))),
+            files => return Err(format!("{name}’s {COMPUTER} doesn’t have {}.", render_sheet::listed(files))),
         }
         prepared(format!("Ask {name} to render “{}”", project.name), move |to, cx| {
             to.project(cx, |v, told, cx| v.agent_asks_for(one.user.id, name, video, told, cx))
@@ -846,7 +847,7 @@ mod tests {
             (&team, json!({"do": "show"}), "Show Studio"),
             (&own, json!({"do": "library", "on": true}), "Keep your extensions in Robin’s Workspace the same on all your computers"),
             (&team, json!({"do": "library", "on": false}), "Stop syncing Studio’s extensions"),
-            (&own, json!({"do": "takeExtension", "extension": "soft-glow", "workspace": "Studio"}), "Use Studio’s “Soft Glow” on this Mac"),
+            (&own, json!({"do": "takeExtension", "extension": "soft-glow", "workspace": "Studio"}), pm_environment::here!("Use Studio’s “Soft Glow” on this Mac")),
             (&own, json!({"do": "addToWorkspace", "extension": "soft-glow", "workspace": "Studio"}), "Add “Soft Glow” to Studio"),
             (&own, json!({"do": "removeFromWorkspace", "extension": "soft-glow"}), "Remove “Soft Glow” from its workspace"),
         ] {
@@ -878,7 +879,7 @@ mod tests {
             (&own, json!({"do": "join", "invite": fake::id(9)}), "no such invite"),
             (&own, json!({"do": "render", "who": "Ana Reyes"}), "isn’t shared yet"),
             (&team, json!({"do": "render", "who": "me"}), "no such person to ask"),
-            (&team, json!({"do": "render", "who": "Sam Okafor"}), "Sam Okafor’s Mac doesn’t have “Interview Take 2.mov”"),
+            (&team, json!({"do": "render", "who": "Sam Okafor"}), pm_environment::here!("Sam Okafor’s Mac doesn’t have “Interview Take 2.mov”", "Sam Okafor’s computer doesn’t have “Interview Take 2.mov”")),
             (&team, json!({"do": "render", "who": "kit"}), "hasn’t had Powermove open"),
             (&team, json!({"do": "render", "who": "ana", "video": {"width": 640}}), "custom size"),
             (&own, json!({"do": "yes"}), "isn’t something to ask for"),

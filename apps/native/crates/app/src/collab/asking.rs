@@ -1,4 +1,5 @@
 //! What each question of a push or a pull reads, and what can be said to it.
+use pm_environment::here;
 use super::{
     whose,
     ask_sheet::{Part, Pick, Row, Words},
@@ -88,7 +89,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
         Question::NoSmallCopy(files) => {
             let rows = files.iter().map(|f| Row::new(&f.name, bytes(f.size), "")).collect();
             let mut words = Words::new(
-                "Some Files Stay on This Mac",
+                here!("Some Files Stay on This Mac"),
                 "This workspace takes small copies in place of full-size files, and these have none. Everyone else sees them as missing until you send them the files yourself.",
             )
             .rows("", rows);
@@ -99,7 +100,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
             let rows = fields.iter().map(|f| Row::new(f, "", "")).collect();
             let mut words = Words::new(
                 "Some of This Project Stays Here",
-                "This version of Powermove doesn’t know what these are, so it doesn’t send them. They stay on this Mac, and nobody else has them.",
+                here!("This version of Powermove doesn’t know what these are, so it doesn’t send them. They stay on this Mac, and nobody else has them."),
             )
             .rows("", rows);
             words.yes = Some(("Push the Rest", Some(Say::Reply(Reply::Yes))));
@@ -108,8 +109,8 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
         Question::Lacks(extensions) => {
             let rows = extensions.iter().map(|id| Row::new(called(id), "", "")).collect();
             let mut words = Words::new(
-                "Some Extensions Aren’t on This Mac",
-                "This project uses them, but this Mac can’t send what it doesn’t have, so nobody else will see what they draw. Add them here and push again to send them.",
+                here!("Some Extensions Aren’t on This Mac"),
+                here!("This project uses them, but this Mac can’t send what it doesn’t have, so nobody else will see what they draw. Add them here and push again to send them."),
             )
             .rows("", rows);
             words.yes = Some(("Push Without Them", Some(Say::Reply(Reply::Yes))));
@@ -149,7 +150,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
                 Pick {
                     answer: Say::Reply(Reply::Theirs),
                     title: "Use Theirs".into(),
-                    note: "This project draws with the library’s. Yours stays on this Mac.".into(),
+                    note: here!("This project draws with the library’s. Yours stays on this Mac.").into(),
                 },
                 Pick {
                     answer: Say::Reply(Reply::Merge),
@@ -162,7 +163,7 @@ pub fn words(question: &Question) -> Option<Words<Say>> {
         }
         Question::GuestsRead(exposures) => guests_read(exposures),
         Question::GuestChange { extension, by, guests, brought } => {
-            const ADDED: &str = "It goes into the library, and from then on it runs like any other extension: it can read files and run programs on the Mac of everyone who uses it.";
+            const ADDED: &str = here!("It goes into the library, and from then on it runs like any other extension: it can read files and run programs on the Mac of everyone who uses it.");
             let (whose, name) = (whose(&guests_named(by)), called(extension.id.as_str()));
             // One they brought has no version in the library to go back to.
             let mut words = match brought {
@@ -210,19 +211,19 @@ fn from_here(files: &[FromHere]) -> Words<Say> {
     let row = |file: &FromHere| {
         let at = match &file.path {
             Some(path) => super::shown_path(path),
-            None if file.font => "A font on this Mac".into(),
+            None if file.font => here!("A font on this Mac").into(),
             None => "Among Powermove’s own files".into(),
         };
         Row::new(&file.name, bytes(file.size), at)
     };
     let (title, text) = match one {
         true => (
-            "Share a File from Your Mac?",
-            "The project uses a file on this Mac that wasn’t added to it here. If the project came from someone else, check that this file is yours to share.",
+            here!("Share a File from Your Mac?"),
+            here!("The project uses a file on this Mac that wasn’t added to it here. If the project came from someone else, check that this file is yours to share."),
         ),
         false => (
-            "Share Files from Your Mac?",
-            "The project uses files on this Mac that weren’t added to it here. If the project came from someone else, check that these files are yours to share.",
+            here!("Share Files from Your Mac?"),
+            here!("The project uses files on this Mac that weren’t added to it here. If the project came from someone else, check that these files are yours to share."),
         ),
     };
     let mut words = Words::new(title, text).rows("", files.iter().map(row).collect());
@@ -237,7 +238,7 @@ fn secrets(found: &[Secret]) -> Words<Say> {
         "This Looks Like a Password or a Key",
         match now {
             true => "Nothing was sent. Take it out, or keep it in the extension’s settings, and push again. If it was ever shared, replace it.",
-            false => "Nothing was sent. Only older versions have it: send the latest version alone, and those stay on this Mac.",
+            false => here!("Nothing was sent. Only older versions have it: send the latest version alone, and those stay on this Mac."),
         },
     )
     .rows("", self::found(found));

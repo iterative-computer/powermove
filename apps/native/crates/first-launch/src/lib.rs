@@ -13,6 +13,7 @@ pub mod report;
 pub mod secrets;
 pub mod store_preparation;
 pub mod surfaces;
+use pm_environment::here;
 pub use checkpoint::Checkpoint;
 pub use delta::{
     Conflict, ConflictKind, DeltaPrepared, WaitingFolder, allow_folders, delta, delta_if_changed,
@@ -59,7 +60,7 @@ impl std::error::Error for ProfileRefused {}
 pub struct KeychainDenied;
 impl std::fmt::Display for KeychainDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Keychain access wasn't allowed")
+        f.write_str(here!("Keychain access wasn't allowed"))
     }
 }
 impl std::error::Error for KeychainDenied {}
