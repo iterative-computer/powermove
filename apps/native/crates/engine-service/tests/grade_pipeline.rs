@@ -1031,22 +1031,8 @@ fn a_v1_project_reads_its_video_the_same_from_the_library_and_from_its_file() {
 }
 
 /// A proxy really made from `original` by the app's generator (ProRes Proxy
-/// at full size). The generator's codecs are all a Mac's: elsewhere one with
-/// the same samples and the same tags, as it arrives with a Mac's project.
+/// at full size, and where that isn't made the HEVC or H.264 in its place).
 fn proxy_of(dir: &Path, original: &Path) -> PathBuf {
-    if !cfg!(target_os = "macos") {
-        let proxy = dir.join("proxy.mov");
-        let tags = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
-        let status = std::process::Command::new(ffmpeg_bin())
-            .args(["-v", "error", "-y", "-i"])
-            .arg(original)
-            .args(["-vf", tags, "-pix_fmt", "yuv422p10le", "-c:v", "ffv1"])
-            .arg(&proxy)
-            .status()
-            .unwrap();
-        assert!(status.success(), "ffmpeg wrote the proxy");
-        return proxy;
-    }
     use pm_protocol::priority::{ProxyFormat, ProxySize};
     let codecs = PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin");
     let store = pm_proxy::ProxyStore::open(dir.join("proxies")).unwrap();
