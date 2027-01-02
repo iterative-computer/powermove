@@ -226,7 +226,7 @@ impl Folder {
         })
     }
     fn exchange(&self) -> io::Result<()> {
-        exchange(&self.next(), &self.root)?;
+        exchange(&self.root, &self.next())?;
         sync(&self.aside)?;
         sync(self.root.parent().unwrap_or(&self.root))
     }
@@ -253,8 +253,9 @@ fn beside(aside: &Path) -> Option<Folder> {
     Folder::at(&aside.with_file_name(name))
 }
 
-fn exchange(a: &Path, b: &Path) -> io::Result<()> {
-    let [a, b] = [a, b].map(|path| CString::new(path.as_os_str().as_bytes()));
+/// The folder a person sees goes first, or GNOME Files takes it for moved away.
+fn exchange(seen: &Path, private: &Path) -> io::Result<()> {
+    let [a, b] = [seen, private].map(|path| CString::new(path.as_os_str().as_bytes()));
     let (a, b) = (a?, b?);
     // SAFETY: two paths that outlive the call.
     match unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) } {

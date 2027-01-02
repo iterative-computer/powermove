@@ -1022,7 +1022,8 @@ impl std::fmt::Debug for PublishHooks {
 }
 
 /// `swapFiles`: `Ok(true)` when exchanged, `Ok(false)` when the volume or
-/// platform has no atomic exchange (nothing was moved).
+/// platform has no atomic exchange (nothing was moved). `a` is the project's
+/// name ([`system::exchange`]).
 fn swap_files(a: &Path, b: &Path, hooks: &PublishHooks) -> Result<bool, ProjectIoError> {
     if hooks.no_exchange {
         return Ok(false);
@@ -1033,13 +1034,13 @@ fn swap_files(a: &Path, b: &Path, hooks: &PublishHooks) -> Result<bool, ProjectI
             .as_ref()
             .is_some_and(|weak| weak.load(std::sync::atomic::Ordering::SeqCst))
     {
-        fs::rename(a, b).map_err(|e| io_err(b, e))?;
+        fs::rename(a, b).map_err(|e| io_err(a, e))?;
         return Ok(true);
     }
     match system::exchange(a, b) {
         Ok(()) => Ok(true),
         Err(e) if system::unsupported(&e) => Ok(false),
-        Err(e) => Err(io_err(b, e)),
+        Err(e) => Err(io_err(a, e)),
     }
 }
 
@@ -2250,7 +2251,7 @@ fn publish_now(
         if let Some(hook) = &hooks.before_exchange {
             hook(destination);
         }
-        match swap_files(&temp.path, destination, hooks) {
+        match swap_files(destination, &temp.path, hooks) {
             Ok(true) => true,
             // Proven a moment ago and refused now: the other route, and
             // nothing proven is relied on again.

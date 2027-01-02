@@ -675,17 +675,20 @@ fn publish(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Result<Option<Pa
     use libc::{RENAME_EXCHANGE as SWAP, RENAME_NOREPLACE as EXCLUSIVE, renameat2 as rename_at};
     #[cfg(target_os = "macos")]
     use libc::{RENAME_EXCL as EXCLUSIVE, RENAME_SWAP as SWAP, renameatx_np as rename_at};
+    // In an exchange the settings go first, or GNOME Files takes them for
+    // moved away.
+    let (from, to, flag) = if before.is_some() {
+        (&dest, &src, SWAP)
+    } else {
+        (&src, &dest, EXCLUSIVE)
+    };
     let result = unsafe {
         rename_at(
             parent.as_raw_fd(),
-            src.as_ptr(),
+            from.as_ptr(),
             parent.as_raw_fd(),
-            dest.as_ptr(),
-            if before.is_some() {
-                SWAP
-            } else {
-                EXCLUSIVE
-            },
+            to.as_ptr(),
+            flag,
         )
     };
     if result != 0 {

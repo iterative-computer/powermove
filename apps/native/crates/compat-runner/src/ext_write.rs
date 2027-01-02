@@ -190,9 +190,10 @@ fn rename_with(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<(
         Err(std::io::Error::last_os_error())
     }
 }
-/// `a` and `b` trade names in one step: nobody sees either name missing.
-pub(crate) fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
-    rename_with(a, b, SWAP)
+/// The two trade names in one step: nobody sees either name missing. The one
+/// a person sees goes first, or GNOME Files takes it for moved away.
+pub(crate) fn exchange(seen: &Path, private: &Path) -> std::io::Result<()> {
+    rename_with(seen, private, SWAP)
 }
 
 /// Where a test stops a write as a crash would: nothing after it runs, not
@@ -677,7 +678,7 @@ impl Place {
         }
         match (&self.staged, self.old) {
             (Some(staged), Some(_)) => {
-                exchange(staged, &target)?;
+                exchange(&target, staged)?;
                 if killed("exchanged") {
                     return Err(std::io::Error::other(KILLED));
                 }
@@ -722,7 +723,7 @@ impl Place {
                 .flatten()
                 .find(|p| old.is_some() && identity(p) == old);
             match old_at {
-                Some(old_at) => exchange(old_at, &target)?,
+                Some(old_at) => exchange(&target, old_at)?,
                 None if old.is_some() => {
                     return Err(std::io::Error::other(format!(
                         "the folder {} replaced is missing; both are kept for recovery",
@@ -768,7 +769,7 @@ impl Place {
                 if identity(&target) != new && identity(staged) == new =>
             {
                 if identity(&target).is_some() {
-                    exchange(staged, &target)?;
+                    exchange(&target, staged)?;
                 } else {
                     fs::rename(staged, &target)?;
                 }

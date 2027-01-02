@@ -2578,6 +2578,33 @@ fn what_a_volume_does_is_proven_by_every_save_not_remembered_from_an_earlier_one
     assert_eq!(fs::read(&kept).unwrap(), b"version B");
     assert_eq!(saved_name(&file).as_deref(), Some("Three"));
 }
+/// The volume proves that it exchanges and then, for the save's own files,
+/// only renames. The save fails and nothing is lost: the version it was to
+/// replace is kept beside the project, and the session keeps its work.
+#[test]
+fn a_volume_that_only_renames_after_its_proof_loses_no_version() {
+    let dir = common::TempDir::new("lies-later");
+    fs::create_dir_all(dir.path("job")).unwrap();
+    let file = dir.path("job/cut.pmv");
+    fs::copy(common::ts_fixture("fresh.pmv"), &file).unwrap();
+    let before = fs::read(&file).unwrap();
+    let mut k = kernel(&dir.path("native"));
+    let (session, _) = open_file(&mut k, &file);
+    let weak = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lies = weak.clone();
+    k.set_publish_hooks(pm_kernel::project_io::PublishHooks {
+        weak_exchange: Some(weak),
+        before_exchange: Some(std::sync::Arc::new(move |_| {
+            lies.store(true, std::sync::atomic::Ordering::SeqCst)
+        })),
+        ..Default::default()
+    });
+    rename_comp(&mut k, "P", "Two");
+    let plan = k.prepare_session_save(session, None, false).unwrap();
+    k.finish_session_save(plan.run())
+        .expect_err("the new version did not reach the project's name");
+    assert_eq!(retained_version(&file), before);
+}
 /// Two copies of the app on one Mac (the shipped app and a development
 /// build, or two profiles) never write one project file: the lock that
 /// excludes them is the user's, not a profile's. The second opens the

@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use system::{host_id, started_of, uncollected};
 
-/// Exchanges two names atomically.
-pub(crate) fn exchange(a: &Path, b: &Path) -> io::Result<()> {
-    rename(a, b, system::EXCHANGE)
+/// Exchanges two names atomically. The one a person sees goes first: a file
+/// manager is told of two moves, and the second has to be the one to it, or
+/// it takes the file for moved away (GNOME Files).
+pub(crate) fn exchange(seen: &Path, private: &Path) -> io::Result<()> {
+    rename(seen, private, system::EXCHANGE)
 }
 
 /// Renames only when nothing holds the new name.
@@ -279,5 +281,43 @@ mod system {
     pub(crate) fn uncollected(pid: u32) -> bool {
         stat_of(pid)
             .is_some_and(|fields| matches!(fields.first().map(String::as_str), Some("Z" | "X")))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// What GNOME Files goes by: after an exchange the last thing said about
+    /// the file a person sees is that it was moved there.
+    #[test]
+    fn the_last_event_of_an_exchange_brings_the_seen_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let [seen, private] = ["cut.pmv", ".cut.pmv.tmp"].map(|name| dir.path().join(name));
+        std::fs::write(&seen, "old").unwrap();
+        std::fs::write(&private, "new").unwrap();
+        let path = c_path(dir.path()).unwrap();
+        // SAFETY: a path that outlives the call; the handle is closed below.
+        let watch = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        // SAFETY: as above.
+        unsafe { libc::inotify_add_watch(watch, path.as_ptr(), libc::IN_MOVE) };
+        exchange(&seen, &private).unwrap();
+        let mut bytes = [0u8; 4096];
+        // SAFETY: reads at most the buffer's length, then closes the handle.
+        let read = unsafe { libc::read(watch, bytes.as_mut_ptr().cast(), bytes.len()) };
+        // SAFETY: as above.
+        unsafe { libc::close(watch) };
+        let mut events = &bytes[..usize::try_from(read).unwrap()];
+        let mut last = 0;
+        while let [_, _, _, _, a, b, c, d, _, _, _, _, e, f, g, h, rest @ ..] = events {
+            let (name, next) = rest.split_at(u32::from_ne_bytes([*e, *f, *g, *h]) as usize);
+            if name.split(|b| *b == 0).next() == Some(b"cut.pmv") {
+                last = u32::from_ne_bytes([*a, *b, *c, *d]);
+            }
+            events = next;
+        }
+        assert_eq!(last, libc::IN_MOVED_TO);
+        assert_eq!(std::fs::read(&seen).unwrap(), b"new");
+        assert_eq!(std::fs::read(&private).unwrap(), b"old");
     }
 }

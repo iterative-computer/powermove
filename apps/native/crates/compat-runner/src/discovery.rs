@@ -177,7 +177,7 @@ mod tests {
         }
         let opened = open_folder(&store).unwrap();
         assert!(read_in(&opened, "manifest.json").is_some());
-        crate::ext_write::exchange(&store, &local).unwrap();
+        crate::ext_write::exchange(&local, &store).unwrap();
         let marker = read_in(&opened, crate::store_host::STORE_MARKER)
             .unwrap()
             .unwrap();
