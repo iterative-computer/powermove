@@ -1241,10 +1241,14 @@ pub struct Viewer {
 }
 /// A view's end of [`Viewer::desired_playing`]: a view that goes stops.
 #[derive(Default)]
-struct Playing(Arc<std::sync::atomic::AtomicBool>);
+struct Playing(Arc<std::sync::atomic::AtomicBool>, Option<memory::Busy>);
 impl Playing {
-    fn follow(&self, rate: pm_protocol::common::PlaybackRate) {
-        self.0.store(rate.num != 0, std::sync::atomic::Ordering::Release);
+    fn follow(&mut self, rate: pm_protocol::common::PlaybackRate) {
+        let playing = rate.num != 0;
+        self.0.store(playing, std::sync::atomic::Ordering::Release);
+        if playing != self.1.is_some() {
+            self.1 = playing.then(memory::busy);
+        }
     }
 }
 impl Drop for Playing {

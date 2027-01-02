@@ -4876,6 +4876,7 @@ impl Render for GizmoSurface {
                 s.studio_fly_modifiers(event.modifiers);
             }))
             .cursor(self.cursor)
+            .children(self.text_field())
             .children(svg_drop)
             .on_drag_over::<ExternalPaths>(move |style, paths, _, _| {
                 if crate::svg_drop::filename(paths).is_some() {
