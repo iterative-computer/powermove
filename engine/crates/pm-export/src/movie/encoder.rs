@@ -65,7 +65,7 @@ unsafe impl Send for Encoder {}
 // setup and teardown only. Encoding itself stays independent.
 fn vulkan_setup(backend: Backend) -> Option<std::sync::MutexGuard<'static, ()>> {
     static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    matches!(backend, Backend::Vulkan(_)).then(|| SETUP.lock().unwrap())
+    matches!(backend, Backend::Vulkan(_)).then(|| SETUP.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 impl Drop for Encoder {

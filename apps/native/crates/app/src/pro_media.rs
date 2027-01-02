@@ -159,7 +159,7 @@ impl Preferences {
                 "media.proxySize",
                 "Proxy Size",
                 if cfg!(target_os = "linux") {
-                    "Automatic fits within HD. The processor makes 8-bit H.264 proxies up to 1080p."
+                    "Automatic fits within HD. Without a video encoder on the graphics card, proxies are 8-bit H.264, up to 1080p."
                 } else {
                     "Automatic is half the original's height, never below 540p."
                 },
