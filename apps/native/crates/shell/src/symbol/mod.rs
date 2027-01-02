@@ -12,6 +12,12 @@ use mac::system;
 mod elsewhere;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use elsewhere::glyph as elsewhere;
+/// Whether a symbol somebody names has a picture here, where there are fewer
+/// than the Mac has.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn pictured(name: &str) -> bool {
+    crate::icons::glyph(name).is_some() || elsewhere(name).is_some()
+}
 /// Only the bundled glyphs are drawn off the Mac.
 #[cfg(not(target_os = "macos"))]
 fn system(_: &str, _: f32, _: Weight, _: u32, _: f32) -> Option<Arc<RenderImage>> {

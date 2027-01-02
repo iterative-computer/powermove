@@ -1725,7 +1725,7 @@ impl ControlInventory {
     /// Returns the complete truthful catalog of real Powermove controls and
     /// protected surfaces.
     pub fn catalog() -> Self {
-        let controls = vec![
+        let mut controls = vec![
             // AppKit toolbar
             inv("toolbar.tools", "appkit", "segmented", "toolbar", "Main editor tool selector segmented control", true, true),
             inv("toolbar.add", "appkit", "menuButton", "toolbar", "Add layer / media pull-down menu button", true, true),
@@ -1811,6 +1811,13 @@ impl ControlInventory {
             inv("webkit.menu", "webkit-compat", "menu", "webkit", "WebKit compat host menu surface", true, true),
             inv("webkit.modal", "webkit-compat", "popover", "webkit", "WebKit compat host modal sheet", true, true),
         ];
+
+        // Elsewhere GPUI draws the bar and its glass.
+        if cfg!(not(target_os = "macos")) {
+            for control in controls.iter_mut().filter(|c| c.id.starts_with("toolbar.") || c.id == "glass.toolbar") {
+                control.backend = "gpui-toolbar".into();
+            }
+        }
 
         let protected = vec![
             prot("toolbar.settings", SETTINGS_PROTECTED_REASON),

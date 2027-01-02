@@ -162,7 +162,7 @@ pub(crate) fn glyph(name: &str) -> Option<Glyph> {
         "repeat" => g(lines!(r#"<path d="M11 1.25 13.5 3.75 11 6.25M13.25 3.75H5a3 3 0 0 0-3 3v.75M5 14.75 2.5 12.25 5 9.75M2.75 12.25H11a3 3 0 0 0 3-3V8.5"/>"#)),
 
         "sidebar.left" | "sidebar.leading" => g(lines!(r#"<rect x="1.25" y="2.25" width="13.5" height="11.5" rx="2.5"/><path d="M6 2.5v11"/>"#)),
-        "sidebar.trailing" => Glyph { mirror: true, ..glyph("sidebar.left")? },
+        "sidebar.right" | "sidebar.trailing" => Glyph { mirror: true, ..glyph("sidebar.left")? },
         "rectangle.split.2x1" => g(lines!(r#"<rect x="1.25" y="2.25" width="13.5" height="11.5" rx="2.5"/><path d="M8 2.5v11"/>"#)),
         "rectangle.3.group" => g(lines!(r#"<g fill="black" stroke="none"><rect x="1" y="2" width="6" height="12" rx="1.5"/><rect x="9" y="2" width="6" height="5" rx="1.5"/><rect x="9" y="9" width="6" height="5" rx="1.5"/></g>"#)),
         "rectangle.on.rectangle" => g(lines!(r#"<rect x="4.25" y="1.75" width="10.5" height="8" rx="2"/><path d="M1.25 6.5v5.25a2.5 2.5 0 0 0 2.5 2.5h7.75"/>"#)),

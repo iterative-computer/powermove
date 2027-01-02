@@ -704,7 +704,7 @@ pub(super) fn toolbar_order(mods: &[ExtensionToolbarMod]) -> Vec<&'static str> {
         .collect()
 }
 /// Layer 1: a window toolbar item contributed by a v4 extension.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionToolbarItem {
     pub id: String,
     pub label: String,
