@@ -382,6 +382,116 @@ fn only_recover_shows_a_project_never_saved() {
 
 /// The app dies while a card shows the project as it was before an agent's
 /// turn: the work comes back, not what the card showed.
+/// Library project "p", closed, its row marked as never used and its date
+/// long ago: what a build that kept the mark through Recover left.
+fn left_hidden(root: &TempDir, project: Value, edit: impl FnOnce(&mut Kernel)) {
+    let mut k = kernel(&root.0);
+    let source = SessionSource::New(project);
+    let ShellReply::Opened { session, .. } =
+        k.shell(ShellCall::Open { id: "p".into(), source, electron_profile: None }).unwrap()
+    else {
+        panic!("not opened")
+    };
+    edit(&mut k);
+    k.shell(ShellCall::Save(session.clone())).unwrap();
+    k.shell(ShellCall::Close(session)).unwrap();
+    k.shell(ShellCall::PrepareQuit).unwrap();
+    drop(k);
+    for key in ["projects", "projectMeta.p"] {
+        let path = root.0.join(format!("store/{key}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let marked = if key == "projects" { &mut value[0] } else { &mut value };
+        assert!(marked.is_object(), "{key}: {marked}");
+        marked["unsavedNew"] = true.into();
+        if key == "projects" {
+            marked["at"] = 1000.into();
+        }
+        std::fs::write(&path, value.to_string()).unwrap();
+    }
+    assert!(hidden(root, "p"));
+}
+fn at(root: &TempDir) -> f64 {
+    LibraryStore::open(&root.0).projects().unwrap()[0].at.unwrap()
+}
+/// The app starts, `before` happens in it, then it looks at what Home leaves
+/// out. Whether Home has something new.
+fn start(root: &TempDir, before: impl FnOnce(&KernelHandle)) -> bool {
+    let actor = KernelActor::spawn(config(&root.0));
+    let k = actor.handle();
+    let profile = root.0.clone();
+    k.shell(ShellCall::AttachLibrary { profile, format: DiskFormat::V1_2, electron_profile: None })
+        .wait()
+        .unwrap()
+        .unwrap();
+    before(&k);
+    let shown = k.show_hidden_work(&root.0).unwrap();
+    assert!(!k.show_hidden_work(&root.0).unwrap(), "nothing is left to show");
+    actor.shutdown();
+    shown
+}
+fn with(key: &str, item: &str) -> Value {
+    let mut project = value();
+    let Value::Object(map) = &mut project else { unreachable!() };
+    map.insert(key, pm_model::json::parse(item).unwrap());
+    project
+}
+
+/// Work an earlier build hid shows on Home at the next start, where its edit
+/// date puts it. A project nobody touched stays out.
+#[test]
+fn work_hidden_earlier_shows_on_home_at_the_next_start() {
+    let layer = r##"[{"id":"l","name":"Box","type":"rect","start":0,"dur":1}]"##;
+    let asset = r#"{"a":{"id":"a","name":"a.png","kind":"image"}}"#;
+    for (what, project, edited, shows) in [
+        ("blank", value(), false, false),
+        ("a layer", with("layers", layer), false, true),
+        ("only an asset", with("assets", asset), false, true),
+        ("only a changed setting", value(), true, true),
+    ] {
+        let root = TempDir::new("hidden-work");
+        left_hidden(&root, project, |k| {
+            if edited {
+                widen(k, "p", 640.);
+            }
+        });
+        let body = std::fs::read(root.0.join("store/project.p.json")).unwrap();
+        assert_eq!(start(&root, |_| {}), shows, "{what}");
+        assert_eq!(hidden(&root, "p"), !shows, "{what}");
+        assert_eq!(at(&root), 1000., "{what}");
+        assert_eq!(std::fs::read(root.0.join("store/project.p.json")).unwrap(), body, "{what}");
+        assert!(!start(&root, |_| {}), "{what}: once");
+    }
+}
+
+/// A project a window has open, or with work its next open offers to
+/// recover, keeps its mark: those ways say themselves when it shows.
+#[test]
+fn hidden_work_that_is_open_or_unrecovered_is_left_alone() {
+    let root = TempDir::new("hidden-open");
+    left_hidden(&root, value(), |k| widen(k, "p", 640.));
+    let opened = start(&root, |k| {
+        let source = SessionSource::Library { profile: root.0.clone(), project: "p".into() };
+        let reply = k
+            .shell(ShellCall::PrepareOpen { id: "p".into(), source, electron_profile: None })
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, ShellReply::Opened { .. }), "{reply:?}");
+    });
+    assert!(!opened);
+    assert!(hidden(&root, "p"));
+
+    let root = TempDir::new("hidden-journal");
+    new_edited_and_killed(&root, false);
+    assert!(!start(&root, |_| {}));
+    assert!(hidden(&root, "p"));
+    let mut k = kernel(&root.0);
+    let (_, asked) = open_p(&mut k, &root, RecoveryDecision::Recover);
+    assert!(asked, "the work is still offered");
+    assert!(!hidden(&root, "p"));
+}
+
 #[test]
 fn a_crash_during_a_preview_brings_back_the_work_and_not_the_preview() {
     for ended in [false, true] {

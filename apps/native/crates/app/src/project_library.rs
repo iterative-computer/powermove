@@ -378,17 +378,7 @@ impl ProjectLibrary {
         // v1's `projects:open` repainted them.
         if busy && !self.controller.busy() {
             let me = cx.entity_id();
-            cx.defer(move |cx| {
-                for editor in crate::entry::editors(cx) {
-                    let library = editor.read(cx).library.clone();
-                    if let Some(library) = library.filter(|l| l.entity_id() != me) {
-                        library.update(cx, |v, cx| {
-                            let _ = v.controller.refresh();
-                            v.pump(cx);
-                        });
-                    }
-                }
-            });
+            cx.defer(move |cx| refresh_homes(Some(me), cx));
         }
         if self.controller.opening().is_some() {
             self.notice = None;
@@ -3334,6 +3324,37 @@ impl ProjectLibrary {
             )
             .into_any_element()
     }
+}
+/// Every window's Home reads the library again, except `except`'s.
+fn refresh_homes(except: Option<EntityId>, cx: &mut App) {
+    for editor in crate::entry::editors(cx) {
+        let library = editor.read(cx).library.clone();
+        if let Some(library) = library.filter(|l| Some(l.entity_id()) != except) {
+            library.update(cx, |v, cx| {
+                let _ = v.controller.refresh();
+                v.pump(cx);
+            });
+        }
+    }
+}
+/// Once per launch, with the library open: work Home left out shows there
+/// (`KernelHandle::show_hidden_work`). It starts behind the first window, off
+/// the main thread, and nothing waits for it.
+pub fn show_hidden_work(kernel: pm_kernel::KernelHandle, profile: PathBuf, cx: &mut App) {
+    cx.defer(move |cx| {
+        let looked = cx.background_executor().spawn(async move {
+            kernel.show_hidden_work(&profile).unwrap_or_else(|error| {
+                eprintln!("Project Library: looking for hidden work stopped: {error}");
+                false
+            })
+        });
+        cx.spawn(async move |cx| {
+            if looked.await {
+                cx.update(|cx| refresh_homes(None, cx));
+            }
+        })
+        .detach();
+    });
 }
 /// What dropping `paths` on Home does.
 fn drop_label(paths: &[PathBuf]) -> String {

@@ -852,6 +852,7 @@ fn run_app() -> Result<()> {
     let electron = plan.electron();
     let gate = first_run::gate(plan, handle.clone(), tools, server.clone());
     let settings = handle.clone();
+    let library = profile.clone();
     let gate: pm_shell::Gate = Box::new(move |finish, cx| {
         // The interface's own faces, before a window draws a word.
         #[cfg(target_os = "linux")]
@@ -868,7 +869,9 @@ fn run_app() -> Result<()> {
         // before any window is restored. The setting is there only now that
         // the library is open.
         let settings = settings.clone();
+        let library = library.clone();
         let finish: pm_shell::Finish = Rc::new(move |cx| {
+            project_library::show_hidden_work(settings.clone(), library.clone(), cx);
             pm_shell::set_tabs_mode(tabs::setting(&settings));
             finish(cx)
         });

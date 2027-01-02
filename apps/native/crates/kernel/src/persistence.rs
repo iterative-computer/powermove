@@ -355,6 +355,25 @@ impl LibraryWriter {
         }
         Ok(false)
     }
+    /// Home shows these projects it left out (`unsavedNew`): their rows keep
+    /// their place and their date.
+    pub fn show_entries(&self, ids: &[String]) -> Result<(), LibraryError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut rows = self.rows("projects")?;
+        let mut writes = vec![];
+        for id in ids {
+            sync_unsaved_new_flag(id, false, &mut rows);
+            let key = format!("projectMeta.{id}");
+            if let Some(Value::Object(mut meta)) = self.store.read(&key)? {
+                meta.remove("unsavedNew");
+                writes.push((key, Some(Value::Object(meta))));
+            }
+        }
+        writes.push(("projects".into(), Some(Value::Array(rows))));
+        self.batch(writes)
+    }
     /// The entry of a project whose body is its `.pmv` file: the row and the
     /// metadata that names the file, never a second copy of the project.
     /// `summary` holds the row's `name`, `w` and `h`.
