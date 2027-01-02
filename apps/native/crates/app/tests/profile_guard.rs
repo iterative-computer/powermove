@@ -14,6 +14,8 @@ fn run(home: &Path, args: &[&std::ffi::OsStr]) -> (i32, String) {
         .env_clear()
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
+        // On Linux a build finds its libraries by this.
+        .envs(std::env::var_os("LD_LIBRARY_PATH").map(|dirs| ("LD_LIBRARY_PATH", dirs)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -62,9 +64,8 @@ fn a_development_build_started_bare_opens_nothing() {
 
     // Named, but the product's own profile (it does not exist yet: still
     // nothing is made).
-    let product = home
-        .path()
-        .join("Library/Application Support/com.zellzoi.powermove.native-beta");
+    let data = if cfg!(target_os = "macos") { "Library/Application Support" } else { ".local/share" };
+    let product = home.path().join(data).join(pm_environment::PRODUCTION_PROFILE);
     let (code, stderr) = run(home.path(), &["--profile".as_ref(), product.as_os_str()]);
     assert_eq!(code, 64, "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");

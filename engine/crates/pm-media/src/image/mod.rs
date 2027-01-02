@@ -416,6 +416,16 @@ pub fn animation(path: &Path) -> Result<Option<Animation>> {
     }
 }
 
+/// [`imageio::decoded_bytes_estimate`] of the preview
+/// [`imageio::read_preview`] makes at `edge` (its longest side), never more
+/// than the whole image's.
+pub fn preview_bytes_estimate(path: &Path, edge: u32) -> Result<usize> {
+    let whole = imageio::decoded_bytes_estimate(path)?;
+    let (w, h) = imageio::pixel_size(path)?;
+    let ratio = (f64::from(edge) / f64::from(w.max(h).max(1))).min(1.0);
+    Ok((whole as f64 * ratio * ratio).ceil() as usize)
+}
+
 /// Packed RGBA samples ready to place in pool memory.
 pub enum Rgba<'a> {
     U8(&'a [u8]),
@@ -427,15 +437,23 @@ pub enum Rgba<'a> {
 /// The samples of a packed RGBA frame as 0..1 RGBA (integers over their
 /// maximum code; floats as stored).
 pub fn rgba_unit(f: &DecodedFrame) -> Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(f.format.width * f.format.height * 4);
+    rgba_rows(f, |row| out.extend_from_slice(row))?;
+    Ok(out)
+}
+
+/// [`rgba_unit`] a row at a time, from the top.
+fn rgba_rows(f: &DecodedFrame, mut each: impl FnMut(&[f32])) -> Result<()> {
     let (w, h) = (f.format.width, f.format.height);
     let format = f.format.planes[0].format;
     let max = ((1u32 << f.format.bits.clamp(1, 16)) - 1) as f32;
     f.with_planes(|pl| {
         let p = &pl[0];
-        let mut out = Vec::with_capacity(w * h * 4);
+        let mut out = Vec::with_capacity(w * 4);
         for y in 0..h {
             // SAFETY: the plane holds `height` rows of `stride` bytes.
             let row = |n: usize| unsafe { std::slice::from_raw_parts(p.ptr.add(y * p.stride), n) };
+            out.clear();
             match format {
                 PlaneFormat::Rgba8 => out.extend(row(w * 4).iter().map(|&v| f32::from(v) / max)),
                 PlaneFormat::Rgba16 => out.extend(
@@ -454,8 +472,8 @@ pub fn rgba_unit(f: &DecodedFrame) -> Result<Vec<f32>> {
                         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
                 ),
             }
+            each(&out);
         }
-        out
     })
 }
 
