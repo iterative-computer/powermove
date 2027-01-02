@@ -29,6 +29,12 @@ pub(crate) use coretext::accepts;
 #[cfg(all(target_os = "macos", feature = "system"))]
 pub use coretext::{CoreTextRegistry, installed_family_axes};
 
+/// The registry of the system this is built for.
+#[cfg(all(target_os = "macos", feature = "system"))]
+pub type NativeRegistry = CoreTextRegistry;
+#[cfg(all(target_os = "linux", feature = "system"))]
+pub type NativeRegistry = LinuxRegistry;
+
 use crate::font::{FontDesc, WebDescriptors};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
