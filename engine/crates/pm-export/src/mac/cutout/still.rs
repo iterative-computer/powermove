@@ -69,12 +69,49 @@ pub fn cut_out_still(
 
 /// A still, upright, as straight RGBA in the encoding its file stores.
 struct Picture {
-    rgba: Vec<f32>,
+    rgba: Codes,
     w: usize,
     h: usize,
-    /// More than eight bits a sample.
-    deep: bool,
     color: ImageColor,
+}
+
+/// The samples at the depth the cutout is written with: a large photo would
+/// take gigabytes as floats.
+enum Codes {
+    Eight(Vec<u8>),
+    /// For more than eight bits a sample.
+    Sixteen(Vec<u16>),
+}
+
+impl Codes {
+    fn push(&mut self, samples: &[f32]) {
+        let code = |v: f32, max: f32| v.clamp(0.0, 1.0).mul_add(max, 0.5);
+        match self {
+            Self::Eight(codes) => codes.extend(samples.iter().map(|&v| code(v, 255.0) as u8)),
+            Self::Sixteen(codes) => codes.extend(samples.iter().map(|&v| code(v, 65535.0) as u16)),
+        }
+    }
+
+    fn oriented(self, w: usize, h: usize, orientation: u8) -> (Self, usize, usize) {
+        match self {
+            Self::Eight(codes) => {
+                let (codes, w, h) = image::orient(&codes, w, h, 4, orientation);
+                (Self::Eight(codes), w, h)
+            }
+            Self::Sixteen(codes) => {
+                let (codes, w, h) = image::orient(&codes, w, h, 4, orientation);
+                (Self::Sixteen(codes), w, h)
+            }
+        }
+    }
+
+    /// Sample `i` from 0 to 1.
+    fn unit(&self, i: usize) -> f32 {
+        match self {
+            Self::Eight(codes) => f32::from(codes[i]) / 255.0,
+            Self::Sixteen(codes) => f32::from(codes[i]) / 65535.0,
+        }
+    }
 }
 
 impl Picture {
@@ -89,11 +126,6 @@ impl Picture {
     }
 
     fn of(still: &StillImage, interp: &Interpretation) -> Result<Self, Error> {
-        let mut rgba = imageio::rgba_unit(&still.frame).map_err(|e| fail("reading the image", e))?;
-        let (mut w, mut h) = (still.frame.format.width, still.frame.format.height);
-        if !still.oriented {
-            (rgba, w, h) = image::orient(&rgba, w, h, 4, still.orientation);
-        }
         // A picture without alpha is opaque whatever was chosen for it.
         let alpha = match interp.alpha.filter(|_| still.color.alpha != AlphaMode::Opaque) {
             None => still.color.alpha,
@@ -108,50 +140,65 @@ impl Picture {
             AlphaMode::PremultipliedWithColor { matte } => matte.map(|v| v as f32),
             _ => [0.0; 3],
         };
-        for px in rgba.chunks_exact_mut(4) {
-            match alpha {
-                AlphaMode::Opaque => px[3] = 1.0,
-                AlphaMode::Straight => {}
-                _ if px[3] > 0.0 => {
-                    let a = px[3];
-                    px[..3].iter_mut().zip(matte).for_each(|(v, m)| *v = (*v - m * (1.0 - a)) / a);
-                }
-                _ => {}
-            }
-        }
         let mut color = still.color.clone();
         // Converted to linear light as it was read; the profile is spent.
         let converted = color.icc_class == Some(IccClass::ConvertedToSrgb);
+        let widened = converted && interp.primaries.is_none() && interp.transfer.is_none();
         if converted {
             (color.icc, color.icc_class) = (None, None);
-            if interp.primaries.is_none() && interp.transfer.is_none() {
-                for px in rgba.chunks_exact_mut(4) {
+        }
+        if widened {
+            color.chromaticities = Some(BT2020);
+        }
+        // A curve chosen for the samples is read into them as they are.
+        let linear = color.transfer == Transfer::Linear
+            && color.icc.is_none()
+            && color.cicp.is_none()
+            && interp.transfer.is_none();
+        if linear {
+            color.gamma = Some(GAMMA);
+        }
+        let (mut w, mut h) = (still.frame.format.width, still.frame.format.height);
+        let mut rgba = if still.float || still.bit_depth > 8 {
+            Codes::Sixteen(Vec::with_capacity(w * h * 4))
+        } else {
+            Codes::Eight(Vec::with_capacity(w * h * 4))
+        };
+        let mut too_bright = false;
+        imageio::rgba_unit_rows(&still.frame, |row| {
+            for px in row.chunks_exact_mut(4) {
+                match alpha {
+                    AlphaMode::Opaque => px[3] = 1.0,
+                    AlphaMode::Straight => {}
+                    _ if px[3] > 0.0 => {
+                        let a = px[3];
+                        px[..3].iter_mut().zip(matte).for_each(|(v, m)| *v = (*v - m * (1.0 - a)) / a);
+                    }
+                    _ => {}
+                }
+                if widened {
                     let light = [px[0], px[1], px[2]];
                     for (to, row) in px.iter_mut().zip(TO_2020) {
                         *to = row.iter().zip(light).map(|(m, v)| m * v).sum();
                     }
                 }
-                color.chromaticities = Some(BT2020);
+                if linear {
+                    too_bright |= !converted && px[3] > 0.0 && px[..3].iter().any(|&v| v > WHITE);
+                    px[..3].iter_mut().for_each(|v| *v = v.max(0.0).powf(GAMMA));
+                }
             }
+            rgba.push(row);
+        })
+        .map_err(|e| fail("reading the image", e))?;
+        if too_bright {
+            return Err(Error::InvalidSpec(
+                "this image is brighter than white in places, which a cutout can’t keep".into(),
+            ));
         }
-        // A curve chosen for the samples is read into them as they are.
-        if color.transfer == Transfer::Linear
-            && color.icc.is_none()
-            && color.cicp.is_none()
-            && interp.transfer.is_none()
-        {
-            if !converted
-                && rgba.chunks_exact(4).any(|px| px[3] > 0.0 && px[..3].iter().any(|&v| v > WHITE)) {
-                return Err(Error::InvalidSpec(
-                    "this image is brighter than white in places, which a cutout can’t keep".into(),
-                ));
-            }
-            for px in rgba.chunks_exact_mut(4) {
-                px[..3].iter_mut().for_each(|v| *v = v.max(0.0).powf(GAMMA));
-            }
-            color.gamma = Some(GAMMA);
+        if !still.oriented {
+            (rgba, w, h) = rgba.oriented(w, h, still.orientation);
         }
-        Ok(Self { rgba, w, h, deep: still.float || still.bit_depth > 8, color })
+        Ok(Self { rgba, w, h, color })
     }
 
     /// The picture as Vision looks at it, over black.
@@ -160,11 +207,12 @@ impl Picture {
         let out = Pool::of(kCVPixelFormatType_32BGRA, w as u32, h as u32)?.buffer()?;
         out.with_lock(false, |pb| {
             let (base, stride, _) = PixelBuffer::geometry(pb, false, 0);
-            for (y, from) in self.rgba.chunks_exact(w * 4).enumerate() {
+            for y in 0..h {
                 // SAFETY: the buffer is locked and has `h` rows of `stride` bytes.
                 let row = unsafe { std::slice::from_raw_parts_mut(base.add(y * stride), w * 4) };
-                for (to, px) in row.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
-                    let code = |c: usize| (px[c] * px[3]).clamp(0.0, 1.0).mul_add(255.0, 0.5) as u8;
+                for (x, to) in row.chunks_exact_mut(4).enumerate() {
+                    let px = |c: usize| self.rgba.unit((y * w + x) * 4 + c);
+                    let code = |c: usize| (px(c) * px(3)).clamp(0.0, 1.0).mul_add(255.0, 0.5) as u8;
                     to.copy_from_slice(&[code(2), code(1), code(0), 255]);
                 }
             }
@@ -181,7 +229,10 @@ impl Picture {
         // A gray profile describes gray samples only.
         let gray = self.color.icc.as_ref().is_some_and(|icc| icc.get(16..20) == Some(b"GRAY"));
         info.color_type = if gray { png::ColorType::GrayscaleAlpha } else { png::ColorType::Rgba };
-        info.bit_depth = if self.deep { png::BitDepth::Sixteen } else { png::BitDepth::Eight };
+        info.bit_depth = match self.rgba {
+            Codes::Eight(_) => png::BitDepth::Eight,
+            Codes::Sixteen(_) => png::BitDepth::Sixteen,
+        };
         if self.color.cicp.is_none() {
             info.icc_profile = self.color.icc.as_deref().map(Into::into);
             info.source_gamma = self.color.gamma.map(png::ScaledFloat::new);
@@ -209,19 +260,27 @@ impl Picture {
             writer.write_chunk(png::chunk::ChunkType(*b"mDCV"), &body).map_err(bad)?;
         }
         let samples = if gray { 1 } else { 3 };
-        let mut bytes = Vec::with_capacity(self.w * self.h * (samples + 1) * if self.deep { 2 } else { 1 });
-        for (px, &inside) in self.rgba.chunks_exact(4).zip(mask) {
-            let alpha = px[3] * f32::from(inside) / 255.0;
-            for &v in px[..samples].iter().chain([&alpha]) {
-                let v = v.clamp(0.0, 1.0);
-                if self.deep {
-                    bytes.extend_from_slice(&(v.mul_add(65535.0, 0.5) as u16).to_be_bytes());
-                } else {
-                    bytes.push(v.mul_add(255.0, 0.5) as u8);
+        let mut image = writer.stream_writer().map_err(bad)?;
+        let mut bytes = Vec::new();
+        for (y, mask) in mask.chunks_exact(self.w).enumerate() {
+            bytes.clear();
+            for (x, &inside) in mask.iter().enumerate() {
+                let at = (y * self.w + x) * 4;
+                let alpha = self.rgba.unit(at + 3) * f32::from(inside) / 255.0;
+                match &self.rgba {
+                    Codes::Eight(codes) => {
+                        bytes.extend_from_slice(&codes[at..at + samples]);
+                        bytes.push(alpha.mul_add(255.0, 0.5) as u8);
+                    }
+                    Codes::Sixteen(codes) => {
+                        let alpha = alpha.mul_add(65535.0, 0.5) as u16;
+                        bytes.extend(codes[at..at + samples].iter().chain([&alpha]).flat_map(|v| v.to_be_bytes()));
+                    }
                 }
             }
+            image.write_all(&bytes).map_err(|e| fail("writing the cutout", e))?;
         }
-        writer.write_image_data(&bytes).map_err(bad)?;
+        image.finish().map_err(bad)?;
         writer.finish().map_err(bad)?;
         file.flush().map_err(|e| fail("writing the cutout", e))
     }
@@ -277,6 +336,23 @@ mod tests {
         assert_eq!(got, [1, 300, 65535, 65535, 40_000, 2, 3, 0]);
     }
 
+    /// A phone's photo is stored on its side.
+    #[test]
+    fn a_turned_picture_is_cut_out_upright() {
+        for bits in [8, 16] {
+            let px = [1.0f32, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+            let color = ImageColor::plain(Transfer::DisplayE, AlphaMode::Opaque);
+            let mut turned = still(Rgba::F32(&px), 32, bits > 8, color);
+            (turned.bit_depth, turned.oriented, turned.orientation) = (bits, false, 6);
+            let picture = Picture::of(&turned, &Interpretation::default()).unwrap();
+            assert_eq!((picture.w, picture.h), (1, 2));
+            assert_eq!(matches!(picture.rgba, Codes::Eight(_)), bits == 8);
+            let (read, px) = round_trip(&turned, &[255, 0]);
+            assert_eq!(read.bit_depth, bits);
+            assert_eq!(px, [1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
+        }
+    }
+
     #[test]
     fn linear_light_reads_back_as_it_was_up_to_white() {
         let p3 = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329];
@@ -325,13 +401,18 @@ mod reading {
         let gray = [0.2, 0.2, 0.2, 1.0];
         let made = picture(gray, AlphaMode::Opaque, Some(IccClass::ConvertedToSrgb), serde_json::json!({}));
         assert!(made.color.icc.is_none() && made.color.chromaticities == Some(BT2020));
-        assert!(made.rgba[..3].iter().all(|v| (v.powf(1.0 / GAMMA) - 0.2).abs() < 1e-3), "{:?}", made.rgba);
+        let light: Vec<f32> = (0..3).map(|i| made.rgba.unit(i).powf(1.0 / GAMMA)).collect();
+        assert!(light.iter().all(|v| (v - 0.2).abs() < 1e-3), "{light:?}");
     }
 
     #[test]
     fn a_chosen_curve_and_alpha_are_read_into_the_samples() {
         let px = [0.25, 0.5, 0.125, 0.5];
-        let read = |interpret| picture(px, AlphaMode::Straight, None, interpret).rgba;
+        // As sixteen-bit codes hold them.
+        let read = |interpret| {
+            let rgba = picture(px, AlphaMode::Straight, None, interpret).rgba;
+            [0, 1, 2, 3].map(|i| (rgba.unit(i) * 1000.0).round() / 1000.0)
+        };
         assert_eq!(read(serde_json::json!({"transfer":"displayE"})), px);
         assert_eq!(read(serde_json::json!({"transfer":"linear","alpha":"ignore"}))[3], 1.0);
         assert_eq!(read(serde_json::json!({"transfer":"linear","alpha":"premultiplied"})), [0.5, 1.0, 0.25, 0.5]);

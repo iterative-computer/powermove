@@ -1403,9 +1403,10 @@ impl Builtins {
             folder: request.folder.clone(),
             new_folders: folders,
         };
-        let mut names: Vec<String> = items
+        // Each with its asset: two clips of one file have cutouts of one name.
+        let mut names: Vec<(String, String)> = items
             .iter()
-            .filter_map(|item| Some(item.metadata.get("name")?.as_str()?.to_owned()))
+            .filter_map(|item| Some((item.id.to_string(), item.metadata.get("name")?.as_str()?.to_owned())))
             .collect();
         let mut assets: Vec<String> = match &request.replace {
             Some(id) => vec![id.clone()],
@@ -1421,32 +1422,28 @@ impl Builtins {
             let stamp = pm_panel_media::Catalog::published(&published)
                 .map_err(|_| "The project's media could not be read")?
                 .stamp;
-            // A cutout whose layer is gone by now has nowhere to go.
             if !above.is_empty() {
                 let root = published.snapshot.root().ok_or(SWITCHED)?;
-                // One locked by now can't be copied, and doesn't cost the others.
+                // A cutout whose layer is gone by now has nowhere to go, and one
+                // locked can't be copied. Neither costs the others.
+                let mut why = LAYER_GONE;
                 above.retain(|(layer, asset)| {
-                    let locked = pm_kernel::model::find_layer(root, layer)
-                        .is_some_and(|at| pm_kernel::model::is_locked(root, &at));
-                    if locked && let Some(at) = items.iter().position(|item| item.id.to_string() == *asset) {
+                    why = match pm_kernel::model::find_layer(root, layer) {
+                        None => LAYER_GONE,
+                        Some(at) if pm_kernel::model::is_locked(root, &at) => LAYER_LOCKED,
+                        Some(_) => return true,
+                    };
+                    if let Some(at) = items.iter().position(|item| item.id.to_string() == *asset) {
                         let item = items.remove(at);
                         let name = item.metadata.get("name").and_then(Value::as_str).unwrap_or_default();
-                        names.retain(|n| n != name);
+                        names.retain(|(id, _)| id != asset);
                         assets.retain(|a| a != asset);
-                        outcome.failed.push((name.to_owned(), LAYER_LOCKED.into()));
+                        outcome.failed.push((name.to_owned(), why.into()));
                     }
-                    !locked
+                    false
                 });
                 if above.is_empty() {
-                    return Err(LAYER_LOCKED.into());
-                }
-                let gone = |asset: &str| {
-                    above.iter().any(|(layer, a)| a == asset && layer_name(root, layer).is_none())
-                };
-                items.retain(|item| !gone(&item.id.to_string()));
-                above.retain(|(layer, _)| layer_name(root, layer).is_some());
-                if above.is_empty() {
-                    return Err(LAYER_GONE.into());
+                    return Err(why.into());
                 }
             }
             let cutouts = (!above.is_empty()).then(|| cutout_commands(&published, &above)).transpose()?;
@@ -1549,7 +1546,7 @@ impl Builtins {
             let _ = self.broker.kernel.call(&project, request).wait();
         }
         outcome.svg = notices;
-        outcome.imported = names;
+        outcome.imported = names.into_iter().map(|(_, name)| name).collect();
         outcome.assets = assets;
         if let (Some(relinked), Some(sequence)) = (&relinked, &sequence)
             && let Some(note) = relinked.range_note(&sequence.asset)
@@ -4750,7 +4747,9 @@ mod tests {
         let names: Vec<_> = after.iter().map(|l| l["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["Title", "Talk cutout", "Talk", "Under"]);
         let (cutout, clip) = (&after[1], &after[2]);
-        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        let deleted = [("gone cutout.png".to_owned(), LAYER_GONE.to_owned())];
+        assert_eq!(outcome.failed, deleted);
+        assert_eq!((outcome.assets.len(), &outcome.imported[..]), (1, &["talk cutout.png".to_owned()][..]));
         assert_eq!(kernel.published("p").unwrap().selection.layers(), [cutout["id"].as_str().unwrap()]);
         assert_eq!(clip, &before[1], "the clip stays as it was");
         assert_eq!((&cutout["from"], &cutout["dur"], &cutout["d"]["trim"]), (&clip["from"], &clip["dur"], &clip["d"]["trim"]));
@@ -4778,7 +4777,7 @@ mod tests {
         let mut source = source;
         source["folder"] = json!("deleted");
         let outcome = cut_out(source.clone(), "gone");
-        assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+        assert_eq!(outcome.failed, deleted);
         assert_eq!(layers().len(), before.len() + 1);
         // One locked while it was made doesn't cost the other.
         let patch = pm_kernel::commands::layers::LayerPatch { locked: Some(true), ..Default::default() };

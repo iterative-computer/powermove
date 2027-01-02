@@ -131,6 +131,31 @@ fn clips(published: &Published, of: Option<&str>, ids: &[String]) -> Vec<Clip> {
     out
 }
 
+/// The clips `cut` as they are now, each timed as one of `read` is already showing
+/// what that one does.
+fn now(published: &Published, comp: Option<&str>, cut: &[Clip], read: &[Clip]) -> Vec<Clip> {
+    let ids: Vec<String> = cut.iter().map(|c| c.layer.clone()).collect();
+    let mut now = clips(published, comp, &ids);
+    for now in &mut now {
+        if let Some(read) = read.iter().find(|r| same_timing(r, now)) {
+            (now.shown, now.unread) = (read.shown, read.unread.clone());
+        }
+    }
+    now
+}
+
+fn same_timing(a: &Clip, b: &Clip) -> bool {
+    a.layer == b.layer && a.asset == b.asset && a.timing == b.timing
+}
+
+/// Those of `now` timed another way than when they were cut out, whose timing is
+/// still to be read. One that couldn't be read isn't tried again.
+fn retimed(cut: &[Clip], read: &[Clip], now: Vec<Clip>) -> Vec<Clip> {
+    now.into_iter()
+        .filter(|now| now.unread.is_some() && !cut.iter().chain(read).any(|known| same_timing(known, now)))
+        .collect()
+}
+
 /// Whether `now` shows nothing but what was cut out of `cut`: the same file,
 /// read the same way, and no more of it.
 fn covered(cut: &Clip, now: &Clip) -> bool {
@@ -330,26 +355,39 @@ impl Controller {
         });
         cx.spawn(async move |this, cx| {
             let (clips, result) = job.await;
-            // An agent's call or another import may have the project. Waiting
-            // here, it can still be cancelled, and what changes is noticed.
             let since = std::time::Instant::now();
-            while result.is_ok()
-                && this
-                    .update(cx, |v, cx| {
-                        let wait = !cancel.load(Ordering::Acquire) && !v.can_import();
-                        if wait {
-                            v.ask_for_turn(since.elapsed());
-                            const WAITING: &str = "Waiting to add the cutout…";
-                            if v.message != WAITING {
-                                v.message = WAITING.into();
-                                cx.notify();
-                            }
+            // The clips retimed meanwhile, as they are timed now.
+            let mut read: Vec<Clip> = vec![];
+            while result.is_ok() {
+                // An agent's call or another import may have the project. Waiting
+                // here, it can still be cancelled, and what changes is noticed.
+                let wait = this.update(cx, |v, cx| {
+                    let wait = !cancel.load(Ordering::Acquire) && !v.can_import();
+                    if wait {
+                        v.ask_for_turn(since.elapsed());
+                        const WAITING: &str = "Waiting to add the cutout…";
+                        if v.message != WAITING {
+                            v.message = WAITING.into();
+                            cx.notify();
                         }
-                        wait
-                    })
-                    .unwrap_or(false)
-            {
-                cx.background_executor().timer(crate::media_import::IMPORT_LOOK).await;
+                    }
+                    wait
+                });
+                if wait.unwrap_or(false) {
+                    cx.background_executor().timer(crate::media_import::IMPORT_LOOK).await;
+                    continue;
+                }
+                let retimed = this.update(cx, |v, _| {
+                    let published = v.published.clone().filter(|p| p.snapshot.doc_id == doc)?;
+                    let retimed = retimed(&clips, &read, now(&published, comp.as_deref(), &clips, &read));
+                    (!retimed.is_empty() && !cancel.load(Ordering::Acquire)).then_some((published, retimed))
+                });
+                let Ok(Some((published, mut retimed))) = retimed else { break };
+                let timed = cx.background_executor().spawn(async move {
+                    retimed.iter_mut().for_each(|clip| clip.read_timing(&published));
+                    retimed
+                });
+                read.extend(timed.await);
             }
             // Dropped with its window, the row says it was cancelled.
             let task = Arc::try_unwrap(task).ok();
@@ -362,7 +400,7 @@ impl Controller {
                 let result = match result {
                     // Pressed as the last file was being written.
                     _ if cancel.load(Ordering::Acquire) || gone => Err(Failure::Cancelled),
-                    result => result.and_then(|made| v.still_covered(comp.as_deref(), &clips, made)),
+                    result => result.and_then(|made| v.still_covered(comp.as_deref(), &clips, &read, made)),
                 };
                 if let Some(task) = task {
                     task.finish(match &result {
@@ -414,23 +452,16 @@ impl Controller {
 
     /// The cutouts to add, each with its clip, and why the rest aren't. A clip
     /// may have been edited while its subject was found: it has to still show
-    /// only what was cut out.
+    /// only what was cut out. `read` are those whose new timing was read off main.
     fn still_covered(
         &self,
         comp: Option<&str>,
         cut: &[Clip],
+        read: &[Clip],
         made: Vec<Result<Made, String>>,
     ) -> Result<(Vec<(Clip, Made)>, Vec<String>), Failure> {
-        let ids: Vec<String> = cut.iter().map(|c| c.layer.clone()).collect();
         let Some(published) = &self.published else { return Err(Failure::Cancelled) };
-        let mut now = clips(published, comp, &ids);
-        // Only one retimed meanwhile has to be read again.
-        for (now, cut) in now.iter_mut().filter_map(|n| cut.iter().find(|c| c.layer == n.layer).map(|c| (n, c))) {
-            if now.timing != cut.timing {
-                now.read_timing(published);
-            }
-        }
-        keep(cut, &now, made)
+        keep(cut, &now(published, comp, cut, read), made)
     }
 
     /// The toolbar's pill while a cutout runs; an import's own comes first.
@@ -625,6 +656,19 @@ mod tests {
         assert_eq!(cut.shown, Some((3., 3.)));
         assert!(covered(&cut, &now), "timed as it was, it isn't read again");
         assert!(!covered(&plain, &now));
+        // Retimed meanwhile, it is read once, off main.
+        let (plain, published) = ([plain], desk.published());
+        let current = |read: &[Clip]| super::now(&published, published.snapshot.open_comp().as_deref(), &plain, read);
+        let mut read = retimed(&plain, &[], current(&[]));
+        assert!(read.len() == 1 && read[0].unread.is_some());
+        read[0].read_timing(&published);
+        assert_eq!(current(&read)[0].shown, Some((3., 3.)));
+        assert!(retimed(&plain, &read, current(&read)).is_empty());
+        assert!(covered(&plain[0], &current(&read)[0]), "it shows a frame that was cut out");
+        // One that can't be read isn't tried for ever.
+        let unreadable = [now];
+        assert!(retimed(&plain, &unreadable, current(&unreadable)).is_empty());
+        assert!(retimed(&unreadable, &[], current(&[])).is_empty(), "timed as it was");
     }
 
     #[test]
