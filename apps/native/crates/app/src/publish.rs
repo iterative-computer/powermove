@@ -1050,13 +1050,14 @@ fn write_back_manifest(root: &File, before: &[u8], after: &[u8]) -> (bool, Vec<V
     use libc::{RENAME_SWAP as SWAP, renameatx_np as rename_at};
     #[cfg(not(target_os = "macos"))]
     use libc::{RENAME_EXCHANGE as SWAP, renameat2 as rename_at};
+    // The manifest goes first, or GNOME Files takes it for moved away.
     // SAFETY: names are NUL-terminated; both are relative to the held folder.
     let swap = || unsafe {
         rename_at(
             root.as_raw_fd(),
-            temporary.as_ptr(),
-            root.as_raw_fd(),
             target.as_ptr(),
+            root.as_raw_fd(),
+            temporary.as_ptr(),
             SWAP,
         ) == 0
     };
