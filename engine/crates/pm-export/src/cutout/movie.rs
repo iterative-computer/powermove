@@ -126,7 +126,7 @@ fn write(
                 return Ok(true);
             }
             if target.is_none() {
-                let mut writer = source.write(out, &frame)?;
+                let mut writer = source.write(out, &frame, &finder)?;
                 if at.seconds() > 1e-4 {
                     if played.holds_first && from <= 0.0 {
                         at = Time::at(0.0);
@@ -201,7 +201,7 @@ fn write(
     if stop() {
         return Err(Error::Cancelled);
     }
-    writer.finish(whole)?;
+    writer.finish(whole, stop)?;
     Ok(Cutout { path: out.to_path_buf(), frames, subject, coverage, reading: played.reading })
 }
 

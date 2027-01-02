@@ -3,6 +3,8 @@
 //! elsewhere the app's model does ([`set_finder`]).
 
 #[cfg(not(target_os = "macos"))]
+mod again;
+#[cfg(not(target_os = "macos"))]
 mod linux;
 mod mask;
 mod movie;

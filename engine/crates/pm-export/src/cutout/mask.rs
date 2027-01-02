@@ -4,6 +4,7 @@
 pub(crate) const INSIDE: u8 = 128;
 
 /// An 8-bit mask, rows tightly packed, the way the frame's samples lie.
+#[derive(Clone)]
 pub(crate) struct Mask {
     pub data: Vec<u8>,
     pub w: usize,

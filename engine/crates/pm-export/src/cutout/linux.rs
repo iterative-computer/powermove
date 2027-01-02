@@ -17,8 +17,8 @@ use pm_media::pool::FramePool;
 use pm_protocol::color::MatrixCoefficients;
 use pm_time::Tick;
 
-pub(crate) use super::webm::Writer;
-use super::{Mask, Played, Subject, fail, mask::upright};
+pub(crate) use super::again::Writer;
+use super::{Mask, Played, Subject, again::Part, fail, mask::upright};
 use crate::{Error, par};
 
 /// The width and height of the picture the model looks at.
@@ -148,8 +148,8 @@ impl Source {
     }
 
     /// A new movie at `out` for frames like `frame`.
-    pub fn write<'a>(&self, out: &'a Path, frame: &Frame) -> Result<Writer<'a>, Error> {
-        Writer::new(out, self, frame)
+    pub fn write<'a>(&self, out: &'a Path, frame: &Frame, finder: &'a Finder) -> Result<Writer<'a>, Error> {
+        Writer::new(out, self, frame, finder)
     }
 
     /// See [`tried`].
@@ -198,7 +198,12 @@ impl Finder {
 
     /// `step` hears how far it is and says whether to stop.
     pub fn mask(&self, frame: &Frame, step: &dyn Fn(f64) -> bool) -> Result<Mask, Error> {
-        let found = (self.look.borrow_mut())(&seen(frame, self.turned)?, step)
+        self.closer(frame, Part::ALL, step)
+    }
+
+    /// The same for what shows in `part` of the frame, as it is stored.
+    pub(super) fn closer(&self, frame: &Frame, part: Part, step: &dyn Fn(f64) -> bool) -> Result<Mask, Error> {
+        let found = (self.look.borrow_mut())(&seen(frame, self.turned, part)?, step)
             .map_err(Error::InvalidSpec)?
             .ok_or(Error::Cancelled)?;
         self.slow.set(found.slow);
@@ -222,6 +227,16 @@ impl Samples {
     /// Whether each takes two bytes.
     pub fn wide(&self) -> bool {
         self.wide
+    }
+
+    /// Those of `part` of the picture.
+    fn only(self, part: Part) -> Self {
+        let along = |from: f64, long: f64, all: usize| {
+            let first = ((from * all as f64).round() as usize).min(all - 1);
+            (first, ((long * all as f64).round() as usize).clamp(1, all - first))
+        };
+        let ((x, w), (y, h)) = (along(part.x, part.w, self.w), along(part.y, part.h, self.h));
+        Self { start: self.start + y * self.stride + x * self.step, w, h, ..self }
     }
 
     /// Sample `x` of row `y`.
@@ -293,8 +308,8 @@ fn sampled(from: Samples) -> Vec<f32> {
     out
 }
 
-/// `frame` as the model looks at it, upright.
-fn seen(frame: &Frame, turned: u32) -> Result<Vec<f32>, Error> {
+/// `part` of `frame` as the model looks at it, upright.
+fn seen(frame: &Frame, turned: u32, part: Part) -> Result<Vec<f32>, Error> {
     let format = &frame.format;
     let norm = format.norm();
     let rgb = matches!(format.layout, Layout::PlanarRgb | Layout::Rgba);
@@ -305,7 +320,7 @@ fn seen(frame: &Frame, turned: u32) -> Result<Vec<f32>, Error> {
         .map_or((0.0, 0.0), |(r, b)| (r as f32, b as f32));
     let parts = frame
         .with_planes(|planes| {
-            Ok(components(format.layout, planes)?.into_iter().take(3).map(sampled).collect::<Vec<_>>())
+            Ok(components(format.layout, planes)?.into_iter().take(3).map(|from| sampled(from.only(part))).collect::<Vec<_>>())
         })
         .map_err(|e| fail("reading the video", e))??;
     let unit = |part: usize, i: usize| {

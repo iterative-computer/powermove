@@ -500,7 +500,7 @@ impl<'a> Writer<'a> {
         if taken { Ok(()) } else { Err(self.error()) }
     }
 
-    pub fn finish(self, end: Time) -> Result<(), Error> {
+    pub fn finish(self, end: Time, _: &dyn Fn() -> bool) -> Result<(), Error> {
         let (tx, rx) = mpsc::channel::<()>();
         let done = RcBlock::new(move || {
             let _ = tx.send(());
@@ -591,7 +591,7 @@ impl Source {
     }
 
     /// A new movie at `out` for frames like `frame`.
-    pub fn write(&self, out: &Path, frame: &Frame) -> Result<Writer<'_>, Error> {
+    pub fn write(&self, out: &Path, frame: &Frame, _: &Finder) -> Result<Writer<'_>, Error> {
         Writer::new(out, self, (frame.width() as u32, frame.height() as u32))
     }
 
