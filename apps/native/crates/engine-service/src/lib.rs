@@ -6264,6 +6264,12 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                         engine.expect_studio_shots(&scene, &spec, speed, turns);
                         engine.prepare_studio_ahead(&scene, spec.time, at);
                     }
+                    let every = (PREPARE_EVERY_SECONDS
+                        * pm_protocol::common::TICKS_PER_SECOND as f64)
+                        as i64;
+                    let at = runtime
+                        .get(&id)
+                        .map_or(at, |r| r.transport.around(at, every));
                     if (large_scene || engine.has_visual_media(&scene))
                         && !shared.disk.rendered(&scene, at)
                     {

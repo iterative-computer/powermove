@@ -6,6 +6,10 @@
 //! pass. By hand, on Codex unpacked as the app does
 //! (`KEEP=codex.tar VERSION=… packaging/runtime_updates.py codex candidate`):
 //! `PM_CODEX_CANDIDATE=/path/to/bin/codex cargo test -p pm-agents --test codex_release -- --ignored`
+//! On Linux with a `TMPDIR` outside `/tmp`, where Codex's commands may write.
+#[cfg(target_os = "linux")]
+#[path = "codex_release/reach.rs"]
+mod reach;
 mod support;
 use pm_agents::{
     Access, ApprovalMode, Event, Provider, RunResult,

@@ -53,6 +53,8 @@ pub mod orchestration;
 pub mod part_labels;
 pub mod persistence;
 pub mod protocol;
+#[cfg(target_os = "linux")]
+pub mod reach;
 pub mod refresh_broker;
 pub mod runtime;
 pub mod skills;

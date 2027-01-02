@@ -237,6 +237,31 @@ pub(super) fn ring_of(radius: f32, t: &Tokens) -> Div {
     }])
 }
 
+/// Where the toolbar's controls stand. The host has it too: it is asked while
+/// the app is in use, when nobody may read the bar itself.
+#[derive(Clone, Default)]
+pub(super) struct Standing {
+    places: Places,
+    /// The toolbar's items and the controls each is made of.
+    shown: Rc<RefCell<Vec<(String, Vec<String>)>>>,
+}
+
+impl Standing {
+    /// The items by their own names.
+    pub fn items(&self) -> Vec<(String, Bounds<Pixels>)> {
+        let places = self.places.borrow();
+        self.shown
+            .borrow()
+            .iter()
+            .filter_map(|(id, controls)| {
+                let mut all = controls.iter().filter_map(|control| places.get(control.as_str()));
+                let first = *all.next()?;
+                Some((id.clone(), all.fold(first, |whole, one| whole.union(one))))
+            })
+            .collect()
+    }
+}
+
 pub(super) struct Chrome {
     pub host: Weak<RefCell<Host>>,
     pub motion: Motion<u64>,
@@ -246,11 +271,9 @@ pub(super) struct Chrome {
     last: Option<SharedString>,
     /// The control whose menu is open.
     open: Option<SharedString>,
-    places: Places,
-    /// The same of the frame before, for who asks while this one is laid out.
+    standing: Standing,
+    /// The places of the frame before, for who asks while this one is laid out.
     were: HashMap<SharedString, Bounds<Pixels>>,
-    /// The toolbar's items and the controls each is made of.
-    shown: Vec<(String, Vec<String>)>,
     pub mounts: Mounts,
     /// How wide each mount stands in this frame.
     wide: HashMap<String, f32>,
@@ -272,7 +295,7 @@ pub(super) struct Chrome {
 }
 
 impl Chrome {
-    pub fn new(host: Weak<RefCell<Host>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(host: Weak<RefCell<Host>>, standing: Standing, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
         Self {
             host,
@@ -281,9 +304,8 @@ impl Chrome {
             handles: HashMap::new(),
             last: None,
             open: None,
-            places: Rc::default(),
+            standing,
             were: HashMap::new(),
-            shown: vec![],
             mounts: Mounts::default(),
             wide: HashMap::new(),
             tab_style: None,
@@ -355,7 +377,7 @@ impl Chrome {
         Some((stop.name.to_string(), opens))
     }
     pub fn places(&self) -> Places {
-        self.places.clone()
+        self.standing.places.clone()
     }
     pub fn focused(&self, window: &Window) -> Option<usize> {
         self.stops.iter().position(|stop| stop.focus.is_focused(window))
@@ -460,20 +482,8 @@ impl Chrome {
 
     /// Where a control was last drawn.
     pub fn place(&self, id: &str) -> Option<Bounds<Pixels>> {
-        let places = self.places.borrow();
+        let places = self.standing.places.borrow();
         if places.is_empty() { &self.were } else { &*places }.get(id).copied()
-    }
-    /// Where the toolbar's items stand, by their own names.
-    pub fn items(&self) -> Vec<(String, Bounds<Pixels>)> {
-        let places = self.places.borrow();
-        self.shown
-            .iter()
-            .filter_map(|(id, controls)| {
-                let mut all = controls.iter().filter_map(|control| places.get(control.as_str()));
-                let first = *all.next()?;
-                Some((id.clone(), all.fold(first, |whole, one| whole.union(one))))
-            })
-            .collect()
     }
     /// Remembers where `d` is drawn, for the menu under it and for whoever
     /// asks what stands where.
@@ -1069,7 +1079,7 @@ impl Render for Chrome {
         self.stops.clear();
         self.turns = false;
         self.mounts.keep(&host.controls);
-        let places = self.places.take();
+        let places = self.standing.places.take();
         if !places.is_empty() {
             self.were = places;
         }
@@ -1125,7 +1135,7 @@ impl Render for Chrome {
             };
             shown.entry(item.id().to_owned()).or_default().extend(controls);
         }
-        self.shown = shown
+        let shown = shown
             .into_iter()
             .chain([("home".to_owned(), vec!["shell.toolbar.home".to_owned()])])
             .chain([("title".to_owned(), vec![
@@ -1134,6 +1144,7 @@ impl Render for Chrome {
                 format!("shell.toolbar.tab.{}", host.number()),
             ])])
             .collect();
+        self.standing.shown.replace(shown);
         let split = zones.leading.iter().position(|item| *item == Item::Title).unwrap_or(0);
         let mut after: Vec<Item> = zones.leading;
         let before: Vec<Item> = after.drain(..split).collect();

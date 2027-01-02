@@ -36,6 +36,7 @@ pub mod interface_mod;
 pub mod interface_tweaks;
 pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};
 pub mod ease;
+mod film_marks;
 pub mod grade;
 pub mod integration;
 pub mod keyboard;
@@ -102,7 +103,7 @@ pub use native::{
 pub use native::chooser_rows::Spec as ChooserSpec;
 #[cfg(not(target_os = "macos"))]
 pub use native::{
-    PopupAt, ViewerPlace, menu_open, menu_overlay, note_card, note_switch, over_window, popout_key_down, popout_key_up, popup,
+    FilmSides, PopupAt, ViewerPlace, menu_open, menu_overlay, note_card, note_switch, over_window, popout_key_down, popout_key_up, popup,
     show_popup, show_popup_with_icons, window_tabs,
 };
 #[cfg(target_os = "macos")]

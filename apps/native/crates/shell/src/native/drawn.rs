@@ -34,6 +34,7 @@ mod tabs;
 mod title_bar;
 mod toolbar;
 mod viewer_slot;
+pub use changes::film::FilmSides;
 pub(crate) use popup::show_choices;
 pub(crate) use side_window::{buttons_reach, frame as side_window_frame};
 pub use popup::{PopupAt, is_open as menu_open, menu_overlay, popup, show_popup, show_popup_with_icons};
@@ -158,6 +159,7 @@ pub struct Host {
     keys: menu_bar::Keys,
     /// The bar, and what its tools were told.
     chrome: Option<Entity<title_bar::Chrome>>,
+    standing: title_bar::Standing,
     /// What a push sends, a pull brings, the branches and the history.
     changes: Option<Entity<changes::Panel>>,
     changes_told: Rc<changes::Told>,
@@ -233,6 +235,7 @@ impl Host {
             menu_state: RefCell::default(),
             keys: Default::default(),
             chrome: None,
+            standing: Default::default(),
             changes: None,
             changes_told: Rc::default(),
             bar: RefCell::default(),
@@ -261,8 +264,8 @@ impl Host {
         let one = Open { window: handle, host: Rc::downgrade(&host), id, sender, active, app: cx.to_async() };
         OPEN.with_borrow_mut(|open| open.push(one));
         tabs::opened(tabs::number(handle));
-        let weak = Rc::downgrade(&host);
-        let chrome = cx.new(|cx| title_bar::Chrome::new(weak, window, cx));
+        let (weak, standing) = (Rc::downgrade(&host), host.borrow().standing.clone());
+        let chrome = cx.new(|cx| title_bar::Chrome::new(weak, standing, window, cx));
         let changes = {
             let host = host.borrow();
             let (sender, told, bar, tokens) = (host.sender.clone(), host.changes_told.clone(), chrome.downgrade(), host.tokens.clone());
@@ -602,13 +605,10 @@ impl Host {
     }
     /// Where the toolbar's items stand, in window points.
     pub fn interface_toolbar_bounds(&self) -> BTreeMap<String, serde_json::Value> {
-        let app = &self.app;
-        self.chrome.as_ref().map_or_else(BTreeMap::new, |chrome| {
-            chrome.read_with(app, |chrome, _| chrome.items()).into_iter().map(|(id, b)| {
-                let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
-                (id, serde_json::json!({"x": x, "y": y, "w": w, "h": h}))
-            }).collect()
-        })
+        self.standing.items().into_iter().map(|(id, b)| {
+            let [x, y, w, h] = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
+            (id, serde_json::json!({"x": x, "y": y, "w": w, "h": h}))
+        }).collect()
     }
     /// An agent's click on the bar at `x`, `y`, in window points. Called with
     /// nobody holding this host: what it presses does what a person's press
@@ -896,7 +896,7 @@ impl Host {
         if !same {
             told.close(&self.sender);
         }
-        told.asked.replace(spec);
+        told.ask(spec);
         told.open.set(true);
         let tokens = self.tokens.clone();
         self.change_panel(move |panel, window, cx| panel.show(!same, tokens, window, cx));
@@ -923,9 +923,6 @@ impl Host {
             self.change_panel(|panel, window, cx| panel.go(window, cx));
         }
     }
-    // The film of a page, which isn't drawn here yet.
-    pub fn film_moves(&self, _at: f64, _plays: bool) {}
-    pub fn film_shows(&self, _side: usize) {}
     /// The Comment tool is in hand or not, and whether a comment is open.
     pub fn set_commenting(&self, on: bool, _writing: bool, list: Option<Rect>) {
         self.commenting.set(on);
@@ -1288,4 +1285,30 @@ pub fn resize_from_top(window: &Window, height: f32, _tallest: f32, cx: &mut App
         let _ = handle.update(cx, |_, window, _| window.resize(size(width, px(height))));
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Host;
+    use gpui::{Context, IntoElement, ParentElement, Render, Window, div};
+    use pm_design::{Scheme, Tokens};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Empty(Rc<RefCell<Host>>);
+    impl Render for Empty {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let back = cx.focus_handle();
+            Host::around(&self.0, div().into_any_element(), &back, window, cx)
+        }
+    }
+
+    /// An agent's `pm.ui.tree()` asks inside the app's own update.
+    #[gpui::test]
+    fn says_where_the_toolbar_stands_while_the_app_is_in_use(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| Empty(Host::install(window, Tokens::editor(Scheme::Dark, Default::default()), cx).0));
+        cx.run_until_parked();
+        let host = view.read_with(cx, |view, _| view.0.clone());
+        let (shown, bounds) = cx.update(|_, _| (host.borrow().interface_toolbar_visibility(), host.borrow().interface_toolbar_bounds()));
+        assert!(shown["home"] && bounds["home"]["w"].as_f64().unwrap() > 0., "{bounds:?}");
+    }
 }

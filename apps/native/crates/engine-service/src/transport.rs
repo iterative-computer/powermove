@@ -4,7 +4,7 @@ use crate::clock::TransportClock;
 use crate::media::MediaMap;
 use pm_protocol::{
     clock::{ClockSample, TransportCommand, TransportState},
-    common::PlaybackRate,
+    common::{PlaybackRate, Ticks},
 };
 
 pub use crate::clock::PREROLL_US;
@@ -49,7 +49,7 @@ pub fn shuttle(key: ShuttleKey, rate: PlaybackRate, from_pause: bool) -> Option<
 
 /// Publish a stopped clock as soon as Pause is accepted by the viewer.
 pub(crate) fn freeze_sample(sample: &mut ClockSample, at: i64, frame_ticks: i64) {
-    use pm_protocol::common::{HostMicros, Ticks};
+    use pm_protocol::common::HostMicros;
     let at = HostMicros::new(at.max(0) as u64).unwrap_or(sample.host_time);
     let media = sample.media_time_at(at.max(sample.host_time)).get().max(0);
     let snap = media / frame_ticks * frame_ticks;
@@ -390,11 +390,7 @@ impl Transport {
     /// Lift a wrapped frame time onto this audio epoch's unwrapped line near
     /// its intended presentation. Loops are continuous; seek/play/device
     /// discontinuities are fenced by poll() before this line is followed.
-    pub fn audio_host_for(
-        &self,
-        time: pm_protocol::common::Ticks,
-        near_host_us: i64,
-    ) -> Option<f64> {
+    pub fn audio_host_for(&self, time: Ticks, near_host_us: i64) -> Option<f64> {
         if !self.clock.following() {
             return None;
         }
@@ -418,6 +414,16 @@ impl Transport {
     /// The range it plays around in.
     pub(crate) fn turns(&self) -> Option<pm_protocol::common::TickRange> {
         self.clock.loop_range().filter(|r| r.is_valid())
+    }
+    /// Where a look-ahead to `at` lands, around the loop: near its end that
+    /// is the next pass. Within `every` ticks of that one's start it is the
+    /// first frame, which shows first.
+    pub(crate) fn around(&self, at: Ticks, every: i64) -> Ticks {
+        let on = self.clock.wrap(at.get());
+        match self.turns() {
+            Some(range) if on < at.get() && on - range.start.get() < every => range.start,
+            _ => Ticks::new(on).unwrap_or(at),
+        }
     }
     pub fn rate(&self) -> PlaybackRate {
         self.undrawn
@@ -599,6 +605,58 @@ mod undrawn_tests {
         transport.clock.hold(S, 0);
         transport.play_drawn(PLAY, 0);
         assert_eq!(transport.poll(1).media_time.get(), 0);
+    }
+}
+
+#[cfg(test)]
+mod look_ahead_tests {
+    use super::*;
+
+    /// Playing around a loop, every look-ahead asks inside it, once in each
+    /// pass for the first frame of the next, before that one shows.
+    #[test]
+    fn a_loops_first_frame_is_asked_for_before_it_turns() {
+        use pm_protocol::common::{TICKS_PER_SECOND as S, TickRange};
+        let t = |ticks| Ticks::new(ticks).unwrap();
+        let (ahead, every) = (S * 3 / 4, S / 4);
+        for (start, end, first) in [(0, 20 * S, 0), (3 * S, 5 * S, S / 10)] {
+            let range = TickRange {
+                start: t(start),
+                end: t(end),
+            };
+            let mut transport = Transport::new(S / 30);
+            for command in [
+                TransportCommand::SetLoop { range: Some(range) },
+                TransportCommand::Seek {
+                    time: t(start),
+                    mode: pm_protocol::clock::SeekMode::Exact,
+                },
+                TransportCommand::Play {
+                    rate: PlaybackRate::NORMAL,
+                },
+            ] {
+                transport.command(command, 0);
+            }
+            let asked: Vec<i64> = (start + first..end)
+                .step_by(every as usize)
+                .map(|now| transport.around(t(now + ahead), every).get())
+                .collect();
+            assert!(
+                asked.iter().all(|at| (start..end).contains(at)),
+                "{asked:?}"
+            );
+            assert_eq!(
+                asked.iter().filter(|at| **at == start).count(),
+                1,
+                "{asked:?}"
+            );
+            assert_eq!(asked[asked.len() - 3], start, "{asked:?}");
+        }
+        // Without a loop it lands where it aims.
+        assert_eq!(
+            Transport::new(S / 30).around(t(S + ahead), every),
+            t(S + ahead)
+        );
     }
 }
 

@@ -6895,6 +6895,9 @@ dependencies = [
 [[package]]
 name = "pm-environment"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "pm-eval"
@@ -7537,6 +7540,7 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "oxc_transformer",
+ "pm-environment",
  "pm-memory",
  "pm-perf",
  "serde_json",

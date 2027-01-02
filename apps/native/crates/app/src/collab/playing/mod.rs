@@ -9,11 +9,11 @@
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-use mac::{Link, Placed, Sheet};
+use mac::{Link, Placed, Sheet, seen};
 #[cfg(not(target_os = "macos"))]
 mod drawn;
 #[cfg(not(target_os = "macos"))]
-use drawn::{Link, Placed, Sheet};
+use drawn::{Link, Placed, Sheet, seen};
 
 use super::compared::{Place, Plays, Stands, Waits, same_two, stands};
 use crate::{
@@ -195,6 +195,8 @@ impl Controller {
                     playing.held = false;
                     playing.plays &= action == "let-go";
                     playing.go();
+                    // What was on its way said that it plays still.
+                    self.host.borrow().film_moves(playing.stands.at, playing.plays);
                 }
             }
             "turn" => {
@@ -410,6 +412,9 @@ impl Controller {
     /// Whether it has to be asked again.
     fn film_goes(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(playing) = &self.sync.playing else { return false };
+        if let Some(link) = &playing.link {
+            link.looks();
+        }
         if !self.host.borrow().versions_open() {
             self.sync.playing = None;
             return false;
@@ -438,9 +443,10 @@ impl Controller {
     fn look_at_film(&mut self) -> Seen {
         let Some(playing) = &mut self.sync.playing else { return Seen::Nothing };
         let (side, runs) = (usize::from(playing.after), playing.plays && !playing.held);
-        let Some(on) = &mut playing.sides[side].on else { return Seen::Nothing };
+        let Side { sheet, on: Some(on), .. } = &mut playing.sides[side] else { return Seen::Nothing };
         let Some(sample) = on.viewer.try_playback_tick(playing.tick.take()) else { return Seen::Again };
-        let at = sample.status.frame.as_ref().filter(|frame| frame.gpu_ok).map(|frame| (frame.time.get() as f64 / TICKS_PER_SECOND as f64, frame.stand_ins));
+        let frame = sample.status.frame.as_ref().filter(|frame| frame.gpu_ok);
+        let at = frame.and_then(|frame| Some((seen(sheet, frame)?.get() as f64 / TICKS_PER_SECOND as f64, frame.stand_ins)));
         if let (Some((at, stand_ins)), Some(sent)) = (at, on.sent) {
             let past = at - sent;
             on.there |= past > -1.5 * on.frame() && if runs { past < 1. } else { past < 1.5 * on.frame() && !stand_ins };

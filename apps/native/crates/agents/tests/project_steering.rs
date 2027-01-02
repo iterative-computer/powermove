@@ -37,6 +37,7 @@ fn start_with(
                 runtime.to_string_lossy().into_owned(),
             ),
             ("PM_TEST_SCENARIO".into(), scenario.into()),
+            ("PM_AGENT_FAKE_SANDBOX".into(), "1".into()),
         ]),
         ..Default::default()
     };
