@@ -1,8 +1,30 @@
 import { test, expect } from 'bun:test';
 import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { harness } from './harness';
 const root = join(import.meta.dir, '..');
+// Built while the file loads, so a cold Rust build is never counted as the test's time.
+const wire = process.env.PM_REMOTE_DOM_WIRE_BIN ?? buildWire();
+function buildWire(): string {
+  const workspace = join(root, '../..');
+  const target = resolve(workspace, process.env.CARGO_TARGET_DIR ?? 'target');
+  const built = Bun.spawnSync(
+    [
+      'cargo',
+      'build',
+      '--locked',
+      '-p',
+      'pm-remote-dom',
+      '--example',
+      'wire',
+      '--target-dir',
+      target
+    ],
+    { cwd: workspace }
+  );
+  if (built.exitCode) throw new Error(built.stderr.toString());
+  return join(target, 'debug/examples/wire');
+}
 test('browser-target bundle executes in a bare V8 context with no Node/DOM globals', async () => {
   await mkdir(join(root, '.test-build'), { recursive: true });
   const entry = join(root, '.test-build', 'realm.ts');
@@ -58,26 +80,10 @@ test('real JS mutation and page-feedback JSON roundtrip through the Rust admissi
   await h.settle();
   const batch = h.batches[0],
     feedback = h.messages.filter((message) => message.kind !== 'event');
-  const child = Bun.spawnSync(
-    process.env.PM_REMOTE_DOM_WIRE_BIN
-      ? [process.env.PM_REMOTE_DOM_WIRE_BIN]
-      : [
-          'cargo',
-          'run',
-          '--quiet',
-          '--locked',
-          '--manifest-path',
-          join(root, '../../Cargo.toml'),
-          '--package',
-          'pm-remote-dom',
-          '--example',
-          'wire'
-        ],
-    {
-      stdin: Buffer.from(JSON.stringify({ batch, feedback })),
-      cwd: root
-    }
-  );
+  const child = Bun.spawnSync([wire], {
+    stdin: Buffer.from(JSON.stringify({ batch, feedback })),
+    cwd: root
+  });
   expect(child.exitCode).toBe(0);
   if (child.exitCode) throw new Error(child.stderr.toString());
   const result = JSON.parse(child.stdout.toString());

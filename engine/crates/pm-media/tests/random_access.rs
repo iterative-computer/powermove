@@ -49,38 +49,51 @@ fn seek_fixtures() {
 
 /// Cancellation can stop a seek after reset, before any picture is fed.
 /// EOS must also finish when the next operation is another reset or teardown.
+/// The first decoder of each codec: VideoToolbox's in hardware where there is one.
 #[test]
-fn videotoolbox_reset_without_a_following_picture() {
+fn reset_without_a_following_picture() {
     use pm_media::decode::service::MediaSource;
-    use pm_media::ff::PacketReader;
-    use pm_media::vt::{VtConfig, VtDecoder};
+    use pm_media::decode::{Backend, StreamSpec, arbiter::LocalArbiter, open};
+    use pm_media::ff::{Input, PacketReader};
+    use pm_media::pool::FramePool;
 
-    for file in ["h264-aac.mp4", "hevc.mp4"] {
+    for file in ["h264-aac.mp4", "hevc.mp4", "av1.mp4"] {
         let src = MediaSource::open(&fixtures_dir().join(file)).unwrap();
-        let cfg =
-            VtConfig::new(&src.info, &src.index, &src.extradata, DecodePurpose::Export).unwrap();
+        let input = Input::open(src.path()).unwrap();
+        let spec = StreamSpec {
+            input: &input,
+            stream: src.stream,
+            info: &src.info,
+            index: &src.index,
+            extradata: &src.extradata,
+        };
         for warm in [false, true] {
             for next in ["reset", "sync", "drop"] {
                 watchdog::watch(
                     || format!("{file}: reset -> {next}, warm={warm}"),
                     || {
-                        let mut decoder = VtDecoder::new(&cfg, src.index.timebase, true).unwrap();
-                        assert!(
-                            decoder.hardware(),
-                            "{file}: this regression requires hardware decode"
-                        );
+                        let pool = FramePool::new(0);
+                        let (mut decoder, _) =
+                            open(&spec, DecodePurpose::Export, &pool, &LocalArbiter::unlimited(), 4, None).unwrap();
+                        let info = decoder.info();
+                        if cfg!(target_os = "macos") && file != "av1.mp4" {
+                            assert!(
+                                info.backend == Backend::VideoToolbox && info.hardware,
+                                "{file}: this regression requires hardware decode"
+                            );
+                        }
                         let mut output = Vec::new();
                         if warm {
                             let mut reader = PacketReader::new(src.path(), src.stream).unwrap();
                             let packets = reader.read(&src.index, &[0]).unwrap();
                             decoder.send(&packets[0], &mut output).unwrap();
-                            decoder.sync(&mut output).unwrap();
+                            decoder.drain(&mut output).unwrap();
                             assert!(!output.is_empty(), "{file}: warm decoder produced no frame");
                             output.clear();
                         }
-                        decoder.start_sequence().unwrap();
+                        decoder.reset().unwrap();
                         match next {
-                            "reset" => decoder.start_sequence().unwrap(),
+                            "reset" => decoder.reset().unwrap(),
                             "sync" => decoder.sync(&mut output).unwrap(),
                             _ => {}
                         }

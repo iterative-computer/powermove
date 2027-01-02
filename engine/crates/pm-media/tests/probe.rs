@@ -79,14 +79,19 @@ fn apple_aac_priming() {
         .success();
     assert!(ok, "ffmpeg could not write a WAV");
     let m4a = dir.path().join("afconvert.m4a");
-    let ok = Command::new("afconvert")
-        .args(["-f", "m4af", "-d", "aac"])
-        .arg(&wav)
-        .arg(&m4a)
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok, "afconvert failed");
+    let apple = cfg!(target_os = "macos");
+    let mut encode = Command::new(if apple { "afconvert".into() } else { ffmpeg_bin() });
+    if apple {
+        encode.args(["-f", "m4af", "-d", "aac"]).arg(&wav);
+    } else {
+        encode.args(["-v", "error", "-i"]).arg(&wav);
+        encode.args(["-c:a", "aac", "-bitexact", "-use_editlist", "0"]);
+    }
+    let ok = encode.arg(&m4a).status().unwrap().success();
+    assert!(ok, "{encode:?} failed");
+    if !apple {
+        name_priming_as_apple(&m4a);
+    }
     let p = probe(&m4a).unwrap().probe;
     let pr = p
         .streams
@@ -97,6 +102,39 @@ fn apple_aac_priming() {
         .unwrap();
     assert_eq!((pr.samples, pr.source), (2112, PrimingSource::ITunSmpb));
     assert!(pr.padding.is_some());
+}
+
+/// Gives FFmpeg's file (whose `moov` is its last box) the tag Apple's encoder
+/// writes, where there is no Apple encoder: `moov/udta/meta/ilst/----`.
+fn name_priming_as_apple(m4a: &Path) {
+    let bx = |kind: &[u8], body: &[u8]| {
+        [&(body.len() as u32 + 8).to_be_bytes()[..], kind, body].concat()
+    };
+    let text = |kind: &[u8], head: &[u8], value: &[u8]| bx(kind, &[head, value].concat());
+    let tag = [
+        text(b"mean", &[0; 4], b"com.apple.iTunes"),
+        text(b"name", &[0; 4], b"iTunSMPB"),
+        text(
+            b"data",
+            &[0, 0, 0, 1, 0, 0, 0, 0],
+            b" 00000000 00000840 0000037C 000000000000AC44 00000000 00000000",
+        ),
+    ]
+    .concat();
+    let hdlr = bx(b"hdlr", b"\0\0\0\0\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0");
+    let meta = [vec![0; 4], hdlr, bx(b"ilst", &bx(b"----", &tag))].concat();
+    let udta = bx(b"udta", &bx(b"meta", &meta));
+    let mut file = std::fs::read(m4a).unwrap();
+    let moov = file.windows(4).rposition(|w| w == b"moov").unwrap() - 4;
+    let size = u32::from_be_bytes(file[moov..moov + 4].try_into().unwrap());
+    // FFmpeg's own, without tags, gives way.
+    if let Some(at) = file[moov..].windows(4).position(|w| w == b"udta") {
+        file[moov + at..][..4].copy_from_slice(b"free");
+    }
+    assert_eq!(moov + size as usize, file.len(), "moov comes last");
+    file[moov..moov + 4].copy_from_slice(&(size + udta.len() as u32).to_be_bytes());
+    file.extend(udta);
+    std::fs::write(m4a, file).unwrap();
 }
 
 #[test]
@@ -187,7 +225,9 @@ fn apple_log_and_apple_log_2_read_from_the_logs_atom() {
 
 /// A 10-bit HEVC MOV written by VideoToolbox with these H.273 tags (None:
 /// untagged), then `bsf` (an `hevc_metadata` rewrite of the bitstream's VUI)
-/// over a stream copy that keeps the tags in the `colr` atom.
+/// over a stream copy that keeps the tags in the `colr` atom. Without
+/// VideoToolbox the pictures are those of a 10-bit clip of pm-render's, and
+/// the same rewrite gives its bitstream the tags.
 fn hevc10(
     dir: &Path,
     name: &str,
@@ -195,6 +235,28 @@ fn hevc10(
     bsf: Option<&str>,
 ) -> std::path::PathBuf {
     let encoded = dir.join(format!("encoded-{name}"));
+    if !cfg!(target_os = "macos") {
+        let (primaries, transfer, matrix) = tags.map_or((2, 2, 2), |(primaries, transfer)| {
+            assert_eq!(primaries, "bt2020");
+            (9, if transfer == "smpte2084" { 16 } else { 18 }, 9)
+        });
+        let vui = format!(
+            "hevc_metadata=colour_primaries={primaries}:transfer_characteristics={transfer}:matrix_coefficients={matrix}:video_full_range_flag=0"
+        );
+        let vui = bsf.map_or(vui.clone(), |bsf| format!("{vui},{bsf}"));
+        let path = dir.join(name);
+        let mut copy = Command::new(ffmpeg_bin());
+        copy.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(fixtures_dir().join("../crates/pm-render/tests/fixtures/video/hevc10-2020-limited.mp4"))
+            .args(["-c", "copy", "-tag:v", "hvc1", "-bsf:v", &vui]);
+        let (primaries, transfer) = tags.unwrap_or(("unknown", "unknown"));
+        let matrix = if tags.is_some() { "bt2020nc" } else { "unknown" };
+        copy.args(["-color_primaries", primaries, "-color_trc", transfer])
+            .args(["-colorspace", matrix, "-color_range", "tv"]);
+        let out = copy.arg(&path).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        return path;
+    }
     let mut cmd = Command::new(ffmpeg_bin());
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
         .args(["-i", "testsrc2=size=160x90:rate=30:duration=0.5"]);
@@ -315,7 +377,7 @@ fn hdr_clips_read_as_hdr_from_their_tags() {
     let frame = String::from_utf8_lossy(&out.stdout);
     assert!(frame.starts_with("bt2020-10"), "{frame}");
 
-    // Untagged 10-bit HEVC: the shared table's SDR defaults (160×90 is SD:
+    // Untagged 10-bit HEVC: the shared table's SDR defaults (160×90 and 256×144 are SD:
     // SMPTE 170M primaries), no tone map.
     let untagged = hevc10(dir.path(), "untagged.mov", None, None);
     let (tagged, r) = read(&untagged, &none);

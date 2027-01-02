@@ -63,9 +63,8 @@ fn platform_pow(x: f64, y: f64) -> f64 {
 /// `pow` with every C99 Annex F special case handled here and the finite
 /// positive-base case from `pxfm::f_pow`, which is correctly rounded for
 /// normal results. pxfm 0.1.30 itself mishandles `pow(NaN, 0)`, negative
-/// zero and infinite bases with non-integer exponents, and rounds some
-/// subnormal results wrongly (`pow(2, -1075)` gives 5e-324, not 0); the first
-/// three are fixed here, the last remains for results below 2^-1022.
+/// zero and infinite bases with non-integer exponents, and results below
+/// 2^-1022 (`pow(10, -323.4)` gives 5e-309, not 5e-324): [`positive_pow`].
 #[cfg_attr(
     any(target_os = "macos", all(target_family = "wasm", feature = "js-pow")),
     allow(dead_code)
@@ -117,10 +116,30 @@ pub(crate) fn correctly_rounded_pow(x: f64, y: f64) -> f64 {
         if !y_integer {
             return f64::NAN;
         }
-        let magnitude = pxfm::f_pow(-x, y);
+        let magnitude = positive_pow(-x, y);
         return if y_odd { -magnitude } else { magnitude };
     }
-    pxfm::f_pow(x, y)
+    positive_pow(x, y)
+}
+
+/// `pow` of a finite positive base. A subnormal result is the product of two
+/// normal ones, whose exponents add up to `y` exactly, so that only their
+/// multiplication rounds to the few bits there are.
+#[cfg_attr(
+    any(target_os = "macos", all(target_family = "wasm", feature = "js-pow")),
+    allow(dead_code)
+)]
+fn positive_pow(x: f64, y: f64) -> f64 {
+    let whole = pxfm::f_pow(x, y);
+    if whole >= f64::MIN_POSITIVE || y.abs() == 1.0 {
+        return whole;
+    }
+    let half = if y.trunc() == y {
+        (y / 2.0).trunc()
+    } else {
+        y / 2.0
+    };
+    pxfm::f_pow(x, half) * pxfm::f_pow(x, y - half)
 }
 
 #[cfg(test)]
@@ -188,6 +207,25 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+    #[test]
+    fn subnormal_results_are_within_one_unit_of_the_platforms() {
+        assert_eq!(correctly_rounded_pow(10.0, -323.4), 5e-324);
+        assert_eq!(correctly_rounded_pow(2.0, -1074.0), 5e-324);
+        assert_eq!(correctly_rounded_pow(2.0, -1075.0), 0.0);
+        assert_eq!(correctly_rounded_pow(-2.0, -1073.0), -1e-323);
+        for x in [0.001_f64, 0.37, 0.999, 1.01, 2.0, 2.5, 3.0, 10.0, 12345.678] {
+            for step in 0..=2200 {
+                let y = (-1077.0 + f64::from(step) * 0.025) / x.log2();
+                for y in [y, y.round()] {
+                    let (ours, platform) = (correctly_rounded_pow(x, y), x.powf(y));
+                    assert!(
+                        ours.to_bits().abs_diff(platform.to_bits()) <= 1,
+                        "pow({x:e}, {y:e}): platform {platform:e}, fallback {ours:e}"
+                    );
+                }
+            }
+        }
     }
     #[test]
     fn inverse_square_root_at_extreme_finite_bases_is_not_nan() {

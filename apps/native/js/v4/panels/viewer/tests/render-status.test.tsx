@@ -1,7 +1,12 @@
-import { expect, test } from "bun:test";
+import { beforeAll, expect, test } from "bun:test";
 import { ViewerPanel, type ViewerActions } from "../panel";
-import { fixture, recorder, replay } from "./helpers";
+import { binaries, fixture, recorder, replay } from "./helpers";
 import { snapshot } from "../contract";
+
+// A cold Rust build is setup work, not part of a five-second UI assertion.
+beforeAll(() => {
+  binaries();
+}, 120_000);
 
 const actions: ViewerActions = { drive() {}, open() {}, command() {} };
 
