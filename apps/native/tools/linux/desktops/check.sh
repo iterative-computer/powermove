@@ -6,7 +6,7 @@
 # two each: they don't need each other and can run side by side. Without it, all.
 # PM_PROJECT has a picture with colours in its first frame.
 source "$here/steps.sh"
-"$PM_APP/install-desktop" >"$OUT/install.log" 2>&1
+env -u DISPLAY -u WAYLAND_DISPLAY "$PM_APP/install-desktop" >"$OUT/install.log" 2>&1
 cp "${PM_PROJECT:?}" "$HOME/Documents/Promo.pmv"
 # Settings > General > Open Projects In: Tabs.
 mkdir -p "$HOME/profile/store"

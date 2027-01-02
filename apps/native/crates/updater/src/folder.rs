@@ -115,7 +115,7 @@ impl Folder {
         let Ok(entries) = fs::read_dir(&self.root) else { return false };
         entries.flatten().all(|entry| {
             let name = entry.file_name();
-            matches!(name.to_str(), Some("bin" | "lib" | "share" | "control" | "install-desktop" | TRIAL))
+            matches!(name.to_str(), Some("bin" | "lib" | "share" | "control" | "install-desktop" | "README.txt" | TRIAL))
                 // What a file manager keeps about a folder it showed.
                 || name == ".directory"
         })

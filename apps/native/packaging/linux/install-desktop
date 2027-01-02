@@ -2,6 +2,7 @@
 # Puts Powermove into this user's desktop: the menu entry, the icons, and .pmv
 # files and powermove: links that open it. With --remove it goes out again:
 # projects and settings stay, and what Powermove can make again is deleted.
+# Started from a file manager it says so in a window that stays.
 set -eu
 root=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)
 app=com.zellzoi.powermove
@@ -25,6 +26,50 @@ questions=polkit-1/actions/$app.policy
 # stops bubblewrap without it and doesn't load it by itself; later ones do.
 guard=bwrap-userns-restrict
 
+# What there is to tell, and the command that is left.
+told=
+command=
+tell() { told="$told${told:+
+}$1"; }
+say() { # <the last line>
+    [ -z "$told" ] || printf '%s\n' "$told"
+    [ -z "$command" ] || printf '  %s\n' "$command"
+    printf '%s\n' "$1"
+    [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || return 0
+    if [ -t 0 ] || [ -t 1 ] || [ -t 2 ]; then
+        # GNOME's Files opens a terminal that is only this program's, and it
+        # closes with it. Nobody would have read that.
+        read -r _ _ _ _ _ session _ <"/proc/$$/stat"
+        [ "$session" = $$ ] && [ -t 0 ] || return 0
+        printf '\nPress Enter to close this window.'
+        read -r _ || true
+        return 0
+    fi
+    text="$1${told:+
+
+$told}"
+    if command -v zenity >/dev/null; then
+        if [ -n "$command" ]; then
+            zenity --entry --title=Powermove --width=560 --text="$text" --entry-text="$command"
+        else
+            zenity --info --no-markup --title=Powermove --width=420 --text="$text"
+        fi
+    elif command -v kdialog >/dev/null; then
+        if [ -n "$command" ]; then
+            kdialog --title Powermove --inputbox "$text" "$command"
+        else
+            kdialog --title Powermove --msgbox "$text"
+        fi
+    elif command -v notify-send >/dev/null; then
+        [ -z "$command" ] || text="Something is left to do. Run ./install-desktop in a terminal: it says the command."
+        notify-send Powermove "$text"
+    fi >/dev/null 2>&1 || true
+}
+stop() {
+    say "$1" >&2
+    exit 1
+}
+
 # The desktop's own lists of programs and kinds of files. One that hasn't
 # got the program for a list doesn't read that list either.
 lists() {
@@ -36,8 +81,7 @@ remove() {
     for exe in /proc/[0-9]*/exe; do
         case $(readlink "$exe" 2>/dev/null || true) in
         */powermove-native.bin*)
-            echo "Quit Powermove first. If it isn't open, an agent app still uses it." >&2
-            exit 1
+            stop "Quit Powermove first. If it isn't open, an agent app still uses it."
             ;;
         esac
     done
@@ -58,28 +102,52 @@ remove() {
     done
     for dir in shader-cache font-cache cache caches media-cache extensions-build; do rm -rf "${profile:?}/$dir"; done
     rm -rf "$data/Powermove Locks"
+    videos=$(xdg-user-dir VIDEOS 2>/dev/null || true)
+    [ -n "$videos" ] && [ "$videos" != "$HOME" ] || videos=$HOME/Videos
+    echo "Still on this computer:"
+    [ ! -d "$videos/Powermove" ] || printf '  %s: projects and films you saved there\n' "$videos/Powermove"
+    if [ -d "$profile" ]; then
+        printf '  %s: %s of settings, history and unsaved work\n' "$profile" "$(size "$profile")"
+        [ ! -d "$profile/models" ] || printf '    models: %s of it, speech models\n' "$(size "$profile/models")"
+        [ ! -d "$profile/runtimes" ] || printf '    runtimes: %s of it, Codex and Claude Code\n' "$(size "$profile/runtimes")"
+    fi
+    # For everyone on this computer.
+    [ ! -e "/usr/share/$questions" ] || printf '  /usr/share/%s: no other program uses it\n' "$questions"
+    if command -v dpkg >/dev/null; then
+        # Later Ubuntus have it in a package, and it came with that.
+        [ ! -e "/etc/apparmor.d/$guard" ] || dpkg -S "/etc/apparmor.d/$guard" >/dev/null 2>&1 ||
+            printf '  /etc/apparmor.d/%s: AppArmor profile for bubblewrap, other programs may use it\n' "$guard"
+        packages=
+        for package in bubblewrap socat apparmor-profiles; do
+            ! dpkg -s "$package" >/dev/null 2>&1 || packages="$packages${packages:+, }$package"
+        done
+        [ -z "$packages" ] || printf '  The packages %s: other programs may use them\n' "$packages"
+    fi
     printf 'Powermove is out of this desktop. Now delete %s\n' "$root"
-    [ ! -e "/usr/share/$questions" ] || printf 'And for everyone on this computer: sudo rm /usr/share/%s\n' "$questions"
-    [ ! -d "$profile" ] || printf 'Your projects and settings are still in %s\n' "$profile"
 }
+size() { du -sh "$1" 2>/dev/null | cut -f1; }
 
 # One command for all that takes the computer's password, which is asked for once.
-once=
-also() { once="$once${once:+ && }sudo $1"; }
+also() { command="$command${command:+ && }sudo $1"; }
+# Whether this person may use sudo, by the groups that systems give it to.
+administrator() {
+    [ "$(id -u)" != 0 ] || return 0
+    case " $(id -Gn) " in *" sudo "* | *" wheel "* | *" admin "*) ;; *) return 1 ;; esac
+}
 # Whether an agent's commands can be kept to the project here.
 stands() { bwrap --unshare-user --unshare-net --ro-bind / / "$@" 2>/dev/null; }
 # What the app takes from the system (control) and this one hasn't got.
 missing() {
     if ! cmp -s "$root/share/$questions" "/usr/share/$questions"; then
-        echo "To share projects, the system has to know what Powermove asks your password for." >&2
+        tell "To share projects, the system has to know what Powermove asks your password for."
         also "install -Dm644 '$(printf '%s' "$root/share/$questions" | sed "s/'/'\\\\''/g")' /usr/share/$questions"
     fi
     if stands true; then
         # Claude Code makes one more inside, which Ubuntu's profile stops.
         command -v socat >/dev/null || ! stands unshare -Um true ||
-            echo "Install socat: Claude Code needs it to run commands in your project." >&2
+            tell "Install socat: Claude Code needs it to run commands in your project."
     elif [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
-        echo "To let Codex run commands in your project, and to show an agent's visual replies, the system has to load its own AppArmor profile for bubblewrap." >&2
+        tell "To let Codex run commands in your project, and to show an agent's visual replies, the system has to load its own AppArmor profile for bubblewrap."
         extra=/usr/share/apparmor/extra-profiles/$guard packages=
         command -v bwrap >/dev/null || packages="$packages bubblewrap"
         command -v socat >/dev/null || packages="$packages socat"
@@ -88,25 +156,32 @@ missing() {
         [ -e "/etc/apparmor.d/$guard" ] || also "install -m644 $extra /etc/apparmor.d/"
         also "apparmor_parser -r /etc/apparmor.d/$guard"
     elif ! command -v bwrap >/dev/null; then
-        echo "Install bubblewrap and socat: Codex and Claude Code need them to run commands in your project." >&2
+        tell "Install bubblewrap and socat: Codex and Claude Code need them to run commands in your project."
     else
-        echo "This system doesn't let bubblewrap make a sandbox, so Codex and Claude Code can't run commands in your project." >&2
+        tell "This system doesn't let bubblewrap make a sandbox, so Codex and Claude Code can't run commands in your project."
     fi
-    [ -z "$once" ] || printf 'Run this once:\n  %s\n' "$once" >&2
-    [ -x /usr/bin/curl ] || echo "Install curl: Powermove gets agents and speech models with it." >&2
+    [ -x /usr/bin/curl ] || tell "Install curl: Powermove gets agents and speech models with it."
+    certificates || tell "Install ca-certificates: without them Powermove can't open secure connections."
+    [ -n "$command" ] || return 0
+    if administrator; then
+        tell "Run this once in a terminal:"
+    else
+        tell "An administrator of this computer has to run this once in a terminal:"
+    fi
+}
+certificates() {
     for list in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
         /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do
         [ ! -s "$list" ] || return 0
     done
-    echo "Install ca-certificates: without them Powermove can't open secure connections." >&2
+    return 1
 }
 
 install() {
     case $root in
     *'
 '*)
-        echo "Move Powermove to a folder without line breaks." >&2
-        exit 1
+        stop "Move Powermove to a folder without line breaks."
         ;;
     esac
     for file in "$entry" "$icon" "$page" "$kind"; do mkdir -p "$data/${file%/*}"; done
@@ -121,6 +196,11 @@ install() {
     done <"$root/share/$entry" >"$data/$entry"
     lists
     missing
+    if [ -n "$told" ]; then
+        say "Powermove is in your applications menu."
+    else
+        say "Powermove is in your applications menu. Nothing else is left to do."
+    fi
 }
 
 case ${1:-} in

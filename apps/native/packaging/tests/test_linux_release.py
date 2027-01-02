@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -176,6 +177,82 @@ class LauncherTests(unittest.TestCase):
         self.trial.write_text(f"999999999 {BOOT.read_text()}")
         (self.root.parent / ".Power move-update").rename(self.root.parent / "gone")
         self.assertEqual(self.start(), "Power move:")
+
+
+
+@unittest.skipUnless(sys.platform == "linux", "install-desktop is the Linux package's")
+class InstallDesktopTests(unittest.TestCase):
+    """What `install-desktop` says, and where: a file manager has no terminal
+    for it, or one that closes with it."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        temp = Path(temp.name).resolve()
+        self.home, self.root, tools = temp / "home", temp / "Power move's", temp / "tools"
+        icons = "share/icons/hicolor/scalable"
+        for name, place in [
+            ("install-desktop", "install-desktop"),
+            ("com.zellzoi.powermove.desktop", "share/applications/com.zellzoi.powermove.desktop"),
+            ("com.zellzoi.powermove.xml", "share/mime/packages/com.zellzoi.powermove.xml"),
+            ("document.svg", f"{icons}/apps/com.zellzoi.powermove.svg"),
+            ("document.svg", f"{icons}/mimetypes/application-x-powermove.svg"),
+        ]:
+            (self.root / place).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(PACKAGING / "linux" / name, self.root / place)
+        # A question nobody's system has yet: one command is always left.
+        (self.root / "share/polkit-1/actions").mkdir(parents=True)
+        (self.root / "share/polkit-1/actions/com.zellzoi.powermove.policy").write_text("new")
+        self.home.mkdir()
+        tools.mkdir()
+        self.shown = temp / "shown"
+        self.groups = tools / "id"
+        for name, does in {"zenity": f'printf "%s\\n" "$@" >"{self.shown}"', "id": '[ "$1" = -u ] && echo 1000 || echo people'}.items():
+            (tools / name).write_text(f"#!/bin/sh\n{does}\n")
+            (tools / name).chmod(0o755)
+        self.env = {"HOME": str(self.home), "PATH": f"{tools}:{os.environ['PATH']}", "WAYLAND_DISPLAY": "wayland-0"}
+
+    def run_it(self, **more):
+        return subprocess.run([self.root / "install-desktop"], env=self.env | more, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True).stdout
+
+    def test_without_a_terminal_a_window_has_the_command_to_copy(self):
+        self.run_it()
+        window = self.shown.read_text()
+        self.assertIn("--entry\n", window)
+        self.assertIn("An administrator of this computer has to run this once", window)
+        command = window.split("--entry-text=")[1]
+        self.assertRegex(command, r"^sudo install -Dm644 '.*/Power move'\\''s/share/polkit-1/")
+        self.assertTrue((self.home / ".local/share/icons/hicolor/scalable/mimetypes/application-x-powermove.svg").exists())
+
+    def test_an_administrator_is_told_to_run_it(self):
+        self.groups.write_text('#!/bin/sh\n[ "$1" = -u ] && echo 1000 || echo people sudo\n')
+        self.assertIn("\nRun this once in a terminal:\n  sudo install", self.run_it())
+
+    def test_without_a_desktop_it_only_prints(self):
+        said = self.run_it(WAYLAND_DISPLAY="")
+        self.assertEqual(said.splitlines()[-1], "Powermove is in your applications menu.")
+        self.assertFalse(self.shown.exists())
+
+    def test_a_terminal_of_its_own_stays_until_enter(self):
+        import pty
+        for own in (True, False):
+            pid, terminal = pty.fork()
+            if not pid:
+                start = [str(self.root / "install-desktop")]
+                os.execve("/bin/sh", ["sh", "-c", 'exec "$0"' if own else '"$0"; exit', *start], self.env)
+            said = b""
+            try:
+                while not said.endswith(b"close this window."):
+                    said += os.read(terminal, 4096)
+                os.write(terminal, b"\n")
+            except OSError:
+                pass # It ended, and the terminal with it.
+            self.assertEqual(os.waitpid(pid, 0)[1], 0)
+            os.close(terminal)
+            self.assertIn(b"Powermove is in your applications menu.", said)
+            self.assertEqual(said.endswith(b"close this window."), own)
+            self.assertFalse(self.shown.exists())
 
 
 if __name__ == "__main__":

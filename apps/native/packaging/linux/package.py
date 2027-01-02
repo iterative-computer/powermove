@@ -201,6 +201,7 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, info, *, local=Fals
             if not SHARED.match(name) and source.resolve().parent not in (lib.resolve(), speech):
                 raise SystemExit(f"{binary.name} still loads {name} outside the package")
     copy(HERE / "install-desktop", root / "install-desktop")
+    copy(HERE / "README.txt", root / "README.txt")
     (root / "control").write_text(
         version(app, local, info["CFBundleShortVersionString"]) + (HERE / "control").read_text())
     (root / "share/powermove").mkdir(parents=True)

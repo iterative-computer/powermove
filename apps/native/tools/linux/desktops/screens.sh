@@ -5,7 +5,7 @@
 # PM_FIRST and PM_SECOND are the scales, 1 and 1.5.
 source "$here/steps.sh"
 first=${PM_FIRST:-1} second=${PM_SECOND:-1.5}
-"$PM_APP/install-desktop" >"$OUT/install.log" 2>&1
+env -u DISPLAY -u WAYLAND_DISPLAY "$PM_APP/install-desktop" >"$OUT/install.log" 2>&1
 cp "${PM_PROJECT:?}" "$HOME/Documents/Promo.pmv"
 edge=$(math "$wide / $first")
 # A picture of both has the finer one's dots.

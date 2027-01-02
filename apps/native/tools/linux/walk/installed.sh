@@ -11,7 +11,7 @@ export APP=$place/Powermove
 source "$(dirname "${BASH_SOURCE[0]}")/steps.sh"
 
 step "registered with the desktop"
-"$APP/install-desktop" >>"$LOG" 2>&1 || broken "install-desktop"
+env -u DISPLAY -u WAYLAND_DISPLAY "$APP/install-desktop" >>"$LOG" 2>&1 || broken "install-desktop"
 cp "$PROJECT" "$HOME/Project.pmv"
 kind=$(gio info -a standard::content-type "$HOME/Project.pmv")
 [[ $kind == *powermove* ]] || broken "the file is a ${kind##*: }"
