@@ -167,8 +167,14 @@ fn main() {
         .flat_map(|c| projects(c).into_iter().map(move |d| (c.clone(), d)))
     {
         let project = load_project(&capture, &dir);
+        // Elsewhere than on a Mac there is no CoreText: no proof of text there.
+        #[cfg(not(target_os = "macos"))]
+        if support::text::has_text(&project.document) {
+            continue;
+        }
         // Text layers draw from the registry served as `pm-cli` serves it,
         // at the capture's device pixel ratio (tests/text_corpus.rs).
+        #[cfg(target_os = "macos")]
         if support::text::has_text(&project.document) {
             let dpr = std::fs::read_to_string(capture.join("manifest.json"))
                 .ok()
