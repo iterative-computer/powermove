@@ -21,6 +21,7 @@ fn folder() -> (tempfile::TempDir, String) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn replayer_feeds_the_recording_back_without_a_model() {
     let (_t, folder) = folder();
     let server = ReplayServer::start(Replayer::new(
@@ -39,6 +40,7 @@ fn replayer_feeds_the_recording_back_without_a_model() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_changed_system_prompt_is_one_precise_divergence() {
     let (_t, folder) = folder();
     let server = ReplayServer::start(Replayer::new(
@@ -60,6 +62,7 @@ fn a_changed_system_prompt_is_one_precise_divergence() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_changed_tool_result_diverges_at_the_next_request() {
     // A tool result that changed (here: another working folder that is not
     // normalised) shows up in the request that carries it.
@@ -81,6 +84,7 @@ fn a_changed_tool_result_diverges_at_the_next_request() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn an_extra_request_and_an_early_stop_both_fail() {
     let rec = Recording::load(&committed()).unwrap();
     let (_t, folder) = folder();
@@ -200,6 +204,7 @@ fn raw(origin: &str, bytes: &[u8]) -> String {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn the_first_replay_error_of_any_kind_is_latched() {
     // Review scenario: a malformed request got 409, then three valid requests
     // got 200 and the report passed.
@@ -230,6 +235,7 @@ fn the_first_replay_error_of_any_kind_is_latched() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn an_unfinished_request_cannot_hold_the_replay_server() {
     use std::io::Write;
     let rec = Recording::load(&committed()).unwrap();
