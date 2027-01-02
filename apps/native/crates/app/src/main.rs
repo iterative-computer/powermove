@@ -468,6 +468,8 @@ fn enter_mcp_helper(args: &[std::ffi::OsString]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pm_engine_service::memory::return_large_blocks();
     let result = run_app();
     // Headless hosts have no GPUI quit observer.
     transcription::shutdown();

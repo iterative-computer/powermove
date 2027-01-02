@@ -3,76 +3,18 @@
 //! it as clips do, and a button. A mark that is pressed picks its change;
 //! anywhere else the picture follows the pointer.
 use super::{branch_list::{Stage, still}, *};
-use crate::{appkit::native_color_alpha, versions::{Film, Mark, drawn}};
+use crate::{
+    appkit::native_color_alpha,
+    film_marks::{self, BUTTON, CLIP, CLOSE, DOT, HEAD, HIGH, IN, LANE, Picked, Spot, UNDER, clip, share, spots, time},
+    versions::{Film, Mark, drawn},
+};
+pub(super) use film_marks::ROOM;
 use objc2::AnyThread;
 use objc2_quartz_core::{CALayer, kCAGravityResizeAspect};
 use pm_design::{StripState, motion::Spring};
 
-/// The film's lane, and the row it is pressed in.
-const LANE: f64 = 14.;
-const HIGH: f64 = 22.;
-/// From the lane's edge to what lies in it, which is as round as that leaves.
-const IN: f64 = 2.;
-const CLIP: f64 = 3.;
-/// From the picture to that row.
-const UNDER: f64 = 4.;
-/// How much room the row takes between the picture and what turns it.
-pub(super) const ROOM: f64 = UNDER + HIGH;
-/// What plays it, in line with what turns it, and from the panel's edge.
-const BUTTON: f64 = 28.;
-/// How much of that line it leaves in the middle.
+/// How much of the line under it the play button leaves in the middle.
 pub(super) const MIDDLE: f64 = WIDE - 2. * (INSET + BUTTON + 8.);
-/// Marks closer than this are one, and the pointer is on one from as far.
-const CLOSE: f64 = 9.;
-/// The shortest change is a dot.
-const DOT: f64 = LANE - 2. * IN;
-const HEAD: f64 = 2.5;
-
-/// Marks that stand at one place of the bar, where the first of them is, by
-/// their numbers.
-#[derive(Clone, Debug, PartialEq)]
-struct Spot {
-    x: f64,
-    marks: Vec<usize>,
-}
-/// Where `marks` stand on a bar `w` long.
-fn spots(marks: &[Mark], length: f64, w: f64) -> Vec<Spot> {
-    let mut all: Vec<(f64, usize)> = marks.iter().enumerate().map(|(n, mark)| (share(mark.at, length) * w, n)).collect();
-    all.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out: Vec<Spot> = vec![];
-    for (x, n) in all {
-        match out.last_mut().filter(|spot| x - spot.x < CLOSE) {
-            Some(spot) => spot.marks.push(n),
-            None => out.push(Spot { x, marks: vec![n] }),
-        }
-    }
-    out
-}
-fn share(at: f64, length: f64) -> f64 {
-    if length > 0. { (at / length).clamp(0., 1.) } else { 0. }
-}
-impl Spot {
-    /// The mark a press on it picks: the next of them where one is.
-    fn next(&self, lit: Option<usize>) -> usize {
-        let at = lit.and_then(|lit| self.marks.iter().position(|mark| *mark == lit));
-        self.marks[at.map_or(0, |at| (at + 1) % self.marks.len())]
-    }
-    /// All that is there, a line each.
-    fn says(&self, marks: &[Mark]) -> String {
-        const MOST: usize = 5;
-        let mut lines: Vec<_> = self.marks.iter().take(MOST).map(|mark| marks[*mark].name.clone()).collect();
-        if self.marks.len() > MOST {
-            lines.push(format!("and {} more", self.marks.len() - MOST));
-        }
-        lines.join("\n")
-    }
-}
-/// `1:07`, and with hours `1:02:07`.
-fn time(at: f64) -> String {
-    let all = at.max(0.) as u64;
-    let (hours, minutes, seconds) = (all / 3600, all / 60 % 60, all % 60);
-    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
-}
 
 /// The pointer has it since `from`; whether the picture follows it by now.
 #[derive(Clone, Copy)]
@@ -180,10 +122,7 @@ impl Track {
         self.convertPoint_fromView(event.locationInWindow(), None).x
     }
     fn spot_at(&self, x: f64) -> Option<usize> {
-        let spots = self.ivars().spots.borrow();
-        let far = |spot: &Spot| (spot.x + IN - x).abs();
-        let near = spots.iter().enumerate().min_by(|a, b| far(a.1).total_cmp(&far(b.1)));
-        near.filter(|(_, spot)| far(spot) <= CLOSE).map(|(n, _)| n)
+        film_marks::spot_at(&self.ivars().spots.borrow(), x)
     }
     fn point_at(&self, spot: Option<usize>) {
         if self.ivars().over.replace(spot) != spot {
@@ -212,7 +151,7 @@ impl Track {
     }
     fn nudge(&self, by: f64) -> bool {
         let (at, length) = (self.ivars().film.borrow().at, self.ivars().film.borrow().length);
-        let to = (at + by * (length / 50.).max(1.)).clamp(0., length);
+        let to = film_marks::nudged(at, length, by);
         self.scrub(IN + share(to, length) * self.long());
         self.let_go();
         true
@@ -279,23 +218,11 @@ impl Track {
         };
         bar([-IN, long + IN], LANE, CLIP + IN, &ink(0.08));
         let clips: Vec<_> = film.marks.iter().map(|mark| clip(mark.runs.map(|at| share(at, film.length) * long), long)).collect();
-        let grown = f64::from(state.lit.get().get()).clamp(0., 1.);
-        // How much the `n`th mark is the picked one, and how much any is.
-        let picked = |n: usize| if film.lit == Some(n) { grown } else if state.was.get() == Some(n) { 1. - grown } else { 0. };
-        let any = match (state.was.get(), film.lit) {
-            (Some(_), Some(_)) => 1.,
-            (None, Some(_)) => grown,
-            (Some(_), None) => 1. - grown,
-            (None, None) => 0.,
-        };
+        let picked = Picked { was: state.was.get(), now: film.lit, grown: f64::from(state.lit.get().get()).clamp(0., 1.) };
         let over = |n: usize| state.over.get().and_then(|over| spots.get(over)).is_some_and(|spot| spot.marks.contains(&n));
-        // The longest lie under the others, and the picked one over all.
-        let mut order: Vec<usize> = (0..clips.len()).collect();
-        let long_of = |n: &usize| (clips[*n][1] - clips[*n][0]).round();
-        order.sort_by(|a, b| picked(*a).total_cmp(&picked(*b)).then(long_of(b).total_cmp(&long_of(a))).then(clips[*a][0].total_cmp(&clips[*b][0])));
-        for n in order {
+        for n in picked.order(&clips) {
             let how = if over(n) { StripState::Hover } else { StripState::Rest };
-            let there = if over(n) { 1. } else { 1. - 0.6 * any * (1. - picked(n)) };
+            let there = if over(n) { 1. } else { picked.there(n) };
             self.clip(clips[n], middle, &state.tokens.strip(film.marks[n].fill, how), there);
         }
         let head = (f64::from(state.at.get().get()) * long).clamp(HEAD / 2., long - HEAD / 2.);
@@ -325,13 +252,6 @@ impl Track {
         native_color_alpha(material.ring.0, f64::from(material.ring.1) * there).setStroke();
         rim.stroke();
     }
-}
-/// Where a change from `from` to `to` lies on a lane `long`: all of it to be
-/// seen, however short it is.
-fn clip([from, to]: [f64; 2], long: f64) -> [f64; 2] {
-    let wide = (to - from).max(DOT).min(long);
-    let from = ((from + to - wide) / 2.).clamp(0., long - wide);
-    [from, from + wide]
 }
 /// All of it, from the picture's foot down.
 pub(super) struct Bar {
@@ -653,41 +573,4 @@ pub fn play_changes(mtm: MainThreadMarker) -> (Vec<serde_json::Value>, String) {
     let sent = std::iter::from_fn(|| sent.try_recv().ok()).map(|command| serde_json::json!([command.args[0], round(command.args[1].clone())])).collect();
     let says = track.accessibilityValue().and_then(|value| value.downcast::<NSString>().ok()).map(|value| value.to_string());
     (sent, says.unwrap_or_default())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mark(at: f64) -> Mark {
-        Mark { at, runs: [at, at + 1.], name: format!("Title {at}"), fill: 0 }
-    }
-    #[test]
-    fn marks_at_one_place_are_one_that_names_them_all() {
-        let marks = [mark(5.), mark(0.), mark(5.1), mark(10.)];
-        let all = spots(&marks, 10., 200.);
-        assert_eq!(all.iter().map(|spot| spot.marks.clone()).collect::<Vec<_>>(), [vec![1], vec![0, 2], vec![3]]);
-        assert_eq!((all[0].x, all[1].x, all[2].x), (0., 100., 200.));
-        assert_eq!(all[1].says(&marks), "Title 5\nTitle 5.1");
-        // Pressed again it goes on to the next that is there.
-        assert_eq!((all[1].next(None), all[1].next(Some(0)), all[1].next(Some(2)), all[1].next(Some(3))), (0, 2, 0, 0));
-    }
-    #[test]
-    fn a_change_lies_where_it_is_and_the_shortest_is_a_dot() {
-        assert_eq!([[50., 90.], [50., 50.], [0., 1.], [199., 200.], [0., 200.]].map(|runs| clip(runs, 200.)), [[50., 90.], [45., 55.], [0., 10.], [190., 200.], [0., 200.]]);
-    }
-    #[test]
-    fn a_row_of_many_stays_a_row() {
-        let marks: Vec<_> = (0..128).map(|n| mark(f64::from(n))).collect();
-        let all = spots(&marks, 128., 256.);
-        assert_eq!(all.len(), 26);
-        assert!(all.windows(2).all(|two| two[1].x - two[0].x >= CLOSE));
-        let one = spots(&marks, 100_000., 200.);
-        assert_eq!(one[0].says(&marks).lines().last(), Some("and 123 more"));
-        assert!(spots(&marks[..1], 0., 200.)[0].x == 0., "a film of no length");
-    }
-    #[test]
-    fn a_time_reads_as_a_clock_does() {
-        assert_eq!([0., 7.9, 67., 3727.].map(time), ["0:00", "0:07", "1:07", "1:02:07"]);
-    }
 }

@@ -168,3 +168,93 @@ fn the_arrows_go_from_change_to_change_and_through_the_list(cx: &mut TestAppCont
     panel.key("escape");
     assert_eq!(panel.said(), [said("list", 0)], "back to the list first");
 }
+
+/// A film with three changes of which the last two stand close together, as
+/// the Mac's test for it has them (`play_changes`).
+#[gpui::test]
+fn what_plays_a_picture_is_pressed_pulled_and_told(cx: &mut TestAppContext) {
+    use crate::native::version_rows::{Film, Mark};
+    let mut panel = seen(cx);
+    let mark = |n: usize, at: f64| Mark { at, runs: [at, at + 1.], name: format!("Title {n}"), fill: 0 };
+    let film = Film { length: 10., at: 2., marks: vec![mark(0, 2.), mark(1, 8.), mark(2, 8.1)], lit: Some(0), ..Film::default() };
+    let sides = ["Main", "Red Titles"].map(|caption| Side { caption: caption.into(), ..Side::default() }).to_vec();
+    let spec = Spec { kind: Kind::Branches, title: "Red Titles".into(), sides, film: Some(film.clone()), ..push() };
+    panel.show(spec.clone());
+    let place = |panel: &mut Seen| panel.panel.read_with(panel.cx, |panel, _| panel.bar.as_ref().unwrap().place());
+    let on = |panel: &mut Seen, at: f32| {
+        let track = place(panel);
+        track.origin + point(px(2. + at / 10. * (f32::from(track.size.width) - 4.)), track.size.height / 2.)
+    };
+    assert!(panel.key("space"));
+    panel.key("space");
+    assert_eq!(panel.said(), [said("play", json!({ "at": 2., "after": true })), said("pause", 0)]);
+    let near = |said: &[(String, Value)], n: usize, to: f64| said[n].0 == "scrub" && (said[n].1["at"].as_f64().unwrap() - to).abs() < 0.01;
+    let (from, to) = (on(&mut panel, 5.), on(&mut panel, 6.));
+    panel.press(from);
+    panel.cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    panel.release(to);
+    let all = panel.said();
+    assert!(all.len() == 3 && near(&all, 0, 5.) && near(&all, 1, 6.) && all[2] == said("let-go", 0), "{all:?}");
+    // Both that are there, one after the other.
+    let at = on(&mut panel, 8.05);
+    for lit in [1, 2] {
+        panel.press(at);
+        panel.release(at);
+        assert_eq!(panel.said(), [said("mark", lit)]);
+        panel.show(Spec { film: Some(Film { at: 8., lit: Some(lit), ..film.clone() }), ..spec.clone() });
+    }
+    assert_eq!(panel.panel.read_with(panel.cx, |panel, _| panel.bar.as_ref().unwrap().says()), "0:08 of 0:10");
+    panel.panel.update(panel.cx, |panel, cx| panel.turn(false, cx));
+    assert_eq!(panel.said(), [said("turn", false)]);
+    // A mark that is pressed is left once the hand goes on with it.
+    panel.press(at);
+    panel.cx.simulate_mouse_move(at + point(px(2.), px(0.)), MouseButton::Left, Modifiers::none());
+    assert_eq!(panel.said().len(), 1);
+    panel.cx.simulate_mouse_move(from, MouseButton::Left, Modifiers::none());
+    // What plays meanwhile doesn't take it from the hand.
+    panel.panel.update(panel.cx, |panel, cx| panel.film_moves(1., true, cx));
+    assert_eq!(panel.panel.read_with(panel.cx, |panel, _| panel.bar.as_ref().unwrap().says()), "0:05 of 0:10");
+    panel.release(from);
+    let all = panel.said();
+    assert!(near(&all, 0, 5.) && all[1] == said("let-go", 0), "{all:?}");
+    panel.panel.update(panel.cx, |panel, cx| panel.film_moves(1., true, cx));
+    assert_eq!(panel.panel.read_with(panel.cx, |panel, _| panel.bar.as_ref().unwrap().says()), "0:01 of 0:10");
+}
+
+/// Two sides that paint nothing, and say how large they were asked for.
+struct Blank {
+    pixels: Cell<[u32; 2]>,
+    runs: Cell<bool>,
+}
+impl film::FilmSides for Blank {
+    fn frame(&self, pixels: [u32; 2], _: &mut Window) {
+        self.pixels.set(pixels);
+    }
+    fn paint(&self, _: usize, _: Bounds<Pixels>, _: &mut Window) {}
+    fn runs(&self) -> bool {
+        self.runs.get()
+    }
+}
+/// The film is seen in place of the pictures, and nothing holds it any more
+/// once the panel is closed.
+#[gpui::test]
+fn a_film_goes_with_the_panel(cx: &mut TestAppContext) {
+    use crate::native::version_rows::Film;
+    let mut panel = seen(cx);
+    let film = |live| Spec { film: Some(Film { length: 10., live, ..Film::default() }), sides: vec![Side::default(), Side::default()], ..push() };
+    panel.show(film(false));
+    let sides = Rc::new(Blank { pixels: Cell::default(), runs: Cell::new(true) });
+    let told = panel.told.clone();
+    told.screens.borrow_mut().comes(sides.clone(), 16. / 9.);
+    panel.show(film(false));
+    assert_eq!(sides.pixels.get()[0], (WIDE - 2. * INSET) as u32 * 2);
+    told.screens.borrow_mut().shows(1);
+    panel.show(film(true));
+    assert!(Rc::strong_count(&sides) > 1);
+    assert!(panel.panel.read_with(panel.cx, |panel, _| panel.turns()), "whether its pictures are drawn or not");
+    assert!(panel.key("escape"));
+    panel.cx.run_until_parked();
+    panel.panel.update(panel.cx, |_, cx| cx.notify());
+    panel.cx.run_until_parked();
+    assert_eq!(Rc::strong_count(&sides), 1, "its pictures are free");
+}

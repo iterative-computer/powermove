@@ -3,10 +3,10 @@
 use super::{Plan, Tick};
 use crate::session::Controller;
 use pm_engine_service::{
-    Viewer, ViewerConfig,
+    FrameReport, Viewer, ViewerConfig,
     layers::{DisplayLink, OutputBinding, configure_layer},
 };
-use pm_protocol::common::TICKS_PER_SECOND;
+use pm_protocol::common::{TICKS_PER_SECOND, Ticks};
 use std::rc::Rc;
 
 /// What a side is drawn on.
@@ -18,6 +18,12 @@ impl Link {
     pub(super) fn runs(&self, runs: bool) {
         self.0.set_paused(!runs);
     }
+    /// A layer shows by itself what is drawn on it.
+    pub(super) fn looks(&self) {}
+}
+/// The moment of what is seen of a side, where its viewer has drawn `frame`.
+pub(super) fn seen(_: &Sheet, frame: &FrameReport) -> Option<Ticks> {
+    Some(frame.time)
 }
 impl Controller {
     pub(super) fn film_sheets(&self) -> [Sheet; 2] {
