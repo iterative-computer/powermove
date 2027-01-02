@@ -164,6 +164,44 @@ fn a_sky_on_top_ends_softly_where_objects_begin() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// A mask on the moving card takes its right half away, and what is behind is
+/// whole there. Only in a video, see [`a_mask_shows_what_is_behind`].
+#[test]
+fn a_video_is_whole_behind_a_mask() {
+    let off = behind_a_mask(Way::Video, true);
+    assert!(off < 0.05, "{off}");
+}
+
+/// The viewer and a still know of a pixel only the layer in front, so that a
+/// mask on it leaves a black hole, with motion blur or without.
+#[test]
+#[ignore = "fails: nothing is traced behind the layer in front"]
+fn a_mask_shows_what_is_behind() {
+    let off = [Way::Viewer, Way::Still].map(|way| (way, behind_a_mask(way, false)));
+    eprintln!("{off:?}");
+    assert!(off.iter().all(|o| o.1 < 0.05), "{off:?}");
+}
+
+/// How much is missing where a mask hides the card, over the horizon: below it
+/// the card throws a shadow.
+fn behind_a_mask(way: Way, blurred: bool) -> f32 {
+    let value = |v: f64| json!({"v":v,"kf":[],"expr":null});
+    let order = ["card", "floor", "world"];
+    let masked = render(&scene(&order, false, blurred, |id, layer| if id == "card" {
+        layer["mblur"] = json!(blurred);
+        layer["masks"] = json!([{"id":"m","shape":"rect","mode":"add","on":true,"p":{
+            "x":value(120.),"y":value(90.),"w":value(80.),"h":value(180.),"rotation":value(0.),"feather":value(0.)}}]);
+    }), way);
+    let behind = render(&scene(&order[1..], false, blurred, |_, _| {}), way);
+    keep(&format!("mask-{way:?}-plain"), &behind);
+    keep(&format!("mask-{way:?}-drawn"), &masked);
+    let hidden = |picture: &[f32]| -> Vec<f32> {
+        let at = |i: usize| (i / 4 % SIZE.0 as usize, i / 4 / SIZE.0 as usize);
+        picture.iter().enumerate().map(|(i, v)| if at(i).0 > 163 && at(i).1 < 85 { *v } else { 0. }).collect()
+    };
+    apart(&hidden(&behind), &hidden(&masked))
+}
+
 fn worst_pixel(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0., f32::max)
 }
