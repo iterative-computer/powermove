@@ -797,10 +797,7 @@ pub struct Engine {
     hdr: Option<(HdrOf, Option<crate::color::HdrView>)>,
     output_tone: Option<pm_render::OutputTone>,
     /// Where the viewer's analysis goes, while a Scopes panel is showing.
-    pub scope_frames: Option<(
-        pm_render::scopes::ScopeConfig,
-        async_channel::Sender<crate::scopes::ScopeResult>,
-    )>,
+    pub scope_frames: Option<std::sync::Weak<crate::ScopeTap>>,
     scopes: Option<crate::scopes::Tap>,
     /// The disk render cache playback reads (`crate::render_cache`).
     pub(crate) disk: Option<crate::render_cache::DiskFrames>,
@@ -2403,6 +2400,9 @@ impl Engine {
     pub fn set_resources(&mut self, resources: Arc<crate::resources::ResourceSnapshot>) {
         if !crate::resources::ResourceSnapshot::same_pins(&self.resources, &resources) {
             self.studio_content = None;
+            // Generations are local to a resource feed. Two viewers can have
+            // the same generation and different definitions.
+            self.effects_for = None;
         }
         self.resources = resources;
     }
@@ -2684,10 +2684,9 @@ impl Engine {
     fn sync_hdr(&mut self, scene: &Scene) -> Option<crate::color::HdrView> {
         let view = self.hdr_view(scene);
         let tone = view.and_then(|v| v.tone(self.mastering));
-        if tone != self.output_tone {
-            self.output_tone = tone;
-            self.invalidate_cache();
-        }
+        // The tone is part of each cache key. Switching to another
+        // viewer's output must leave the previous viewer's frames intact.
+        self.output_tone = tone;
         view
     }
     /// The HDR view of this content (kept for its state).
@@ -2704,24 +2703,11 @@ impl Engine {
         }
         self.hdr.as_ref().and_then(|(_, view)| *view)
     }
-    /// A new tap analyzes the very next frame.
-    pub fn scopes_changed(&mut self) {
-        if let Some(tap) = &mut self.scopes {
-            tap.reset();
-        }
-    }
-    /// Gives the frame waiting for the tap its turn, on a viewer that has gone
-    /// quiet. Returns when to ask again, if it still waits.
-    pub fn flush_scopes(
-        &mut self,
-        tap: Option<&(
-            pm_render::scopes::ScopeConfig,
-            async_channel::Sender<crate::scopes::ScopeResult>,
-        )>,
-    ) -> Option<Duration> {
-        let scopes = self.scopes.as_mut()?;
-        scopes.retain(tap);
-        scopes.flush(&self.gpu.device, &self.gpu.queue)
+    /// Poll the viewers' pending analyses when rendering goes quiet.
+    pub fn flush_scopes(&mut self) -> Option<Duration> {
+        self.scopes
+            .as_mut()?
+            .flush(&self.gpu.device, &self.gpu.queue)
     }
     pub fn export(&mut self, scene: &Scene, time: Ticks, size: Size) -> Result<Vec<f32>> {
         self.export_toned(scene, time, size, None)
@@ -2850,10 +2836,16 @@ impl Engine {
         // re-rendering. Leases held by submitted consumers still protect their
         // storage until completion.
         let current = |c: &CachedFrame| {
+            // Allow playback and resting tiers to coexist in the bounded LRU.
+            // Lookup below still requires the requested tier.
+            let same_tier = crate::policy::CacheKey {
+                studio_preview: c.key.studio_preview,
+                ..key
+            };
             c.key.content != key.content
-                || c.key.same_content(key)
+                || c.key.same_content(same_tier)
                 // Drawn ahead, perhaps before Auto changed the resolution.
-                || ((c.whole || c.ahead) && c.key.same_scene_content(key))
+                || ((c.whole || c.ahead) && c.key.same_scene_content(same_tier))
         };
         // A frame is of its key and its composition.
         let of = |c: &CachedFrame| c.key == key && c.composition == scene.comp;
@@ -3256,10 +3248,14 @@ impl Engine {
                 },
             ));
         }
-        if let Some((config, frames)) = &self.scope_frames {
+        if let Some(tap) = self
+            .scope_frames
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
             // An Output reading takes the project's output tone, as delivery
             // does: SDR white on the standard range, the mastering peak on PQ.
-            let mut config = *config;
+            let mut config = tap.0;
             if config.stage == pm_render::scopes::ScopeStage::Output && config.tone.is_none() {
                 config.tone =
                     crate::color::HdrView::of(&scene.doc, scene.comp.as_str(), &scene.media)
@@ -3273,7 +3269,10 @@ impl Engine {
             }
             self.scopes
                 .get_or_insert_with(|| crate::scopes::Tap::new(self.gpu.device.clone()))
-                .frame(&self.gpu.device, &self.gpu.queue, &surface, config, frames);
+                .frame(&self.gpu.device, &self.gpu.queue, &surface, config, &tap);
+        } else {
+            // A busy unscoped viewer must also drain pending analyses.
+            self.flush_scopes();
         }
         let picture = Drawn {
             surface,
@@ -5813,6 +5812,46 @@ mod viewer_output_tests {
             crop: None,
         }
     }
+    #[test]
+    fn viewer_tones_and_preview_tiers_keep_distinct_cached_frames() {
+        use crate::studio::Preview;
+        let mut engine = Engine::new(Gpu::new("viewer-cache-isolation").unwrap()).unwrap();
+        let scene = hdr_columns();
+        let other = Scene {
+            content: 2,
+            ..scene.clone()
+        };
+        let spec = FrameSpec {
+            exact: false,
+            moment: Moment::Scrub,
+            ..FrameSpec::exact(Ticks::ZERO, output(32, 18))
+        };
+        let mut hit = |scene: &Scene, mode, tier| {
+            engine.mastering = mode;
+            engine.studio_preview(tier);
+            let trace = Arc::default();
+            let sub = engine
+                .frame(
+                    scene,
+                    spec,
+                    None,
+                    &Default::default(),
+                    false,
+                    Arc::clone(&trace),
+                )
+                .unwrap()
+                .unwrap();
+            sub.commit();
+            sub.complete().unwrap();
+            trace.lock().unwrap().cache_hit
+        };
+        for expected in [false, true] {
+            assert_eq!(hit(&scene, Mastering::Edr, Preview::Playback), expected);
+            assert_eq!(hit(&scene, Mastering::Edr, Preview::Refine), expected);
+            assert_eq!(hit(&other, Mastering::LinearP3, Preview::Playback), expected);
+        }
+    }
+
     /// An SDR project's view shows its delivery: a white solid pushed to
     /// twice white (one stop of exposure) shows as white, as the SDR file
     /// holds it; the EDR view keeps the light above white. A capture is the

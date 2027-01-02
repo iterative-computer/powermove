@@ -2,12 +2,12 @@
 //! times a second; one other thread waits for the GPU, so neither the render
 //! worker nor the main thread ever does. The latest frame always gets its turn:
 //! one that arrives too soon waits, so a settled viewer's plot shows its picture.
-use async_channel::Sender;
+use crate::ScopeTap;
 use pm_gpu::bridge_out::surface::ExportedSurface;
 use pm_render::scopes::{ScopeConfig, ScopeFrame, ScopePass, ScopeReadback};
 use std::{
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -23,14 +23,19 @@ pub type ScopeResult = Result<ScopeFrame, String>;
 
 struct Job {
     readback: ScopeReadback,
-    frames: Sender<ScopeResult>,
+    tap: Weak<ScopeTap>,
 }
 
 /// Holds the frame until its analysis is recorded, so the pool can't reuse it.
 struct Waiting {
     surface: Arc<ExportedSurface>,
     config: ScopeConfig,
-    frames: Sender<ScopeResult>,
+}
+
+struct Subscription {
+    tap: Weak<ScopeTap>,
+    last: Option<Instant>,
+    waiting: Option<Waiting>,
 }
 
 /// Lives with the engine; the pass and its worker start on first use.
@@ -38,8 +43,8 @@ pub(crate) struct Tap {
     pass: ScopePass,
     jobs: SyncSender<Job>,
     busy: Arc<AtomicBool>,
-    last: Option<Instant>,
-    waiting: Option<Waiting>,
+    // One pending surface and throttle per viewer, one shared GPU pass.
+    subscriptions: Vec<Subscription>,
 }
 
 impl Tap {
@@ -56,8 +61,7 @@ impl Tap {
             pass,
             jobs,
             busy,
-            last: None,
-            waiting: None,
+            subscriptions: Vec::new(),
         }
     }
 
@@ -68,57 +72,66 @@ impl Tap {
         queue: &wgpu::Queue,
         surface: &Arc<ExportedSurface>,
         config: ScopeConfig,
-        frames: &Sender<ScopeResult>,
+        tap: &Arc<ScopeTap>,
     ) {
-        self.waiting = Some(Waiting {
+        let tap = Arc::downgrade(tap);
+        let waiting = Some(Waiting {
             surface: surface.clone(),
             config,
-            frames: frames.clone(),
         });
+        if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.tap.ptr_eq(&tap)) {
+            sub.waiting = waiting;
+        } else {
+            self.subscriptions.push(Subscription {
+                tap,
+                last: None,
+                waiting,
+            });
+        }
         self.flush(device, queue);
     }
 
-    /// Analyzes the waiting frame if it's due, or says when to ask again.
+    /// Rotate each served viewer to the back. A busy viewer cannot replace
+    /// the final analysis of another viewer that has stopped rendering.
     pub(crate) fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Duration> {
-        self.waiting.as_ref()?;
+        self.subscriptions.retain(|s| s.tap.strong_count() > 0);
         let now = Instant::now();
-        let wait = self
-            .last
-            .map_or(Duration::ZERO, |last| INTERVAL.saturating_sub(now - last));
+        let (index, wait) = self
+            .subscriptions
+            .iter()
+            .enumerate()
+            .filter(|(_, sub)| sub.waiting.is_some())
+            .map(|(i, sub)| {
+                (
+                    i,
+                    sub.last
+                        .map_or(Duration::ZERO, |last| INTERVAL.saturating_sub(now - last)),
+                )
+            })
+            .min_by_key(|(_, wait)| *wait)?;
         if self.busy.load(Ordering::Acquire) {
             return Some(wait.max(BUSY_RETRY));
         }
         if !wait.is_zero() {
             return Some(wait);
         }
-        let waiting = self.waiting.take()?;
-        self.last = Some(now);
+        let mut sub = self.subscriptions.remove(index);
+        let waiting = sub.waiting.take()?;
+        sub.last = Some(now);
+        let tap = sub.tap.clone();
+        self.subscriptions.push(sub);
         let readback = self
             .pass
             .analyze(device, queue, &waiting.surface.texture, waiting.config);
         self.busy.store(true, Ordering::Release);
-        let job = Job {
-            readback,
-            frames: waiting.frames,
-        };
+        let job = Job { readback, tap };
         if self.jobs.try_send(job).is_err() {
             self.busy.store(false, Ordering::Release);
         }
-        None
-    }
-
-    /// Lets go of a frame the current tap doesn't want.
-    pub(crate) fn retain(&mut self, tap: Option<&(ScopeConfig, Sender<ScopeResult>)>) {
-        self.waiting.take_if(|waiting| {
-            tap.is_none_or(|(config, frames)| {
-                waiting.config != *config || !waiting.frames.same_channel(frames)
-            })
-        });
-    }
-
-    /// The next frame analyzes at once (a new tap, a changed picture).
-    pub(crate) fn reset(&mut self) {
-        self.last = None;
+        self.subscriptions
+            .iter()
+            .any(|s| s.waiting.is_some())
+            .then_some(BUSY_RETRY)
     }
 }
 
@@ -127,6 +140,8 @@ fn worker(device: wgpu::Device, inbox: Receiver<Job>, busy: Arc<AtomicBool>) {
         let result = job.readback.wait(&device);
         busy.store(false, Ordering::Release);
         // The newest result replaces one the panel hasn't taken yet.
-        let _ = job.frames.force_send(result);
+        if let Some(tap) = job.tap.upgrade() {
+            let _ = tap.1.force_send(result);
+        }
     }
 }
