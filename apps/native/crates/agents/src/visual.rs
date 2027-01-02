@@ -73,14 +73,19 @@ pub fn read(value: &Value) -> Option<Prepared> {
     }
     prepare(&input).ok()
 }
+/// The viewer page's own colours: background, foreground, muted and accent.
+pub fn colours(dark: bool) -> [&'static str; 4] {
+    if dark {
+        ["#202022", "#eee", "#999", "#a7a0ff"]
+    } else {
+        ["#ffffff", "#1d1d1f", "#6e6e73", "#5e5ce6"]
+    }
+}
 /// The viewer page: main's policy meta first, its quiet defaults, and a boot
 /// script that keeps links and forms inside the page. No bridge to the app.
 pub fn document(html: &str, dark: bool) -> String {
-    let (background, foreground, muted, accent, scheme) = if dark {
-        ("#202022", "#eee", "#999", "#a7a0ff", "dark")
-    } else {
-        ("#ffffff", "#1d1d1f", "#6e6e73", "#5e5ce6", "light")
-    };
+    let [background, foreground, muted, accent] = colours(dark);
+    let scheme = if dark { "dark" } else { "light" };
     let boot = "(() => { addEventListener('click', e => { if (e.target.closest?.('a[href]:not([href^=\"#\"])')) { e.preventDefault(); e.stopImmediatePropagation(); } }, true); addEventListener('submit', e => e.preventDefault(), true); })();";
     let prefix = format!(
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{--background:{background};--foreground:{foreground};--muted:{muted};--accent:{accent};color-scheme:{scheme}}}html{{background:var(--background);color:var(--foreground);font:13px system-ui}}body{{margin:0;padding:16px;box-sizing:border-box}}*{{box-sizing:border-box}}button,input,select{{font:inherit}}a{{color:var(--accent)}}</style><script>{boot}</script>"
@@ -91,6 +96,120 @@ pub fn document(html: &str, dark: bool) -> String {
     }
 }
 
+/// The words on a saved reply's page, for a system that can't show the page:
+/// a line for each block, without what its scripts would have written.
+pub fn text(html: &str) -> String {
+    const LONGEST: usize = 4000;
+    let mut out = String::new();
+    let mut i = 0;
+    while i < html.len() && out.len() < LONGEST {
+        let start = html[i..].find('<').map_or(html.len(), |at| i + at);
+        words(&html[i..start], &mut out);
+        let rest = &html[start..];
+        if rest.starts_with("<!--") {
+            i = rest.find("-->").map_or(html.len(), |at| start + at + 3);
+            continue;
+        }
+        let named = rest.trim_start_matches(['<', '/']);
+        let name_start = html.len() - named.len();
+        let name: String = named
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if name.is_empty() && !rest.starts_with("<!") {
+            words(&rest[..rest.len().min(1)], &mut out);
+            i = start + 1;
+            continue;
+        }
+        let Ok((_, end)) = attributes(html, name_start + name.len()) else {
+            break;
+        };
+        i = end;
+        if !rest.starts_with("</") && RAW_TEXT.contains(&name.as_str()) {
+            let close = format!("</{name}");
+            i = html[i..]
+                .to_ascii_lowercase()
+                .find(&close)
+                .map_or(html.len(), |at| i + at);
+        } else if matches!(name.as_str(), "td" | "th" | "text") {
+            // Cells and a drawing's labels share a line.
+            if !out.is_empty() && !out.ends_with(['\n', '·', ' ']) {
+                out.push_str(" · ");
+            }
+        } else if !INLINE.contains(&name.as_str()) {
+            let kept = out.trim_end_matches([' ', '·']).len();
+            out.truncate(kept);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    let kept = out.trim_end_matches([' ', '·', '\n']).len();
+    out.truncate(kept);
+    if out.len() > LONGEST {
+        out.truncate(out.floor_char_boundary(LONGEST));
+        out.push('…');
+    }
+    out
+}
+/// Adds text between two tags: spaces run together, its references read.
+fn words(raw: &str, out: &mut String) {
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        let reference = (c == '&')
+            .then(|| rest[1..].split_once(';'))
+            .flatten()
+            .and_then(|(name, after)| Some((reference(name)?, after)));
+        let c = match reference {
+            Some((c, after)) => {
+                rest = after;
+                c
+            }
+            None => {
+                rest = &rest[c.len_utf8()..];
+                c
+            }
+        };
+        if !c.is_whitespace() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with([' ', '\n']) {
+            out.push(' ');
+        }
+    }
+}
+fn reference(name: &str) -> Option<char> {
+    if let Some(number) = name.strip_prefix('#') {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => number.parse(),
+        };
+        return char::from_u32(code.ok()?).filter(|c| !c.is_control());
+    }
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "middot" => '·',
+        "ndash" => '–',
+        "mdash" => '—',
+        "hellip" => '…',
+        "times" => '×',
+        "deg" => '°',
+        "larr" => '←',
+        "rarr" => '→',
+        _ => return None,
+    })
+}
+/// Tags that don't end a line of text.
+const INLINE: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "em", "font", "i", "img", "kbd", "label",
+    "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "tspan", "u",
+    "var", "wbr",
+];
 const RAW_TEXT: &[&str] = &[
     "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript",
 ];
@@ -353,6 +472,16 @@ mod tests {
                 .height,
             900
         );
+    }
+    #[test]
+    fn a_reply_reads_as_text_where_its_page_cant_be_shown() {
+        let page = html("<style>b{}</style><h2>Shot lengths</h2>\n<p>Cut &amp; paste:\n <b>two</b>&nbsp;ways &#8212; 3 < 4<br>next</p><!-- <p>not this</p> --><table><tr><th>Shot</th><th>Seconds</th></tr><tr><td>One</td><td>4</td></tr></table><svg><text>S1</text><text>S2</text></svg><script>document.write('<p>no</p>')</script>").unwrap();
+        assert_eq!(
+            text(&page.html),
+            "Shot lengths\nCut & paste: two ways — 3 < 4\nnext\nShot · Seconds\nOne · 4\nS1 · S2"
+        );
+        assert_eq!(text("<body><canvas></canvas><script>draw()</script></body>"), "");
+        assert!(text(&format!("<p>{}</p>", "é".repeat(5000))).ends_with("é…"));
     }
     #[test]
     fn the_viewer_document_leads_with_the_policy() {
