@@ -8,8 +8,15 @@ use tempfile::NamedTempFile;
 
 use crate::{ProxyError, Result};
 
+/// A Linux editing copy has a keyframe at every picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Intra {
+    H264,
+    Hevc10,
+}
+
 /// A recipe changes identity whenever encoded bytes or their interpretation
-/// may change. An alpha or >10-bit source uses 4444 regardless of preference.
+/// may change. On the Mac, alpha or >10-bit sources use 4444.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyRecipe {
     pub version: u32,
@@ -24,6 +31,10 @@ pub struct ProxyRecipe {
     /// and every sequence proxy of an earlier pipeline) keeps its key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u32>,
+    /// Linux uses H.264 for eight-bit copies and HEVC for ten-bit ones.
+    /// Leave this absent on older recipes and on copies made on the Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intra: Option<Intra>,
 }
 
 /// The image-sequence encoding pipeline. 2: associated alpha unpremultiplied
@@ -54,26 +65,28 @@ impl ProxyRecipe {
                 "invalid source size or depth".into(),
             ));
         }
+        // The HD box also bounds automatic Linux previews, since the
+        // processor can be the only encoder left for them.
+        let hd_height = |long: u64, short: u64| {
+            let (w, h) = if source_height > source_width {
+                (short, long)
+            } else {
+                (long, short)
+            };
+            ((u64::from(source_height) * w) / u64::from(source_width)).clamp(1, h) as u32
+        };
         let max_height = match requested_size {
+            ProxySize::Automatic if cfg!(target_os = "linux") => {
+                (source_height / 2).max(540).min(hd_height(1920, 1080))
+            }
             ProxySize::Automatic => (source_height / 2).max(540),
             ProxySize::Full => source_height,
             ProxySize::Half => (source_height / 2).max(1),
             ProxySize::Quarter => (source_height / 4).max(1),
             // Fit the whole HD box, including ultrawide and portrait media.
             // VideoToolbox memory follows coded pixels, not the viewer crop.
-            ProxySize::P1080 | ProxySize::Small => {
-                let (long, short) = match requested_size {
-                    ProxySize::Small => (1280, 720),
-                    _ => (1920, 1080),
-                };
-                let (box_width, box_height) = if source_height > source_width {
-                    (short, long)
-                } else {
-                    (long, short)
-                };
-                ((u64::from(source_height) * box_width) / u64::from(source_width))
-                    .clamp(1, box_height) as u32
-            }
+            ProxySize::P1080 => hd_height(1920, 1080),
+            ProxySize::Small => hd_height(1280, 720),
             ProxySize::P720 => 720,
         };
         let height = max_height.min(source_height);
@@ -104,10 +117,49 @@ impl ProxyRecipe {
             source_depth,
             source_has_alpha,
             sequence: None,
+            intra: (cfg!(target_os = "linux")
+                && !source_has_alpha
+                && requested_format != ProxyFormat::Small)
+                .then_some(if source_depth > 8 || requested_format == ProxyFormat::Hevc10 {
+                    Intra::Hevc10
+                } else {
+                    Intra::H264
+                }),
         })
     }
 
+    /// A preview can trade precision for seeking. Optimized media,
+    /// explicit HEVC copies and copies with transparency never do.
+    #[cfg(feature = "generation")]
+    pub(crate) fn avc_preview(&self) -> Option<Self> {
+        (self.intra == Some(Intra::Hevc10)
+            && matches!(
+                self.requested_format,
+                ProxyFormat::ProResProxy | ProxyFormat::ProResLt
+            ))
+        .then(|| Self {
+            intra: Some(Intra::H264),
+            ..self.clone()
+        })
+    }
+
+    #[cfg(feature = "generation")]
+    pub(crate) fn required_depth(&self) -> u8 {
+        match self.intra {
+            Some(Intra::H264) => 8,
+            Some(Intra::Hevc10) => 10,
+            None if self.source_depth > 10 && !self.is_small() => 12,
+            None => self.source_depth.min(10),
+        }
+    }
+
     pub fn codec(&self) -> &'static str {
+        if let Some(codec) = self.intra {
+            return match codec {
+                Intra::H264 => "h264",
+                Intra::Hevc10 => "hevc_10",
+            };
+        }
         if self.source_has_alpha || (self.source_depth > 10 && !self.is_small()) {
             "prores_4444"
         } else {
@@ -125,10 +177,10 @@ impl ProxyRecipe {
     }
     /// The bits a second [`ProxyFormat::Small`] gets for its pictures:
     /// 2.2 million at 720p30.
-    pub(crate) fn small_rate(&self, fps: f64) -> String {
+    pub(crate) fn small_rate(&self, fps: f64) -> u32 {
         let fps = if fps.is_finite() { fps.clamp(1., 60.) } else { 30. };
         let bits = f64::from(self.width) * f64::from(self.height) * fps * 0.08;
-        (bits.max(100_000.) as u64).to_string()
+        bits.max(100_000.) as u32
     }
 }
 
@@ -367,7 +419,12 @@ pub fn estimated_output_bytes(recipe: &ProxyRecipe, frames: u64) -> u64 {
         "prores_lt" => (1, 2),
         "prores_hq" => (1, 1),
         "prores_4444" => (2, 1),
-        "hevc_10" => (1, 8),
+        "h264" | "hevc_10"
+            if recipe.intra.is_some() && recipe.requested_format == ProxyFormat::ProResHq =>
+        {
+            (1, 4)
+        }
+        "h264" | "hevc_10" => (1, 8),
         "hevc_small" => (1, 50),
         _ => (2, 1),
     };
@@ -445,6 +502,81 @@ mod cancel_tests {
     }
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn mac_and_linux_recipes_round_trip_on_either_system() {
+        let source = "a".repeat(64);
+        let mut mac = ProxyRecipe::new(
+            ProxyFormat::ProResProxy,
+            ProxySize::P1080,
+            3840,
+            2160,
+            8,
+            false,
+        )
+        .unwrap();
+        mac.intra = None;
+        let mut linux = mac.clone();
+        linux.intra = Some(Intra::H264);
+        assert_eq!(mac.codec(), "prores_proxy");
+        assert_eq!(linux.codec(), "h264");
+        assert!(!serde_json::to_string(&mac).unwrap().contains("intra"));
+        assert_ne!(
+            ProxyKey::new(&source, &mac).unwrap(),
+            ProxyKey::new(&source, &linux).unwrap()
+        );
+        for recipe in [&mac, &linux] {
+            let bytes = serde_json::to_vec(recipe).unwrap();
+            assert_eq!(
+                &serde_json::from_slice::<ProxyRecipe>(&bytes).unwrap(),
+                recipe
+            );
+        }
+        linux.source_depth = 10;
+        linux.intra = Some(Intra::Hevc10);
+        assert_eq!(linux.codec(), "hevc_10");
+        #[cfg(feature = "generation")]
+        {
+            let preview = linux.avc_preview().unwrap();
+            assert_eq!(preview.source_depth, 10);
+            assert_eq!(preview.required_depth(), 8);
+            assert_ne!(
+                ProxyKey::new(&source, &preview).unwrap(),
+                ProxyKey::new(&source, &linux).unwrap()
+            );
+            linux.requested_format = ProxyFormat::ProResHq;
+            assert!(linux.avc_preview().is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_hevc_stays_ten_bit_even_for_an_eight_bit_source() {
+        let recipe = ProxyRecipe::new(
+            ProxyFormat::Hevc10, ProxySize::P1080, 1920, 1080, 8, false,
+        ).unwrap();
+        assert_eq!(recipe.intra, Some(Intra::Hevc10));
+        #[cfg(feature = "generation")]
+        assert!(recipe.avc_preview().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn automatic_proxies_fit_hd_even_for_portrait_and_wide_sources() {
+        for (w, h) in [(7680, 4320), (2160, 3840), (5120, 1080)] {
+            let recipe = ProxyRecipe::new(
+                ProxyFormat::ProResProxy,
+                ProxySize::Automatic,
+                w,
+                h,
+                8,
+                false,
+            )
+            .unwrap();
+            assert!(recipe.width.max(recipe.height) <= 1920);
+            assert!(recipe.width.min(recipe.height) <= 1080);
+        }
+    }
 
     #[test]
     fn checksum_can_stop_between_chunks() {

@@ -832,9 +832,9 @@ impl MediaPanel {
 pub(crate) fn getting<'a>(c: &Catalog, r: &dyn MediaRuntime, mut assets: impl Iterator<Item = &'a String>) -> bool {
     assets.any(|id| matches!(r.state(&c.stamp, id).small, Some(crate::SmallCopy::Getting { .. })))
 }
-/// Whether proxies and optimized media are made here: what encodes them is
-/// Apple's. One made elsewhere can be attached on every system.
-pub const MAKES_RENDITIONS: bool = cfg!(target_os = "macos");
+/// Where proxies and optimized media can be made. A copy made elsewhere
+/// can be attached on every system.
+pub const MAKES_RENDITIONS: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 /// The rendition commands for `videos` (none: nothing to add). Create needs
 /// an online original; Rebuild and Delete need the rendition; Attach is for

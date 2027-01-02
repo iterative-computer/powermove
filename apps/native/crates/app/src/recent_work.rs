@@ -85,16 +85,20 @@ pub fn relaunch_if_requested() {
     if RELAUNCH.lock().unwrap().take().is_none() {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = pm_agents::launch::program() else {
         return;
     };
+    let args = std::env::args_os().skip(1);
+    // The launcher's word to this start alone.
+    #[cfg(target_os = "linux")]
+    let args = args.filter(|arg| arg != pm_updater::folder::PUT_BACK);
     use std::os::unix::process::CommandExt;
     let spawned = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(r#"while /bin/kill -0 "$0" 2>/dev/null; do /bin/sleep 0.2; done; exec "$@""#)
+        .arg(r#"while kill -0 "$0" 2>/dev/null; do sleep 0.2; done; exec "$@""#)
         .arg(std::process::id().to_string())
         .arg(exe)
-        .args(std::env::args_os().skip(1))
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

@@ -1757,8 +1757,11 @@ impl Controller {
         let kernel = self.kernel.clone();
         let profile = self.profile.clone();
         let session = self.session.clone();
-        let trash_unsaved =
-            std::mem::take(&mut self.unsaved_new) && !self.saved_since_created();
+        // A quit signal has let go of the project already: nothing goes to the
+        // trash unasked, and the next launch offers what was done.
+        let trash_unsaved = std::mem::take(&mut self.unsaved_new)
+            && session.is_some()
+            && !self.saved_since_created();
         if intent == Intent::Quit {
             // This window's questions are answered: its close is bounded.
             arm(cx, "windows", crate::quit_limit::WINDOWS);

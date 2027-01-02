@@ -324,7 +324,8 @@ fn hlg_hevc_keeps_dolby_vision_unless_turned_off() {
             .delivery
             .without_dolby_vision
     };
-    assert!(!without(&options));
+    // Only a Mac writes it: elsewhere it is always left out.
+    assert_eq!(without(&options), cfg!(not(target_os = "macos")));
     options.dolby_vision = false;
     assert_eq!(
         serde_json::to_value(&options).unwrap()["dolbyVision"],

@@ -111,6 +111,7 @@ pub fn decode(
             .ok_or_else(|| Error::Verify("the file has no video track".into()))?;
         let sound = Stream::open(input.0, ff::AVMEDIA_TYPE_AUDIO)?;
         let (packet, frame) = (Packet(ff::av_packet_alloc()), Frame(ff::av_frame_alloc()));
+        let sampled = crate::evidence::sampled_frames(spec.frames);
         let mut picture = |f: &ff::AVFrame| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
@@ -131,7 +132,13 @@ pub fn decode(
             if !cfg!(feature = "lossless") && place != spec.tags.chroma_location() {
                 return Err(Error::Verify("the chroma sits elsewhere".into()));
             }
-            decoded.add(frames, spec.frames, planes(f, format, (spec.width, spec.height))?);
+            let size = (spec.width, spec.height);
+            check_picture(f, format, size)?;
+            if sampled.contains(&frames) {
+                decoded.add(frames, spec.frames, planes(f, format, size));
+            } else {
+                decoded.frames.push((frames, signature(f, format)));
+            }
             frames += 1;
             checked.store(frames, Ordering::Release);
             Ok(())
@@ -169,8 +176,7 @@ pub fn decode(
     Ok((decoded, samples))
 }
 
-/// A decoded picture as an encoder takes it: chroma in one plane, ten bits high.
-fn planes(f: &ff::AVFrame, format: InputFormat, size: (u32, u32)) -> Result<EncoderInput, Error> {
+fn check_picture(f: &ff::AVFrame, format: InputFormat, size: (u32, u32)) -> Result<(), Error> {
     let ten = format == InputFormat::X420;
     let want = if ten {
         ff::AV_PIX_FMT_YUV420P10LE
@@ -183,6 +189,39 @@ fn planes(f: &ff::AVFrame, format: InputFormat, size: (u32, u32)) -> Result<Enco
             f.format, f.width, f.height
         )));
     }
+    Ok(())
+}
+
+/// Read the same samples as `frame_signature` straight from the decoded
+/// planes. Only the pictures kept for block checks need a full copy.
+fn signature(f: &ff::AVFrame, format: InputFormat) -> crate::evidence::FrameSignature {
+    let ten = format == InputFormat::X420;
+    let sample = |p: usize, x: usize, y: usize| {
+        // FFmpeg owns the frame throughout this call. check_picture checked
+        // its planar format and extent. Each chroma plane has half as many
+        // columns and rows, and either stride can be negative.
+        unsafe {
+            let row = f.data[p].offset(y as isize * f.linesize[p] as isize);
+            if ten {
+                f64::from(row.cast::<u16>().add(x).read_unaligned() & 1023) / 4.
+            } else {
+                f64::from(*row.add(x))
+            }
+        }
+    };
+    crate::evidence::signature(f.width as usize, f.height as usize, |x, y| {
+        [
+            (sample(0, x, y) - 16.) / 219.,
+            (sample(1, x / 2, y / 2) - 128.) / 224.,
+            (sample(2, x / 2, y / 2) - 128.) / 224.,
+            1.,
+        ]
+    })
+}
+
+/// A decoded picture as an encoder takes it: chroma in one plane, ten bits high.
+fn planes(f: &ff::AVFrame, format: InputFormat, size: (u32, u32)) -> EncoderInput {
+    let ten = format == InputFormat::X420;
     let (width, height) = (size.0 as usize, size.1 as usize);
     let row = |k: usize, y: usize| unsafe { f.data[k].offset(y as isize * f.linesize[k] as isize) };
     let gather = |rows: usize, parts: std::ops::Range<usize>| {
@@ -211,11 +250,59 @@ fn planes(f: &ff::AVFrame, format: InputFormat, size: (u32, u32)) -> Result<Enco
             rows,
         }
     };
-    Ok(EncoderInput {
+    EncoderInput {
         format,
         width: size.0,
         height: size.1,
         planes: vec![gather(height, 0..1), gather(height / 2, 1..3)],
         light: None,
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_signatures_match_the_full_copy_with_padded_and_reversed_rows() {
+        let (w, h) = (642, 364);
+        for ten in [false, true] {
+            let format = if ten {
+                InputFormat::X420
+            } else {
+                InputFormat::V420
+            };
+            let mut frame: ff::AVFrame = unsafe { std::mem::zeroed() };
+            frame.width = w;
+            frame.height = h;
+            frame.format = if ten {
+                ff::AV_PIX_FMT_YUV420P10LE
+            } else {
+                ff::AV_PIX_FMT_YUV420P
+            };
+            let mut planes_data = Vec::new();
+            for p in 0..3 {
+                let stride = (if p == 0 { w } else { w / 2 }) + 17;
+                let rows = if p == 0 { h } else { h / 2 };
+                let mut samples: Vec<_> = (0..stride * rows)
+                    .map(|i| (i * 37 + p as i32 * 17) as u16)
+                    .collect();
+                frame.linesize[p] = stride * 2;
+                frame.data[p] = samples.as_mut_ptr().cast();
+                if p != 1 {
+                    frame.data[p] = samples[((rows - 1) * stride) as usize..]
+                        .as_mut_ptr()
+                        .cast();
+                    frame.linesize[p] *= -1;
+                }
+                planes_data.push(samples);
+            }
+            let size = (w as u32, h as u32);
+            check_picture(&frame, format, size).unwrap();
+            assert_eq!(
+                signature(&frame, format),
+                crate::evidence::frame_signature(&planes(&frame, format, size)),
+            );
+        }
+    }
 }

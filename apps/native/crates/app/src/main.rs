@@ -476,6 +476,17 @@ fn run_app() -> Result<()> {
     #[cfg(feature = "staging")]
     staging::own_temporary_folder();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // The update that took this version's place didn't start.
+    #[cfg(target_os = "linux")]
+    let args = match args.split_first() {
+        Some((first, rest)) if first == pm_updater::folder::PUT_BACK => {
+            if let Err(error) = pm_updater::folder::put_back(rest.iter().cloned()) {
+                eprintln!("powermove: the version before this one couldn't take its place back: {error}");
+            }
+            rest.to_vec()
+        }
+        _ => args,
+    };
     let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
     let eval_host = args.iter().any(|a| a == "--listen");
     let drawing = args.first().is_some_and(|a| a == render_request::FLAG);
@@ -722,6 +733,13 @@ fn run_app() -> Result<()> {
     if platform::forward_launch(&profile, launch.take()) {
         return Ok(());
     }
+    // GPUI would run on without a window, and every later start would hand
+    // itself over to that.
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        platform::has_display(),
+        "Powermove needs a desktop to open its window on: neither WAYLAND_DISPLAY nor DISPLAY is set"
+    );
     // A locked keyring's question waits for the window (`cloud::init`).
     #[cfg(target_os = "linux")]
     pm_cloud_client::keyring::starting();
@@ -746,7 +764,7 @@ fn run_app() -> Result<()> {
     let job_overrides = raster_overrides::OverrideWindows::default();
     let agent_overrides = job_overrides.clone();
     let jobs_broker = broker.clone();
-    let (actor, engine, mcp_host, tools, graphics) = std::thread::spawn(move || -> Result<_> {
+    let (actor, engine, mcp_host, tools, graphics, card) = std::thread::spawn(move || -> Result<_> {
         let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
             journal_root: Some(worker_profile.join("journals")),
             text: Some(text_host::text_host(&text_fonts)),
@@ -769,6 +787,12 @@ fn run_app() -> Result<()> {
         }
         let gpu = pm_gpu::Gpu::new("powermove-native")?;
         let graphics = (gpu.info.name.clone(), format!("{} {}", gpu.info.driver, gpu.info.driver_info));
+        // What this program holds on the card, from a card that says so.
+        let device = gpu.device.clone();
+        let card: telemetry::CardBytes = match pm_engine_service::card_memory(&device) {
+            Some(_) => Some(Arc::new(move || pm_engine_service::card_memory(&device).map_or(0, |(_, used)| used))),
+            None => None,
+        };
         let engine = Arc::new(pm_engine_service::EngineService::start_with_fonts(
             gpu,
             fonts,
@@ -788,7 +812,7 @@ fn run_app() -> Result<()> {
             mcp::resolve_runs(&mut automation);
         }
         // The server itself starts once the library is attached (first_run).
-        Ok((actor, engine, mcp_host, tools, graphics))
+        Ok((actor, engine, mcp_host, tools, graphics, card))
     })
     .join()
     .map_err(|_| anyhow::anyhow!("Engine initialization panicked"))??;
@@ -811,10 +835,10 @@ fn run_app() -> Result<()> {
     #[cfg(target_os = "macos")]
     let card_bytes: telemetry::CardBytes = {
         let device = device.clone();
-        Some(Arc::new(move || device.current_allocated_size()))
+        card.or(Some(Arc::new(move || device.current_allocated_size())))
     };
     #[cfg(not(target_os = "macos"))]
-    let card_bytes = None;
+    let card_bytes = card;
     // A Mac's chip says which card it has.
     let graphics = (!cfg!(target_os = "macos")).then_some(graphics);
     let telemetry_mode = telemetry::init(&profile, info_plist.as_deref(), development, card_bytes, graphics);
@@ -997,6 +1021,7 @@ fn run_app() -> Result<()> {
     // exit handlers, under threads that still draw: none of them runs.
     #[cfg(target_os = "linux")]
     if result.is_ok() {
+        updates::at_quit();
         quit_limit::stop_jobs_and_exit(0);
     }
     result

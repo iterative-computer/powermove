@@ -71,7 +71,7 @@ impl Window {
         // The first line of the guide's source has to stay the first.
         let guide = include_str!("../shaders/window-guide.wgsl").replacen(
             "enable wgpu_ray_query;", &format!("enable wgpu_ray_query;\n{DISPLAY_TONE_WGSL}"), 1);
-        let guide = module("film guide", guide.into());
+        let guide = module("film guide", super::rays_for(device, guide.into()));
         let traced = module("traced film", format!("{DISPLAY_TONE_WGSL}\n{}", include_str!("../shaders/traced.wgsl")).into());
         let window = module("film window", include_str!("../shaders/window.wgsl").into());
         Self {

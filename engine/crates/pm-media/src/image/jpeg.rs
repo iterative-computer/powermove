@@ -270,7 +270,22 @@ fn profile(h: &Handle) -> Option<Vec<u8>> {
     }
 }
 
+/// The header facts of the JPEG at `path` and the orientation it is shown
+/// with.
+pub fn info(path: &Path) -> Result<(JpegInfo, u8)> {
+    crate::elsewhere::here()?;
+    let bytes = std::fs::read(path)?;
+    Ok((header(&Handle::new()?, &bytes)?, exif_orientation(&bytes)))
+}
+
 pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
+    read_at_least(path, pool, usize::MAX)
+}
+
+/// [`read`] at the smallest of libjpeg's reduced sizes (eighths, which skip
+/// most of the work) whose longest side is still `edge` or more; whole where
+/// there is none, lossless and CMYK JPEGs always.
+pub fn read_at_least(path: &Path, pool: &FramePool, edge: usize) -> Result<StillImage> {
     crate::elsewhere::here()?;
     let bytes = std::fs::read(path)?;
     let h = Handle::new()?;
@@ -301,6 +316,19 @@ pub fn read(path: &Path, pool: &FramePool) -> Result<StillImage> {
     if w == 0 || ht == 0 || w > 1 << 16 || ht > 1 << 16 {
         return Err(MediaError::Image(format!("JPEG of {w}×{ht}")));
     }
+    let side = |n: usize, eighths: usize| (n * eighths).div_ceil(8);
+    let eighths = (1..8)
+        .find(|&n| !info.lossless && side(w.max(ht), n) >= edge)
+        .unwrap_or(8);
+    if eighths < 8 {
+        // It knows a quarter, not two eighths.
+        let common = eighths.trailing_zeros();
+        let factor = tj::tjscalingfactor { num: (eighths >> common) as i32, denom: 8 >> common };
+        if unsafe { tj::tj3SetScalingFactor(h.0, factor) } != 0 {
+            return Err(h.error("scale"));
+        }
+    }
+    let (w, ht) = (side(w, eighths), side(ht, eighths));
     // Accurate IDCT and smooth upsampling (TurboJPEG's defaults, set
     // explicitly: they are what the viewer shows).
     h.set(tj::TJPARAM_FASTDCT, 0)?;

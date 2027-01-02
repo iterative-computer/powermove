@@ -1831,18 +1831,20 @@ where
     };
     let pass = pass_key(job.seed, request.output_size);
     let sound = spec.audio.map(|a| a.codec);
-    let mut pipeline = Pipeline::new(spec, sink)?;
-    // Encoder input is converted on the GPU only straight into the buffers
-    // of a VideoToolbox pool, and only when the probe of this pool's buffers
-    // passes. Every other sink (the software H.264 encoder, memory) and a
-    // failed probe convert on the CPU, as does the retry after a failed
-    // canary (`with_encoder_retry`).
-    #[cfg(all(feature = "engine", target_os = "macos"))]
-    let gpu = (crate::gpu_convert::GpuConvertJob::supported(spec_format)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let can_convert = crate::gpu_convert::GpuConvertJob::supported(spec_format)
         && frame_post.is_none()
         && !request.depth_id
         && job.settings.delivery.compat.is_empty()
-        && !cpu_conversion_forced())
+        && !cpu_conversion_forced();
+    #[cfg(target_os = "linux")]
+    let gpu = (can_convert && sink.compact_readback()
+        && matches!(spec_format, crate::InputFormat::V420 | crate::InputFormat::X420))
+        .then(|| (crate::gpu_convert::GpuConverter::new(renderer.device(), renderer.queue()), ()));
+    let mut pipeline = Pipeline::new(spec, sink)?;
+    // VideoToolbox also requires the probe of its own pool to pass.
+    #[cfg(target_os = "macos")]
+    let gpu = can_convert
     .then(|| pipeline.pixel_buffer_pool())
     .flatten()
     .and_then(|pool| {
@@ -1858,9 +1860,9 @@ where
         )
         .then_some((conv, pool))
     });
-    #[cfg(all(feature = "engine", target_os = "macos"))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let gpu_eligible = gpu.is_some();
-    #[cfg(not(all(feature = "engine", target_os = "macos")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let gpu_eligible = false;
     let mixer = audio.map(|a| {
         let first = pm_audio::offline::sample_of_ticks(timeline.tick(0).get(), a.sample_rate);
@@ -2105,8 +2107,8 @@ where
             && !request.depth_id
             && job.settings.delivery.compat.is_empty();
 
-        #[cfg(all(feature = "engine", target_os = "macos"))]
-        if let Some((mut gpu_conv, iosurface_pool)) = gpu {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some((mut gpu_conv, _pool)) = gpu {
             let target_fmt = renderer.device_target_format(&document, &request);
             let target_size = request.target_size();
             let make_target = |renderer: &Renderer| {
@@ -2140,6 +2142,7 @@ where
                 units: u32,
                 admission: Admitted<'g>,
                 sub: crate::gpu_convert::SubmittedGpuConvert,
+                #[cfg(target_os = "macos")]
                 buffer: crate::mac::pixbuf::PixelBuffer,
             }
             let canary_frames = crate::evidence::sampled_frames(frames);
@@ -2157,6 +2160,7 @@ where
                     units,
                     admission,
                     sub,
+                    #[cfg(target_os = "macos")]
                     buffer,
                 } = flight;
                 let _ = renderer.device().poll(wgpu::PollType::Poll);
@@ -2198,6 +2202,7 @@ where
                     // A colour lay within f32 error of a codable bound, where
                     // the GPU may choose differently from the CPU: the CPU
                     // converts this frame from the same working pixels.
+                    #[cfg(target_os = "macos")]
                     drop(buffer);
                     let input = crate::gpu_convert::convert_on_cpu(
                         renderer.device(),
@@ -2207,6 +2212,22 @@ where
                     )?;
                     return Ok(tx.send(Rendered::Encoded(n, input, preview)).is_ok());
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    let input = gpu_conv.finish_compact(renderer.device(), &sub, light)?;
+                    if canary_frames.contains(&n) {
+                        let reference = crate::gpu_convert::convert_on_cpu(
+                            renderer.device(), renderer.queue(), &target.texture, &conv_job,
+                        )?;
+                        if !crate::gpu_convert::planes_within_tol(&input, &reference, 1) {
+                            return Err(crate::Error::GpuCanary(format!(
+                                "The graphics card changed the colours of frame {n}."
+                            )).into());
+                        }
+                    }
+                    Ok(tx.send(Rendered::Encoded(n, input, preview)).is_ok())
+                }
+                #[cfg(target_os = "macos")]
                 if canary_frames.contains(&n) {
                     crate::gpu_convert::verify_iosurface_canary(
                         renderer.device(),
@@ -2216,6 +2237,7 @@ where
                         &conv_job,
                     )?;
                 }
+                #[cfg(target_os = "macos")]
                 Ok(tx
                     .send(Rendered::Surface(n, buffer, light, preview))
                     .is_ok())
@@ -2338,7 +2360,13 @@ where
                         dither: spec_dither,
                         frame: n as u32,
                     };
-                    let submitted = iosurface_pool
+                    #[cfg(target_os = "linux")]
+                    let submitted = gpu_conv.submit_compact(
+                        renderer.device(), renderer.queue(), slot, &target.view,
+                        &conv_job, preview_edge,
+                    );
+                    #[cfg(target_os = "macos")]
+                    let submitted = _pool
                         .buffer_with_cancel(cancel)
                         .and_then(|buffer| {
                             gpu_conv
@@ -2353,7 +2381,7 @@ where
                                 )
                                 .map(|sub| (sub, buffer))
                         });
-                    let (sub, buffer) = match submitted {
+                    let submitted = match submitted {
                         Ok(submitted) => submitted,
                         Err(e) => {
                             wait_idle(renderer);
@@ -2361,6 +2389,10 @@ where
                             return Err(e.into());
                         }
                     };
+                    #[cfg(target_os = "macos")]
+                    let (sub, buffer) = submitted;
+                    #[cfg(target_os = "linux")]
+                    let sub = submitted;
                     let next = GpuInFlight {
                         n,
                         slot,
@@ -2369,6 +2401,7 @@ where
                         units,
                         admission,
                         sub,
+                        #[cfg(target_os = "macos")]
                         buffer,
                     };
                     if overlap {
@@ -2402,7 +2435,8 @@ where
             renderer.wait_idle();
             if std::env::var("PM_EXPORT_PROFILE").as_deref() == Ok("1") {
                 eprintln!(
-                    "[export timing] mode=gpu_iosurface render_ms={:.3} render_pipeline_ms={:.3} qos={:?}",
+                    "[export timing] mode={} render_ms={:.3} render_pipeline_ms={:.3} qos={:?}",
+                    if cfg!(target_os = "macos") { "gpu_iosurface" } else { "gpu_compact" },
                     render_ns as f64 / 1e6,
                     render_started.elapsed().as_secs_f64() * 1e3,
                     crate::par::current_qos()

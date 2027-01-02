@@ -7,6 +7,9 @@
 //! `crate::hdr`, plus GPU HDR `FrameLight` reduction and GPU box-filter preview
 //! downsampling.
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -329,6 +332,8 @@ pub struct GpuConverter {
     preview_layout: wgpu::BindGroupLayout,
     preview_pipeline: wgpu::RenderPipeline,
     slots: [SlotBuffers; SLOTS],
+    #[cfg(target_os = "linux")]
+    compact: [Option<linux::Compact>; SLOTS],
 }
 
 impl GpuConverter {
@@ -640,6 +645,8 @@ impl GpuConverter {
             preview_layout,
             preview_pipeline,
             slots: [make_slot(), make_slot()],
+            #[cfg(target_os = "linux")]
+            compact: std::array::from_fn(|_| None),
         }
     }
 
@@ -947,6 +954,7 @@ impl GpuConverter {
 
     /// Wave 1b: submits GPU conversion directly into the `IOSurface` planes of
     /// `pixel_buffer` (zero CPU readback of frame pixels, zero CPU memcpy).
+    #[cfg(target_os = "macos")]
     pub fn submit_iosurface(
         &mut self,
         device: &wgpu::Device,
@@ -994,6 +1002,24 @@ impl GpuConverter {
                 &view_refs,
             )?;
         }
+        self.submit_conversion(device, queue, encoder, slot, src_view, job, preview_max_edge, || {
+            drop(views);
+            drop(adopted);
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_conversion(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: wgpu::CommandEncoder,
+        slot: usize,
+        src_view: &wgpu::TextureView,
+        job: &GpuConvertJob,
+        preview_max_edge: Option<u32>,
+        release_views: impl FnOnce(),
+    ) -> Result<SubmittedGpuConvert, Error> {
         let hdr_light_groups = self.record_hdr_light(device, queue, &mut encoder, slot, src_view, job);
         let preview = preview_max_edge.map(|edge| {
             self.record_preview(device, queue, &mut encoder, slot, src_view, job.width, job.height, edge)
@@ -1002,8 +1028,7 @@ impl GpuConverter {
         // buffer so Metal retains only the command-buffer references and the
         // CVPixelBuffer pool can recycle buffers cleanly once complete.
         let cmd = encoder.finish();
-        drop(views);
-        drop(adopted);
+        release_views();
         queue.submit([cmd]);
         let done = Arc::new(AtomicBool::new(false));
         let signal = done.clone();
@@ -1026,6 +1051,15 @@ impl GpuConverter {
         buffer: &wgpu::Buffer,
         len: u64,
     ) -> Result<Vec<u8>, Error> {
+        Self::mapped(device, buffer, len, <[u8]>::to_vec)
+    }
+
+    fn mapped<T>(
+        device: &wgpu::Device,
+        buffer: &wgpu::Buffer,
+        len: u64,
+        read: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, Error> {
         let slice = buffer.slice(0..len);
         let mapped = Arc::new(AtomicBool::new(false));
         let err = Arc::new(std::sync::Mutex::new(None::<String>));
@@ -1048,10 +1082,11 @@ impl GpuConverter {
         }
         let bytes = slice
             .get_mapped_range()
-            .map_err(|e| Error::Encode(format!("read GPU staging buffer: {e}")))?
-            .to_vec();
+            .map_err(|e| Error::Encode(format!("read GPU staging buffer: {e}")))?;
+        let result = read(&bytes);
+        drop(bytes);
         buffer.unmap();
-        Ok(bytes)
+        Ok(result)
     }
 
     /// Whether every SDR fit decision of a completed submission was made
@@ -1154,6 +1189,7 @@ impl GpuConverter {
     /// the CPU reference `convert_tagged`. Returns `Ok(true)` when safe to use
     /// zero-copy IOSurface output for this pool, `Ok(false)` to fall back to
     /// compact GPU readback.
+    #[cfg(target_os = "macos")]
     pub fn probe_iosurface(
         &mut self,
         device: &wgpu::Device,
@@ -1298,6 +1334,7 @@ impl GpuConverter {
 /// runs the CPU reference on it, and verifies the interior 12×12 pixels in the
 /// GPU-written `CVPixelBuffer` agree. Called only on the 3 sampled frames so
 /// GPU conversion bugs cannot slip past self-referential `Evidence`.
+#[cfg(target_os = "macos")]
 pub fn verify_iosurface_canary(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

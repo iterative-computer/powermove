@@ -333,7 +333,7 @@ impl<'a> Meta<'a> {
 fn property(ty: [u8; 4], body: &[u8]) -> Result<Property> {
     let mut c = Cursor::new(body);
     Ok(match &ty {
-        b"av1C" => Property::Av1c(body.get(4..).unwrap_or(&[]).to_vec()),
+        b"av1C" => Property::Av1c(body.to_vec()),
         b"hvcC" => Property::Hvcc(body.to_vec()),
         b"colr" => match c.take(4)? {
             b"nclx" => {
@@ -457,7 +457,7 @@ fn av1_item(meta: &Meta, id: u32) -> Result<Av1Image> {
             .properties_of(id)
             .find(|p| matches!(p, Property::Av1c(_)))
     {
-        let mut with = config.clone();
+        let mut with = config.get(4..).unwrap_or(&[]).to_vec();
         with.extend_from_slice(&data);
         data = with;
     }
@@ -619,6 +619,17 @@ pub fn size(file: &[u8]) -> Result<(usize, usize)> {
         .ok_or_else(|| invalid("no picture size"))?;
     let (w, h) = clap.and_then(|c| clean_aperture(&c, w, h)).unwrap_or((w, h));
     Ok(if orientation(angle, axis) >= 5 { (h, w) } else { (w, h) })
+}
+
+/// Whether a picture in `file` has samples of more than 8 bits, as its
+/// decoder's settings (`hvcC`, `av1C`) say.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn deep(file: &[u8]) -> Result<bool> {
+    Ok(Meta::parse(file)?.properties.iter().any(|p| match p {
+        Property::Hvcc(c) => c.get(17).is_some_and(|b| b & 7 != 0),
+        Property::Av1c(c) => c.get(2).is_some_and(|b| b & 0x40 != 0),
+        _ => false,
+    }))
 }
 
 /// Reads the primary image of an AVIF.

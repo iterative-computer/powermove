@@ -62,6 +62,7 @@ pub fn generate_sound(request: GenerationRequest<'_>) -> Result<Option<Generated
         source_depth: 0,
         source_has_alpha: false,
         sequence: None,
+        intra: None,
     };
     verify_source_hash(request.source, request.source_hash, &request.control)?;
     match request.store.lookup(request.source_hash, &recipe) {

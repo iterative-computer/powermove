@@ -27,7 +27,7 @@ pub mod convert;
 pub mod evidence;
 #[cfg(feature = "engine")]
 pub(crate) mod ff;
-#[cfg(all(feature = "engine", target_os = "macos"))]
+#[cfg(all(feature = "engine", any(target_os = "macos", target_os = "linux")))]
 pub mod gpu_convert;
 #[cfg(feature = "engine")]
 pub mod gpu_time;
@@ -129,6 +129,11 @@ impl OutputSink {
 
 impl Sink for OutputSink {
     type Output = Delivered;
+
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    fn compact_readback(&self) -> bool {
+        matches!(self, OutputSink::Movie(s) if s.hardware_encoder())
+    }
 
     fn video(&mut self, index: u64, input: &EncoderInput) -> Result<(), Error> {
         match self {

@@ -29,6 +29,8 @@ pub struct GenerationControl<'a> {
 pub enum PauseReason {
     InteractiveWork,
     LowDisk,
+    #[cfg(target_os = "linux")]
+    GettingOpenH264(u64),
 }
 
 pub struct GenerationRequest<'a> {
@@ -62,11 +64,39 @@ pub fn generate_with_disk_probe(
     request: GenerationRequest<'_>,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
 ) -> Result<GeneratedProxy> {
+    generate_video(request, disk_space, None)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) type Prepare<'a> = ();
+
+#[cfg(target_os = "linux")]
+pub(crate) struct Prepare<'a> {
+    pub next: crate::linux::Next,
+    pub library: Option<&'a dyn Fn() -> Result<std::fs::File>>,
+}
+
+/// Use the host's timed hardware trial. Only a processor encode needs the
+/// library callback, and a standalone FFmpeg may already have the codec.
+#[cfg(target_os = "linux")]
+pub fn generate_with_encoders(
+    request: GenerationRequest<'_>,
+    next: crate::linux::Next,
+    library: Option<&dyn Fn() -> Result<std::fs::File>>,
+) -> Result<GeneratedProxy> {
+    generate_video(request, &free_bytes, Some(&Prepare { next, library }))
+}
+
+fn generate_video(
+    request: GenerationRequest<'_>,
+    disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
+    prepare: Option<&Prepare<'_>>,
+) -> Result<GeneratedProxy> {
     if request.control.cancel.load(Ordering::Relaxed) {
         return Err(ProxyError::Cancelled);
     }
     if let Some(manifest) = crate::sequence::read_manifest(request.source)? {
-        return crate::sequence::generate_sequence(request, disk_space, manifest, false);
+        return crate::sequence::generate_sequence(request, disk_space, manifest, false, prepare);
     }
     if let Some(manifest) = crate::sequence::in_place(request.source, &request.control)? {
         // The proxy is of the frames' bytes (and rate), wherever they live,
@@ -98,7 +128,7 @@ pub fn generate_with_disk_probe(
             store,
             control,
         };
-        return crate::sequence::generate_sequence(request, disk_space, manifest, true);
+        return crate::sequence::generate_sequence(request, disk_space, manifest, true, prepare);
     }
     let input = probe(request.ffprobe, request.source)?;
     let native_source = pm_media::probe::probe(request.source)
@@ -119,20 +149,12 @@ pub fn generate_with_disk_probe(
             .video
             .as_ref()
             .is_some_and(|v| v.alpha.is_some());
-    let recipe = ProxyRecipe::new(request.format, request.size, width, height, depth, alpha)?;
+    let mut recipe = ProxyRecipe::new(request.format, request.size, width, height, depth, alpha)?;
     // A host grant may refer to a file that has changed since import. Even a
     // cache hit must prove that the bytes now under the handle match its key.
     verify_source_hash(request.source, request.source_hash, &request.control)?;
-    match request.store.lookup(request.source_hash, &recipe) {
-        Ok(Some(stored)) => {
-            return Ok(GeneratedProxy {
-                stored,
-                reused: true,
-            });
-        }
-        Err(ProxyError::CorruptStore(_)) => request.store.remove(request.source_hash, &recipe)?,
-        Ok(None) => (),
-        Err(e) => return Err(e),
+    if let Some(hit) = cached(&request, &recipe)? {
+        return Ok(hit);
     }
     let frames = native_source.probe.video.as_ref().map_or(1, |v| v.frames as u64);
     room_for(&request, disk_space, estimated_output_bytes(&recipe, frames))?;
@@ -141,9 +163,10 @@ pub fn generate_with_disk_probe(
         &request,
         &input,
         &native_source,
-        &recipe,
+        &mut recipe,
         temp.path(),
         disk_space,
+        prepare,
     )?;
     if request.control.cancel.load(Ordering::Relaxed) {
         return Err(ProxyError::Cancelled);
@@ -164,6 +187,32 @@ pub fn generate_with_disk_probe(
         stored,
         reused: false,
     })
+}
+
+/// Prefer the deeper proxy. A validated eight-bit preview made on
+/// another computer works too, without probing any encoder.
+pub(crate) fn cached(
+    request: &GenerationRequest<'_>,
+    recipe: &ProxyRecipe,
+) -> Result<Option<GeneratedProxy>> {
+    let find = |recipe: &ProxyRecipe| match request.store.lookup(request.source_hash, recipe) {
+        Ok(hit) => Ok(hit.map(|stored| GeneratedProxy {
+            stored,
+            reused: true,
+        })),
+        Err(ProxyError::CorruptStore(_)) => {
+            request.store.remove(request.source_hash, recipe)?;
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    };
+    let hit = find(recipe)?;
+    if hit.is_none()
+        && let Some(preview) = recipe.avc_preview()
+    {
+        return find(&preview);
+    }
+    Ok(hit)
 }
 
 /// Waits until the store's disk has room for `bytes` more.
@@ -419,9 +468,10 @@ fn transcode(
     request: &GenerationRequest<'_>,
     input: &Value,
     native_source: &pm_media::probe::Probed,
-    recipe: &ProxyRecipe,
+    recipe: &mut ProxyRecipe,
     destination: &Path,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
+    prepare: Option<&Prepare<'_>>,
 ) -> Result<()> {
     let source_video = video(input)?;
     let mut cmd = Command::new(request.ffmpeg);
@@ -494,15 +544,12 @@ fn transcode(
         "{},setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}:range=tv",
         crate::scale::filter(recipe, &codes)
     );
-    cmd.args([
-        "-vf",
-        &scale,
-        "-fps_mode",
-        "passthrough",
-        "-enc_time_base",
-        "demux",
-    ]);
+    #[cfg(not(target_os = "linux"))]
+    cmd.args(["-vf", &scale]);
+    cmd.args(["-fps_mode", "passthrough", "-enc_time_base", "demux"]);
+    #[cfg(not(target_os = "linux"))]
     cmd.args(["-pix_fmt", crate::scale::encoder_format(recipe)]);
+    #[cfg(not(target_os = "linux"))]
     match recipe.codec() {
         "prores_4444" => {
             cmd.args(["-c:v", "prores_videotoolbox", "-profile:v", "4444"]);
@@ -529,7 +576,7 @@ fn transcode(
         "hevc_small" => {
             let fps = duration(input).map_or(30., |d| native_video.frames as f64 / d);
             cmd.args(["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-tag:v", "hvc1"]);
-            cmd.args(["-b:v", &recipe.small_rate(fps)]);
+            cmd.args(["-b:v", &recipe.small_rate(fps).to_string()]);
         }
         _ => return Err(ProxyError::InvalidMedia("unknown codec recipe".into())),
     }
@@ -585,22 +632,42 @@ fn transcode(
     let progress = NamedTempFile::new_in(request.store.root())?;
     cmd.arg("-progress").arg(progress.path());
     cmd.args(["-stats_period", "0.25"]);
-    cmd.arg(destination);
     let total_us = duration(input).map(|d| d * 1e6);
     let frames = native_source
         .probe
         .video
         .as_ref()
         .map_or(1, |v| v.frames as u64);
-    run_encoder(
+    let estimated = estimated_output_bytes(recipe, frames);
+    #[cfg(target_os = "linux")]
+    return crate::linux::Video {
+        recipe,
+        scale: &scale,
+        fps: duration(input).map_or(30., |d| frames as f64 / d),
+        prepare,
+    }
+    .run(
         request,
         cmd,
         destination,
-        estimated_output_bytes(recipe, frames),
+        estimated,
         disk_space,
         total_us.map(|total| (progress.path(), total)),
-        None,
-    )
+    );
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = prepare;
+        cmd.arg(destination);
+        run_encoder(
+            request,
+            cmd,
+            destination,
+            estimated,
+            disk_space,
+            total_us.map(|total| (progress.path(), total)),
+            None,
+        )
+    }
 }
 
 /// Writes the encoder's input, on a thread of its own.
@@ -840,6 +907,18 @@ fn canonical_pcm_hash(ffmpeg: &Path, path: &Path, stream: usize) -> Result<Vec<u
     Ok(result.stdout)
 }
 
+pub(crate) fn check_keyframes(
+    recipe: &ProxyRecipe,
+    video: &pm_media::probe::VideoProbe,
+) -> Result<()> {
+    if recipe.intra.is_some() && video.index.sync_samples != video.index.samples {
+        return Err(ProxyError::Validation(
+            "The copy needs a keyframe at every picture.".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate(
     source_path: &Path,
     output_path: &Path,
@@ -857,6 +936,7 @@ fn validate(
     }
     let tag = string(dst, "codec_tag_string").unwrap_or("");
     let expected = match recipe.codec() {
+        "h264" => "avc1",
         "prores_4444" => "ap4h",
         "prores_proxy" => "apco",
         "prores_lt" => "apcs",
@@ -867,9 +947,7 @@ fn validate(
     if tag != expected {
         return Err(fail("wrong codec or ProRes profile"));
     }
-    if bit_depth(dst)? < recipe.source_depth.min(10)
-        || (recipe.source_depth > 10 && !recipe.is_small() && bit_depth(dst)? < 12)
-    {
+    if bit_depth(dst)? < recipe.required_depth() {
         return Err(fail("proxy lost source bit depth"));
     }
     if recipe.source_has_alpha && !has_alpha(dst) {
@@ -894,6 +972,7 @@ fn validate(
         output_native.probe.video.as_ref(),
     );
     if let (Some(source_video), Some(output_video)) = (source_video, output_video) {
+        check_keyframes(recipe, output_video)?;
         if source_video.rotation != output_video.rotation {
             return Err(fail("proxy changed display rotation"));
         }

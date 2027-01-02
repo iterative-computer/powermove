@@ -208,7 +208,7 @@ fn decode(
     // Its real size is checked against the allowance again once decoded.
     let known = super::still_facts_at(path, (key.1, key.2));
     let estimate = match key.3.normalized(known.as_ref()).edge {
-        Some(edge) => pm_media::image::imageio::preview_bytes_estimate(path, edge),
+        Some(edge) => pm_media::image::preview_bytes_estimate(path, edge),
         None => pm_media::image::imageio::decoded_bytes_estimate(path),
     }
     .ok();
