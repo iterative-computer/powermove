@@ -263,7 +263,7 @@ impl crate::session::Controller {
             }
         }
         if changed {
-            self.media_refresh.reset();
+            self.media_refresh.retry();
             self.refresh_media(cx);
             self.update_builtins(cx);
         }
