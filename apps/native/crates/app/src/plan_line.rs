@@ -17,6 +17,7 @@ const TRIES: usize = 5;
 const TIMELINE: Duration = Duration::from_secs(2);
 
 
+type Next = Box<dyn FnOnce(&mut Controller, &mut Context<Controller>)>;
 type ForTimeline = Box<dyn FnOnce(&mut TimelineSurface, &mut Context<TimelineSurface>)>;
 type Answer = Pending<Result<Ack, KernelFailure>>;
 type Planner = Arc<dyn Fn(&Published) -> Option<Plan> + Send + Sync>;
@@ -42,6 +43,7 @@ struct Turn {
 enum What {
     Plan(Press),
     History(HistoryCall),
+    Do(Next),
     /// For the timeline, which has a queue of its own.
     Timeline(Entity<TimelineSurface>, ForTimeline),
     /// Already with the kernel, or the timeline.
@@ -135,13 +137,24 @@ impl Controller {
     /// keep one waiting for an agent's edit; the line goes on then.
     pub(super) fn history_in_line(&mut self, call: HistoryCall, cx: &mut Context<Self>) {
         self.end_nudge_run(cx);
-        let timeline = self.builtins.timeline.clone();
-        if self.line.busy || timeline.is_some_and(|t| !t.read(cx).rests()) {
+        if self.line.busy || !self.timeline_rests(cx) {
             self.line_up(What::History(call), cx);
         } else {
             self.line_up(What::Sent, cx);
             self.call(Call::History(call), cx);
         }
+    }
+    /// `next` belongs behind what was pressed before it: Save takes that too.
+    pub(super) fn in_line(&mut self, next: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        self.end_nudge_run(cx);
+        if self.line.busy || !self.timeline_rests(cx) {
+            self.line_up(What::Do(Box::new(next)), cx);
+        } else {
+            next(self, cx);
+        }
+    }
+    fn timeline_rests(&self, cx: &App) -> bool {
+        self.builtins.timeline.as_ref().is_none_or(|t| t.read(cx).rests())
     }
     pub(super) fn timeline_in_line(
         &mut self,
@@ -178,8 +191,7 @@ impl Controller {
     /// Nothing pressed is left to run, here or in the timeline.
     #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn line_rests(&self, cx: &App) -> bool {
-        let timeline = self.builtins.timeline.as_ref();
-        !self.line.busy && self.line.resting.is_none() && timeline.is_none_or(|t| t.read(cx).rests())
+        !self.line.busy && self.line.resting.is_none() && self.timeline_rests(cx)
     }
     fn line_up(&mut self, what: What, cx: &mut Context<Self>) {
         let Some(project) = self.session.as_ref().map(|s| s.project.clone()) else { return };
@@ -276,8 +288,20 @@ async fn run(this: &WeakEntity<Controller>, mut turn: Turn, cx: &mut AsyncApp) {
         }
         What::History(call) => {
             timeline_rests(this, cx).await;
-            let _ = this.update(cx, |v, cx| v.call(Call::History(call), cx));
+            let _ = this.update(cx, |v, cx| {
+                v.call(Call::History(call), cx);
+                // Undo pressed again and again goes as fast as the kernel does.
+                while let Some(Turn { what: What::History(_), .. }) = v.line.waiting.front()
+                    && let Some(Turn { what: What::History(call), .. }) = v.line.waiting.pop_front()
+                {
+                    v.call(Call::History(call), cx);
+                }
+            });
             settle(this, &turn, selected(&kernel, &turn.project), cx).await;
+        }
+        What::Do(next) => {
+            timeline_rests(this, cx).await;
+            let _ = this.update(cx, |v, cx| next(v, cx));
         }
         What::Timeline(timeline, ask_it) => {
             let _ = this.update(cx, |_, cx| timeline.update(cx, ask_it));

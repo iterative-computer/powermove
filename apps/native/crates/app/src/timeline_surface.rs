@@ -378,6 +378,15 @@ enum Job {
         channel: String,
     },
 }
+impl Job {
+    /// It changes the project or what is selected, and not only what is drawn.
+    fn asked(&self) -> bool {
+        !matches!(
+            self,
+            Job::Sync | Job::RebuildPresentation | Job::Persist(_) | Job::Disclosure(_) | Job::ScrollToLayer(_) | Job::Reached(_)
+        )
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Viewed {
     pps: f64,
@@ -650,6 +659,8 @@ pub struct TimelineSurface {
     client: Option<TimelineClient>,
     queue: VecDeque<Job>,
     busy: bool,
+    /// Closes once the job that runs has done what was asked ([`Job::asked`]).
+    running: Option<async_channel::Receiver<()>>,
     sample_scheduled: bool,
     viewer_previewing: bool,
     key_preview: Option<Arc<KeyMovePreview>>,
@@ -965,6 +976,7 @@ impl TimelineSurface {
             client: None,
             queue: VecDeque::new(),
             busy: true,
+            running: None,
             sample_scheduled: false,
             viewer_previewing: false,
             key_preview: None,
@@ -2223,17 +2235,18 @@ impl TimelineSurface {
     pub(crate) fn agent_drag_holding(&self) -> bool {
         self.agent_drag_touch.is_some()
     }
+    /// Nothing it was asked is left to do; it may still draw what came of it.
     pub(crate) fn rests(&self) -> bool {
-        !self.busy && self.queue.is_empty()
+        !self.queue.iter().any(Job::asked) && self.running.as_ref().is_none_or(|r| r.is_closed())
     }
     /// Closes once what the timeline was asked so far is done; `None` when
     /// nothing is left to do.
     pub(crate) fn reached(&mut self) -> Option<async_channel::Receiver<()>> {
-        if self.rests() {
-            return None;
-        }
+        let Some(last) = self.queue.iter().rposition(Job::asked) else {
+            return self.running.clone().filter(|r| !r.is_closed());
+        };
         let (sender, receiver) = async_channel::bounded(1);
-        self.queue.push_back(Job::Reached(sender));
+        self.queue.insert(last + 1, Job::Reached(sender));
         Some(receiver)
     }
     fn pump(&mut self, cx: &mut Context<Self>) {
@@ -2247,9 +2260,6 @@ impl TimelineSurface {
         }
         if self.busy {
             return;
-        }
-        while matches!(self.queue.front(), Some(Job::Reached(_))) {
-            self.queue.pop_front();
         }
         let Some(mut job) = self.queue.pop_front() else {
             return;
@@ -2265,6 +2275,17 @@ impl TimelineSurface {
         // Latest pointer sample wins while the kernel is busy.
         while matches!(job, Job::Sample(_)) && matches!(self.queue.front(), Some(Job::Sample(_))) {
             job = self.queue.pop_front().unwrap();
+        }
+        let mut done = vec![];
+        if job.asked() {
+            let (sender, receiver) = async_channel::bounded(1);
+            done.push(sender);
+            self.running = Some(receiver);
+        }
+        while let Some(Job::Reached(_)) = self.queue.front() {
+            if let Some(Job::Reached(sender)) = self.queue.pop_front() {
+                done.push(sender);
+            }
         }
         let marquee_commit = match &job {
             Job::FinishMarquee { selection, .. } => selection.clone(),
@@ -2308,6 +2329,7 @@ impl TimelineSurface {
                 .background_executor()
                 .spawn(async move {
                     let effects = run(&mut client, job).await;
+                    drop(done);
                     let preview = effects
                         .as_ref()
                         .ok()

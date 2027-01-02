@@ -6653,7 +6653,7 @@ impl Controller {
             }
             // v1: the first save of a project with no file of its own asks
             // where it goes, named for the project; later saves go there.
-            "save" => self.save(None, cx),
+            "save" => self.in_line(|v, cx| v.save(None, cx), cx),
             "native.saveTake" => {
                 crate::takes_panel::dispatch(&cmd.name, || self.save_take(cx));
             }

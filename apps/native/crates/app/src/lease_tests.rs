@@ -433,3 +433,24 @@ fn timeline_keys_keep_their_place_too(cx: &mut TestAppContext) {
     desk.press(&[("undo", json!([])), ("undo", json!([]))]);
     assert_eq!(desk.rest()[0].1, 0., "each run is a step of its own");
 }
+/// Duplicate, move, Delete, and all of it taken back at once: only the copy
+/// was ever touched.
+#[gpui::test]
+fn quick_undos_take_back_each_step(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.until("the timeline", |c| c.builtins.timeline.is_some());
+    desk.select("plate");
+    let (none, right) = (json!([]), json!([1, 0]));
+    let keys = [("duplicate", none.clone()), ("nudgeSelection", right.clone()), ("nudgeSelection", right), ("delete", none.clone())];
+    let places = [&[0.][..], &[0., 2.], &[0., 0.], &[0.]];
+    for (undos, places) in places.iter().enumerate() {
+        desk.press(&keys);
+        desk.press(&vec![("undo", none.clone()); undos]);
+        let mut stands: Vec<f64> = desk.rest().iter().map(|(_, x)| *x).collect();
+        stands.sort_by(f64::total_cmp);
+        assert_eq!(&stands, places, "after {undos} undos: {}", desk.message());
+        desk.press(&vec![("undo", none.clone()); 3 - undos]);
+        assert_eq!(desk.rest(), [("plate".to_owned(), 0.)]);
+        desk.select("plate");
+    }
+}
