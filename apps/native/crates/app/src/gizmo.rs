@@ -4782,12 +4782,11 @@ impl Render for GizmoSurface {
                         .frame(s.bounds, cx)
                         .map(|frame| s.to_comp(window.mouse_position(), frame))
                 });
-                s.host.drop_files_at(
-                    paths.paths().to_vec(),
-                    crate::platform::drop_option_held(window),
-                    point,
-                    cx,
-                );
+                let (host, paths) = (s.host.clone(), paths.paths().to_vec());
+                let alt = crate::platform::drop_option_held(window);
+                // A project opens in place of this one, whose open edits
+                // these gizmos finish: after this update.
+                cx.defer(move |cx| host.drop_files_at(paths, alt, point, cx));
             }))
             .on_drag_over::<crate::v4_view::PanelDrag>(move |style, drag, _, _| {
                 if (drag.panel == pm_builtins::PROJECT_PANEL
