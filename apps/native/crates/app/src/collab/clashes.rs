@@ -41,7 +41,7 @@ impl Naming<'_> {
             return [you, called(&people)];
         }
         if self.me.as_ref().is_some_and(|me| theirs.contains(&me.name)) {
-            return ["This Mac".into(), "Your Other Mac".into()];
+            return ["This Mac".into(), "Your Other Computer".into()];
         }
         [you, if self.by.is_empty() { "Someone".into() } else { called(self.by) }]
     }
@@ -391,7 +391,7 @@ pub(super) mod tests {
         };
         assert_eq!(called(&naming, &[], &["Kit"]), ["You", "Kit"]);
         assert_eq!(called(&naming, &[], &["Kit", "Robin", "Ana"]), ["You", "Kit and Ana"]);
-        assert_eq!(called(&naming, &[], &["Robin"]), ["This Mac", "Your Other Mac"]);
+        assert_eq!(called(&naming, &[], &["Robin"]), ["This Mac", "Your Other Computer"]);
         assert_eq!(called(&naming, &[], &[]), ["You", "Ana and Kit"]);
         naming.branches = Some(["Main".into(), "Warm Evening".into()]);
         assert_eq!(called(&naming, &["Ana"], &["Nobody"]), ["Main", "Warm Evening"]);

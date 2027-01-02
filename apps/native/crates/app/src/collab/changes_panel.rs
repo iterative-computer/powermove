@@ -127,7 +127,7 @@ fn first_first(people: &mut Vec<Person>, items: &[Item]) {
 fn clashing(by: &[Person], own: bool, n: usize) -> String {
     let what = if n == 1 { "this".to_owned() } else { format!("{n} things") };
     match by {
-        _ if own => format!("You changed {what} on both Macs"),
+        _ if own => format!("You changed {what} on both computers"),
         [] => format!("You and someone else both changed {what}"),
         [one] => format!("You and {} both changed {what}", one.name),
         more => format!("You and {} others changed {}", more.len(), if n == 1 { "this".into() } else { format!("the same {n} things") }),
@@ -143,7 +143,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
         let name = match part.by.as_slice() {
             _ if known.merges.is_some() => known.merges.iter().map(|[_, from]| from.clone()).collect(),
             [] if part.mine => "You".into(),
-            [] => "You, on another Mac".into(),
+            [] => "You, on another computer".into(),
             by => names(by.iter().map(String::as_str)),
         };
         let own = own_name.filter(|_| part.by.is_empty() && !part.mine);
@@ -194,7 +194,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     match way {
         Way::Pull => Spec {
             people: if own { me() } else { known.by.clone() },
-            title: if own { "You, on another Mac".into() } else { who },
+            title: if own { "You, on another computer".into() } else { who },
             sides: known.two.sides("Now", "After", t),
             button: does(&all("Pull")),
             ..base
@@ -223,7 +223,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             people: if asks { vec![] } else if own { me() } else { known.by.clone() },
             title: match known.by.as_slice() {
                 by if asks => clashing(by, own, clashes),
-                _ if own => "You, here and on another Mac".into(),
+                _ if own => "You, here and on another computer".into(),
                 [one, two] => format!("{}, {} and you", one.name, two.name),
                 [one, rest @ ..] if !rest.is_empty() => format!("{}, {} others and you", one.name, rest.len()),
                 _ => format!("{who} and you"),
@@ -1077,10 +1077,10 @@ mod tests {
         // When stands with each, so the heading has nothing to add.
         assert_eq!((pull.title.as_str(), pull.note.as_str()), ("ana and sam", "4 changes"));
         let headings: Vec<_> = pull.groups.iter().filter_map(|group| group.heading.as_deref()).collect();
-        assert_eq!(headings, ["ana · 26 min ago", "sam · just now", "You, on another Mac"]);
+        assert_eq!(headings, ["ana · 26 min ago", "sam · just now", "You, on another computer"]);
         known.by.clear();
         known.two = two(vec![]);
-        assert_eq!(said(Way::Pull, &known).title, "You, on another Mac");
+        assert_eq!(said(Way::Pull, &known).title, "You, on another computer");
     }
     #[test]
     fn what_several_changed_stands_once_with_all_their_names() {

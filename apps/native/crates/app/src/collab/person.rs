@@ -162,7 +162,7 @@ pub fn fingerprint(text: &str) -> String {
     digits.chunks(4).map(String::from_iter).collect::<Vec<_>>().join(" ")
 }
 
-const WHY: &str = "Inviting, joining and sharing code need Touch ID or this Mac’s password, so nothing else can do them for you. Your extensions stay the same on all the Macs you approve.";
+const WHY: &str = "Inviting, joining and sharing code need Touch ID or this Mac’s password, so nothing else can do them for you. Your extensions stay the same on all the computers you approve.";
 /// `brings`, what comes to this Mac with the yes, before [`WHY`].
 fn why(brings: &str) -> String {
     format!("{brings}\n\n{WHY}").trim_start().to_owned()
@@ -182,13 +182,13 @@ fn code_surface(email: &str, brings: &str) -> Surface {
 fn wait_surface(mac: &Mac, brings: &str) -> Surface {
     let mut sheet = sheet("Approve This Mac", vec![], "Check Again");
     let here = format!(
-        "On a Mac you already use, open Settings › Account and, under Approved Macs, approve “{}” if it shows {}.",
+        "On a computer you already use, open Settings › Account and, under Approved Computers, approve “{}” if it shows {}.",
         mac.name,
         fingerprint(&mac.fingerprint)
     );
     let line = match mac.usable_at.filter(|_| mac.state == MacState::Waiting) {
         Some(at) => format!(
-            "This Mac can approve things from {}. To use it sooner, approve it on a Mac you already use.",
+            "This Mac can approve things from {}. To use it sooner, approve it on a computer you already use.",
             super::day(at)
         ),
         None => here,
@@ -197,7 +197,7 @@ fn wait_surface(mac: &Mac, brings: &str) -> Surface {
     if mac.state == MacState::Asking {
         let email = Button {
             id: "email",
-            label: "No Other Mac…",
+            label: "No Other Computer…",
             default: false,
             destructive: false,
             enabled: true,

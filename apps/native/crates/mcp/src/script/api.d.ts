@@ -861,7 +861,7 @@ declare namespace pm {
   /** `missing`: extensions at a version that isn't on this Mac, which don't load until a pull brings it. */
   type BranchResult = OnBranch & ({ status: "nothing" } | { status: "done"; missing: string[]; files: string[] } | { status: "conflicts"; conflicts: SharingConflicts } | { status: "needsPerson"; question: JsonObject });
   type PushResult = OnBranch & ({ status: "nothing" | "pullFirst" } | { status: "pushed"; versions: number; extensions: string[]; withheld: number } | { status: "needsPerson"; question: JsonObject });
-  /** `notSent`: extensions that stay on this Mac, and why. `fromStore`: Store extensions of another Mac's that aren't installed here. `later`: something was in use; it goes on by itself. */
+  /** `notSent`: extensions that stay on this Mac, and why. `fromStore`: Store extensions of another computer's that aren't installed here. `later`: something was in use; it goes on by itself. */
   interface LibrarySynced { workspace: string; id: string; /** newest is someone else's: `takeExtension` */ changed: { id: string; by: string | null }[]; /** in it, not on this Mac */ notHere: string[]; status: "synced" | "off" | "paused" | "conflicts" | "needsPerson"; sent: string[]; arrived: string[]; removed: string[]; notSent: Record<string, Json>; fromStore: number; later: boolean; conflicts: JsonObject[]; questions: JsonObject[] }
   interface SharingPerson { id: string; name: string; email: string | null; handle: string | null; you?: boolean }
   /** `canShare`: its plan takes projects and people. */
@@ -950,7 +950,7 @@ declare namespace pm {
     function nameVersion(version: string, name?: string): Promise<{ named: string | null }>;
     /** Changes guests made to extensions, which a member adds or undoes. */
     function guestChanges(): Promise<{ changes: GuestChange[] }>;
-    /** Every workspace's extension Library: sends what the person changed to it and brings what their other Macs did, now; it also goes by itself wherever the plan has it, unless they turned it off. "off", "needsPerson" and `questions` are the person's: `ask({ do: "library", workspace })`. On "conflicts" call again with a choice for every id. */
+    /** Every workspace's extension Library: sends what the person changed to it and brings what their other computers did, now; it also goes by itself wherever the plan has it, unless they turned it off. "off", "needsPerson" and `questions` are the person's: `ask({ do: "library", workspace })`. On "conflicts" call again with a choice for every id. */
     function library(choices?: { extensions?: SharingChoice }): Promise<{ workspaces: LibrarySynced[] }>;
     /** Their workspaces, invites and notices. */
     function workspaces(): Promise<Workspaces>;

@@ -1727,7 +1727,7 @@ fn media_stamp(facts: &Value) -> u64 {
     facts["mediaSettings"].to_string().hash(&mut hash);
     // Settings › Storage: a new measurement or a removal redraws its rows.
     facts["storageSettings"].to_string().hash(&mut hash);
-    // Settings › Workspaces and Approved Macs: another one is chosen, the
+    // Settings › Workspaces and Approved Computers: another one is chosen, the
     // cloud answers, someone joins.
     facts["workspaces"].to_string().hash(&mut hash);
     // Settings › General › Timeline › Hover to Scrub follows View ▸ Skimming.

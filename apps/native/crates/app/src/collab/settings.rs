@@ -1,4 +1,4 @@
-//! Settings › Workspaces and Settings › Account › Approved Macs: what the
+//! Settings › Workspaces and Settings › Account › Approved Computers: what the
 //! cloud says of one workspace, as rows, and what pressing them does.
 use super::{
     extensions::{called, made},
@@ -795,7 +795,7 @@ impl Shown<'_> {
         }
         rows
     }
-    /// Settings › Account › Approved Macs.
+    /// Settings › Account › Approved Computers.
     fn macs(&self) -> Vec<Value> {
         let Some(macs) = &self.page.macs else {
             return vec![];
@@ -814,7 +814,7 @@ impl Shown<'_> {
                     _ => "Asks to be approved".into(),
                 };
                 let id = format!("mac.{}", mac.id);
-                let mut one = said(row(&id, "Approved Macs", &name, "action"), format!("{state} · {code}"));
+                let mut one = said(row(&id, "Approved Computers", &name, "action"), format!("{state} · {code}"));
                 one["section"] = json!("account");
                 let target = json!([mac.id.as_str(), mac.fingerprint]);
                 if mac.state == MacState::Approved {

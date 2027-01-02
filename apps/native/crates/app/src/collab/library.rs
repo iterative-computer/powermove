@@ -31,9 +31,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The card on a workspace's page.
 pub(super) const EXTENSIONS: &str = "Extensions";
-const SYNC: &str = "Sync Extensions on Your Macs";
+const SYNC: &str = "Sync Extensions on Your Computers";
 const NOT_SYNCED: &str = "Not Synced";
-const ANOTHER: &str = "Changes from Another Mac";
+const ANOTHER: &str = "Changes from Another Computer";
 /// The rows' ids and actions start so; in an id the workspace is next.
 const ID: &str = "workspaces.library.";
 /// In place of the workspace, for what is about none.
@@ -235,7 +235,7 @@ impl Shown<'_> {
                 let macs: Vec<&str> = macs.iter().map(|mac| mac.name.as_str()).collect();
                 format!("On for {}.", listed(&macs))
             }
-            Standing::Off => "Yours are then the same on all your Macs.".into(),
+            Standing::Off => "Yours are then the same on all your computers.".into(),
         };
         let who = used_by(of.library(), &self.workspace.name, "these");
         let mut row = self::on(&self.workspace.id, "sync", EXTENSIONS, SYNC, format!("{who} {line}").trim_end());
@@ -255,7 +255,7 @@ impl Shown<'_> {
         known
             .map(|(item, listed)| {
                 let id = format!("store.{}", item.release);
-                let mut row = on(&self.workspace.id, &id, "Store Extensions on Your Other Macs", &listed.name, "");
+                let mut row = on(&self.workspace.id, &id, "Store Extensions on Your Other Computers", &listed.name, "");
                 row["detail"] = Value::Null;
                 press(row, "store", "Show in Store", listed.coordinate.as_str())
             })
@@ -267,7 +267,7 @@ impl Shown<'_> {
         gone.into_iter()
             .map(|(id, gone)| {
                 let when = first_up(&(self.when)(gone.at));
-                let row = on(&self.workspace.id, &format!("gone.{id}"), "Removed on Another Mac", &gone.name, when);
+                let row = on(&self.workspace.id, &format!("gone.{id}"), "Removed on Another Computer", &gone.name, when);
                 // The Store has its own.
                 if gone.store { row } else { press(row, "put-back", "Put Back", id.as_str()) }
             })
@@ -279,7 +279,7 @@ impl Shown<'_> {
 fn offer(synced: &Synced, line: &LibraryLine, here: &library_sync::Homes, row: Value) -> Option<Value> {
     let target = json!([line.id, line.commit]);
     let own = line.yours.as_ref().is_some_and(|yours| yours.commit == line.commit);
-    let whose = if own { "Another of your Macs" } else { by(line) };
+    let whose = if own { "Another of your computers" } else { by(line) };
     if synced.changed.contains(&line.id) {
         return Some(press(said(row, format!("{whose} changed it.")), "take", "Update", target));
     }
@@ -287,7 +287,7 @@ fn offer(synced: &Synced, line: &LibraryLine, here: &library_sync::Homes, row: V
         if here.contains_key(&line.extension_id) {
             return said(row, "That is another extension than the one on this Mac.");
         }
-        let whose = if own { "another of your Macs" } else { whose };
+        let whose = if own { "another of your computers" } else { whose };
         press(said(row, format!("From {whose}. It isn’t on this Mac.")), "take", "Add", target)
     })
 }
@@ -420,7 +420,7 @@ fn asks(workspace: &Uuid, asked: &Asked) -> Value {
     let (label, detail, says) = match &asked.question {
         Question::Conflicts(all) => {
             let ids: Vec<_> = all.iter().map(|(extension, _)| extension.id.clone()).collect();
-            ("Changed on Two Macs".to_owned(), names(&ids), "Choose…")
+            ("Changed on Two Computers".to_owned(), names(&ids), "Choose…")
         }
         Question::FromMac { mac: None, extensions, .. } => (ANOTHER.into(), names(extensions), "Review…"),
         Question::FromMac { name, .. } => {
@@ -481,7 +481,7 @@ fn words(question: &Question) -> Option<Words<()>> {
     };
     let (words, yes) = match question {
         Question::TurnOn { workspace, macs, extensions, reaches } => {
-            let mut text = format!("Your extensions in {workspace}, and which ones you have from the Store, are kept in the cloud. A change or a removal on one Mac reaches all the others.");
+            let mut text = format!("Your extensions in {workspace}, and which ones you have from the Store, are kept in the cloud. A change or a removal on one computer reaches all the others.");
             if !macs.is_empty() {
                 let macs: Vec<&str> = macs.iter().map(String::as_str).collect();
                 let count = conflict_sheet::counted(*extensions, "extension");
@@ -493,7 +493,7 @@ fn words(question: &Question) -> Option<Words<()>> {
             if !reaches.readers.is_empty() {
                 text.push_str("\n\nGuests can read some of them, and get every change to those too.");
             }
-            let title = format!("Keep Your Extensions in {workspace} the Same on All Your Macs?");
+            let title = format!("Keep Your Extensions in {workspace} the Same on All Your Computers?");
             (with(Words::new(title, text), asking::reached(reaches)), "Turn On")
         }
         Question::Share { extensions, people } => {
@@ -520,12 +520,12 @@ fn words(question: &Question) -> Option<Words<()>> {
             (with(Words::new("Let Guests See Your Changes?", text), parts.collect()), "Let Them See")
         }
         Question::FromMac { mac: None, extensions, .. } => {
-            let text = "They were changed on a Mac you haven’t approved. Take them only if that Mac is yours.";
+            let text = "They were changed on a computer you haven’t approved. Take them only if that computer is yours.";
             let rows = extensions.iter().map(|id| Row::new(called(id.as_str()), "", "")).collect();
-            (Words::new("Take These Changes from Another Mac?", text).rows("", rows), "Take Changes")
+            (Words::new("Take These Changes from Another Computer?", text).rows("", rows), "Take Changes")
         }
         Question::FromMac { name, extensions, store, .. } => {
-            let text = "It was let in by email, not from a Mac you already used. If it isn’t yours, remove it under Approved Macs. If it is, everything it changes from now on comes here too.";
+            let text = "It was let in by email, not from a computer you already used. If it isn’t yours, remove it under Approved Computers. If it is, everything it changes from now on comes here too.";
             let mut rows: Vec<Row> = extensions.iter().map(|id| Row::new(called(id.as_str()), "", "")).collect();
             if *store {
                 rows.push(Row::new("Which Store extensions you have", "", ""));
@@ -593,7 +593,7 @@ fn choose(who: For, workspace: Uuid, asked: Asked, mut answers: Answers, between
     });
 }
 fn settle<'a>(all: impl Iterator<Item = (&'a str, impl Iterator<Item = &'a str>)>) -> String {
-    let mut text = "Some extensions in my Library changed on this Mac and on another one, in the same places. Sync my Library, read both sides of each conflict, and keep whichever fits best. Ask me when it isn’t clear.\n".to_owned();
+    let mut text = "Some extensions in my Library changed on this Mac and on another computer, in the same places. Sync my Library, read both sides of each conflict, and keep whichever fits best. Ask me when it isn’t clear.\n".to_owned();
     for (id, files) in all {
         text.push_str(&format!("\n{id}: {}", files.collect::<Vec<_>>().join(", ")));
     }
@@ -700,8 +700,8 @@ fn turn_on(who: For, workspace: &Workspace, at: At, cx: &mut App) {
 }
 fn turn_off(who: For, workspace: &Workspace, at: At, cx: &mut App) {
     let mut words = Words::new(
-        format!("Stop Syncing {} Extensions on All Your Macs?", super::whose(&workspace.name)),
-        "Every Mac keeps the extensions it has, and nothing passes between them any more. What is in the workspace stays there.",
+        format!("Stop Syncing {} Extensions on All Your Computers?", super::whose(&workspace.name)),
+        "Every computer keeps the extensions it has, and nothing passes between them any more. What is in the workspace stays there.",
     );
     words.yes = Some(("Stop Syncing", Some(())));
     let (id, signs) = (workspace.id.clone(), signs(workspace, cx));
@@ -811,7 +811,7 @@ fn remove(who: For, id: ExtensionCloudId, at: At, cx: &mut App) {
     if of.standing() == Standing::On {
         words.options = vec![
             Pick { answer: true, title: "Keep It on This Mac".into(), note: "It’s then only here.".into() },
-            Pick { answer: false, title: "Remove It from All Your Macs".into(), note: "It goes to each Mac’s archive.".into() },
+            Pick { answer: false, title: "Remove It from All Your Computers".into(), note: "It goes to each computer’s archive.".into() },
         ];
         words.yes = Some(("Remove", None));
     } else {
@@ -892,7 +892,7 @@ pub fn act(input: &Value, at: &At, cx: &mut App) -> bool {
             };
             let mut words = Words::new(
                 format!("Allow This Version of “{}”?", called(name.as_str())),
-                format!("It runs again for everyone in {}, and goes to your other Macs. Other blocked versions stay blocked.", workspace.name),
+                format!("It runs again for everyone in {}, and goes to your other computers. Other blocked versions stay blocked.", workspace.name),
             );
             words.yes = Some(("Allow", Some(())));
             confirm(who, workspace.id, words, Ask::Allow(version.clone()), at, cx);
@@ -954,10 +954,10 @@ pub(super) fn brings(waiting: &Waiting) -> String {
 }
 fn brought(waits: &BTreeSet<ExtensionId>) -> String {
     match &waits.iter().cloned().collect::<Vec<_>>()[..] {
-        [] => "Your extensions are then the same here as on your other Macs.".into(),
-        [one] => format!("{} then comes here from another of your Macs.", called(one.as_str())),
-        all if all.len() <= 5 => format!("{} then come here from another of your Macs.", names(all)),
-        all => format!("{} extensions then come here from another of your Macs.", all.len()),
+        [] => "Your extensions are then the same here as on your other computers.".into(),
+        [one] => format!("{} then comes here from another of your computers.", called(one.as_str())),
+        all if all.len() <= 5 => format!("{} then come here from another of your computers.", names(all)),
+        all => format!("{} extensions then come here from another of your computers.", all.len()),
     }
 }
 /// The person approved this Mac: their Libraries go on, and what the sheet
@@ -1077,7 +1077,7 @@ fn show_secrets(found: &[pm_cloud_client::shared::Secret], at: &At, cx: &mut App
     )
     .rows("", asking::found(found));
     words.agent = true;
-    let prompt = asking::take_out("An extension stays off my other Macs because", found);
+    let prompt = asking::take_out("An extension stays off my other computers because", found);
     ask_sheet::open(words, at, cx, move |said, cx| {
         if said == Said::AskTheAgent {
             ask_the_agent(prompt, cx);
@@ -1175,17 +1175,17 @@ fn of_one(workspace: &Uuid, of: &Of, told: &BTreeSet<String>) -> Option<(String,
         let key = format!("{id} {}", gone.at);
         if !gone.store && !told.contains(&key) {
             let row = press(on(workspace, &format!("gone.{id}"), "", "", ""), "put-back", "", id.as_str());
-            return Some((format!("“{}” was removed on another Mac.", gone.name), "Put Back", pressed(row), key));
+            return Some((format!("“{}” was removed on another computer.", gone.name), "Put Back", pressed(row), key));
         }
     }
     if let Some(asked) = synced.asks.iter().find(|asked| !told.contains(&asked.id)) {
         let name = of.workspace.as_ref().map_or("the workspace", |x| x.name.as_str());
         let (message, says) = match &asked.question {
             Question::Conflicts(all) => match &all[..] {
-                [(one, _)] => (format!("“{}” changed on two Macs.", called(one.id.as_str())), "Choose…"),
-                all => (format!("{} extensions changed on two Macs.", all.len()), "Choose…"),
+                [(one, _)] => (format!("“{}” changed on two computers.", called(one.id.as_str())), "Choose…"),
+                all => (format!("{} extensions changed on two computers.", all.len()), "Choose…"),
             },
-            Question::FromMac { mac: None, .. } => ("Another Mac has changes to your extensions.".into(), "Review…"),
+            Question::FromMac { mac: None, .. } => ("Another computer has changes to your extensions.".into(), "Review…"),
             Question::FromMac { name, .. } => (format!("“{name}” has changes to your extensions."), "Review…"),
             Question::Share { .. } => (format!("New extensions wait to be shared with everyone in {name}."), "Review…"),
             _ => ("Guests would see changes to your extensions.".into(), "Review…"),
@@ -1226,7 +1226,7 @@ mod tests {
     #[test]
     fn the_switch_says_who_can_use_them_and_how_it_stands() {
         for (state, on, can, line) in [
-            ("off", false, true, "Yours are then the same on all your Macs."),
+            ("off", false, true, "Yours are then the same on all your computers."),
             ("free", false, false, "Comes with a paid plan."),
             ("elsewhere", true, true, "On for Mac Studio."),
             ("paused", true, true, "Paused until the plan includes it again. Nothing is lost."),
@@ -1257,23 +1257,23 @@ mod tests {
     #[test]
     fn every_row_says_what_it_is_and_no_two_are_the_same() {
         let shown = |state: &str| said(&rows(state)[1..]);
-        assert_eq!(shown("conflicts"), ["Extensions | Changed on Two Macs | Choose…"]);
+        assert_eq!(shown("conflicts"), ["Extensions | Changed on Two Computers | Choose…"]);
         assert_eq!(shown("from-mac"), ["Extensions | Changes from “MacBook Air” | Review…"]);
-        assert_eq!(shown("another-mac"), ["Extensions | Changes from Another Mac | Review…"]);
+        assert_eq!(shown("another-mac"), ["Extensions | Changes from Another Computer | Review…"]);
         // One row for it, however often the sheet was closed.
         for (state, says) in [
-            ("approve", "Kinetic Type and Soft Glow then come here from another of your Macs."),
-            ("elsewhere", "Your extensions are then the same here as on your other Macs."),
+            ("approve", "Kinetic Type and Soft Glow then come here from another of your computers."),
+            ("elsewhere", "Your extensions are then the same here as on your other computers."),
         ] {
             assert_eq!(shown(state), ["Extensions | Approve This Mac | Approve…"]);
             assert_eq!(rows(state)[1]["detail"], says);
         }
         assert_eq!(shown("readers"), ["Extensions | Guests Would See Changes to Soft Glow | Review…"]);
         assert_eq!(shown("share"), ["Extensions | New for Everyone in Studio | Review…"]);
-        assert_eq!(shown("store"), ["Store Extensions on Your Other Macs | Film Grain | Show in Store"]);
+        assert_eq!(shown("store"), ["Store Extensions on Your Other Computers | Film Grain | Show in Store"]);
         assert_eq!(shown("removed"), [
-            "Removed on Another Mac | Soft Glow | Put Back",
-            "Removed on Another Mac | Film Grain | ",
+            "Removed on Another Computer | Soft Glow | Put Back",
+            "Removed on Another Computer | Film Grain | ",
         ]);
         let kept = shown("stays-here");
         assert_eq!(kept.len(), 4);
