@@ -30,6 +30,7 @@ mod tabs;
 mod title_bar;
 mod toolbar;
 mod viewer_slot;
+pub use changes::film::FilmSides;
 pub(crate) use popup::show_choices;
 pub(crate) use side_window::{buttons_reach, frame as side_window_frame};
 pub use popup::{PopupAt, is_open as menu_open, menu_overlay, popup, show_popup, show_popup_with_icons};
@@ -862,7 +863,7 @@ impl Host {
         if !same {
             told.close(&self.sender);
         }
-        told.asked.replace(spec);
+        told.ask(spec);
         told.open.set(true);
         let tokens = self.tokens.clone();
         self.change_panel(move |panel, window, cx| panel.show(!same, tokens, window, cx));
@@ -889,9 +890,6 @@ impl Host {
             self.change_panel(|panel, window, cx| panel.go(window, cx));
         }
     }
-    // The film of a page, which isn't drawn here yet.
-    pub fn film_moves(&self, _at: f64, _plays: bool) {}
-    pub fn film_shows(&self, _side: usize) {}
     /// The Comment tool is in hand or not, and whether a comment is open.
     pub fn set_commenting(&self, on: bool, _writing: bool, list: Option<Rect>) {
         self.commenting.set(on);

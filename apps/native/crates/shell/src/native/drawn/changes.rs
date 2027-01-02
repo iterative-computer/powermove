@@ -4,7 +4,9 @@
 //! branches and versions first the list, and one of them once it is pressed.
 //!
 //! What it is told ([`Spec`]) and what it says back are the Mac's, word for
-//! word. The film that plays over the pictures there isn't drawn here.
+//! word. What plays the picture, and the film in its place, is in `film`.
+pub mod film;
+
 use super::{popup, strip::lane, title_bar::Chrome};
 use crate::{
     Command,
@@ -70,8 +72,16 @@ pub(super) fn room() -> ((f64, f64), u32) {
 pub(super) struct Told {
     pub open: Cell<bool>,
     pub asked: RefCell<Spec>,
+    screens: RefCell<film::Screens>,
 }
 impl Told {
+    pub fn ask(&self, spec: Spec) {
+        // Of a page that one leaves for the list the film goes with it.
+        if !spec.kind.listed() || !spec.title.is_empty() {
+            self.screens.borrow_mut().follow(&spec);
+        }
+        self.asked.replace(spec);
+    }
     /// It closes: says so, once.
     pub fn close(&self, sender: &async_channel::Sender<Command>) -> bool {
         let was = self.open.replace(false);
@@ -133,6 +143,7 @@ pub(super) struct Panel {
     tall: Animated,
     there: Animated,
     toggle: Option<Entity<NativeControl>>,
+    bar: Option<film::Bar>,
     field: Option<Entity<TextField>>,
     rows: ScrollHandle,
     list: ScrollHandle,
@@ -164,7 +175,7 @@ fn fitted(ratio: f32, [w, h]: [f32; 2]) -> [f32; 4] {
 fn stands(spec: &Spec) -> ([f32; 2], f32) {
     let w = WIDE - 2. * INSET;
     let h = (w / spec.ratio() as f32).clamp(120., 240.).round();
-    ([w, h], h + if spec.sides.len() == 2 { TURN } else { 0. })
+    ([w, h], h + film::under(spec))
 }
 fn chooses(spec: &Spec) -> bool {
     spec.sides.iter().any(|side| side.kept.is_some())
@@ -197,7 +208,7 @@ impl Panel {
         Self {
             sender, told, chrome, system: window.text_system().clone(), motion: Motion::default(), tokens, spec: Spec::default(), shown: false, focus: cx.focus_handle(),
             before: None, after: true, turned: Animated::unit(1.), open: None, unfolds: vec![], cursor: None, ahead: None, into: Animated::unit(1.),
-            tall: Animated::new([0.], Spring::SNAP, POINT_PRECISION), there: Animated::unit(0.), toggle: None, field: None, rows: ScrollHandle::new(), list: ScrollHandle::new(),
+            tall: Animated::new([0.], Spring::SNAP, POINT_PRECISION), there: Animated::unit(0.), toggle: None, bar: None, field: None, rows: ScrollHandle::new(), list: ScrollHandle::new(),
             held: None, rings: None, pictures: HashMap::new(), last: RefCell::default(), place: Rc::default(), most: 600., began: Instant::now(), clock: Clock::default(),
         }
     }
@@ -263,8 +274,9 @@ impl Panel {
         self.shown = true;
         self.there.to(1., if self.still() { Spring::SNAP } else { Spring::perceptual(0.2, 0.) });
         let was = (self.spec.at, self.spec.rows(), self.spec.lit, self.spec.groups.len());
+        let mut another = anew;
         if page || !lists {
-            let another = lists && (self.into.target[0] == 0. || self.spec.at != asked.at);
+            another |= lists && (self.into.target[0] == 0. || self.spec.at != asked.at);
             self.spec = asked.clone();
             if another {
                 (self.ahead, self.after) = (None, true);
@@ -275,6 +287,7 @@ impl Panel {
             if self.ahead == self.spec.lit || (was.0, was.1) != (self.spec.at, self.spec.rows()) {
                 self.ahead = None;
             }
+            self.tell_film(another);
         }
         let to = if lists && !page { 0. } else { 1. };
         if self.into.target[0] != to {
@@ -299,6 +312,7 @@ impl Panel {
     /// It goes; whoever had the keyboard has it again.
     pub fn go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.held, self.field) = (None, None);
+        self.film_let_go();
         self.there.to(0., if self.still() { Spring::SNAP } else { Spring::perceptual(0.16, 0.) });
         if self.focus.contains_focused(window, cx) {
             match self.before.take() {
@@ -506,6 +520,9 @@ impl Panel {
     fn turn(&mut self, after: bool, cx: &mut Context<Self>) {
         self.after = after;
         self.turned.to(if after { 1. } else { 0. }, if self.still() { Spring::SNAP } else { Spring::settling(0.14) });
+        if self.spec.film.is_some() {
+            self.say("turn", after.into());
+        }
         cx.notify();
     }
     fn unfold(&mut self, whose: Option<usize>, cx: &mut Context<Self>) {
@@ -627,6 +644,11 @@ impl Panel {
                     self.turn(key == "right", cx);
                 }
             }
+            "space" if !lists => {
+                if !event.is_held {
+                    self.play_or_pause(cx);
+                }
+            }
             "escape" if self.of_one() && !lists => self.send("list", 0),
             "escape" => self.close(window, cx),
             "enter" if event.is_held || self.spec.button.is_none() => {}
@@ -637,9 +659,10 @@ impl Panel {
         true
     }
     /// A change of time shows both at once, and what isn't drawn can't be
-    /// turned to.
+    /// turned to, unless the film is what one sees.
     fn turns(&self) -> bool {
-        self.spec.sides.len() == 2 && !self.spec.timed() && !chooses(&self.spec) && self.spec.sides.iter().all(|side| side.shown != Shown::Nothing)
+        let spec = &self.spec;
+        spec.sides.len() == 2 && !spec.timed() && !chooses(spec) && (spec.live() || spec.sides.iter().all(|side| side.shown != Shown::Nothing))
     }
 
     // How it is drawn.
@@ -833,8 +856,8 @@ impl Panel {
         if let [mine, theirs] = spec.sides.as_slice() && mine.kept.is_some() {
             return self.choice([mine, theirs], y, [size[0], high], kit, cx);
         }
-        // Nothing turns it.
-        if spec.timed() {
+        // Nothing turns it, and nothing plays it.
+        if spec.timed() && spec.film.is_none() {
             size[1] = high;
         }
         let said = |side: &Side| if side.note.is_empty() { side.caption.clone() } else { format!("{} {}", side.caption, side.note) };
@@ -843,9 +866,11 @@ impl Panel {
             // What a picture lacks is said where one wonders at it.
             .when_some(spec.sides.iter().find(|side| !side.note.is_empty()), |d, side| d.tooltip(kit.tooltip(said(side))));
         let holder = match spec.sides.as_slice() {
+            _ if spec.live() => holder.children(self.film_seen()),
             [before, after] => match (&before.shown, &after.shown) {
                 (Shown::Strip(was), Shown::Strip(is)) => {
-                    let (words, x) = (22., 14.);
+                    // Closer together where that is needed.
+                    let (words, x) = (if spec.film.is_some() { 18. } else { 22. }, 14.);
                     let gap = (size[1] - 2. * (LANE + words)).clamp(2., 10.);
                     let mut y = ((size[1] - 2. * (LANE + words) - gap) / 2. - 2.).floor().max(0.);
                     let mut holder = holder;
@@ -867,8 +892,11 @@ impl Panel {
             [] => holder,
         };
         let mut all = vec![holder.into_any_element()];
+        all.extend(self.bar_of_film(y + size[1], kit, cx));
         if let Some(toggle) = self.toggle.as_ref().filter(|_| spec.sides.len() == 2 && !spec.timed()) {
-            all.push(at([0., y + size[1], WIDE, TURN]).flex().items_center().justify_center().child(toggle.clone()).into_any_element());
+            let (foot, most) = if spec.film.is_some() { (y + size[1] + film::ROOM_UNDER, film::MIDDLE) } else { (y + size[1], WIDE) };
+            // Long names leave what plays it its place.
+            all.push(at([(WIDE - most) / 2., foot, most, TURN]).flex().items_center().justify_center().child(toggle.clone()).into_any_element());
         }
         all
     }
@@ -1161,7 +1189,7 @@ impl Render for Panel {
             self.most = most;
             self.fit(true);
         }
-        let mut moves = self.there.step(dt) | self.into.step(dt) | self.tall.step(dt) | self.turned.step(dt) | self.holds(passed.min(STALL));
+        let mut moves = self.there.step(dt) | self.into.step(dt) | self.tall.step(dt) | self.turned.step(dt) | self.step_film(dt) | self.holds(passed.min(STALL));
         for one in &mut self.unfolds {
             moves |= one.step(dt);
         }
@@ -1176,11 +1204,19 @@ impl Render for Panel {
             self.clock.rest();
             if !open && self.there.get() <= 0.01 {
                 self.shown = false;
+                // What was drawn last of a film was seen until now.
+                self.told.screens.take();
                 return div().absolute();
+            }
+            if self.lists() {
+                self.told.screens.take();
             }
             if self.rings.is_some() || spins {
                 window.request_animation_frame();
             }
+        }
+        if open && self.film_frame(window) {
+            window.request_animation_frame();
         }
         self.motion.frame(window);
         self.has_toggle(window, cx);
@@ -1229,10 +1265,17 @@ impl Render for Panel {
                         cx.stop_propagation();
                     }
                 });
+                let pulls = lets.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && event.pressed_button == Some(MouseButton::Left) {
+                        let _ = pulls.update(cx, |panel, cx| panel.film_pulled(event.position, cx));
+                    }
+                });
                 // Let go, wherever that is, the button empties again.
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = lets.update(cx, |panel, cx| {
+                            panel.film_let_go();
                             if let Some(held) = &mut panel.held {
                                 held.down = false;
                                 cx.notify();
