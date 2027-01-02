@@ -171,7 +171,7 @@ impl Branches {
     }
     /// Nobody looks at it any more: nothing goes on for it, and it is as it
     /// opens.
-    fn put_by(&mut self) {
+    pub(super) fn put_by(&mut self) {
         self.open = false;
         self.finds.leave_off();
         let known = &mut self.known;
@@ -797,6 +797,10 @@ impl Controller {
             return if naming.is_some() { self.say(super::history::NO_HISTORY.into(), cx) } else {};
         };
         self.sync.ahead = None;
+        // That the history closes is only said later, and it'd come back.
+        if let Some(history) = &mut self.sync.history {
+            history.put_by();
+        }
         let now = self.open_now();
         let list = self.sync.branches.get_or_insert_with(|| Branches::new(versions));
         list.open = true;

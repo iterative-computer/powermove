@@ -225,7 +225,7 @@ impl History {
     }
     /// Nobody looks at it any more: nothing goes on for it, and it is as it
     /// opens. The pictures further down are drawn again if they are looked at.
-    fn put_by(&mut self) {
+    pub(super) fn put_by(&mut self) {
         (self.open, self.naming) = (false, false);
         self.leave_off();
         (self.known.at, self.known.picked) = (0, false);
@@ -383,6 +383,10 @@ impl Controller {
         let (history, versions) = (history::of(&self.profile, &published), self.versions());
         let (Some(history), Some(versions)) = (history, versions) else { return self.say(history::NO_HISTORY.into(), cx) };
         self.sync.ahead = None;
+        // That the branches close is only said later, and they'd come back.
+        if let Some(branches) = &mut self.sync.branches {
+            branches.put_by();
+        }
         let list = self.sync.history.get_or_insert_with(|| History::new(versions));
         list.open = true;
         // Where there are others by now it waits for them.
