@@ -94,6 +94,11 @@ fn a_cutout_plays_beside_its_source_picture_for_picture() {
         let (source, cutout) = (Movie::open(&fixture(name)), Movie::open(&out));
         let long = [source.source.duration_as(clip), cutout.source.duration()].map(pm_time::seconds_from_ticks);
         assert!((long[0] - long[1]).abs() < 2e-5, "{name} {clip:?}: {long:?}");
+        let file = std::fs::read(&out).unwrap();
+        let words = file.windows(super::LONG.len()).position(|bytes| bytes == super::LONG).unwrap() + super::LONG.len();
+        let words = std::str::from_utf8(&file[words..words + 18]).unwrap();
+        let said: f64 = words.split(':').fold(0.0, |sum, part| sum * 60.0 + part.parse::<f64>().unwrap());
+        assert!((said - long[1]).abs() < 2e-5, "{name}: {words}");
         let every = TICKS_PER_SECOND / 240;
         for t in (TICKS_PER_SECOND / 4..TICKS_PER_SECOND * 9 / 20).step_by(every as usize) {
             let (Some(was), Some(is)) = (source.source.select_as(clip, t), cutout.source.select(t)) else {

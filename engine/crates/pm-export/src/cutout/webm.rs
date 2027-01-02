@@ -25,9 +25,10 @@ use crate::{Error, par};
 /// source's moves by more than a few microseconds. A WebM's usual milliseconds
 /// would show some of its pictures a frame early beside the source.
 const UNITS: i64 = 100_000;
-/// WebM's `TimestampScale`: nanoseconds in a unit, as FFmpeg writes it and as
-/// it has to be for [`UNITS`].
-const SCALE: [[u8; 7]; 2] = [[0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40], [0x2A, 0xD7, 0xB1, 0x83, 0x00, 0x27, 0x10]];
+/// What comes before a WebM's `TimestampScale`, nanoseconds in a unit, and
+/// before the words for how long its video is, as FFmpeg writes them.
+const SCALE: &[u8] = &[0x2A, 0xD7, 0xB1, 0x83];
+const LONG: &[u8] = b"DURATION\x44\x87\x93";
 /// libvpx's constant quality, 0 to 63: no steps in a sky or on skin that the
 /// source hasn't got.
 const QUALITY: u32 = 14;
@@ -354,7 +355,7 @@ impl<'a> Writer<'a> {
         // SAFETY: as in `new`.
         unsafe { check("writing the cutout", ff::av_write_trailer(self.fmt))? };
         self.close()?;
-        count_finer(self.path).map_err(|e| fail("writing the cutout", e))
+        count_finer(self.path, units(end)).map_err(|e| fail("writing the cutout", e))
     }
 
     fn close(&mut self) -> Result<(), Error> {
@@ -389,15 +390,22 @@ fn units(at: Time) -> i64 {
 }
 
 /// FFmpeg counts a WebM's times in milliseconds only. What it was told are
-/// milliseconds are [`UNITS`]; this has the file say so.
-fn count_finer(path: &Path) -> std::io::Result<()> {
+/// milliseconds are [`UNITS`]; this has the file say so, and in the words for
+/// how `long` the video is.
+fn count_finer(path: &Path, long: i64) -> std::io::Result<()> {
     let mut file = std::fs::File::options().read(true).write(true).open(path)?;
     let mut head = vec![0; 1024];
     let read = file.read(&mut head)?;
-    let at = head[..read].windows(SCALE[0].len()).position(|bytes| bytes == SCALE[0]);
-    let at = at.ok_or_else(|| std::io::Error::other("the file counts its times another way"))?;
-    file.seek(SeekFrom::Start(at as u64))?;
-    file.write_all(&SCALE[1])
+    let (seconds, part) = (long / UNITS, long % UNITS);
+    let words = format!("{:02}:{:02}:{:02}.{part:05}0000", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let scale = (1_000_000_000 / UNITS as u32).to_be_bytes();
+    for (name, now) in [(SCALE, &scale[1..]), (LONG, words.as_bytes())] {
+        let at = head[..read].windows(name.len()).position(|bytes| bytes == name);
+        let at = at.ok_or_else(|| std::io::Error::other("the file counts its times another way"))?;
+        file.seek(SeekFrom::Start((at + name.len()) as u64))?;
+        file.write_all(now)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
