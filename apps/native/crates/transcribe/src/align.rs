@@ -99,6 +99,9 @@ impl Tensors {
         Ok(Self { file, data: 8 + len, index })
     }
     fn get(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
+        if crate::lifetime::closing() {
+            return Err("Speech is shutting down.".into());
+        }
         let (have, a, b) = self
             .index
             .get(name)
@@ -129,7 +132,7 @@ impl Aligner {
     /// Loads `model.safetensors` of `facebook/wav2vec2-base-960h`.
     pub fn load(rt: &crate::runtime::Runtime, path: &Path, cpu: bool) -> Result<Self, String> {
         let network = graph::Network::load(&rt.dir, path, cpu).or_else(|error| {
-            if cpu { Err(error) } else { graph::Network::load(&rt.dir, path, true) }
+            if cpu || crate::lifetime::closing() { Err(error) } else { graph::Network::load(&rt.dir, path, true) }
         })?;
         Ok(Self {
             runtime: rt.clone(),
@@ -180,11 +183,11 @@ impl Aligner {
         let inv = 1. / (var + 1e-7).sqrt();
         let x: Vec<f32> = samples.iter().map(|s| (s - mean) * inv).collect();
         let mut network = self.network.lock().unwrap();
-        if cancel.load(Ordering::Relaxed) {
+        if crate::lifetime::closing() || cancel.load(Ordering::Relaxed) {
             return vec![];
         }
         let result = network.compute(&x, cancel).or_else(|error| {
-            if network.is_cpu() || cancel.load(Ordering::Relaxed) {
+            if crate::lifetime::closing() || network.is_cpu() || cancel.load(Ordering::Relaxed) {
                 return Err(error);
             }
             eprintln!("[transcription] {error} Retrying this window on CPU.");
@@ -194,7 +197,7 @@ impl Aligner {
         let mut logits = match result {
             Ok(logits) => logits,
             Err(e) => {
-                if !cancel.load(Ordering::Relaxed) {
+                if !crate::lifetime::closing() && !cancel.load(Ordering::Relaxed) {
                     eprintln!("[transcription] Word timing unavailable: {e}");
                 }
                 return vec![];
@@ -243,7 +246,7 @@ impl Stream<'_> {
         (CONTEXT_SECONDS * 16_000.) as usize / HOP * HOP
     }
     pub fn push(&mut self, more: &[f32]) {
-        if self.failed { return; }
+        if self.failed || crate::lifetime::closing() { return; }
         self.samples.extend_from_slice(more);
         self.received += more.len();
         while self.received >= self.next_core() + Self::core() + Self::context() {
@@ -304,6 +307,7 @@ impl Stream<'_> {
         }
     }
     pub fn finish(mut self) -> Emissions {
+        if crate::lifetime::closing() { return Emissions::default(); }
         while !self.failed && self.out.frames() < frames_for(self.received) {
             self.run_core(self.next_core() + Self::core() >= self.received);
         }

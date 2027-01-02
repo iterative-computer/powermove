@@ -467,6 +467,13 @@ fn enter_mcp_helper(args: &[std::ffi::OsString]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    let result = run_app();
+    // Headless hosts have no GPUI quit observer.
+    transcription::shutdown();
+    result
+}
+
+fn run_app() -> Result<()> {
     #[cfg(feature = "staging")]
     staging::own_temporary_folder();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
