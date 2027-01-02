@@ -354,6 +354,85 @@ fn a_click_survives_a_burst_of_panel_publications(cx: &mut TestAppContext) {
     assert_eq!(events(&view, &mut vcx), vec![(1, "click".to_owned())]);
 }
 
+/// Switching interfaces lays the Agent panel out again, and its Comment
+/// button can leave a still pointer between the press and the release. That
+/// is one click of the button: what is there by then gets none, nothing is
+/// sent, and the focus goes where an ordinary click leaves it.
+#[gpui::test]
+fn a_comment_click_counts_once_when_the_button_moves_under_it(cx: &mut TestAppContext) {
+    const FIELD: u64 = 2;
+    const COMMENT: u64 = 4;
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    // `above` is what the layout puts over the composer's buttons.
+    let agent = |above: f32| {
+        let mut ops = node_ops(1, 0, "div", json!({"style":{"width":300,"height":400,"display":"flex","flexDirection":"column"}}), &[]);
+        ops.extend(node_ops(FIELD, 1, "textarea", json!({"id":"agent-composer-text","data-pm-component":"text-field","control":"text","label":"Message","value":""}), &["change", "input", "keydown"]));
+        ops.extend(node_ops(3, 1, "div", json!({"id":"above","style":{"height":above,"flexShrink":0}}), &[]));
+        ops.extend(node_ops(COMMENT, 1, "button", json!({"id":"agent-comment","role":"button","tabIndex":0,"label":"Comment","style":{"width":28,"height":28,"flexShrink":0}}), &["click", "keydown"]));
+        ops.extend(node_ops(5, 1, "button", json!({"id":"agent-send","role":"button","label":"Send","style":{"width":28,"height":28,"flexShrink":0}}), &["click"]));
+        Publication { panel: "agent".into(), ..synthetic(&rig, ops) }
+    };
+    let (view, mut vcx) = window(cx, &rig, agent(60.), Default::default());
+    vcx.run_until_parked();
+    // All the panel was told, the field and Send included.
+    let told = |view: &Entity<SurfaceView>, vcx: &mut VisualTestContext| {
+        vcx.run_until_parked();
+        events(view, vcx)
+    };
+    let once = || vec![(COMMENT, "click".to_owned())];
+    let lay_out = |view: &Entity<SurfaceView>, vcx: &mut VisualTestContext, above: f32| {
+        view.update(vcx, |v, cx| v.publish(agent(above), cx));
+        settle(vcx, |cx| !view.read_with(cx, |v, _| v.compiling()));
+        vcx.run_until_parked();
+    };
+    let focused = |view: &Entity<SurfaceView>, vcx: &mut VisualTestContext| {
+        view.update_in(vcx, |v, window, _| v.focused_node(window))
+    };
+    // The composer has the focus.
+    let field = bounds(&mut vcx, "agent-composer-text").center();
+    vcx.simulate_click(field, Modifiers::none());
+    let _ = told(&view, &mut vcx);
+    let composer = focused(&view, &mut vcx);
+
+    // An ordinary click, for comparison.
+    let at = bounds(&mut vcx, "agent-comment").center();
+    vcx.simulate_click(at, Modifiers::none());
+    assert_eq!(told(&view, &mut vcx), once());
+    let ordinary = focused(&view, &mut vcx);
+
+    // It moves down 28: Send's place is then its own, and up 28: Send's is
+    // under the pointer. Either way the click was Comment's, once.
+    for above in [88., 32.] {
+        vcx.simulate_click(field, Modifiers::none());
+        let _ = told(&view, &mut vcx);
+        assert_eq!(focused(&view, &mut vcx), composer);
+        vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        lay_out(&view, &mut vcx, above);
+        assert!(!bounds(&mut vcx, "agent-comment").contains(&at), "the button moved");
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        assert_eq!(told(&view, &mut vcx), once(), "above {above}");
+        assert_eq!(focused(&view, &mut vcx), ordinary);
+        // The press is spent: a later release there is nobody's.
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        assert_eq!(told(&view, &mut vcx), []);
+        lay_out(&view, &mut vcx, 60.);
+    }
+
+    // Sliding off the button before letting go still takes the click back.
+    vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    let off = at + point(px(60.), px(0.));
+    vcx.simulate_mouse_move(off, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(off, MouseButton::Left, Modifiers::none());
+    assert_eq!(told(&view, &mut vcx), []);
+    // So does a press elsewhere after a release that never came.
+    vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_down(off, MouseButton::Left, Modifiers::none());
+    lay_out(&view, &mut vcx, 88.);
+    vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    assert_eq!(told(&view, &mut vcx), []);
+}
+
 /// A drawn canvas that skims (Final Cut's timeline): entering it and moving
 /// over it with no button down say where in it the pointer is, in its own
 /// points, beside `{ u, v }`. Without them every skim read its start.

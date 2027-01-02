@@ -1467,26 +1467,34 @@ impl ZeroCopyOidn {
     }
 
     /// Filters the bound film, its guides first with `neural_guides`, and waits.
+    /// A picture that can be dropped is asked about all along.
     fn filter_native(&self, neural_guides: bool, cancelled: Option<&dyn Fn() -> bool>) -> Result<(), String> {
-        if neural_guides && !self.albedo_filter.is_null() && !self.normal_filter.is_null() {
-            // Half of the denoiser's time: a picture that can be dropped is
-            // asked about again before the rest.
-            for filter in [self.albedo_filter, self.normal_filter] {
-                unsafe {
-                    denoise::studioExecuteDenoise(filter);
-                    if cancelled.is_some() {
-                        denoise::studioSyncDenoise(self.device);
-                    }
+        unsafe extern "C" fn goes_on(user: *mut c_void, _: f64) -> bool {
+            // SAFETY: Set below for as long as `cancelled` is borrowed there.
+            let cancelled = unsafe { &*user.cast::<&dyn Fn() -> bool>() };
+            !cancelled()
+        }
+        let guides = [self.albedo_filter, self.normal_filter];
+        let guides = guides.into_iter().filter(|_| neural_guides && !guides.contains(&std::ptr::null_mut()));
+        for filter in guides.chain([self.filter]) {
+            // SAFETY: The filters are bound, and the monitor goes before `cancelled`.
+            unsafe {
+                if let Some(cancelled) = &cancelled {
+                    denoise::studioSetDenoiseMonitor(filter, Some(goes_on), std::ptr::from_ref(cancelled).cast_mut().cast());
                 }
-                if cancelled.is_some_and(|c| c()) {
-                    return Err(crate::SUPERSEDED.into());
+                denoise::studioExecuteDenoise(filter);
+                if cancelled.is_some() {
+                    denoise::studioSyncDenoise(self.device);
+                    denoise::studioSetDenoiseMonitor(filter, None, std::ptr::null_mut());
                 }
             }
+            if cancelled.is_some_and(|c| c()) {
+                let _ = Self::check_device(self.device);
+                return Err(crate::SUPERSEDED.into());
+            }
         }
-        unsafe {
-            denoise::studioExecuteDenoise(self.filter);
-            denoise::studioSyncDenoise(self.device);
-        }
+        // SAFETY: The device lives as long as `self`.
+        unsafe { denoise::studioSyncDenoise(self.device) };
         Self::check_device(self.device)
     }
 
@@ -2467,12 +2475,19 @@ impl Renderer {
 
     /// Give the pixels the denoiser cannot settle by itself more samples. See
     /// refine.wgsl. Costs next to nothing where a frame is already clean.
-    fn refine_native(&mut self) {
+    fn refine_native(&mut self, cancelled: Option<&dyn Fn() -> bool>) -> Result<(), String> {
+        let mut done = true;
         if let Some(noted) = self.refine_noted.take() {
             self.choose_refined(noted.0);
-            self.trace_refined(noted);
+            done = self.trace_refined(noted, cancelled);
         }
         self.forget_doubt();
+        if !done {
+            // Some tiles have their samples and others do not.
+            self.film_reset = true;
+            return Err(crate::SUPERSEDED.into());
+        }
+        Ok(())
     }
 
     /// A frame may note its doubt and then do without the second look. What is
@@ -2559,7 +2574,7 @@ impl Renderer {
         // The last map stands in: it is a fraction of a frame away.
         self.photons_emitted = self.exposure_photons;
         self.moment = Some((moment, moments));
-        self.trace_refined(noted);
+        self.trace_refined(noted, None);
         self.moment = None;
     }
 
@@ -2622,7 +2637,8 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
     }
 
-    fn trace_refined(&mut self, (spp, bounces, clamp, mapped): (u32, u32, u32, bool)) {
+    /// Returns false if it was cancelled before every tile had its samples.
+    fn trace_refined(&mut self, (spp, bounces, clamp, mapped): (u32, u32, u32, bool), cancelled: Option<&dyn Fn() -> bool>) -> bool {
         let cycles = std::mem::replace(&mut self.instant_cycles, true);
         let live = std::mem::replace(&mut self.live, false);
         let kernel = self.prepare_trace(3, self.uses_photons(false), bounces, false);
@@ -2645,11 +2661,21 @@ impl Renderer {
             group
         });
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let tiles = self.oidn_zc.as_ref().map(|zc| &zc.refine_args);
-        self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref(), tiles);
-        self.queue.submit([enc.finish()]);
+        let mut done = true;
+        match (cancelled.filter(|_| self.parts.is_some()), &self.oidn_zc) {
+            (Some(cancelled), Some(zc)) => {
+                let listed = self.with_readback(&zc.refine_args, 4, |count: &[u32]| count[0]);
+                done = self.trace_in_parts(enc, &kernel, &group, reservoirs.as_ref(), spp.max(16), Some(listed), cancelled).is_some();
+            }
+            (_, zc) => {
+                let tiles = zc.as_ref().map_or(super::Area::All, |zc| super::Area::Listed(&zc.refine_args));
+                self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref(), tiles);
+                self.queue.submit([enc.finish()]);
+            }
+        }
         self.instant_cycles = cycles;
         self.live = live;
+        done
     }
 
     /// Whether a film traced in one pass has the backdrop behind the scene, and
@@ -2936,6 +2962,17 @@ impl Renderer {
         stage: Stage,
     ) -> Result<(Vec<u8>, Option<wgpu::Texture>, f64), String> {
         let start = Instant::now();
+        // Once told to stop, it stays told. What it gave way to can be gone a
+        // moment later, and half a picture would then pass for a whole one.
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let ask = || {
+            use std::sync::atomic::Ordering::Relaxed;
+            if !stopped.load(Relaxed) && cancelled.is_some_and(|c| c()) {
+                stopped.store(true, Relaxed);
+            }
+            stopped.load(Relaxed)
+        };
+        let cancelled = cancelled.is_some().then_some(&ask as &dyn Fn() -> bool);
         if cancelled.is_some_and(|c| c()) {
             return Err(crate::SUPERSEDED.into());
         }
@@ -2978,6 +3015,7 @@ impl Renderer {
         let stop = || cancelled.is_some_and(|c| c());
         let mut adaptive_stats: Option<(u32, f64, u32)> = None;
         let first_moment = self.moment.is_none_or(|(moment, _)| moment == 0);
+        let mut parts = None;
         let trace_gpu_ms = if stage == Stage::Filter {
             0.
         } else if let Some(cfg) = adaptive_cfg {
@@ -3037,7 +3075,9 @@ impl Renderer {
                 self.begin_caustic_watch(!follows);
                 self.begin_glow_aim(!follows);
             }
+            self.parts = cancelled.map(|_| super::compact::Parts::new());
             self.trace_impl(sample_scale.max(1), bounces, first_moment, 64, 0, 0, &stop, ic_timings || cancelled.is_some(), None);
+            parts = self.parts.take();
             let ms = t_trace.elapsed().as_secs_f64() * 1000.0;
             self.live = prev_live;
             self.instant_neural = prev_instant;
@@ -3093,7 +3133,10 @@ impl Renderer {
             }
             return Ok((Vec::new(), None, start.elapsed().as_secs_f64() * 1000.));
         }
-        self.refine_native();
+        self.parts = parts;
+        let refined = self.refine_native(cancelled);
+        self.parts = None;
+        refined?;
         if !use_adaptive {
             self.finish_caustic_watch();
             self.finish_glow_aim();
@@ -3514,6 +3557,67 @@ fn reflected_instances_preserve_normal_map_axes() {
         }
     }
 }
+
+/// A picture that gives way to newer input is traced in parts. They must add up
+/// to the one that is not, and leave nothing behind when it is stopped.
+#[cfg(test)]
+#[test]
+fn a_picture_that_gives_way_is_the_same_picture() {
+    use crate::{oidn::Quality, scene};
+    use std::cell::Cell;
+    let (w, h) = (1280, 716);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    for caustics in [false, true] {
+        let scene = scene::preset("hero", "glass", 0.).unwrap();
+        r.set_scene(&scene, &scene.prepare());
+        r.caustics_enabled = caustics;
+        let film = |r: &mut Renderer, cancelled: Option<&dyn Fn() -> bool>| {
+            r.reset_export_temporal();
+            r.render_instant_cycles_texture_interruptible(2, 4, Quality::High, false, cancelled)?;
+            Ok::<_, String>([r.read_f32(&r.accum, u64::from(w * h) * 16), r.read_f32(&r.gbuf, u64::from(w * h) * 16)])
+        };
+        // The GPU adds up light in another order from one time to the next, and
+        // turns a few rays the other way. Other samples show in far more pixels.
+        let others = |a: &[Vec<f32>; 2], b: &[Vec<f32>; 2]| -> usize {
+            let other = |(a, b): &(&[f32], &[f32])| a.iter().zip(*b).any(|(a, b)| (a - b).abs() > 0.02);
+            a.iter().zip(b).map(|(a, b)| a.chunks(4).zip(b.chunks(4)).filter(other).count()).sum()
+        };
+        let most = (w * h / 10_000) as usize;
+        film(&mut r, None).unwrap();
+        let whole = film(&mut r, None).unwrap();
+        let same = |film: [Vec<f32>; 2], what: &str| {
+            let other = others(&film, &whole);
+            eprintln!("{what}, caustics {caustics}: {other} pixels differ");
+            assert!(other <= most, "{what}, caustics {caustics}: {other} pixels differ");
+        };
+        same(film(&mut r, None).unwrap(), "the same twice");
+        let asked = Cell::new(0);
+        let count = || { asked.set(asked.get() + 1); false };
+        same(film(&mut r, Some(&count)).unwrap(), "in parts");
+        let all = asked.get();
+        // While it is traced, looked at again and filtered.
+        for stop in (1..8).map(|k| all * k / 8).chain([all - 2]) {
+            let asked = Cell::new(0);
+            let stopped = || { asked.set(asked.get() + 1); asked.get() > stop };
+            // How many parts there are goes by the time they take.
+            match film(&mut r, Some(&stopped)) {
+                Err(e) => assert_eq!(e, crate::SUPERSEDED),
+                Ok(film) => { assert!(stop > all / 2, "not stopped at {stop} of {all}"); same(film, "done before") }
+            }
+            same(film(&mut r, None).unwrap(), &format!("after one stopped at {stop} of {all}"));
+            // What it gave way to is gone by the next time it asks.
+            let asked = Cell::new(0);
+            let briefly = || { asked.set(asked.get() + 1); asked.get() == stop };
+            let result = film(&mut r, Some(&briefly));
+            assert_eq!(result.is_err_and(|e| e == crate::SUPERSEDED), asked.get() >= stop, "told once, at {stop} of {all}");
+            same(film(&mut r, None).unwrap(), &format!("after one told once at {stop} of {all}"));
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn native_planes_survive_resize_and_texture_output_without_changing_raw_samples() {

@@ -1750,8 +1750,7 @@ fn comment_asks_the_window_for_the_viewers_comment_tool() {
     panel.panels.take_platform_requests();
     // It has its own button in the composer bar, after Approvals.
     panel.click("agent-comment");
-    let tool = panel.request("command");
-    assert_eq!(tool.input, json!({"name":"toolComment", "args":[]}));
+    panel.request("agent.comment");
     panel.panels.close();
 }
 /// While the Comment tool is on the button is pressed, and a click there puts
@@ -1778,8 +1777,13 @@ fn the_comment_button_shows_its_tool_is_on_and_turns_it_off() {
     assert_eq!(pressed(&mut panel), Some(true));
     panel.panels.take_platform_requests();
     panel.click("agent-comment");
-    let tool = panel.request("command");
-    assert_eq!(tool.input, json!({"name":"toolSelect", "args":[]}));
+    panel.request("agent.comment");
+    // Put down elsewhere (Esc), and picked up again before the panel heard:
+    // each click asks the window, which knows the tool in hand.
+    for _ in 0..3 {
+        panel.click("agent-comment");
+        panel.request("agent.comment");
+    }
     panel.panels.update_facts(json!({"tool": {"tool": "select"}}));
     assert_eq!(pressed(&mut panel), Some(false));
     panel.panels.close();
@@ -1821,8 +1825,7 @@ fn comment_needs_no_agent_signed_in() {
     }
     panel.panels.take_platform_requests();
     panel.click("agent-comment");
-    let tool = panel.request("command");
-    assert_eq!(tool.input, json!({"name":"toolComment", "args":[]}));
+    panel.request("agent.comment");
     panel.panels.close();
 }
 /// Items dragged from the Project panel: the window is asked for their files,

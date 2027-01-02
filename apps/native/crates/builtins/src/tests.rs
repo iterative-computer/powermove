@@ -10200,6 +10200,7 @@ const REFUSED_PLATFORM: &[&str] = &[
     "agent.blur",
     "agent.changes",
     "agent.close",
+    "agent.comment",
     "agent.consent",
     "agent.copy",
     "agent.cut",
