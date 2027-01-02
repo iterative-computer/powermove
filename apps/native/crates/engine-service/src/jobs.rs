@@ -63,6 +63,10 @@ pub struct ExportRequest {
     /// delivery capture.
     #[serde(default)]
     pub preview: bool,
+    /// Any look at the project (stills, sheets, Home's poster), not a video:
+    /// 3D that this computer's card doesn't draw is left out and named.
+    #[serde(default)]
+    pub look: bool,
     /// Render these frames into the disk render cache instead of delivering
     /// a file (`crate::render_cache`).
     #[serde(default)]
@@ -691,6 +695,7 @@ impl ExportRequest {
             bypass_missing_effects: false,
             without_offline: false,
             preview: false,
+            look: false,
             cache: None,
             fonts: Some({
                 // A font file rewritten under this process is read again
@@ -1686,7 +1691,15 @@ fn child(_prepare: Option<PrepareEncoder>) -> Result<()> {
             .as_deref()
             .and_then(|dir| crate::pipelines::Kept::open_for_job(renderer.device(), dir));
         // Previews isolate failing layers, as the viewer: the card draws.
-        renderer.set_isolate_layers(request.preview);
+        // So does any look at 3D on a card that draws none.
+        #[cfg(not(target_os = "macos"))]
+        let isolates = request.preview
+            || request.look
+                && pm_studio3d_engine::allowed::card(renderer.device()).is_err()
+                && crate::draws_studio(&doc, composition.as_str());
+        #[cfg(target_os = "macos")]
+        let isolates = request.preview;
+        renderer.set_isolate_layers(isolates);
         if overriding {
             renderer.set_compat_rasters(Some(rasters.clone()));
         }
@@ -1810,7 +1823,7 @@ fn child(_prepare: Option<PrepareEncoder>) -> Result<()> {
             )
             .map(|path| (path, vec![]));
         }
-        if still_times.is_some() || request.preview {
+        if still_times.is_some() || isolates {
             let job = pm_export::render::ExportJob {
                 document: Arc::new(doc),
                 composition: composition.as_str().to_owned(),
@@ -1859,7 +1872,7 @@ fn child(_prepare: Option<PrepareEncoder>) -> Result<()> {
                         "layer {} in {}: {}",
                         failure.layer, failure.composition, failure.message
                     );
-                    ensure!(request.preview, "{what}");
+                    ensure!(isolates, "{what}");
                     if !undrawn.contains(&what) {
                         undrawn.push(what);
                     }

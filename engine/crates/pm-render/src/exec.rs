@@ -2189,6 +2189,9 @@ mod sequence_read_tests {
     /// Three frames (levels 40, 80, 120) at 30 fps, drawn over a 16×16
     /// composition with no background.
     fn sequence() -> Sequence {
+        // The card names its file: as every renderer with fonts does.
+        #[cfg(target_os = "linux")]
+        crate::text::host::install_svg_fonts();
         let dir = tempfile::tempdir().unwrap();
         let frames: Vec<PathBuf> = (1..=3)
             .map(|n| dir.path().join(format!("shot.{n:04}.bmp")))

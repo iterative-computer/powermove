@@ -2486,12 +2486,15 @@ impl StudioService {
         // The mean of the last frames finds a surface again, not the light on
         // it: a lamp that left would shine on for a second. This frame gathers
         // its own, with more paths unless another one just did.
-        self.next_opening = self.next_opening.saturating_sub(1);
-        if live && preview_shading_cut {
-            r.invalidate_history();
-            if self.next_opening == 0 {
-                samples *= 4;
-                self.next_opening = OPENING_APART;
+        // Where the scaler is, this path has the views without it, as they were.
+        if !SCALER {
+            self.next_opening = self.next_opening.saturating_sub(1);
+            if live && preview_shading_cut {
+                r.invalidate_history();
+                if self.next_opening == 0 {
+                    samples *= 4;
+                    self.next_opening = OPENING_APART;
+                }
             }
         }
         r.set_time_seed(salt);

@@ -745,11 +745,15 @@ impl Resampler {
             return;
         };
         let i = format_index(first.texture().format());
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("pm pyramid"),
-            timestamp_writes: None,
-        });
         for dest in levels.chunks(batch) {
+            // A pass for each batch. In one pass the last level of a batch is
+            // written and then read, and wgpu 30 takes how a level ends a pass
+            // for how it began when the encoder has copied into another level
+            // before: Vulkan then writes it in the wrong layout, unordered.
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pm pyramid"),
+                timestamp_writes: None,
+            });
             let step = dest.len() - 1;
             let entries = std::array::from_fn::<_, 5, _>(|binding| wgpu::BindGroupEntry {
                 binding: binding as u32,
