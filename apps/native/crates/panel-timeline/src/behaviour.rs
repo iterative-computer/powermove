@@ -1,7 +1,7 @@
 //! Remaining semantic adapters. Platform hit tests produce these intents by id.
 use crate::{
     HostEffect, ModelError, Plan, TimelineModel,
-    interaction::{finite, frame},
+    interaction::{LayerSwitch, finite, frame},
 };
 use pm_kernel::commands::{
     keyframes::{KeyframeSpec, ReplaceKeyframes},
@@ -210,6 +210,10 @@ impl TimelineModel {
             .index
             .layer(layer)
             .ok_or_else(|| ModelError::UnknownId(layer.into()))?;
+        if l.kind == "audio" {
+            // A sound layer has no picture: it is silent while it is off.
+            return self.set_switch(&[layer.to_owned()], LayerSwitch::Visible, !l.visible);
+        }
         let mut patch = Map::new();
         patch.insert("audioMuted", Value::Bool(!l.audio_muted));
         Ok(Plan::edit(

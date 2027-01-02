@@ -1234,6 +1234,29 @@ fn presentation_can_hold_one_immutable_publication_while_actor_advances() {
 }
 
 #[test]
+fn the_speaker_on_a_sound_layers_row_switches_its_sound_off_and_on() {
+    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"layers":[
+    {"id":"title","name":"Title","type":"shape","from":0,"dur":4,"on":true,"p":{}},
+    {"id":"music","name":"Music","type":"audio","from":0,"dur":4,"on":true,"d":{"asset":"aud"},"p":{}}
+    ]}"#).unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    block_on(actor.handle().open("P", OpenSource::Untitled(value))).unwrap().unwrap();
+    let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+    // A selected title beside it keeps its picture.
+    dispatch(&mut c, json!({"type":"selectRow","id":id("title"),"modifiers":{}})).unwrap();
+    dispatch(&mut c, json!({"type":"selectRow","id":id("music"),"modifiers":{"shiftKey":true}})).unwrap();
+    assert_eq!(c.model.selection.layers().len(), 2);
+    for off in [true, false] {
+        dispatch(&mut c, json!({"type":"switch","id":id("music"),"name":"mute"})).unwrap();
+        let frame = v4::window(&mut c, 0, 10).unwrap();
+        let rows = frame["window"]["rows"].as_array().unwrap();
+        let row = |layer: &str| rows.iter().find(|r| r["layer"] == layer).unwrap();
+        assert_eq!(row("music")["audioMuted"], off);
+        assert_eq!(row("title")["visible"], true);
+    }
+}
+
+#[test]
 fn tracks_stack_like_premiere_captions_then_highest_video_down_then_audio() {
     let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"layers":[
     {"id":"top","name":"Title","type":"shape","from":0,"dur":4,"on":true,"p":{}},

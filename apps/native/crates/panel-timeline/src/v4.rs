@@ -890,7 +890,7 @@ pub fn project_window(
                         "canBe3D": layer.can_be_3d(),
                         "motionBlur": layer.motion_blur,
                         "blendMode": layer.blend_mode,
-                        "audioMuted": layer.audio_muted,
+                        "audioMuted": layer.audio_muted || (layer.kind == "audio" && !layer.visible),
                         "hasAudio": matches!(layer.kind.as_str(), "audio" | "video" | "precomp"),
                         "expanded": model.layer_expanded(id),
                         "from": layer.from,
