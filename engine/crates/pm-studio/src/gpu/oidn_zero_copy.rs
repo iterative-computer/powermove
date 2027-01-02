@@ -2516,8 +2516,8 @@ impl Renderer {
         let zc = self.oidn_zc.as_ref().unwrap();
         // Only a frame that goes on to the film window gets its detail back.
         // More than these take long where detail is all over, and hardly show:
-        // the frames beside it bring theirs. A still has none, and is looked at
-        // for longer.
+        // the frames beside it bring theirs. The takes of a High still have none,
+        // and are looked at for longer.
         let most = match (self.centred, self.takes > 1 && w * h <= super::frame_doubt::LARGE) {
             (false, _) => 0.,
             (true, false) => 4.,
@@ -3851,7 +3851,7 @@ fn a_slightly_blurred_glowing_edge_is_even_in_video() {
         indices: vec![[0, 1, 2], [0, 2, 3]],
         ..Default::default()
     };
-    let scene = Scene {
+    let mut scene = Scene {
         meters_per_unit: 1.,
         world: World::default(),
         // Glass, here behind the camera, keeps the light seen directly out of
@@ -3891,7 +3891,7 @@ fn a_slightly_blurred_glowing_edge_is_even_in_video() {
     };
     // How uneven the edge is as traced, in the film and in the picture: the
     // mean of eight frames, as one alone says as much of its own noise.
-    let mut edge = |scale: u32| {
+    let edge = |r: &mut Renderer, scale: u32| {
         let mut sums = [0f32; 4];
         for seed in 1..9 {
             r.set_time_seed(seed);
@@ -3915,12 +3915,86 @@ fn a_slightly_blurred_glowing_edge_is_even_in_video() {
         }
         sums
     };
-    let [before, after, uneven, shown] = edge(1);
+    let [before, after, uneven, shown] = edge(&mut r, 1);
     assert!(after < 0.5 * before, "the edge is dotted: {before} became {after}");
     assert!(shown < 0.6 * uneven, "the picture's edge is dotted: {uneven} became {shown}");
     // With the rays of a video frame it is all but even.
-    let [.., video] = edge(8);
+    let [.., video] = edge(&mut r, 8);
     assert!(video < 0.2 * uneven, "the video's edge is dotted: {uneven} became {video}");
+    // Many times brighter than white, its pixels are counted evenly as traced.
+    scene.materials[0].emission = Vec3::splat(12.);
+    r.set_scene(&scene, &scene.prepare());
+    let [bright, ..] = edge(&mut r, 1);
+    let alike = before * 12. / 0.7;
+    assert!(bright < 0.5 * alike, "a dazzling edge is dotted: {bright} beside {alike}");
+}
+
+/// A distant bulb smaller than a pixel keeps its light, whichever rays find it.
+#[cfg(test)]
+#[test]
+fn a_dazzling_speck_keeps_its_light() {
+    use crate::{
+        environment::World,
+        math::{Vec3, v3},
+        mesh::Mesh,
+        oidn::Quality,
+        scene::{Camera, Material, Object, Scene},
+    };
+    let (w, h) = (96u32, 96u32);
+    let mut r = Renderer::new(w, h).expect("GPU");
+    if !r.has_hardware_rt() || !r.has_zero_copy_oidn() {
+        return;
+    }
+    let camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 50., 0.);
+    let pixel = 10. * (0.5 * camera.fov.to_radians()).tan() / h as f32;
+    let mut light = |width: f32| {
+        // Sixteen of them, each elsewhere in its pixel.
+        let objects = (0..16).map(|i| {
+            let at = |k: i32, turn: f32| pixel * ((k * 16 - 24) as f32 + (i as f32 * turn).fract());
+            let (x, y, half) = (at(i % 4, 0.7549), at(i / 4, 0.5698), 0.5 * width * pixel);
+            let mesh = Mesh {
+                positions: vec![v3(x - half, y - half, 0.), v3(x + half, y - half, 0.), v3(x + half, y + half, 0.), v3(x - half, y + half, 0.)],
+                normals: vec![v3(0., 0., 1.); 4],
+                uvs: vec![[0., 0.]; 4],
+                indices: vec![[0, 1, 2], [0, 2, 3]],
+                ..Default::default()
+            };
+            Object { mesh, material: 0 }
+        });
+        let scene = Scene {
+            meters_per_unit: 1.,
+            world: World::default(),
+            objects: objects.collect(),
+            materials: vec![Material { emission: Vec3::splat(12.), specular: 0., ..Material::dielectric(Vec3::ZERO, 0.7) }],
+            camera: camera.clone(),
+            lights: vec![],
+            extra_lights: vec![],
+            backdrop: Vec3::ZERO,
+            environment: (Vec3::ZERO, Vec3::ZERO),
+            exposure: 1.,
+            shadow_catcher: false,
+            layers: None,
+            instances: vec![],
+            scatters: vec![],
+            terrains: vec![],
+            displacements: vec![],
+        };
+        r.set_scene(&scene, &scene.prepare());
+        r.set_void(Some([0.; 3]));
+        r.caustics_enabled = false;
+        r.instant_cycles = true;
+        let mut sum = 0.;
+        for seed in 1..17 {
+            r.set_time_seed(seed);
+            r.render_instant_cycles(8, 4, Quality::Balanced).unwrap();
+            let traced = r.read_f32(&r.ebuf, u64::from(w * h) * 16);
+            sum += traced.chunks_exact(4).map(|p| p[0]).sum::<f32>() / 16.;
+        }
+        sum / (16. * width * width)
+    };
+    let [speck, large] = [0.3, 4.].map(&mut light);
+    println!("{speck} a pixel's area in a speck, {large} in a large one");
+    assert!((speck / large - 1.).abs() < 0.15, "a speck gives {speck} a pixel's area, a large one {large}");
 }
 
 #[cfg(test)]

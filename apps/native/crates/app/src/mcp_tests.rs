@@ -202,6 +202,23 @@ fn local_aero_multi_turn_smoke() {
         println!("Turn {turn}: {calls} tools, steer={steered}, {turn} titles");
     }
 }
+/// The app connects its services before the first launch copy of an original
+/// library, which needs a profile without anything in it.
+#[test]
+fn connecting_services_writes_nothing_the_first_launch_copy_refuses() {
+    let fixture = Fixture::new();
+    let names = || -> std::collections::BTreeSet<_> {
+        std::fs::read_dir(&fixture.host.profile)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    };
+    let before = names();
+    crate::mcp_services::connect_engine(&fixture.tools, Default::default(), Default::default())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(names(), before);
+}
 /// What the agent panel saved is what `thread_read` returns.
 #[test]
 fn thread_tools_page_the_durable_archive() {

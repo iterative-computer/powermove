@@ -2277,6 +2277,7 @@ impl Library {
                 &self.handing_over,
                 self.agent_wait,
             )?;
+            crate::mcp_services::settle_extensions(&self.kernel, &self.plan.profile);
             if let Err(error) =
                 crate::gpui_system::clear_incoming_drops(&self.plan.profile.join("media/received"))
             {

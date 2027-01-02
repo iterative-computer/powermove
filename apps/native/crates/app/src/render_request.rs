@@ -303,6 +303,7 @@ fn order(
     host.open(id.clone(), source).map_err(|error| failed(error.into()))?;
     let kernel = host.kernel.clone();
     let tools = crate::mcp::Tools::new(host, profile.join("exports"));
+    crate::mcp_services::settle_extensions(&tools.host.kernel, &tools.host.profile);
     let jobs = crate::mcp_services::connect_engine(&tools, activity, Default::default())
         .map_err(failed)?;
     jobs.give_way(QUIET);

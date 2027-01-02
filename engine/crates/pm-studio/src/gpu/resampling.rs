@@ -222,6 +222,7 @@ pub(super) fn source(base: &str) -> String {
     let mut out = base.to_string();
     let hooks = [
         ("fn sample_lights(", "fn sample_lights_uniform("),
+        ("fn sample_floor_lights(", "fn sample_floor_lights_uniform("),
         ("fn resampling_begin_pixel(", "fn resampling_begin_pixel_noop("),
         ("fn gi_active(", "fn gi_active_noop("),
         ("fn gi_single_indirect_light(", "fn gi_single_indirect_light_noop("),
