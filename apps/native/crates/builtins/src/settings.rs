@@ -1,5 +1,6 @@
 //! Profile/project services used by the built-in Settings realm. Actor receipts
 //! remain the only success boundary; unsupported native services refuse visibly.
+use pm_environment::{here, words::HERE};
 use crate::{
     data::{Backend, wire},
     models::NativeCommand,
@@ -220,7 +221,7 @@ impl Backend {
                         "providers.openai.sign-out",
                         if status.shared { "Stop Using" } else { "Remove" },
                         if status.shared {
-                            format!("Added in Codex on this Mac, and shared with it. {both}")
+                            format!("Added in Codex on {HERE}, and shared with it. {both}")
                         } else {
                             format!("Added. {both}")
                         },
@@ -237,7 +238,7 @@ impl Backend {
                         .join(" · ");
                     let who = if name.is_empty() { String::new() } else { format!(" as {name}") };
                     let detail = if status.shared {
-                        format!("Signed in{who}, shared with Codex on this Mac. {both}")
+                        format!("Signed in{who}, shared with Codex on {HERE}. {both}")
                     } else {
                         format!("Signed in{who}. {both}")
                     };
@@ -306,7 +307,7 @@ impl Backend {
                         row("openai-import", OPENAI, "Use your existing Codex login"),
                         "providers.openai.import",
                         "Use Login",
-                        "Codex is signed in on this Mac. Powermove can share its login, so you don’t sign in again.".into(),
+                        here!("Codex is signed in on this Mac. Powermove can share its login, so you don’t sign in again.").into(),
                     ));
                 }
                 rows.push(action(
@@ -345,7 +346,7 @@ impl Backend {
                     // What didn't finish (Sign In Again, its models) reads
                     // after who is signed in.
                     let detail = claude.detail.as_deref().map_or_else(String::new, |d| format!(" {d}"));
-                    let shared = if claude.shared { ", shared with Claude Code on this Mac" } else { "" };
+                    let shared = if claude.shared { here!(", shared with Claude Code on this Mac") } else { "" };
                     // A shared login is let go of, never signed out: that
                     // would sign Claude Code out on this Mac too.
                     let mut r = action(
@@ -418,7 +419,7 @@ impl Backend {
                     row("claude-import", ANTHROPIC, "Use your existing Claude Code login"),
                     "providers.claude.import",
                     "Use Login",
-                    "Claude Code is signed in on this Mac. Powermove can share its login, so you don’t sign in again.".into(),
+                    here!("Claude Code is signed in on this Mac. Powermove can share its login, so you don’t sign in again.").into(),
                 ));
             }
             rows.push(r);
@@ -622,7 +623,7 @@ impl Backend {
                 "detail":"Removes proxies, optimized media and renders the open project doesn’t use. Originals, attached proxies and this project’s media stay."}),
             json!({"id":"media.reveal","section":"media","group":"Storage",
                 "label":"Storage Folder","control":"action","action":"media.reveal",
-                "actionLabel":if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Folder" }}),
+                "actionLabel":here!("Show in Finder")}),
         ]);
         rows.extend(protected_folders_row(&media["folders"]));
         Ok(rows)
@@ -964,7 +965,7 @@ impl Backend {
                 "shortcuts.import",
                 "Import Shortcuts",
                 "Import…",
-                "Use keys saved on another Mac, or written by an extension or your agent.",
+                here!("Use keys saved on another Mac, or written by an extension or your agent."),
             ),
             action(
                 "shortcuts.export",
@@ -1881,12 +1882,14 @@ fn protected_folders_row(folders: &Value) -> Option<Value> {
     let mut detail = Vec::new();
     if let Some(names) = &askable {
         detail.push(format!(
-            "Originals in {names} weren’t opened, so they’re offline. Allow Access asks macOS once for each folder, then brings them in."
+            "Originals in {names} weren’t opened, so they’re offline. {}",
+            here!("Allow Access asks macOS once for each folder, then brings them in.", "Allow Access tries each folder again, then brings them in.")
         ));
     }
     if let Some(names) = &refused {
-        detail.push(format!(
-            "macOS refused {names}: allow Powermove in System Settings › Privacy & Security › Files and Folders, then check again."
+        detail.push(here!(
+            format!("macOS refused {names}: allow Powermove in System Settings › Privacy & Security › Files and Folders, then check again."),
+            format!("Powermove may not open {names}: change who may, then check again.")
         ));
     }
     // macOS won't ask about a folder it refused again, but access granted in
@@ -1929,7 +1932,7 @@ fn notification_row() -> Value {
     if status == Authorization::Denied {
         row["control"] = json!("action");
         row["action"] = json!("notifications.open-settings");
-        row["actionLabel"] = json!("Open System Settings…");
+        row["actionLabel"] = json!(here!("Open System Settings…", "Open Notification Settings…"));
     } else {
         row["control"] = json!("status");
         row["value"] = json!(if code == 1 { "Allowed" } else { "Not Set Up" });
@@ -1960,7 +1963,7 @@ mod protected_folders_tests {
             "{detail}"
         );
         assert!(
-            detail.contains("macOS refused Documents (2 files)"),
+            detail.contains(pm_environment::here!("macOS refused Documents (2 files)", "Powermove may not open Documents (2 files)")),
             "{detail}"
         );
         // Only refused folders: Check Again, for access granted in System

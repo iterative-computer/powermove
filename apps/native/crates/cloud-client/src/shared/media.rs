@@ -4,6 +4,7 @@
 //! A hash is not access. What a pull needs is asked of the cloud first, by
 //! project, and only for what it says is this project's is anything on this
 //! Mac looked at.
+use pm_environment::here;
 use super::{lock::FONTS, small};
 use crate::{
     Error, FileError, Problem, Result,
@@ -402,7 +403,7 @@ pub(super) fn point(
     let at = |hash: &str| Some(arrived.get(&Sha256::new(hash)?)?.clone());
     let disk = |e: std::io::Error| {
         eprintln!("[cloud] a file can't be put in place: {e}");
-        Error::Here("A file of the project can’t be put on this Mac’s disk.".into())
+        Error::Here(here!("A file of the project can’t be put on this Mac’s disk.").into())
     };
     // The app looks for these among its own.
     let versions = originals(files);

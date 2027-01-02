@@ -1,5 +1,6 @@
 //! How a request leaves and what can come back. The app implements
 //! [`Transport`] over its one HTTP path; tests over theirs.
+use pm_environment::{here, words::HERE};
 use crate::wire::sync::SyncRefusal;
 use serde_json::Value;
 use std::{fmt, time::Duration};
@@ -147,7 +148,7 @@ impl std::fmt::Display for Error {
             return match problem {
                 Problem::Changed => write!(f, "“{name}” changed while it was being sent. Save the project and push again."),
                 Problem::Missing => write!(f, "“{name}” can’t be read. Relink it, then push again."),
-                Problem::Disk => write!(f, "There isn’t enough free space on this Mac for “{name}”."),
+                Problem::Disk => write!(f, "There isn’t enough free space on {HERE} for “{name}”."),
             };
         }
         f.write_str(match self {
@@ -163,7 +164,7 @@ impl std::fmt::Display for Error {
                 "suspended" => "This was suspended. Contact support to find out why.",
                 "owners_only" => "Only an owner can do this.",
                 "members_only" => "Only a member of the workspace can do this.",
-                "person_required" => "This needs Touch ID or your Mac’s password.",
+                "person_required" => here!("This needs Touch ID or your Mac’s password."),
                 "plan_required" => "The workspace’s plan doesn’t include this.",
                 "payment_needed" => "Extra storage couldn’t be paid for. An owner can fix this in Settings.",
                 "payment_failed" => "The last payment didn’t go through. Fix it in Settings first.",
@@ -171,7 +172,7 @@ impl std::fmt::Display for Error {
                 "guest_storage_full" => "Guests’ share of the workspace’s storage is full.",
                 "render_waiting" => "Someone was asked to render this project. Finish or cancel that first.",
                 "rate_limited" => "Too many requests just now. Try again in a minute.",
-                "mac_required" => "Approve this Mac before it changes your extensions in the cloud: Settings › Workspaces. If it is approved, check its date and time.",
+                "mac_required" => here!("Approve this Mac before it changes your extensions in the cloud: Settings › Workspaces. If it is approved, check its date and time."),
                 "changed" => "This changed since you looked. Check it and try again.",
                 "client_too_old" => "Update Powermove to use shared projects.",
                 _ => "The cloud couldn’t do that. Try again.",

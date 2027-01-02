@@ -13,6 +13,7 @@
 mod registry;
 
 use crate::catalog;
+use pm_environment::words::local;
 use pm_kernel::state::StateSnapshot;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -21,8 +22,10 @@ use std::fmt::Write;
 pub use registry::{Registry, entries as visible};
 
 pub const TOOL: &str = "run_script";
-pub(crate) const API_DTS: &str = include_str!("api.d.ts");
-const API_JS: &str = concat!(include_str!("geometry.js"), "\n", include_str!("api.js"));
+/// In the words of this computer.
+type Said = std::sync::LazyLock<std::borrow::Cow<'static, str>>;
+pub(crate) static API_DTS: Said = Said::new(|| local(include_str!("api.d.ts")));
+static API_JS: Said = Said::new(|| local(concat!(include_str!("geometry.js"), "\n", include_str!("api.js"))));
 
 /// Everything a run lists besides `run_script`: the seeing tools a script
 /// can't replace (`render_frames`, `capture_panel`, `render_effect_lab`),
@@ -85,7 +88,7 @@ pub fn script_tools(allowed: impl Fn(&str) -> bool) -> Vec<String> {
 /// `effect:<id>` / `transition:<id>` for each installed one.
 fn sections() -> Vec<(&'static str, &'static str)> {
     let mut out = vec![];
-    let mut rest = API_DTS;
+    let mut rest: &str = &API_DTS;
     while let Some(at) = rest.find("// #topic ") {
         let after = &rest[at + "// #topic ".len()..];
         let name_end = after.find('\n').unwrap_or(after.len());
@@ -146,7 +149,7 @@ pub fn declarations(registry: &Registry) -> String {
     {
         return hit.clone();
     }
-    let full = format!("{}\n{}\n{API_DTS}", registry.declarations, tool_args());
+    let full = format!("{}\n{}\n{}", registry.declarations, tool_args(), *API_DTS);
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 8 {
             guard.remove(0);
@@ -748,7 +751,7 @@ fn search_topic(raw: &str, stripped: &str, secs: &[(&str, &str)]) -> Option<Stri
 /// "review", "timeline.tighten", "TightenOptions"): its declaration with the
 /// doc comment above it.
 fn member(name: &str) -> Option<String> {
-    member_in(API_DTS, name)
+    member_in(&API_DTS, name)
 }
 /// `member` in any declarations text.
 fn member_in(dts: &str, name: &str) -> Option<String> {
@@ -1064,8 +1067,8 @@ pub fn library(registry: &Registry) -> String {
         return hit.clone();
     }
     let out = format!(
-        "{{\nconst __registry = {};\n{API_JS}\n}}",
-        registry.data,
+        "{{\nconst __registry = {};\n{}\n}}",
+        registry.data, *API_JS,
     );
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 8 {

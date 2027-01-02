@@ -1,3 +1,4 @@
+import { here } from "../../src/ui";
 /** Exact copy/field contract: design/panels/export-sheet.md §§1–3,8. */
 export type Kind = "video" | "images" | "project";
 export type Format = "prores" | "mp4" | "webm" | "png" | "still" | "json";
@@ -195,8 +196,8 @@ export const guidedDenoiseNote =
   "This build has no Open Image Denoise, so the built-in filter cleans the frames.";
 /** The Render Time row's second line, by where the estimate comes from. */
 export const estimateNotes = {
-  measured: "Measured on this Mac for this scene and size.",
-  measuring: "Measuring on this Mac…",
+  measured: here("Measured on this Mac for this scene and size."),
+  measuring: here("Measuring on this Mac…"),
   guess: "A rough guess until this scene is measured.",
 } as const;
 export const sidecars = [
@@ -231,7 +232,7 @@ export const rows = {
   range: ["Range", "Export the work area or the whole composition."],
   quality: ["Quality", "Video bitrate used for video exports."],
   mblur: ["Motion Blur", "Render motion blur for moving layers."],
-  studioTime: ["Render Time", "Measured on this Mac for this scene and size."],
+  studioTime: ["Render Time", here("Measured on this Mac for this scene and size.")],
   studioRender: [
     "3D Quality",
     "Fast suits most videos. High shows finer texture, reflections and outlines, and takes longer.",
@@ -269,15 +270,6 @@ export const rows = {
     "Name these settings to use them in any project.",
   ],
 } as const;
-/** A sentence written for the Mac, as another system has it. */
-export const localWords = (words: string, system?: string) =>
-  system
-    ? words
-        .replace("This Mac", "This Computer")
-        .replace("this Mac", "this computer")
-        .replace("Show in Finder", "Show in Folder")
-        .replace(" with Touch ID", "")
-    : words;
 export const sizeError = "Enter a size from 16 to 8192 px.";
 /** With the Rec.709 label chosen for an SDR ProRes or MP4. */
 export const colorNoteRec709 =

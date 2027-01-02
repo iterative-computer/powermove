@@ -1,6 +1,7 @@
 //! What two people, or one on two Macs, changed at once: by layer and property, with both values,
 //! kept as mine or theirs, or handed to the agent. What didn't clash is
 //! merged already.
+use pm_environment::here;
 use super::{form::{Form, blank_wide}, person::At, share_sheet::listed};
 use crate::dialogs::sheet_layout::native::Sheet;
 use gpui::App;
@@ -168,9 +169,9 @@ impl Between {
     /// The person's own two Macs.
     pub fn macs() -> Self {
         Self {
-            text: "These changed on this Mac and on another computer. Choose what to keep. Everything else is merged.".into(),
-            keep: ["Keep This Mac’s", "Keep the Other"].map(Into::into),
-            sides: ["This Mac".into(), "The other".into()],
+            text: here!("These changed on this Mac and on another computer. Choose what to keep. Everything else is merged.").into(),
+            keep: [here!("Keep This Mac’s"), "Keep the Other"].map(Into::into),
+            sides: [here!("This Mac").into(), "The other".into()],
             called: [["You".into(), "you".into()], ["They".into(), "they".into()]],
             finish: "Finish",
         }

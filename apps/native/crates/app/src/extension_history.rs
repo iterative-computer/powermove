@@ -31,7 +31,7 @@ const RETRY: Duration = Duration::from_secs(10 * 60);
 /// The longest a release that keeps failing to link waits between tries (it
 /// may never link: the Store removed it).
 const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
-const EDITED: &str = "Edited on this Mac";
+use pm_ext_history::EDITED;
 
 /// Hears that extensions were edited here, once their edits are recorded.
 static EDITS: LazyLock<(Sender<()>, Receiver<()>)> = LazyLock::new(|| async_channel::bounded(1));
@@ -333,8 +333,7 @@ pub(crate) fn versions(profile: &Path, id: &str) -> serde_json::Value {
             let summary = match names.and_then(newest) {
                 Some(release) if !version.local => format!("Released {release}"),
                 _ if version.time == 0 => FROM_A_WORKSPACE.to_owned(),
-                // The histories say "this Mac" wherever they are written.
-                _ => version.message.lines().next().unwrap_or_default().replace("this Mac", pm_kernel::error::HERE),
+                _ => pm_ext_history::said(&version.message).to_owned(),
             };
             serde_json::json!({
                 "id": version.id.to_string(),
@@ -766,7 +765,7 @@ mod tests {
         fs::write(tool.join("index.ts"), "edit").unwrap();
         history.record("local~tool", &tool, &Author::person(None), EDITED).unwrap();
         let listed = versions(profile.path(), "tool");
-        assert_eq!(listed[0]["summary"], EDITED.replace("this Mac", pm_kernel::error::HERE));
+        assert_eq!(listed[0]["summary"], pm_ext_history::said(EDITED));
         assert_eq!(listed[1]["summary"], "Released 1.0.0");
         assert_eq!(listed[1]["author"], "mara");
     }
@@ -834,7 +833,7 @@ mod tests {
         let listed = versions(profile.path(), "tool");
         assert_eq!(listed.as_array().unwrap().len(), 2);
         assert_eq!(listed[0]["current"], true);
-        assert_eq!(listed[0]["summary"], EDITED.replace("this Mac", pm_kernel::error::HERE));
+        assert_eq!(listed[0]["summary"], pm_ext_history::said(EDITED));
         assert_eq!(listed[0]["releases"], serde_json::json!(["1.1.0"]));
         assert_eq!(listed[1]["releases"], serde_json::json!(["1.0.0"]));
         assert_eq!(listed[1]["summary"], FIRST);

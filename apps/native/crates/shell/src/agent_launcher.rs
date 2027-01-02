@@ -1,4 +1,5 @@
 //! Event-driven toolbar agent status. Idle never schedules animation frames.
+use pm_environment::here;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Task {
     pub id: String,
@@ -115,7 +116,7 @@ impl Launcher {
     }
     pub fn tooltip(&self, now: u64) -> String {
         let label = match self.tone() {
-            Tone::Idle => "Ask the agent (⌘⇧K)",
+            Tone::Idle => here!("Ask the agent (⌘⇧K)", "Ask the agent (Ctrl+Shift+K)"),
             Tone::Working => "Agent is working",
             Tone::Done => "Agent finished · Unseen",
             Tone::Attention => "Agent needs your answer",

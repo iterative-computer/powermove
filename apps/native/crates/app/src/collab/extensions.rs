@@ -1,6 +1,7 @@
 //! What the open shared project has to say of the extensions it uses: whose
 //! each is, what someone changed in it here, and what can be done about it.
 //! Settings › Extensions shows it on the extension's own page.
+use pm_environment::words::HERE;
 use super::{
     ask_sheet::{self, Said, Words},
     asking::guests_named,
@@ -197,7 +198,7 @@ pub fn fact(used: &[Used], state: Option<&State>, workspace: Option<&str>) -> Va
             rows.push(button(row, "use-newest", "Use the Newest…", &used.cloud_id));
         }
         if used.shadows && workspace.is_some() {
-            let detail = format!("You have another “{}” on this Mac. This project uses {}.", self::called(&used.id), super::whose(whose));
+            let detail = format!("You have another “{}” on {HERE}. This project uses {}.", self::called(&used.id), super::whose(whose));
             rows.push(row(used, "shadows", "Same Name as Yours".into(), &detail));
         }
         if owner && workspace.is_some() && used.tree.is_some() && !blocked(&used.id) {

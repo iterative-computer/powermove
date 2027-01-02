@@ -14,6 +14,7 @@
 //!   it before the library opens, with progress ([`bring_in`]).
 //! * A failed attempt is recorded with its reason ([`last_failure`]), and no
 //!   launch retries it. Only the person's next request does.
+use pm_environment::here;
 use crate::{
     Config, DeltaPrepared, Event, LowDisk, Outcome, State, Step, checkpoint, delta, disk, validate,
 };
@@ -106,7 +107,7 @@ pub fn record_failure(native: &Path, error: &anyhow::Error) -> Result<Failure> {
         available: l.available,
     });
     let reason = if low_disk.is_some() {
-        "There wasn’t enough free space on this Mac.".to_owned()
+        here!("There wasn’t enough free space on this Mac.").to_owned()
     } else if error
         .chain()
         .filter_map(|e| e.downcast_ref::<std::io::Error>())

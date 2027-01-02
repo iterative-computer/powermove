@@ -1,5 +1,6 @@
 import type { Json } from "../../src/protocol";
 import type { Option } from "../../src/components";
+import { here } from "../../src/ui";
 
 export const sections = [
   "account",
@@ -26,7 +27,7 @@ export const sectionCopy: Record<
   project: { title: "Project", description: "", symbol: "doc.richtext" },
   general: {
     title: "General",
-    description: "How Powermove looks and works on this Mac.",
+    description: here("How Powermove looks and works on this Mac."),
     symbol: "gearshape",
   },
   playback: { title: "Playback", description: "", symbol: "play" },
@@ -38,13 +39,13 @@ export const sectionCopy: Record<
   media: {
     title: "Media",
     description:
-      "Proxies, optimized media, and where Powermove keeps them on this Mac.",
+      here("Proxies, optimized media, and where Powermove keeps them on this Mac."),
     symbol: "film.stack",
   },
   storage: {
     title: "Storage",
     description:
-      "What Powermove and the app you used before keep on this Mac, and what you can remove.",
+      here("What Powermove and the app you used before keep on this Mac, and what you can remove."),
     symbol: "internaldrive",
   },
   account: {
@@ -60,7 +61,7 @@ export const sectionCopy: Record<
   providers: {
     title: "Providers",
     description:
-      "Accounts and API keys for Powermove’s built-in Agent. Keys stay in your Keychain.",
+      here("Accounts and API keys for Powermove’s built-in Agent. Keys stay in your Keychain."),
     symbol: "key",
   },
   agents: {
@@ -78,7 +79,7 @@ export const sectionCopy: Record<
   transcription: {
     title: "Transcription",
     description:
-      "Turn speech into text for captions and your agent, on this Mac.",
+      here("Turn speech into text for captions and your agent, on this Mac."),
     symbol: "waveform.and.mic",
   },
   interface: {

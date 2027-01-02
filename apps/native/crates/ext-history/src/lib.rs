@@ -20,6 +20,7 @@
 //! Only objects, trees, commits and refs are used (no index, no checkout, no
 //! network). People never see these words: the app says "history", "version"
 //! and "undo".
+use pm_environment::here;
 pub use gix::ObjectId;
 use gix::{
     bstr::{BStr, BString, ByteSlice},
@@ -50,6 +51,19 @@ pub use lines::{HELD, Incoming, LINE_MOVED, LINE_SAVED, LineChange};
 
 /// The profile folder that holds every extension's history.
 pub const FOLDER: &str = "extension-history";
+/// What a version made by hand is called. The histories keep and send it as
+/// it is, whatever they are written on; [`said`] is what a person reads.
+pub const EDITED: &str = "Edited on this Mac";
+/// The same for a manifest somebody saved while it was being published.
+pub const SAVED: &str = "Saved on this Mac";
+/// The first line of a version's message, as it is shown on this computer.
+pub fn said(message: &str) -> &str {
+    match message.lines().next().unwrap_or_default() {
+        EDITED => here!("Edited on this Mac"),
+        SAVED => here!("Saved on this Mac"),
+        line => line,
+    }
+}
 /// A Store install's marker, whose `repoId` names the extension's owner. It
 /// sits at the top of the folder and is never part of a version.
 pub const STORE_MARKER: &str = ".powermove-store.json";
@@ -613,7 +627,7 @@ impl History {
         let tree = self.store(key, folder, &read_folder(folder)?)?;
         let (author, message) = match self.head(key)? {
             None => (Author::app(), "History started"),
-            Some(_) => (Author::person(None), "Edited on this Mac"),
+            Some(_) => (Author::person(None), EDITED),
         };
         self.commit(key, folder, tree, &author, message, false)?;
         Ok(tree)
@@ -982,7 +996,7 @@ impl History {
             || !case_clashes(files.keys().map(String::as_str)).is_empty()
         {
             return Err(Error(
-                "This version has file names this Mac can't keep apart. Nothing was changed."
+                here!("This version has file names this Mac can't keep apart. Nothing was changed.")
                     .into(),
             ));
         }

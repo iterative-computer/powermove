@@ -16,6 +16,7 @@
 //!
 //! Everything here works on a prepared [`Frame`]: the clips' boxes are where
 //! the timeline drew them. The host owns the pointer and the actions.
+use pm_environment::words::HERE;
 use crate::render::{Frame, Op, Rect};
 use pm_design::{StripState, Tokens, stack};
 use serde_json::json;
@@ -197,7 +198,7 @@ impl Review {
         match &self.came {
             Some(Came::Pulled) => return format!("{} changed {n} {things}", self.by.as_ref().map_or("Somebody", |by| &by.name)),
             Some(Came::Merged { from, into }) if self.sent => return format!("Merged {from} into {into}"),
-            Some(Came::Merged { from, into }) => return format!("Merged {from} into {into} on this Mac"),
+            Some(Came::Merged { from, into }) => return format!("Merged {from} into {into} on {HERE}"),
             Some(Came::Restored(version)) => return format!("Restored {version}"),
             None => {}
         }
@@ -1477,7 +1478,7 @@ mod tests {
         assert_eq!((restored.summary().as_str(), restored.counted().as_str()), ("Restored First Cut", "2 changes"));
         let merged = Came::Merged { from: "Warm Evening".into(), into: "Main".into() };
         let merged = Review { came: Some(merged), ..r.clone() };
-        assert_eq!((merged.summary().as_str(), merged.counted().as_str()), ("Merged Warm Evening into Main on this Mac", ""));
+        assert_eq!((merged.summary().as_str(), merged.counted().as_str()), (pm_environment::here!("Merged Warm Evening into Main on this Mac"), ""));
         assert_eq!(Review { sent: true, ..merged }.summary(), "Merged Warm Evening into Main");
         r.marks[0].by = Some(ana.clone());
         let all = ops(&f, &r, &Looking::default(), false, &t);

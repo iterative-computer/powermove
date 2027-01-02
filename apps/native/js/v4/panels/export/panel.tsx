@@ -5,7 +5,8 @@ import { LinkLine } from "./link-page";
 import { besideCurrent, RenderQueue } from "./queue";
 import { ExportModel, progress } from "./model";
 import { Settings, sizeLabel } from "./settings";
-import { kinds, localWords } from "./spec";
+import { kinds } from "./spec";
+import { here } from "../../src/ui";
 const { token } = UI;
 const text = {
   color: token("colors.text"),
@@ -418,7 +419,7 @@ export function ExportSheet({ model, anchor }: ExportSheetProps) {
               <div style={cluster}>
                 <Action
                   id="export.showInFinder"
-                  label={localWords("Show in Finder", s.system)}
+                  label={here("Show in Finder")}
                   onClick={() => watch(model.showInFinder())}
                 />
                 <Action

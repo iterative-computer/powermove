@@ -388,7 +388,7 @@ fn a_denied_keychain_offers_a_fresh_click_and_carrying_on_without() {
     let (_temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     flow.action("resume_with_secret_consent");
-    assert_eq!(flow.frame().status.as_deref(), Some("Waiting for macOS…"));
+    assert_eq!(flow.frame().status.as_deref(), Some(pm_environment::here!("Waiting for macOS…", "Waiting for your system…")));
     assert!(flow.frame().buttons.iter().all(|b| !b.enabled));
     assert!(
         flow.message(Message::Finished(Finished::Denied(
@@ -400,7 +400,7 @@ fn a_denied_keychain_offers_a_fresh_click_and_carrying_on_without() {
     );
     let denied = flow.frame();
     assert!(denied.line.contains("wasn’t found"));
-    titled(&denied, "Keychain access wasn’t allowed");
+    titled(&denied, pm_environment::here!("Keychain access wasn’t allowed"));
     assert_eq!(denied.default_action(), Some("skip_secret_consent"));
     assert_eq!(
         flow.action("resume_with_secret_consent"),
@@ -741,7 +741,7 @@ fn a_low_disk_stop_and_a_running_original_app_say_so() {
     assert!(
         flow.frame()
             .line
-            .starts_with("It needs 8.0 GB free on this Mac, and there’s 6.0 GB.")
+            .starts_with(pm_environment::here!("It needs 8.0 GB free on this Mac, and there’s 6.0 GB."))
     );
 }
 #[test]
@@ -1028,7 +1028,7 @@ fn protected_folders_are_explained_then_a_waiting_prompt_can_be_skipped() {
     )));
     assert!(flow.activity((0, 0), Some("Downloads".into())));
     let frame = flow.frame();
-    titled(&frame, "Waiting for macOS");
+    titled(&frame, pm_environment::here!("Waiting for macOS", "Waiting for your system"));
     assert!(frame.spinner);
     assert_eq!(frame.default, None);
     assert_eq!(flow.action("skip_folder"), vec![Effect::SkipFolder]);
@@ -1430,7 +1430,7 @@ fn each_review_frame_shows_on_its_own_and_its_buttons_do_nothing() {
     let (_temp, home) = home();
     for (name, title) in [
         ("consent", "Keep your sign-ins"),
-        ("denied", "Keychain access wasn’t allowed"),
+        ("denied", pm_environment::here!("Keychain access wasn’t allowed")),
         ("ready", "Your library is ready"),
         ("low-disk", "Not enough space"),
         ("original-running", "Quit the original app to continue"),

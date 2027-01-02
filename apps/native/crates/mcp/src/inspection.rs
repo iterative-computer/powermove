@@ -1,4 +1,5 @@
 //! Read-only kernel evaluation: source timing, 3D digests and structural lint.
+use pm_environment::words::HERE;
 use crate::media_tools::LayerTiming;
 use crate::{Automation, Error, Result, json_value, model};
 use pm_kernel::DocumentStore;
@@ -388,7 +389,7 @@ pub fn findings(host: &Automation, id: &str, p: Value, stride: Option<usize>) ->
                         "warning",
                         l,
                         format!(
-                            "“{name}” uses {}, which is neither in the project nor on this Mac, so it is drawn in {}.",
+                            "“{name}” uses {}, which is neither in the project nor on {HERE}, so it is drawn in {}.",
                             font.family, font.drawn
                         ),
                     ));

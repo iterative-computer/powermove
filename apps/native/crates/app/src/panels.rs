@@ -1,4 +1,5 @@
 //! Shared native geometry and library navigation, retained by the v4 host.
+use pm_environment::here;
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_shell::layout::Rect;
@@ -138,14 +139,18 @@ pub fn folder_access_prompt(folders: &[pm_first_launch::WaitingFolder]) -> Strin
     let mut text = Vec::new();
     if askable(folders) {
         text.push(format!(
-            "Some originals are in folders macOS protects: {}. When you continue, macOS asks once for each folder; allow it so Powermove can bring the files in.",
-            named(false)
+            "{}: {}. When you continue, {}",
+            here!("Some originals are in folders macOS protects", "Some originals are in folders Powermove may not open"),
+            named(false),
+            here!("macOS asks once for each folder; allow it so Powermove can bring the files in.", "Powermove tries each folder again, to bring the files in.")
         ));
     }
     if folders.iter().any(refused) {
         text.push(format!(
-            "macOS refused {}. If you've since allowed Powermove in System Settings › Privacy & Security › Files and Folders, continuing checks again; otherwise those files stay offline.",
-            named(true)
+            "{} {}. If you've since {}, continuing checks again; otherwise those files stay offline.",
+            here!("macOS refused", "Powermove may not open"),
+            named(true),
+            here!("allowed Powermove in System Settings › Privacy & Security › Files and Folders", "changed who may open them")
         ));
     }
     text.push("Your original app and files stay unchanged.".into());
@@ -227,7 +232,7 @@ mod tests {
             text.contains("Downloads (3 files), Desktop (1 file)"),
             "{text}"
         );
-        assert!(text.contains("macOS asks once for each folder"), "{text}");
+        assert!(text.contains(pm_environment::here!("macOS asks once for each folder", "Powermove tries each folder again")), "{text}");
     }
 
     #[test]

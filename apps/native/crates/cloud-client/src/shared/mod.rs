@@ -28,6 +28,7 @@ mod secrets;
 mod small;
 mod start;
 mod together;
+use pm_environment::here;
 pub(crate) use together::{SHELF, from_shelf, shelve};
 
 pub use ask::{
@@ -468,7 +469,7 @@ impl<'a> Shared<'a> {
     /// The person's signature on exactly `action`, asked for now.
     fn signed(&self, action: &Action, reason: &str) -> Result<Proof> {
         let person = self.person.ok_or_else(|| {
-            Error::Here("Only a person at this Mac can approve this.".into())
+            Error::Here(here!("Only a person at this Mac can approve this.").into())
         })?;
         person.yes(action, reason).map_err(|why| match why {
             NoYes::Cloud(error) => error,

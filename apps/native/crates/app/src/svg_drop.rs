@@ -1,4 +1,5 @@
 //! SVG drag target, aligned with the actual composition frame.
+use pm_environment::here;
 use crate::gizmo::ViewFrame;
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens};
@@ -49,9 +50,9 @@ pub(crate) fn overlay(
         format!("Drop to add {name} as editable shapes")
     };
     let subtitle = if flat {
-        "Release ⌥ to add it as editable shapes"
+        here!("Release ⌥ to add it as editable shapes", "Release Alt to add it as editable shapes")
     } else {
-        "Hold ⌥ to add it as a flat image instead"
+        here!("Hold ⌥ to add it as a flat image instead", "Hold Alt to add it as a flat image instead")
     };
     Some(
         div()

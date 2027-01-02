@@ -332,7 +332,7 @@ fn put(profile: &Path, put: &Put<'_>) -> Said<()> {
     let (history, folder, app) = (History::new(profile), root.join(id), Author::app());
     let held = ext_write::hold(&history).map_err(|e| e.to_string())?;
     if folder.is_dir() {
-        let edited = history.record(key, &folder, &Author::person(None), "Edited on this Mac");
+        let edited = history.record(key, &folder, &Author::person(None), pm_ext_history::EDITED);
         edited.map_err(|e| e.to_string())?;
     }
     let done = if let Some(tree) = tree {

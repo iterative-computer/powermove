@@ -45,7 +45,7 @@ pub fn pull(history: &History, held: &Lock, pull: &Pull<'_>) -> Result<Pulled> {
     let present = fs::symlink_metadata(&target).is_ok();
     let (from, theirs, tree) = if present {
         history
-            .record(key, &target, &Author::person(None), "Edited on this Mac")
+            .record(key, &target, &Author::person(None), pm_ext_history::EDITED)
             .map_err(said)?;
         let incoming = history
             .incoming_over(held, key, pull.workspace, pull.undone, pull.choices)

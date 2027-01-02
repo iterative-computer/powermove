@@ -3,6 +3,7 @@ import { h, type ComponentChildren } from "preact";
 import { useContext, useId, useState } from "preact/hooks";
 import type { SurfaceProps } from "./jsx-runtime";
 import { Label } from "./label";
+export { here } from "./words";
 import { SegmentedControl, token } from "./components/index";
 import { ColourWell } from "./components";
 import type { Json, SurfaceEvent } from "./protocol";

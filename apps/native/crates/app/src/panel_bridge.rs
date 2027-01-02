@@ -3,6 +3,7 @@
 //! computer_use_panel, set_panel_layout, get_workspace_state) run here on the
 //! main thread against the live shell and panels; the worker waits for the
 //! reply, the main thread never waits for the worker.
+use pm_environment::here;
 use crate::{review::flip, session::Controller};
 use gpui::*;
 use pm_engine_service::Channels;
@@ -1283,7 +1284,8 @@ async fn handle(
                 }),
                 Clicked::Menu(name) => {
                     return Err(Error::invalid(format!(
-                        "{name} opens a menu, which waits for a person; use its menu bar command or key instead."
+                        "{name} opens a menu, which waits for a person; use its {} or key instead.",
+                        here!("menu bar command", "menu command")
                     )));
                 }
                 Clicked::Persons(name) => {

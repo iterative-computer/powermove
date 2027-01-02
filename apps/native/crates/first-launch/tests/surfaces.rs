@@ -59,7 +59,7 @@ fn n001_low_disk_says_how_much_and_a_stranger_asks_for_a_check() {
     model.gate = m::Gate::LowDisk;
     assert_eq!(
         model.low_disk_view("8 GB", "4 GB").line,
-        "Powermove needs 8 GB free to copy your library, and this Mac has 4 GB. Nothing was deleted."
+        pm_environment::here!("Powermove needs 8 GB free to copy your library, and this Mac has 4 GB. Nothing was deleted.")
     );
 }
 #[test]
@@ -87,7 +87,7 @@ fn n002_defaults_skip_and_denial_match_spec_without_secret_counts() {
             .any(|b| b.label == "Continue Without Them")
     );
     model.outcome(&Outcome::NeedsSecretConsent { interrupted: true });
-    assert_eq!(model.view().title, "The Keychain request didn’t finish");
+    assert_eq!(model.view().title, pm_environment::here!("The Keychain request didn’t finish", "Your sign-ins weren’t copied"));
 }
 #[test]
 fn n003_summary_omits_zero_rows_and_report_promises_no_way_back() {
@@ -173,7 +173,7 @@ fn n001_folder_access_is_explained_before_macos_asks_and_waiting_can_be_skipped(
     assert_eq!(view.title, "Allow access to your media");
     assert!(
         view.line
-            .contains("in Downloads and Desktop, which macOS protects")
+            .contains(pm_environment::here!("in Downloads and Desktop, which macOS protects", "in Downloads and Desktop, which Powermove may not open"))
     );
     assert_eq!(view.default, Some("allow_folders"));
     let ids: Vec<_> = view.buttons.iter().map(|b| (b.id, b.label)).collect();
@@ -198,7 +198,7 @@ fn n001_folder_access_is_explained_before_macos_asks_and_waiting_can_be_skipped(
     model.event(&Event::Started(Step::Inventory));
     model.waiting_folder = Some("Downloads".into());
     let view = model.view();
-    assert_eq!(view.title, "Waiting for macOS");
+    assert_eq!(view.title, pm_environment::here!("Waiting for macOS", "Waiting for your system"));
     assert!(view.line.contains("open your files in Downloads"));
     // Return never skips; Skip These Files is a deliberate click.
     assert_eq!(view.default, None);

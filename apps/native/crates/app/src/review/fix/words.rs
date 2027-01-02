@@ -1,6 +1,7 @@
 //! What a run is given to read and see, and what it says at its end. The
 //! watcher's words go in as a JSON string: nothing they hold can end it and
 //! pass for ours.
+use pm_environment::here;
 use pm_cloud_client::wire::reviews::{Ink, ReviewNote};
 use pm_model::shared_tree::{Files, encode_name};
 use serde_json::{Value, json};
@@ -65,7 +66,7 @@ pub fn prompt(about: &About) -> String {
         (true, true) => out.push_str("The picture with this message is that frame as they saw it.\n"),
         (true, false) => out.push_str("The picture with this message is that frame as they saw it. The magenta lines are what they drew on it, to point at something; they aren’t part of the video.\n"),
         (false, _) if about.moment.is_some() => {
-            out.push_str("The picture of that frame isn’t on this Mac.\n");
+            out.push_str(here!("The picture of that frame isn’t on this Mac.\n"));
             if !note.ink.is_empty() {
                 out.push_str(&format!("They drew on it here (x from the left, y from the top, 0 to 1): {}\n", json!(boxes(&note.ink))));
             }
@@ -74,7 +75,7 @@ pub fn prompt(about: &About) -> String {
     }
     out.push_str("\nTHE EDIT AS IT WAS THEN\n");
     match &about.then {
-        Then::Away => out.push_str("This Mac doesn’t have the edit the video was made from. Go by the note and its picture, and look for the same place in the edit as it is now; say so if you can’t tell which place it is.\n"),
+        Then::Away => out.push_str(here!("This Mac doesn’t have the edit the video was made from. Go by the note and its picture, and look for the same place in the edit as it is now; say so if you can’t tell which place it is.\n")),
         Then::Here { layers, since } => {
             if about.moment.is_some() {
                 out.push_str(&format!("Its layers at that moment: {layers}\n"));

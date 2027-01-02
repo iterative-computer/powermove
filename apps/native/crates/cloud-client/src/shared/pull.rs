@@ -586,7 +586,7 @@ impl Shared<'_> {
         if !at.folder.is_dir() {
             return Ok(Some(write.tree.0));
         }
-        history.record(&at.key, &at.folder, &Author::person(None), "Edited on this Mac")?;
+        history.record(&at.key, &at.folder, &Author::person(None), pm_ext_history::EDITED)?;
         let mut clashed = |tree: Sha1, clashes| {
             conflicts.extensions.push((write.extension(tree), clashes));
             Ok(Some(write.tree.0))

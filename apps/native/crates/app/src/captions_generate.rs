@@ -4,6 +4,7 @@
 //! remapping and split into readable cues, added as one captions layer in one
 //! Undo step. Runs off main as a Background Tasks row with Cancel; the agent's
 //! `generate_captions` runs the same [`generate`].
+use pm_environment::here;
 use crate::{
     session::Controller,
     transcription::{self, Failure},
@@ -559,8 +560,7 @@ impl Controller {
             NativePiece::PopUpButton,
             offered.iter().map(|m| facts(&m.id)).collect(),
         );
-        let computer = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
-        field.description = Some(format!("Runs on this {computer}. Your audio is never uploaded."));
+        field.description = Some(here!("Runs on this Mac. Your audio is never uploaded.").into());
         let project = self
             .session
             .as_ref()

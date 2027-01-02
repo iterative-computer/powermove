@@ -59,9 +59,9 @@ import {
   type ToolDetail,
   type ToolsRow,
   modelDisplayName,
-  localWords,
 } from "./present";
 import { SHOW_AFTER_MS, StatusPill, quietProvider, turnPhase, useTurnClock } from "./pill";
+import { here } from "../../src/ui";
 
 /** Pure view memoization using native Preact. Importing preact/compat installs
  * DOM event normalization globally, which changes native field event plans. */
@@ -406,8 +406,6 @@ const CitationContext = createContext<{
 const ProseSendContext = createContext<Send | null>(null);
 /** The colour the conversation stands on: a wide table fades into it. */
 const GroundContext = createContext("colors.panel");
-/** The system, where it isn't a Mac. */
-const SystemContext = createContext<string | undefined>(undefined);
 function QuoteSource({
   id,
   text,
@@ -479,7 +477,7 @@ function QuoteSource({
         <UI.ToolbarItem
           label="Cite selection"
           onPointerDown={(e) => e.stopPropagation()}
-          title="Cite selection · ⌘⇧."
+          title={here("Cite selection · ⌘⇧.", "Cite selection · Ctrl+Shift+.")}
           metadata={{ symbol: "quote.opening" }}
           onClick={cite}
           style={{
@@ -1631,7 +1629,7 @@ function Gate({
     : (!n.signedOut && n.reason) ||
       n.signInFailure ||
       (local
-        ? localWords("Run a model on this Mac with Ollama or LM Studio, or use an API key from OpenRouter, OpenAI, Anthropic, Google and others.", n.system)
+        ? here("Run a model on this Mac with Ollama or LM Studio, or use an API key from OpenRouter, OpenAI, Anthropic, Google and others.")
         : `Use your ${name} subscription to power the Powermove agent.`);
   return (
     <div
@@ -1847,8 +1845,7 @@ function ErrorNotice({
   id: string;
 }) {
   const [open, setOpen] = useState(false);
-  const shown = presentError(raw, who);
-  const p = { ...shown, message: localWords(shown.message, useContext(SystemContext)) };
+  const p = presentError(raw, who);
   const reconnect = p.title === SIGN_IN_TITLE ? signIn : undefined;
   const title =
     fallbackTitle && p.title === "Something needs attention"
@@ -2308,7 +2305,7 @@ function Finder({
   name: string;
   send: Send;
 }) {
-  const show = localWords("Show in Finder", useContext(SystemContext));
+  const show = here("Show in Finder");
   return (
     <button
       id={id}
@@ -2484,7 +2481,7 @@ function FolderRow({
   send: Send;
 }) {
   const files = Array.isArray(item.children) ? item.children.map(obj) : [];
-  const show = localWords("Show in Finder", useContext(SystemContext));
+  const show = here("Show in Finder");
   const [open, setOpen] = useState(false);
   // Keep the rows for the exit animation, then remove their focus targets.
   const [closing, setClosing] = useState(false);
@@ -4201,9 +4198,9 @@ export function sendAs(s: Snapshot, n: NativeFacts): { does: "save" | "send" | "
     return {
       does: "steer",
       label: "Steer",
-      title: "Steer this turn · Return\nSend after this turn · ⌘Return\nStop · ⌘.",
+      title: here("Steer this turn · Return\nSend after this turn · ⌘Return\nStop · ⌘.", "Steer this turn · Enter\nSend after this turn · Ctrl+Enter\nStop · Ctrl+."),
     };
-  return { does: "queue", label: "Up next", title: "Send after this turn · Return\nStop · ⌘." };
+  return { does: "queue", label: "Up next", title: here("Send after this turn · Return\nStop · ⌘.", "Send after this turn · Enter\nStop · Ctrl+.") };
 }
 const SEND_SYMBOL = { save: "composer.send", send: "composer.send", steer: "arrow.turn.down.right", queue: "text.append" };
 /** Return reaches the running turn now (else it joins the queue). */
@@ -5307,9 +5304,9 @@ function Composer({
           title={
             n.commenting
               ? n.presentation === "docked"
-                ? "Click to turn off Comments. Option-click to comment on the Agent panel."
+                ? here("Click to turn off Comments. Option-click to comment on the Agent panel.", "Click to turn off Comments. Alt-click to comment on the Agent panel.")
                 : "Click to turn off Comments"
-              : "Click or drag anything to comment, draw or record (⇧C)"
+              : here("Click or drag anything to comment, draw or record (⇧C)", "Click or drag anything to comment, draw or record (Shift+C)")
           }
           aria-pressed={n.commenting === true}
           preventDefault={{ keydown: ["Enter", " "] }}
@@ -5362,7 +5359,7 @@ function Composer({
             metadata={dockMetadata}
             role="button"
             label="Stop current run"
-            title="Stop · ⌘."
+            title={here("Stop · ⌘.", "Stop · Ctrl+.")}
             tabIndex={0}
             disabled={s.stopping}
             onClick={stop}
@@ -5948,15 +5945,13 @@ export function AgentView({
     </div>
   );
   return (
-    <SystemContext.Provider value={n.system}>
-      <GroundContext.Provider value={popover ? "colors.floating" : "colors.panel"}>
-        <ProseSendContext.Provider value={send}>
-          <CitationContext.Provider value={citationContext}>
-            {content}
-          </CitationContext.Provider>
-        </ProseSendContext.Provider>
-      </GroundContext.Provider>
-    </SystemContext.Provider>
+    <GroundContext.Provider value={popover ? "colors.floating" : "colors.panel"}>
+      <ProseSendContext.Provider value={send}>
+        <CitationContext.Provider value={citationContext}>
+          {content}
+        </CitationContext.Provider>
+      </ProseSendContext.Provider>
+    </GroundContext.Provider>
   );
 }
 /** Mounted extension; onError is required so rejected work is never silently lost. */

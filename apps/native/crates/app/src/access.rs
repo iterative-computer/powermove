@@ -4,6 +4,7 @@
 //! permitted" (EPERM), never with anything that says the file is damaged.
 //! An open waits for the answer here before the kernel reads the project,
 //! so a Yes opens it the first time and a No is said in plain words.
+use pm_environment::here;
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -83,7 +84,10 @@ pub fn refused_title(name: &str) -> String {
     format!("Powermove isn’t allowed to open “{name}”.")
 }
 /// What the person can do about it.
-pub const REFUSED_DETAIL: &str = "macOS refused access to the folder it’s in. To allow it, choose Apple menu ▸ System Settings ▸ Privacy & Security ▸ Files & Folders, turn on that folder for Powermove, then try again.";
+pub const REFUSED_DETAIL: &str = here!(
+    "macOS refused access to the folder it’s in. To allow it, choose Apple menu ▸ System Settings ▸ Privacy & Security ▸ Files & Folders, turn on that folder for Powermove, then try again.",
+    "Check in your file manager that you may open it and the folder it’s in, then try again."
+);
 
 #[cfg(test)]
 mod tests {

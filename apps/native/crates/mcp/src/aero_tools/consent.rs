@@ -4,10 +4,11 @@
 //! The first line is the question and names the kind of change: "Allow for
 //! this run" covers later ones with the same first line. What this one does
 //! follows after a blank line.
+use pm_environment::here;
 use serde_json::Value;
 use std::path::Path;
 
-const LOCAL: &str = "It’s saved on this Mac only. Nothing is shared online.";
+const LOCAL: &str = here!("It’s saved on this Mac only. Nothing is shared online.");
 
 /// Words the agent wrote, as plain text on one line.
 fn plain(value: &Value, max: usize) -> String {

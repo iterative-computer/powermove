@@ -1,5 +1,6 @@
 //! An export of a shared project while some of its footage is only here as a
 //! small copy: never without saying so.
+use pm_environment::{here, words::HERE};
 use super::ask_sheet::{self, Pick, Row, Said, Words};
 use super::person::At;
 use crate::session::Controller;
@@ -35,7 +36,7 @@ fn words(clips: &[OfflineClip], not_here: &[NotHere], someone: bool) -> Words<Sa
         all => format!("{} Clips Are Only Here as Small Copies", all.len()),
     };
     let gone = if clips.len() == 1 { "Its original isn’t" } else { "Their originals aren’t" };
-    let text = format!("{gone} on this Mac. Small copies are softer and have less color to work with.");
+    let text = format!("{gone} on {HERE}. Small copies are softer and have less color to work with.");
     let mut words = Words::new(title, text);
     let places: Vec<_> = clips.iter().map(|clip| whereabouts(&clip.name, not_here)).collect();
     let mut pick = |answer, title: &str, note: &str| {
@@ -50,7 +51,7 @@ fn words(clips: &[OfflineClip], not_here: &[NotHere], someone: bool) -> Words<Sa
         _ => pick(Say::Get, "Get the originals", "They come first now. Export again once they’re here."),
     }
     if someone {
-        pick(Say::Someone, "Ask someone to render it", "Someone whose Mac has the originals makes the video for you.");
+        pick(Say::Someone, "Ask someone to render it", here!("Someone whose Mac has the originals makes the video for you."));
     }
     pick(Say::Small, "Export from the small copies", "Good for a look. Everything else is as in the final video.");
     words.yes = Some(("Continue", None));

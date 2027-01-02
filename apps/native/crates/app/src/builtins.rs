@@ -1,6 +1,7 @@
 //! Window-owned v4 runtime lifecycle and shell integration. The main thread
 //! only publishes immutable trees and enqueues input; JavaScript runs on owners.
 pub(crate) mod screens;
+use pm_environment::here;
 use crate::{review::flip, session::Controller, v4_view::SurfaceView};
 use gpui::{prelude::*, *};
 use pm_builtins::{BUILTIN_PANELS, Builtins, PlatformRequest, Publication};
@@ -5610,7 +5611,7 @@ impl Controller {
                                         crate::platform::reveal(&file);
                                         Ok(())
                                     } else if !crate::platform::open_document(&file) {
-                                        Err("No app on this Mac opens that file.")
+                                        Err(here!("No app on this Mac opens that file."))
                                     } else {
                                         Ok(())
                                     }
@@ -5715,7 +5716,7 @@ impl Controller {
                     );
                     let rx = Alert::new(
                         "Give the agent full access?",
-                        "It can run commands and edit files anywhere on this Mac without asking. Choose this only for work you trust.",
+                        here!("It can run commands and edit files anywhere on this Mac without asking. Choose this only for work you trust."),
                         vec![
                             Button::new("Allow Full Access", true).default(),
                             Button::new("Cancel", false).cancel(),

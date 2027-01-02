@@ -1,6 +1,7 @@
 //! What a window says of its shared project: the titlebar's button, and what
 //! follows a push or a pull. The work and its state are [`crate::sharing`]'s;
 //! this shows them, and asks the person what they stop at.
+use pm_environment::{here, words::HERE};
 use super::{changes_panel::Whose, 
     ask_sheet::{self, Also, Pick, Row, Said, Words},
     asking::{self, Say},
@@ -174,7 +175,7 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
     let shown = |title: String, tooltip: String, symbol| {
         Some(SyncStatus { title, tooltip, symbol, moving: None })
     };
-    let unreached = || shown("Offline".into(), "The cloud can’t be reached. Your work is safe on this Mac.".into(), "sync.offline");
+    let unreached = || shown("Offline".into(), here!("The cloud can’t be reached. Your work is safe on this Mac.").into(), "sync.offline");
     let Some(state) = state else {
         // Only looking at a shared project needs the cloud.
         return if offline { unreached() } else { None };
@@ -183,7 +184,7 @@ pub fn status(state: Option<&State>, offline: bool, conflicts: bool, edited: boo
     // Nothing of it can go to anybody before it is back.
     if let (Presence::Removed(branch), false) = (&state.presence, offline) {
         let gone = super::branches::gone(branch);
-        return shown("Bring Back".into(), format!("{gone}. What you have of it is safe on this Mac"), "arrow.counterclockwise");
+        return shown("Bring Back".into(), format!("{gone}. What you have of it is safe on {HERE}"), "arrow.counterclockwise");
     }
     if conflicts {
         return shown(
@@ -250,7 +251,7 @@ fn shown(status: &Status, state: Option<&State>, conflicts: bool, edited: bool, 
     if status.closed {
         return Some(SyncStatus {
             title: "Not Shared".into(),
-            tooltip: "This project isn’t shared with you any more. Your copy stays on this Mac".into(),
+            tooltip: here!("This project isn’t shared with you any more. Your copy stays on this Mac").into(),
             symbol: "sync.offline",
             moving: None,
         });
@@ -306,7 +307,7 @@ fn first_words(project: &str, of: &Workspace, moves: bool, all: &[Workspace]) ->
     let pick = |w: &Workspace| Pick { answer: First::Share(w.id.clone()), title: w.name.clone(), note: has_it(w) };
     let others: Vec<_> = all.iter().filter(|w| w.id != of.id).filter(can).collect();
     if can(&of) {
-        let goes = "It goes to the cloud with its files, fonts and extensions, and its history from now on. Undo steps, notes and earlier versions stay on this Mac.";
+        let goes = here!("It goes to the cloud with its files, fonts and extensions, and its history from now on. Undo steps, notes and earlier versions stay on this Mac.");
         if !others.is_empty() {
             let mut words = Words::new(format!("Share “{project}”"), goes);
             words.options = std::iter::once(of).chain(others).map(pick).collect();
@@ -631,7 +632,7 @@ impl Controller {
     /// asked, and anyone else is told what is left.
     fn not_shared(&mut self, project: &str, cx: &mut Context<Self>) {
         let Some(one) = stopped(project, cx) else {
-            let why = "Your copy stays on this Mac. If someone lets you in again, it goes on from here. To share it yourself, duplicate it and share the copy.";
+            let why = here!("Your copy stays on this Mac. If someone lets you in again, it goes on from here. To share it yourself, duplicate it and share the copy.");
             std::mem::take(&mut self.sync.agent).failed(why);
             return refused("This project isn’t shared with you any more.", why, &self.host.borrow().window);
         };
@@ -656,7 +657,7 @@ impl Controller {
     }
     /// What others get is what its file holds, so it has to have one.
     fn save_and_share(&mut self, cx: &mut Context<Self>) {
-        let mut words = Words::new("Save this project to share it", "Give it a name and a place on this Mac first.");
+        let mut words = Words::new("Save this project to share it", here!("Give it a name and a place on this Mac first."));
         words.yes = Some(("Save…", Some(())));
         let (at, this) = (self.at(), cx.entity().downgrade());
         cx.defer(move |cx| {
@@ -1277,7 +1278,7 @@ fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
     let store: Vec<Row> = arrived.store.iter().map(|s| Row::new(&s.id, "Store", "")).collect();
     let drawn = |f: &FontNotice| match f.problem {
         Problem::Different => "Different version".to_owned(),
-        _ if f.drawn == f.family => "Can’t be read, drawn in this Mac’s".to_owned(),
+        _ if f.drawn == f.family => here!("Can’t be read, drawn in this Mac’s").to_owned(),
         _ => format!("Drawn in {}", f.drawn),
     };
     let fonts: Vec<Row> = fonts.iter().map(|f| Row::new(&f.family, "", drawn(f))).collect();
@@ -1286,7 +1287,7 @@ fn missing(arrived: &Arrived, fonts: &[FontNotice]) -> Option<Words<()>> {
     }
     let words = Words::new(
         "Some of This Can’t Be Drawn Here",
-        "Everything else is up to date. Until these are here, the picture on this Mac differs from what the others see.",
+        here!("Everything else is up to date. Until these are here, the picture on this Mac differs from what the others see."),
     );
     Some(words.rows("Files", files).rows("Fonts", fonts).rows("Extensions", extensions).rows("From the Store", store))
 }

@@ -1,6 +1,7 @@
 //! Same-executable --engine-job child. The parent and child talk in
 //! [`ParentMessage`] and [`ChildMessage`] lines on inherited pipes; pixels go
 //! through private files. A line either end cannot read fails the job.
+use pm_environment::here;
 use anyhow::{Result, ensure};
 use pm_protocol::{
     common::{AssetId, JobId},
@@ -155,7 +156,7 @@ pub(crate) fn fonts_uncompared_message(why: &str) -> String {
 /// A job whose process cannot draw with the fonts it was asked to
 /// ([`ExportRequest::fonts`]), or whose fonts changed while it rendered.
 pub const FONTS_CHANGED: &str =
-    "Rendering stopped because the fonts on this Mac changed. Try again.";
+    here!("Rendering stopped because the fonts on this Mac changed. Try again.");
 /// A job that could not read the fonts the project carries.
 pub const PROJECT_FONTS_LOST: &str =
     "Rendering stopped because the project's own fonts could not be read. Save the project, then try again.";

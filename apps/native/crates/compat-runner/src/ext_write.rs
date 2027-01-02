@@ -15,6 +15,7 @@
 //! the end of the write: Store installs, updates and uninstalls, fork
 //! updates, Restore, agents' publications and their Undo, publishing's
 //! manifest write and the recorder.
+use pm_environment::here;
 use crate::StoreAuthority;
 use pm_ext_history::{Author, History, Lock, ObjectId};
 use serde_json::{Value, json};
@@ -274,7 +275,7 @@ pub fn unchanged(error: impl std::fmt::Display) -> pm_runtime_v8::Error {
     pm_runtime_v8::Error::Host(FILES_UNCHANGED.into())
 }
 pub const FILES_UNCHANGED: &str =
-    "Its files on this Mac couldn’t be changed, so it was left as it was. Try again.";
+    here!("Its files on this Mac couldn’t be changed, so it was left as it was. Try again.");
 /// How a write that counted ended.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

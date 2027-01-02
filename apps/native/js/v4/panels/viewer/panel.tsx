@@ -22,6 +22,7 @@ import {
   zoomTitle,
   type ViewerSnapshot,
 } from "./contract";
+import { here } from "../../src/ui";
 
 export interface ViewerActions {
   /** Pop-up writes are handled once by the native binding adapter. This callback
@@ -525,7 +526,10 @@ export function ViewerPanel({
           whiteSpace: "nowrap",
         }}
       >
-        Fly · Steer with the pointer · W S or scroll: speed · A D: sideways · E Q: up and down · ⇧ faster · ⌥ slower · Click or Return: keep · Esc or right-click: cancel
+        {here(
+          "Fly · Steer with the pointer · W S or scroll: speed · A D: sideways · E Q: up and down · ⇧ faster · ⌥ slower · Click or Return: keep · Esc or right-click: cancel",
+          "Fly · Steer with the pointer · W S or scroll: speed · A D: sideways · E Q: up and down · Shift faster · Alt slower · Click or Enter: keep · Esc or right-click: cancel",
+        )}
       </text>
     </div>
   ) : null;

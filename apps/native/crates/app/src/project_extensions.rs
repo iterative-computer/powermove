@@ -4,6 +4,7 @@
 //! so it runs only once the person trusted exactly these files on this Mac,
 //! or this Mac put them in the project. The sheet is the only place that
 //! asks. No tool can open or answer it.
+use pm_environment::words::HERE;
 use gpui::{
     AppContext, AsyncApp, Bounds, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
@@ -21,7 +22,6 @@ use std::{
     time::Duration,
 };
 
-const COMPUTER: &str = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
 const ORIGIN: &str = ".powermove-project-origin.json";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,7 +154,7 @@ impl Open {
                     format!("This project uses {count} extensions to render correctly.")
                 },
                 if full_access {
-                    format!("Extensions in a project can read your files and run programs on this {COMPUTER}. Trust them only if you know who sent it.")
+                    format!("Extensions in a project can read your files and run programs on {HERE}. Trust them only if you know who sent it.")
                 } else {
                     "You can keep editing if you open without them.".into()
                 },

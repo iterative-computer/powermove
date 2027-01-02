@@ -8,6 +8,7 @@
 //! was found out stays for the next time ([`super::ahead`] finds it out before
 //! anybody asks), and what isn't known yet comes into the open list one branch
 //! after another.
+use pm_environment::here;
 use super::{
     asking, avatars,
     changes_panel::{Whose, ago},
@@ -466,7 +467,7 @@ pub(super) fn gone(branch: &Removed) -> String {
         None => ONLY_HERE.into(),
     }
 }
-const ONLY_HERE: &str = "Only on this Mac";
+const ONLY_HERE: &str = here!("Only on this Mac");
 /// Who worked on it last, and when.
 fn about(branch: &Branch) -> String {
     format!("{} · {}", pm_project_history::person(&branch.newest.author), ago(branch.newest.time))
@@ -1456,12 +1457,12 @@ pub(super) mod tests {
         let short = said(&open);
         assert_eq!((short.title.as_str(), short.button.as_deref(), short.other), ("Short", Some("Bring Back"), None));
         let rows: Vec<_> = short.entries.iter().map(|entry| (entry.heading.as_deref(), &*entry.about)).skip(1).collect();
-        assert_eq!(rows, [(Some("Deleted"), "Deleted by Ana · 2 hr ago"), (None, "Only on this Mac")]);
+        assert_eq!(rows, [(Some("Deleted"), "Deleted by Ana · 2 hr ago"), (None, pm_environment::here!("Only on this Mac"))]);
         assert!(open.picked().is_none() && open.two(2).is_some() && open.two(3).is_none());
         // One that is open or not pushed yet says the same in its place.
         let mut open = listed(0, vec![one("Main", "Robin", true, 0), one("Night Cut", "Robin", false, 1)]);
         open.all[1].only_here = true;
-        assert_eq!(said(&open).entries[1].about, "Only on this Mac");
+        assert_eq!(said(&open).entries[1].about, pm_environment::here!("Only on this Mac"));
         let ana = Removed { id: open.all[1].branch.id.clone(), ..gone("Night Cut", Some("Ana")).branch };
         assert!(!open.lacks(&ana));
         open.say_gone(&[ana]);

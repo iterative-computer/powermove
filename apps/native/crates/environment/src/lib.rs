@@ -10,6 +10,7 @@ mod curl;
 pub use curl::{MissingCurl, curl};
 
 mod folders;
+pub mod words;
 pub use folders::{Folders, folders, folders_in};
 
 /// The same file manager action in menus, notifications and document alerts.

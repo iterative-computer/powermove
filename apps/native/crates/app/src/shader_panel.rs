@@ -6,6 +6,7 @@
 //! (⌘Return) checks the source with the engine's own GLSL pipeline and shows
 //! the uniform count or the first error; Presets replace the source as one
 //! `Shader Preset` step. The renderer keeps the last good program meanwhile.
+use pm_environment::here;
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_kernel::{Call, Caller, GestureCall, Reply, Request, WriteBody};
@@ -578,7 +579,7 @@ fn render(
         )))
         .child(
             button("shader-compile", "Compile")
-                .tooltip(pm_shell::view::tooltip(&t, "Compile · ⌘Return"))
+                .tooltip(pm_shell::view::tooltip(&t, here!("Compile · ⌘Return", "Compile · Ctrl+Enter")))
                 .on_click(cx.listener(|v, _, _, cx| v.shader_compile(cx))),
         );
     div()

@@ -1,4 +1,5 @@
 //! One menu model for AppKit and table verification.
+use pm_environment::here;
 use serde_json::json;
 use std::sync::LazyLock;
 /// The commands whose keys the menu bar itself matches, as its items name
@@ -230,7 +231,7 @@ pub const TIMELINE_TOOLS: [(&str, &str, &str, &str, &str); 3] = [
         "Roll",
         "",
         "timeline.trim",
-        "Or ⌥-drag a cut with the Select tool",
+        here!("Or ⌥-drag a cut with the Select tool", "Or Alt-drag a cut with the Select tool"),
     ),
 ];
 /// The native timeline's edit tools in Timeline ▸ Tools, displaying shortcuts from the active keymap.

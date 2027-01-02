@@ -164,7 +164,7 @@ pub fn library_in(profile: Option<&Path>) -> Vec<Skill> {
         .map(
             |(name, text)| match own.iter().position(|(n, _)| n == name) {
                 Some(at) => skill(name, own.remove(at).1, Source::Edited),
-                None => skill(name, (*text).to_owned(), Source::Stock),
+                None => skill(name, pm_environment::words::local(text).into_owned(), Source::Stock),
             },
         )
         .collect();

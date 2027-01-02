@@ -4,6 +4,7 @@
 //! or Anthropic API key in a secure field. The key goes from the field to
 //! the Keychain (Anthropic) or to Codex, which saves it in the shared item
 //! (OpenAI); it is never published, logged or written to the profile.
+use pm_environment::here;
 use crate::sheets::{OpenSheet, from_surface};
 use gpui::{App, AsyncApp, Global};
 use pm_agents::edge::{Chunk, Net, NetRequest, Secrets};
@@ -190,15 +191,15 @@ pub fn open(
     let (title, line) = match kind {
         Kind::OpenAi => (
             "Add an OpenAI API Key",
-            "Codex saves it in your Keychain. Used by Codex.",
+            here!("Codex saves it in your Keychain. Used by Codex."),
         ),
         Kind::Anthropic => (
             "Add an Anthropic API Key",
-            "Saved in your Keychain. Claude Code runs on it while signed out of Claude.",
+            here!("Saved in your Keychain. Claude Code runs on it while signed out of Claude."),
         ),
         Kind::ElevenLabs => (
             "Add an ElevenLabs API Key",
-            "Saved in your Keychain. With Transcribe in the Cloud on, your audio goes to ElevenLabs on your account.",
+            here!("Saved in your Keychain. With Transcribe in the Cloud on, your audio goes to ElevenLabs on your account."),
         ),
     };
     let mut key = Field::new(

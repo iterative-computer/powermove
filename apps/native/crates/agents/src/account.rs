@@ -1,6 +1,7 @@
 //! Provider sign-in. Each runtime owns its credentials inside its isolated home;
 //! Powermove only starts its login and reads who is connected. Every process runs
 //! on an account worker, so reading a status never waits.
+use pm_environment::here;
 use crate::{
     approved::Updates,
     Provider,
@@ -447,7 +448,7 @@ impl Accounts {
             .environment
             .secrets
             .clone()
-            .ok_or("The Keychain is unavailable.")?;
+            .ok_or(here!("The Keychain is unavailable.", "Your password keyring is unavailable."))?;
         secrets.write(
             &crate::keys::anthropic_service(&self.environment),
             "api-key",
@@ -463,7 +464,7 @@ impl Accounts {
     }
     /// Removes the key on a worker; the row follows when it is gone.
     pub fn remove_anthropic_key(self: &Arc<Self>) -> Result<(), String> {
-        let secrets = self.environment.secrets.clone().ok_or("The Keychain is unavailable.")?;
+        let secrets = self.environment.secrets.clone().ok_or(here!("The Keychain is unavailable.", "Your password keyring is unavailable."))?;
         let this = self.clone();
         std::thread::spawn(move || {
             let service = crate::keys::anthropic_service(&this.environment);

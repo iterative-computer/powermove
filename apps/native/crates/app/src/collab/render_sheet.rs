@@ -1,5 +1,6 @@
 //! Someone asks this person to render a version of a project: who, what, and
 //! which of the person's own files would appear in it.
+use pm_environment::words::HERE;
 use super::{
     extensions::called,
     form::{Form, blank},
@@ -73,7 +74,7 @@ pub fn words(
         Some(id) => Some(format!("It can’t be rendered: an owner blocked a version of {} since.", called(id))),
         None => (!lacks.is_empty()).then(|| {
             let are = if lacks.len() == 1 { "isn’t" } else { "aren’t" };
-            format!("It can’t be rendered on this Mac: {} {are} here or in the cloud.", listed(&lacks))
+            format!("It can’t be rendered on {HERE}: {} {are} here or in the cloud.", listed(&lacks))
         }),
     };
     Words {

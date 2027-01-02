@@ -5,6 +5,7 @@
 //! window. Sidebar: search, Recents and Trash with counts, Store, the account
 //! at the foot. Main: the section with its count, grid/list, sort, Open File… and
 //! New Project; cards and rows read name, Active/Open tag and v1's facts line.
+use pm_environment::here;
 use crate::{
     library_surface::{
         controller::{Content, HostEffect, LibraryController},
@@ -2525,7 +2526,7 @@ impl Render for ProjectLibrary {
             .search
             .clone()
             .map_or_else(
-                || kit.search(None, Some("⌘F")),
+                || kit.search(None, Some(here!("⌘F", "Ctrl+F"))),
                 |field| {
                     div()
                         .flex()
@@ -2576,7 +2577,7 @@ impl Render for ProjectLibrary {
                                 "home-open",
                                 "doc",
                                 "Open File…",
-                                "Open File… ⌘O",
+                                here!("Open File… ⌘O", "Open File… Ctrl+O"),
                             )
                             .on_click(cx.listener(|v, _, _, cx| {
                                 (v.sink)(Outbound::Command("open"), cx)
@@ -2590,7 +2591,7 @@ impl Render for ProjectLibrary {
                                 "home-new",
                                 "plus",
                                 "New Project",
-                                "New Project ⌥⌘N",
+                                here!("New Project ⌥⌘N", "New Project Ctrl+Alt+N"),
                             )
                             .on_click(cx.listener(|v, _, _, cx| {
                                 (v.sink)(Outbound::Command("newProject"), cx)
@@ -3237,7 +3238,7 @@ impl ProjectLibrary {
             )
             .child(
                 section("Search, switch, checkbox, radio, slider, progress")
-                    .child(kit.search(None, Some("⌘F")))
+                    .child(kit.search(None, Some(here!("⌘F", "Ctrl+F"))))
                     .child(
                         line()
                             .child(kit.switch("g-switch-off", false))
@@ -3268,7 +3269,7 @@ impl ProjectLibrary {
                                 "g-menu-c",
                                 "Open in New Window",
                                 Some(false),
-                                Some("⌘O"),
+                                Some(here!("⌘O", "Ctrl+O")),
                             )),
                     ),
             )

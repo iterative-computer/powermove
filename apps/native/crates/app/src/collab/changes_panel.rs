@@ -4,6 +4,7 @@
 //! is from this Mac's own history, and nothing is changed by looking. What
 //! both sides changed is chosen here, before anything is pulled; a pull or a
 //! merge that stops at some of it comes back to this panel.
+use pm_environment::here;
 use super::{
     asking, avatars,
     clashes::{self, Asks, Naming, Two},
@@ -432,7 +433,7 @@ fn read(
     let mine = |changes: Vec<Change>| changes.into_iter().map(|change| Item::new(change, vec![], true)).collect::<Vec<_>>();
     let said = |e: pm_project_history::Error| e.to_string();
     let open = State::Open;
-    let newest = || newest.ok_or("The other version isn’t on this Mac yet.");
+    let newest = || newest.ok_or(here!("The other version isn’t on this Mac yet."));
     let made = |id: ObjectId| Some(history.version(id).ok()?.time);
     let last = |has, newest| history.last_by(has, newest).unwrap_or_default();
     Ok(match way {

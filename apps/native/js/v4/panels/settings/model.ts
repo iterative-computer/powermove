@@ -10,15 +10,16 @@ import {
   type Section,
   type ExtensionType,
 } from "./catalogue";
+import { here } from "../../src/ui";
 
 export type ExtensionCategory = Exclude<ExtensionType, "All Types">;
 /** The list's groups: what an extension is, and before those the ones that
  * only a workspace has. */
-export const AWAY = "Not on This Mac";
+export const AWAY = here("Not on This Mac");
 export type ExtensionGroup = ExtensionCategory | typeof AWAY;
 export const ALL_PLACES = "All workspaces";
 /** The host's words for one in none. */
-const ON_THIS_MAC = "On This Mac Only";
+const ON_THIS_MAC = here("On This Mac Only");
 export type ExtensionFilter = "all" | "enabled" | "off" | "attention";
 export function extensionSection(type: ExtensionGroup) {
   return type === "Built-in Forks" || type === "Appearance" ? "interface" : "extensions";

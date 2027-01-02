@@ -24,6 +24,7 @@ import {
   effectCategories,
   type SpeechModel,
 } from "./model";
+import { here } from "../../src/ui";
 export { SettingsModel } from "./model";
 export type {
   SettingsServices,
@@ -1104,7 +1105,7 @@ function Extensions({ model, bindings, section }: SettingsPanelProps & { section
               <RowCopy title="Files" detail={detail.files.join("\n")} />
               <div metadata={{ settingsLayout: "line" }}>
                 <Button
-                  label={model.publication.drawn ? "Show in Folder" : "Show in Finder"}
+                  label={here("Show in Finder")}
                   disabled={!model.services}
                   onClick={() => {
                     void model.perform({
@@ -1317,7 +1318,7 @@ function Extensions({ model, bindings, section }: SettingsPanelProps & { section
           ) : counts.all === 0 ? (
             <UI.EmptyState
               label="No Extensions Yet"
-              explanation={model.publication.extensionsEmpty || `There are none on this ${model.publication.drawn ? "computer" : "Mac"}.`}
+              explanation={model.publication.extensionsEmpty || here("There are none on this Mac.")}
               action={null}
             />
           ) : null}
@@ -1446,7 +1447,7 @@ function ShortcutKeys({
       <text
         label={
           row.keys.length
-            ? `${row.label}: macOS's key, not assignable`
+            ? `${row.label}: ${here("macOS's key, not assignable", "fixed, not assignable")}`
             : `${row.label}: not assignable`
         }
         metadata={{ settingsLayout: "secondary" }}
@@ -1572,7 +1573,7 @@ function Shortcuts({
           metadata={{ settingsLayout: "error" }}
         >
           {row.asked.menu
-            ? `${row.asked.keys} belongs to ${row.asked.other} in the menu bar. Type another, or Esc to cancel.`
+            ? `${row.asked.keys} belongs to ${row.asked.other}${here(" in the menu bar", "")}. Type another, or Esc to cancel.`
             : `${row.asked.keys} is used by ${row.asked.other}. Press it again to move it here, or Esc to cancel.`}
         </div>
       )}
@@ -1677,7 +1678,7 @@ function ProjectHeader({ model, bindings, window }: SettingsPanelProps) {
         </div>
         {header.path ? (
           <div metadata={{ settingsLayout: "line" }}>
-            <Button label="Show in Finder" onClick={() => window?.reveal()} />
+            <Button label={here("Show in Finder")} onClick={() => window?.reveal()} />
           </div>
         ) : null}
       </div>

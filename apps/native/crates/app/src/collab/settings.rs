@@ -1,5 +1,6 @@
 //! Settings › Workspaces and Settings › Account › Approved Computers: what the
 //! cloud says of one workspace, as rows, and what pressing them does.
+use pm_environment::{here, words::HERE};
 use super::{
     extensions::{called, made},
     notices::verified,
@@ -731,7 +732,7 @@ impl Shown<'_> {
                 if !rows.is_empty() {
                     return rows;
                 }
-                "There is no plan for this workspace yet. Its projects stay on this Mac."
+                here!("There is no plan for this workspace yet. Its projects stay on this Mac.")
             }
             false => "An owner has to choose one before projects can be shared.",
         };
@@ -803,7 +804,7 @@ impl Shown<'_> {
         (macs.items.iter())
             .map(|mac| {
                 let here = self.page.here.as_deref() == Some(mac.fingerprint.as_str());
-                let name = if here { format!("{} (this Mac)", mac.name) } else { mac.name.clone() };
+                let name = if here { format!("{} ({HERE})", mac.name) } else { mac.name.clone() };
                 let code = person::fingerprint(&mac.fingerprint);
                 let state = match (mac.state, mac.usable_at) {
                     (MacState::Approved, _) => match mac.last_used_at {
@@ -1045,7 +1046,7 @@ pub(super) fn change_person(who: For, member: WorkspaceMember, to: &str, workspa
         }
         "remove" => review_links::before_going(&who.clone(), &workspace.id.clone(), user.clone(), cx, move |links, cx| {
             let ending = review_links::that_end(links, " of projects only they have");
-            let says = "They can’t open its projects in the cloud any more. What is already on their Mac stays there.";
+            let says = here!("They can’t open its projects in the cloud any more. What is already on their Mac stays there.");
             confirm(
                 &at.window,
                 format!("Remove {name} from {}?", workspace.name),
@@ -1166,7 +1167,7 @@ pub(super) fn leave(who: For, workspace: Workspace, at: &At, cx: &mut App) {
     let (me, window) = (person::account(cx).unwrap_or_default(), at.window.clone());
     review_links::before_going(&who.clone(), &workspace.id.clone(), me, cx, move |links, cx| {
         let ending = review_links::that_end(links, " of projects only you have");
-        let says = "You can’t open its projects in the cloud any more. What is on this Mac stays here.";
+        let says = here!("You can’t open its projects in the cloud any more. What is on this Mac stays here.");
         confirm(
             &window,
             format!("Leave {}?", workspace.name),
@@ -1181,7 +1182,7 @@ pub(super) fn delete(who: For, workspace: Workspace, at: &At, cx: &mut App) {
     confirm(
         &at.window,
         format!("Delete {}?", workspace.name),
-        "Its projects leave the cloud for everyone. What is on people’s Macs stays there. An owner can restore it for 30 days.",
+        here!("Its projects leave the cloud for everyone. What is on people’s Macs stays there. An owner can restore it for 30 days."),
         "Delete",
         cx,
         move |cx| doing(who, cx, move |c| c.delete_workspace(&workspace.id), |_, cx| gone(cx)),
@@ -1687,7 +1688,7 @@ mod tests {
     fn a_mac_that_asks_can_be_approved_and_this_one_is_named() {
         let rows = rows(OWN, |_, _, _| {});
         let macs: Vec<&Value> = rows.iter().filter(|r| r["section"] == "account").collect();
-        assert!(macs[0]["label"].as_str().unwrap().ends_with("(this Mac)"));
+        assert!(macs[0]["label"].as_str().unwrap().ends_with(pm_environment::here!("(this Mac)")));
         assert_eq!(macs[0]["actionLabel"], "Remove…");
         assert_eq!((&macs[1]["actionLabel"], &macs[1]["secondaryActionLabel"]), (&json!("Approve…"), &json!("Refuse…")));
     }

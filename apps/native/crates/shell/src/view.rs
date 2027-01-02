@@ -11168,7 +11168,7 @@ mod tests {
         crate::keymap::set_current(original);
         view.read_with(cx, |v, _| {
             let (message, _) = v.maximize_hint.as_ref().unwrap();
-            assert_eq!(message.as_ref(), "Press ⇧⌘J again to return to full view");
+            assert_eq!(message.as_ref(), pm_environment::here!("Press ⇧⌘J again to return to full view"));
         });
         cx.executor().advance_clock(hold / 2 + fade);
         cx.simulate_frame();

@@ -359,7 +359,7 @@ fn an_imported_folder_is_one_undo_step_and_follows_finder() {
     let outcome = import();
     assert_eq!(
         outcome.summary(),
-        "Imported 2 files · “Footage” stays in sync with Finder"
+        pm_environment::here!("Imported 2 files · “Footage” stays in sync with Finder")
     );
     assert_eq!(h.published("linked").unwrap().history.entries, 1);
     let read = || panels.project_json(document).unwrap().1;
@@ -377,7 +377,7 @@ fn an_imported_folder_is_one_undo_step_and_follows_finder() {
     let idle = sync();
     assert_eq!((idle.added, idle.changed, idle.moved), (0, 0, 0));
     // The same folder again is the same folder.
-    assert_eq!(import().summary(), "“Footage” is already in sync with Finder");
+    assert_eq!(import().summary(), pm_environment::here!("“Footage” is already in sync with Finder"));
     assert_eq!(read()["assets"].as_object().unwrap().len(), 2);
     // Finder: one file added, one made twice as long.
     wav(&root.join("c.wav"));
@@ -415,7 +415,7 @@ fn an_empty_folder_can_be_linked_to_be_filled_later() {
     };
     let cancel = AtomicBool::new(false);
     let outcome = panels.import_media(document, dir.path(), request, &cancel).unwrap();
-    assert_eq!(outcome.summary(), "“Footage” stays in sync with Finder");
+    assert_eq!(outcome.summary(), pm_environment::here!("“Footage” stays in sync with Finder"));
     let (_, project) = panels.project_json(document).unwrap();
     assert_eq!(roots(&project), [(linked(&project).1[0].clone(), root)]);
     panels.close();

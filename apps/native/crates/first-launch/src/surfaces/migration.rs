@@ -1,5 +1,6 @@
 //! N001–N003: design/surfaces/migration.md. Gate projections carry no private
 //! names, paths or secret counts. Report data is a separate, private capability.
+use pm_environment::{here, words::HERE};
 use super::{Button, View};
 use crate::{Event, Outcome, Step};
 
@@ -55,7 +56,7 @@ impl Progress {
             Step::Media => "Copying media…",
             Step::LocalStorage => "Copying settings…",
             Step::Extensions => "Copying extensions…",
-            Step::Secrets => "Waiting for macOS…",
+            Step::Secrets => here!("Waiting for macOS…", "Waiting for your system…"),
         }
         .into()
     }
@@ -216,19 +217,25 @@ impl Model {
             .as_ref()
             .filter(|_| matches!(self.gate, Gate::Copying | Gate::Resuming | Gate::Pausing));
         let (title, line, status, buttons, default): (String, String, Option<String>, Vec<Button>, Option<&'static str>) = match self.gate {
-            _ if let Some(folder) = waiting_folder => ("Waiting for macOS".into(), format!("macOS is asking whether Powermove can open your files in {folder}. Choose Allow in its dialog. If you don’t see it, it may be behind this window."), Some("Waiting for your answer…".into()), vec![Button::new("skip_folder", "Skip These Files")], None),
+            _ if let Some(folder) = waiting_folder => (here!("Waiting for macOS", "Waiting for your system").into(), format!("{} is asking whether Powermove can open your files in {folder}. Choose Allow in its dialog. If you don’t see it, it may be behind this window.", here!("macOS", "Your system")), Some("Waiting for your answer…".into()), vec![Button::new("skip_folder", "Skip These Files")], None),
             Gate::WaitingLocal => ("Quit the original app to continue".into(), "Powermove copies your library while the original app is closed. Save your work there and quit it.".into(), Some("Waiting for the original app to quit…".into()), vec![], None),
-            Gate::WaitingUnknown => ("The original app might still be open".into(), "It looks like the original app is using this library, possibly on another Mac. Close it there, then check again.".into(), None, vec![Button::new("check_again", "Check Again")], Some("check_again")),
+            Gate::WaitingUnknown => ("The original app might still be open".into(), here!("It looks like the original app is using this library, possibly on another Mac. Close it there, then check again.").into(), None, vec![Button::new("check_again", "Check Again")], Some("check_again")),
             Gate::Copying | Gate::Resuming => ("Copying your library".into(), UNCHANGED.into(), if self.gate == Gate::Resuming { Some("Picking up where it stopped…".into()) } else { self.progress.as_ref().map(Progress::status) }, vec![Button::new("pause", "Pause")], None),
             Gate::Pausing => ("Copying your library".into(), UNCHANGED.into(), Some("Pausing…".into()), vec![Button { id: "pause", label: "Pause", enabled: false }], None),
             Gate::Paused => ("Copying is paused".into(), "It picks up where it stopped. You can quit and come back.".into(), self.progress.as_ref().map(Progress::status), vec![Button::new("resume", "Resume")], Some("resume")),
-            Gate::FolderAccess => ("Allow access to your media".into(), format!("Some of your original media is in {}, which macOS protects. When you continue, macOS asks whether Powermove can open {}. Choose Allow.", folder_names(&self.folders), if self.folders.len() == 1 { "it" } else { "them" }), None, vec![Button::new("skip_folders", "Skip These Files"), Button::new("allow_folders", "Continue")], Some("allow_folders")),
+            Gate::FolderAccess => ("Allow access to your media".into(), format!("Some of your original media is in {}, {}", folder_names(&self.folders), {
+                let them = if self.folders.len() == 1 { "it" } else { "them" };
+                here!(
+                    format!("which macOS protects. When you continue, macOS asks whether Powermove can open {them}. Choose Allow."),
+                    format!("which Powermove may not open. Change who may open {them}, then continue.")
+                )
+            }), None, vec![Button::new("skip_folders", "Skip These Files"), Button::new("allow_folders", "Continue")], Some("allow_folders")),
             Gate::LowDisk => ("Not enough space".into(), String::new(), None, vec![Button::new("check_again", "Check Again")], Some("check_again")),
             Gate::Failed => ("Copying stopped".into(), format!("Your original app and library weren’t changed. {}", self.failure.informative()), None, vec![Button::new("try_again", "Try Again")], Some("try_again")),
             Gate::ProfileRefused => ("Powermove can’t start".into(), "Its library folder isn’t usable. Your original app wasn’t changed.".into(), None, vec![], Some("quit")),
-            Gate::Consent | Gate::InterruptedConsent => (if self.gate == Gate::Consent { "Keep your sign-ins".into() } else { "The Keychain request didn’t finish".into() }, if self.gate == Gate::Consent { crate::secrets::PROMPT.into() } else { "Powermove stopped before macOS answered. Continuing asks macOS one more time. Your original app stays unchanged.".into() }, None, vec![Button::new("skip_secret_consent", "Not Now"), Button::new("resume_with_secret_consent", "Continue")], Some("resume_with_secret_consent")),
-            Gate::WaitingForMacos => ("Keep your sign-ins".into(), crate::secrets::PROMPT.into(), Some("Waiting for macOS…".into()), vec![Button { id: "skip_secret_consent", label: "Not Now", enabled: false }, Button { id: "resume_with_secret_consent", label: "Continue", enabled: false }], None),
-            Gate::Denied => ("Keychain access wasn’t allowed".into(), format!("{} Your sign-ins and extension values stay in the original app. You can continue and sign in here.", self.keychain_error.as_deref().unwrap_or("macOS didn’t allow access to the sign-in key.")), None, vec![Button::new("skip_secret_consent", "Continue Without Them"), Button::new("resume_with_secret_consent", "Try Again")], Some("skip_secret_consent")),
+            Gate::Consent | Gate::InterruptedConsent => (if self.gate == Gate::Consent { "Keep your sign-ins".into() } else { here!("The Keychain request didn’t finish", "Your sign-ins weren’t copied").into() }, if self.gate == Gate::Consent { crate::secrets::PROMPT.into() } else { here!("Powermove stopped before macOS answered. Continuing asks macOS one more time. Your original app stays unchanged.", "Powermove stopped before it was done. Continuing tries once more. Your original app stays unchanged.").into() }, None, vec![Button::new("skip_secret_consent", "Not Now"), Button::new("resume_with_secret_consent", "Continue")], Some("resume_with_secret_consent")),
+            Gate::WaitingForMacos => ("Keep your sign-ins".into(), crate::secrets::PROMPT.into(), Some(here!("Waiting for macOS…", "Waiting for your system…").into()), vec![Button { id: "skip_secret_consent", label: "Not Now", enabled: false }, Button { id: "resume_with_secret_consent", label: "Continue", enabled: false }], None),
+            Gate::Denied => (here!("Keychain access wasn’t allowed").into(), format!("{} Your sign-ins and extension values stay in the original app. You can continue and sign in here.", self.keychain_error.as_deref().unwrap_or(here!("macOS didn’t allow access to the sign-in key.", "Powermove couldn’t read the sign-in key."))), None, vec![Button::new("skip_secret_consent", "Continue Without Them"), Button::new("resume_with_secret_consent", "Try Again")], Some("skip_secret_consent")),
             Gate::Complete => (LIBRARY_READY.into(), format!("{} Your original app stays unchanged.", copied(self.summary.as_ref().map_or(0, |s| s.projects))), None, if self.report_needs_review || self.summary.as_ref().is_some_and(|s| !s.rows().is_empty()) { vec![Button::new("show_report", "Show Report…"), Button::new("open_native", "Open Powermove")] } else { vec![Button::new("open_native", "Open Powermove")] }, Some("open_native")),
         };
         let mut buttons = buttons;
@@ -268,7 +275,7 @@ impl Model {
         let mut view = self.view();
         if self.gate == Gate::LowDisk {
             view.line = format!(
-                "Powermove needs {needed} free to copy your library, and this Mac has {available}. Nothing was deleted."
+                "Powermove needs {needed} free to copy your library, and {HERE} has {available}. Nothing was deleted."
             );
         }
         view
@@ -467,8 +474,8 @@ impl Summary {
                 self.not_reached,
                 media(
                     self.not_reached,
-                    "wasn’t reached, because macOS didn’t allow access to its folder. It stays offline until you relink it.",
-                    "weren’t reached, because macOS didn’t allow access to their folders. They stay offline until you relink them.",
+                    here!("wasn’t reached, because macOS didn’t allow access to its folder. It stays offline until you relink it.", "wasn’t reached, because Powermove may not open its folder. It stays offline until you relink it."),
+                    here!("weren’t reached, because macOS didn’t allow access to their folders. They stay offline until you relink them.", "weren’t reached, because Powermove may not open their folders. They stay offline until you relink them."),
                 ),
             ),
             (

@@ -1,3 +1,4 @@
+use pm_environment::here;
 use crate::{panels, platform};
 use gpui::{prelude::*, *};
 use pm_engine_service::{EngineService, MediaCatalog, Viewer, ViewerConfig};
@@ -1497,7 +1498,7 @@ mod first_save_tests {
         #[cfg(target_os = "linux")]
         assert_eq!(note, "Saved “Paper.pmv” in Movies. Project menu ▸ Show in Folder shows it.");
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(note, "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it.");
+        assert_eq!(note, pm_environment::here!("Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it."));
     }
 }
 /// A background project has a question: the editor in front says so once.
@@ -6450,7 +6451,7 @@ impl Controller {
                 }
                 let paused = self.mcp.toggle_pause(&session.project);
                 self.message = if paused {
-                    "Agent paused · ⇧⌘. to resume"
+                    here!("Agent paused · ⇧⌘. to resume", "Agent paused · Ctrl+Shift+. to resume")
                 } else {
                     "Agent resumed"
                 }

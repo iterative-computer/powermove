@@ -85,9 +85,9 @@ pub fn keychain_mode(vars: &BTreeMap<String, String>) -> KeychainMode {
             KeychainMode::Fake(FakeKeychain(path))
         }
         _ => KeychainMode::Refused(
-            "This development build runs against local fakes without a valid fake Keychain \
+            pm_environment::here!("This development build runs against local fakes without a valid fake Keychain \
              (PM_AGENT_FAKE_KEYCHAIN, an absolute .json path in an existing folder); \
-             it will not touch the real Keychain."
+             it will not touch the real Keychain.")
                 .into(),
         ),
     }

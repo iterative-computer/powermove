@@ -1,5 +1,6 @@
 //! An invite, as the person invited reads it: who sent it, by the address
 //! the cloud checked, and what joining lets happen on this Mac.
+use pm_environment::words::HERE;
 use super::{
     form::{Form, blank},
     notices::verified,
@@ -55,7 +56,7 @@ pub fn words(invite: &ReceivedInvite, until: String) -> Words {
         rows,
         gives,
         trust: format!(
-            "Extensions from {workspace} will run on this Mac, later updates included. They can read your files and run programs. Join only if you know {}.",
+            "Extensions from {workspace} will run on {HERE}, later updates included. They can read your files and run programs. Join only if you know {}.",
             verified(&invite.from)
         ),
     }

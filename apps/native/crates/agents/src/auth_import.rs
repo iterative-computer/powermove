@@ -28,6 +28,7 @@
 //! signing out would revoke the shared tokens and sign the CLI out too.
 //!
 //! The Mac only: elsewhere no login but Powermove's own is looked for.
+use pm_environment::here;
 use crate::{Provider, launch::Environment};
 use std::{
     fs,
@@ -49,8 +50,8 @@ const ENDED: &str = ".powermove-shared-login-ended";
 const CLAUDE_SERVICE: &str = "Claude Code-credentials";
 
 pub const CLAUDE_ENDED: &str =
-    "Your Claude Code login on this Mac ended, so Powermove stopped using it.";
-pub const CODEX_ENDED: &str = "Your Codex login on this Mac ended, so Powermove stopped using it.";
+    here!("Your Claude Code login on this Mac ended, so Powermove stopped using it.");
+pub const CODEX_ENDED: &str = here!("Your Codex login on this Mac ended, so Powermove stopped using it.");
 
 /// The home whose `.claude` and `.codex` hold the person's own logins:
 /// theirs, or a development build's stand-in (`PM_AGENT_IMPORT_HOME`).
@@ -249,11 +250,11 @@ pub fn share(env: &Environment, provider: Provider) -> Result<(), String> {
     let _ = fs::remove_file(home.join(ENDED));
     match provider {
         Provider::Claude => {
-            claude_store(env).ok_or("Claude Code’s login wasn’t found on this Mac.")?;
+            claude_store(env).ok_or(here!("Claude Code’s login wasn’t found on this Mac."))?;
             fs::write(home.join(CLAUDE_SHARED), b"").map_err(|e| e.to_string())
         }
         _ => {
-            let source = codex_source(env).ok_or("Codex’s login wasn’t found on this Mac.")?;
+            let source = codex_source(env).ok_or(here!("Codex’s login wasn’t found on this Mac."))?;
             let link = home.join(AUTH);
             match fs::symlink_metadata(&link) {
                 Ok(m) if m.file_type().is_symlink() => fs::remove_file(&link).map_err(|e| e.to_string())?,

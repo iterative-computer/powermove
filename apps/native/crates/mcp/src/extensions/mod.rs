@@ -7,6 +7,7 @@
 mod merge;
 pub mod parts;
 mod scan;
+use pm_environment::words::HERE;
 pub use merge::merge_text;
 pub use scan::scan_extension;
 
@@ -950,7 +951,7 @@ fn promote(
     let edits: Vec<_> = actual
         .iter()
         .filter(|id| current.contains_key(*id))
-        .map(|id| (id.clone(), "Edited on this Mac".to_owned()))
+        .map(|id| (id.clone(), pm_ext_history::EDITED.to_owned()))
         .collect();
     pm_ext_history::quietly(|| {
         host.versions().record_extensions(
@@ -1266,7 +1267,7 @@ pub fn restore(
             }
             if now.get("confined") != change.get("confined") {
                 return Err(invalid(format!(
-                    "What {id} may do on this Mac was decided since this was changed, so its earlier files can’t be put back. Nothing was undone."
+                    "What {id} may do on {HERE} was decided since this was changed, so its earlier files can’t be put back. Nothing was undone."
                 )));
             }
             let files = before.join(id);

@@ -4,6 +4,7 @@
 //! out at its end), and quiet Pause and Stop buttons with the toolbar's bezel
 //! only under the pointer. Its width hugs the line up to a cap; a new line
 //! cross-fades in. The native view and the layout tests share this layout.
+use pm_environment::here;
 use super::*;
 use crate::appkit::{native_color, retrack_pointer};
 use objc2::AnyThread;
@@ -105,7 +106,7 @@ fn copy(status: &AgentStatus) -> String {
     } else if status.attention {
         "Needs your answer".into()
     } else if status.paused {
-        "Paused · ⇧⌘. to resume".into()
+        here!("Paused · ⇧⌘. to resume", "Paused · Ctrl+Shift+. to resume").into()
     } else if status.held {
         "Waiting for you to finish".into()
     } else {

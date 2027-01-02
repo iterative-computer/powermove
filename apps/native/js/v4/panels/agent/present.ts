@@ -6,6 +6,7 @@
  */
 import type { Json } from "../../src/protocol";
 import type { CutKind, ReviewCut, Row, Snapshot, ThreadSummary } from "./contract";
+import { here } from "../../src/ui";
 
 type Obj = Record<string, Json>;
 const obj = (v: unknown): Obj =>
@@ -1699,7 +1700,7 @@ export function presentError(
   if (/EACCES|EPERM|permission denied/i.test(text))
     return result(
       "File access was denied",
-      "Choose a location you can access, or check the app’s file permissions in System Settings.",
+      here("Choose a location you can access, or check the app’s file permissions in System Settings.", "Choose a location you can access, or check its permissions in your file manager."),
     );
   if (
     /network|ECONNRESET|ENOTFOUND|fetch failed|connection.{0,30}(?:interrupted|closed|refused)|stream disconnected/i.test(
@@ -2482,12 +2483,3 @@ export function cutGroups(cuts: readonly ReviewCut[]): { needs: ReviewCut[]; saf
   }).filter((g) => g.cuts.length > 0);
   return { needs, safe };
 }
-
-/** A sentence written for the Mac, as another system has it. */
-export const localWords = (words: string, system?: string) =>
-  system
-    ? words
-        .replace("this Mac", "this computer")
-        .replace("Show in Finder", "Show in Folder")
-        .replace(" in System Settings", "")
-    : words;

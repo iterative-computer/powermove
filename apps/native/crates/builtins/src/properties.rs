@@ -1,4 +1,5 @@
 //! Properties presentation using model-issued, selection-fenced leases.
+use pm_environment::here;
 use pm_kernel::commands::timing::{RetimeMode, TimingCommand};
 use pm_kernel::commands::transform::FrameFit;
 use pm_kernel::{Caller, Request};
@@ -3772,7 +3773,7 @@ impl Properties {
                 } else if cfg!(target_os = "linux") {
                     "Installed copy"
                 } else {
-                    "This Mac’s"
+                    here!("This Mac’s")
                 }
             });
         for (id, label, value) in [("status", "Font", status), ("drawn", "Drawn In", drawn)] {
