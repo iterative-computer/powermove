@@ -4334,8 +4334,25 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
 /// host routes (extension `ext.*`, live MCP `panel_bridge`, headless MCP
 /// `SessionControlPlane`) and recording both shared invariants and intentional
 /// host-visible differences.
-#[gpui::test]
-async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
+///
+/// Unoptimised, the many values of this one function take a little over the
+/// 2 MB of stack a test's thread has: it runs on a thread of its own.
+#[test]
+fn control_plane_three_host_parity_table() {
+    std::thread::Builder::new()
+        .stack_size(4 << 20)
+        .spawn(|| {
+            let mut cx = gpui::TestAppContext::single();
+            three_host_parity_table(&mut cx);
+            cx.run_until_parked();
+            cx.quit();
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+fn three_host_parity_table(cx: &mut gpui::TestAppContext) {
     use gpui::px;
     use pm_mcp::control_plane::{SessionControlPlane, dispatch_local_control};
     use pm_shell::view::Editor;
