@@ -1299,6 +1299,7 @@ impl EngineJobs {
             request.use_fonts(set.clone().map(JobFontSet::of).transpose()?);
         }
         request.preview = preview;
+        request.look = look;
         request.replace = replace;
         request.studio_quality = studio_quality;
         request.studio_render_scale = studio_render_scale;
@@ -2284,28 +2285,33 @@ fn frame_with(
     let (directory, notes) = finished(handle)?;
     if capture == Capture::Poster {
         // What the poster left out, for Home's card to say quietly.
-        poster_left_out(&published.project, pm_engine_service::jobs::left_out(&notes).is_some());
+        let media = pm_engine_service::jobs::left_out(&notes).is_some();
+        let solid = notes.iter().any(|note| pm_engine_service::refusal_3d(note).is_some());
+        poster_left_out(&published.project, media || solid, media);
     }
     Ok((first_png(&directory)?, notes))
 }
-/// Projects whose last poster left offline media out.
-static POSTER_LEFT_OUT: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-fn poster_left_out(project: &str, left_out: bool) {
+/// Projects whose last poster left offline media (`true`) or 3D out.
+static POSTER_LEFT_OUT: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
+fn poster_left_out(project: &str, left_out: bool, media: bool) {
     let mut all = POSTER_LEFT_OUT.lock().unwrap();
     let all = all.get_or_insert_with(Default::default);
     if left_out {
-        all.insert(project.to_owned());
+        all.insert(project.to_owned(), media);
     } else {
         all.remove(project);
     }
 }
+fn poster_missed(project: &str) -> Option<bool> {
+    POSTER_LEFT_OUT.lock().unwrap().as_ref()?.get(project).copied()
+}
 /// Whether `project`'s last poster left offline media out.
 pub(crate) fn poster_missed_media(project: &str) -> bool {
-    POSTER_LEFT_OUT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|all| all.contains(project))
+    poster_missed(project) == Some(true)
+}
+/// Whether it left nothing of either out.
+pub(crate) fn poster_is_whole(project: &str) -> bool {
+    poster_missed(project).is_none()
 }
 /// How long a stopped still batch may take to finish the frame it is
 /// drawing and write those drawn before it is cancelled.

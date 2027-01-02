@@ -66,15 +66,17 @@ remove() {
 once=
 also() { once="$once${once:+ && }sudo $1"; }
 # Whether an agent's commands can be kept to the project here.
-stands() { bwrap --unshare-user --unshare-net --ro-bind / / true 2>/dev/null; }
+stands() { bwrap --unshare-user --unshare-net --ro-bind / / "$@" 2>/dev/null; }
 # What the app takes from the system (control) and this one hasn't got.
 missing() {
     if ! cmp -s "$root/share/$questions" "/usr/share/$questions"; then
         echo "To share projects, the system has to know what Powermove asks your password for." >&2
         also "install -Dm644 '$(printf '%s' "$root/share/$questions" | sed "s/'/'\\\\''/g")' /usr/share/$questions"
     fi
-    if stands; then
-        :
+    if stands true; then
+        # Claude Code makes one more inside, which Ubuntu's profile stops.
+        command -v socat >/dev/null || ! stands unshare -Um true ||
+            echo "Install socat: Claude Code needs it to run commands in your project." >&2
     elif [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
         echo "To let Codex run commands in your project, and to show an agent's visual replies, the system has to load its own AppArmor profile for bubblewrap." >&2
         extra=/usr/share/apparmor/extra-profiles/$guard packages=

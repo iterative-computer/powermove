@@ -2141,6 +2141,7 @@ fn fill_request(
         bypass_missing_effects: false,
         without_offline: true,
         preview: false,
+        look: false,
         cache: Some(fill),
         studio_quality: None,
         studio_render_scale: None,
