@@ -32,9 +32,12 @@ impl Fixture {
             .unwrap()
             .into();
         let r = host.revision(&id).unwrap();
+        // Exporting the project packs the clip, so its file has to be there.
+        let talk = root.join("talk.mp4");
+        std::fs::write(&talk, b"synthetic talk").unwrap();
         host.apply_commands(
             &id,
-            vec![MediaCommand::AddAsset{asset_id:"a".into(),asset:pm_model::json::parse(r#"{"id":"a","name":"Synthetic talk","kind":"video","dur":60,"w":1080,"h":1920,"persisted":true,"sourcePath":"/synthetic/talk.mp4"}"#).unwrap()}.into()],
+            vec![MediaCommand::AddAsset{asset_id:"a".into(),asset:pm_model::json::parse(&json!({"id":"a","name":"Synthetic talk","kind":"video","dur":60,"w":1080,"h":1920,"persisted":true,"sourcePath":talk}).to_string()).unwrap()}.into()],
             "Synthetic fixture",
             Origin::Mcp,
             r,

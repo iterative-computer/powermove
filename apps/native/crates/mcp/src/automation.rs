@@ -1707,7 +1707,15 @@ impl Automation {
             .app()
             .map(|host| host.project_extensions(plan.doc_id))
             .unwrap_or_default();
-        let result = write_project_file(plan, id, &path, &self.state(), &self.profile, &scope)?;
+        let result = write_project_file(
+            plan,
+            id,
+            &path,
+            view.path.as_deref(),
+            &self.state(),
+            &self.profile,
+            &scope,
+        )?;
         self.emit(id, "saved");
         Ok(result)
     }
@@ -1806,6 +1814,76 @@ mod tests {
         assert!(!bundle.trusted("toy", &recipient));
         let document = reader.read_document("received").unwrap();
         assert_eq!(document["layers"][0]["fx"][0]["type"], "toy.tint");
+    }
+
+    /// A linked folder's files are only named by path: the exported project
+    /// must hold their bytes, or not be written at all.
+    #[test]
+    fn an_export_embeds_media_read_in_place_or_names_what_is_offline() {
+        let root = tempfile::tempdir().unwrap();
+        let (profile, exports) = (root.path().join("profile"), root.path().join("exports"));
+        let footage = root.path().join("Footage");
+        std::fs::create_dir(&footage).unwrap();
+        let (used, unused) = (footage.join("used.mp4"), footage.join("unused.mp4"));
+        std::fs::write(&used, b"first linked original").unwrap();
+        std::fs::write(&unused, b"second linked original").unwrap();
+        let triangle = footage.join("triangle.obj");
+        std::fs::write(&triangle, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let asset = |id: &str, path: &std::path::Path, kind: &str| {
+            json!({"id":id,"name":path.file_name().unwrap().to_str(),"kind":kind,
+                "mimeType":"video/mp4","sourcePath":path,"folder":"f"})
+        };
+        let project = json!({
+            "name":"Linked","id":"demo","compId":"root","w":32,"h":32,"dur":1,"fps":30,
+            "assets":{
+                "used":asset("used", &used, "video"),
+                "unused":asset("unused", &unused, "video"),
+                "triangle":asset("triangle", &triangle, "model"),
+                "generated":{"id":"generated","name":"Generated","kind":"image"}},
+            "assetFolders":{"f":{"id":"f","name":"Footage","parent":null,"link":{"path":footage}}},
+            "layers":[{"id":"clip","type":"video","assetId":"used"}]
+        });
+        let mut host = Automation::new(profile, exports.clone()).unwrap();
+        let reply = host
+            .library_action(pm_kernel::session::ShellCall::PrepareOpen {
+                id: "demo".into(),
+                source: pm_kernel::session::SessionSource::New(
+                    pm_model::json::parse(&project.to_string()).unwrap(),
+                ),
+                electron_profile: None,
+            })
+            .unwrap();
+        host.adopt(reply).unwrap();
+        for saved in [
+            host.export_project("demo").unwrap(),
+            host.save_project("demo").unwrap(),
+        ] {
+            let path = PathBuf::from(saved["path"].as_str().unwrap());
+            let opened = pm_kernel::project_io::open_project(&path, Default::default()).unwrap();
+            let bytes = |id: &str| {
+                let out = root.path().join(pm_kernel::new_id("out"));
+                opened.file.media.get(id).unwrap().copy_to(&out).unwrap();
+                std::fs::read(out).unwrap()
+            };
+            assert_eq!(opened.file.media.len(), 3);
+            assert_eq!(bytes("used"), b"first linked original");
+            assert_eq!(bytes("unused"), b"second linked original");
+            assert!(!bytes("triangle").is_empty());
+        }
+        // The project itself still reads its files in place.
+        let Backend::Owned(kernel) = &host.backend else {
+            unreachable!()
+        };
+        assert!(kernel.project("demo").unwrap().store().media().is_empty());
+        // Gone: refused by name, and no partial file is left behind.
+        std::fs::rename(&used, root.path().join("moved.mp4")).unwrap();
+        let written = || std::fs::read_dir(&exports).unwrap().count();
+        let before = written();
+        let error = host.save_project("demo").unwrap_err();
+        assert_eq!(error.code, "media_offline");
+        assert!(error.message.contains("“used.mp4”"), "{error}");
+        assert!(!error.message.contains("unused.mp4"), "{error}");
+        assert_eq!(written(), before);
     }
 
     #[test]
@@ -2064,12 +2142,123 @@ impl ActorAutomation {
 #[path = "layout_tests.rs"]
 mod layout_tests;
 
+/// Embeds the originals the project reads in place and only names by path (a
+/// linked folder's files): the store keeps no media entry for them, so the
+/// export would leave them out. `source` is the project's own file, which a
+/// relative path is read from. One that can't be read refuses the export
+/// before anything is written. Resolves as the app's media catalog does.
+fn embed_linked_originals(
+    plan: &mut pm_kernel::SavePlan,
+    source: Option<&std::path::Path>,
+) -> Result<()> {
+    use pm_kernel::{
+        media_versions,
+        project_io::{MediaEntry, MediaSource},
+    };
+    use pm_model::NodeKind;
+    let mut found = vec![];
+    let mut missing = vec![];
+    if let Some(root) = plan.root()
+        && let Some(NodeKind::Object(assets)) = root.get("assets").map(pm_model::Node::kind)
+    {
+        let owners = root
+            .get(media_versions::FIELD)
+            .and_then(|versions| versions.get("owners"));
+        for (id, asset) in assets.iter() {
+            let key = id.to_string_lossy();
+            // An asset that owns its bytes is never read from its old path.
+            if plan.embeds(&key)
+                || asset.get("originalVersion").is_some()
+                || owners.and_then(|o| o.get(&key)).is_some()
+            {
+                continue;
+            }
+            let text = |field: &str| match asset.get(field).map(pm_model::Node::kind) {
+                Some(NodeKind::String(text)) => text.as_str().filter(|text| !text.is_empty()),
+                _ => None,
+            };
+            let Some(path) = text("sourcePath").or_else(|| text("path")) else {
+                continue;
+            };
+            let path = match source.and_then(std::path::Path::parent) {
+                Some(folder) => folder.join(path),
+                None => std::path::PathBuf::from(path),
+            };
+            let bytes = if text("kind") == Some("model") {
+                // Its textures and buffers go with it, in one packed file.
+                local_length(&path)
+                    .and_then(|_| pm_scene3d::import::path::prepare(&path).ok())
+                    .map(|model| MediaSource::Memory(model.bytes.into()))
+            } else {
+                local_length(&path).map(|length| MediaSource::File {
+                    path: path.clone(),
+                    length,
+                    sha256: None,
+                })
+            };
+            match bytes {
+                Some(source) => found.push(MediaEntry {
+                    id: id.clone(),
+                    media_type: text("mimeType")
+                        .or_else(|| text("mime"))
+                        .unwrap_or("application/octet-stream")
+                        .into(),
+                    revision: MediaEntry::fresh_revision(),
+                    source,
+                }),
+                None => missing.push(text("name").unwrap_or(&key).to_owned()),
+            }
+        }
+    }
+    if !missing.is_empty() {
+        const NAMED: usize = 5;
+        let more = missing.len().saturating_sub(NAMED);
+        let mut names = missing
+            .iter()
+            .take(NAMED)
+            .map(|name| format!("“{name}”"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if more > 0 {
+            names.push_str(&format!(" and {more} more"));
+        }
+        return Err(Error {
+            code: "media_offline".into(),
+            message: format!(
+                "No project file was written: the original media of {names} can’t be read. Relink \
+                 it, or reconnect the drive it is on, then try again."
+            ),
+            backing: None,
+        });
+    }
+    for entry in found {
+        plan.embed_original(entry);
+    }
+    Ok(())
+}
+
+/// The length of a file whose bytes are on this Mac: a cloud placeholder would
+/// be downloaded by reading it.
+fn local_length(path: &std::path::Path) -> Option<u64> {
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        const SF_DATALESS: u32 = 0x4000_0000;
+        if meta.st_flags() & SF_DATALESS != 0 {
+            return None;
+        }
+    }
+    Some(meta.len())
+}
+
 /// Writes a prepared export with the extensions its project needs, and says
-/// what the file is.
+/// what the file is. `source` is the project's own file, if it has one.
 pub(crate) fn write_project_file(
     mut plan: pm_kernel::SavePlan,
     id: &str,
     path: &std::path::Path,
+    source: Option<&std::path::Path>,
     state: &StateSnapshot,
     profile: &std::path::Path,
     scope: &crate::app_host::ProjectExtensions,
@@ -2081,6 +2270,7 @@ pub(crate) fn write_project_file(
         })
         .unwrap_or_default();
     bundle.add_to(&mut plan).map_err(Error::invalid)?;
+    embed_linked_originals(&mut plan, source)?;
     let receipt = plan.run().map_err(Error::kernel)?;
     if !receipt.unavailable_links.is_empty() {
         return Err(Error::unavailable(
