@@ -595,7 +595,8 @@ impl Controller {
             return;
         };
         let (offered, facts): (Vec<String>, Vec<String>) = what.offered.into_iter().unzip();
-        let mut field = Field::new("model", what.label, NativePiece::PopUpButton, facts);
+        let piece = if facts.len() == 1 && cfg!(not(target_os = "macos")) { NativePiece::Fact } else { NativePiece::PopUpButton };
+        let mut field = Field::new("model", what.label, piece, facts);
         field.description = Some(what.about);
         let project = self
             .session
@@ -677,7 +678,7 @@ impl Controller {
                         return open.close();
                     }
                     "apply" if chosen.is_none() => {
-                        let Some(id) = open.popup("model").and_then(|i| offered.get(i)).cloned() else {
+                        let Some(id) = offered.get(open.popup("model").unwrap_or(0)).cloned() else {
                             continue;
                         };
                         if let Err(e) = store.download(&id) {

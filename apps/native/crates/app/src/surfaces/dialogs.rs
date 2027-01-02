@@ -56,6 +56,8 @@ pub enum NativePiece {
     Radio,
     Checkbox,
     ColourWell,
+    /// Only read: what the one choice there is.
+    Fact,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {

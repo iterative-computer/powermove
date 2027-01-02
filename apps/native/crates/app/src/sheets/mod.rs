@@ -77,6 +77,7 @@ pub fn from_surface(surface: &Surface, tokens: &pm_design::Tokens) -> SheetParts
             NativePiece::Checkbox => {
                 sheet.toggle(&field.id, &field.label, value == "true", field.enabled)
             }
+            NativePiece::Fact => sheet.fact(&field.label, value),
             NativePiece::TextArea => sheet.prose(&field.id, &field.label, value, PROSE_LINES),
             _ if surface.expression_editor => {
                 sheet.editor(&field.id, &field.label, value, EXPRESSION_LINES)
