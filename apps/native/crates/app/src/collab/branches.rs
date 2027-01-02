@@ -586,6 +586,13 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     }
 }
 
+/// Whether the titlebar says which one is open: where there is more than one,
+/// others could open them too, or one that was deleted can be brought back from
+/// the list, which opens there.
+fn named(history: &ProjectHistory, all: &[Branch], shared: bool) -> bool {
+    shared || all.len() > 1 || history.removed_branches().is_ok_and(|gone| !gone.is_empty())
+}
+
 impl Controller {
     /// The branch that is open, where it was taken away for everyone.
     pub(super) fn gone(&self, cx: &gpui::App) -> Option<Removed> {
@@ -833,25 +840,25 @@ impl Controller {
         let (Some(history), Some(versions)) = (history, self.versions()) else { return false };
         let work = cx.background_spawn(async move {
             let all = history.branches().map_err(|e| e.to_string())?;
-            Ok((all, history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some())))
+            let shared = history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some());
+            Ok((named(&history, &all, shared), all, shared))
         });
         // One that is still read is of before.
         self.sync.listing = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| match read {
-                Ok((all, shared)) => v.branches_listed(all, shared, versions, cx),
+                Ok((named, all, shared)) => v.branches_listed(named, all, shared, versions, cx),
                 Err(why) if v.listed().is_some() => v.say(why, cx),
                 Err(_) => v.sync.ahead = None,
             });
         }));
         true
     }
-    fn branches_listed(&mut self, all: Vec<Branch>, shared: bool, versions: Versions, cx: &mut Context<Self>) {
+    fn branches_listed(&mut self, named: bool, all: Vec<Branch>, shared: bool, versions: Versions, cx: &mut Context<Self>) {
         // The one that opens is named already.
         if self.sync.goes.is_none() {
-            // Where there is more than one, or others could open them too.
             let open = all.iter().find(|branch| branch.current).map_or("Main", |branch| &branch.name);
-            self.host.borrow().set_branch((shared || all.len() > 1).then(|| open.into()), false);
+            self.host.borrow().set_branch(named.then(|| open.into()), false);
         }
         let (now, ratio, gone) = (self.open_now(), self.frame_ratio(), self.gone(cx));
         let list = self.sync.branches.get_or_insert_with(|| Branches::new(versions.clone()));
@@ -1256,6 +1263,20 @@ pub(super) mod tests {
         history.finish(&mut InPlace(dir.path().join("Titles.pmv"))).unwrap();
         assert_eq!(history.head().unwrap(), Some(merged));
         assert_eq!(new(), [0, 1]);
+        actor.shutdown();
+    }
+    #[test]
+    fn the_branch_is_named_while_a_deleted_one_can_be_brought_back() {
+        use crate::versions::tests::{opened, titles};
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let history = versions.history();
+        let says = |shared| named(history, &history.branches().unwrap(), shared);
+        assert_eq!([false, true].map(says), [false, true]);
+        let short = history.make_branch("Short", history.head().unwrap().unwrap()).unwrap();
+        assert!(says(false));
+        history.remove_branch(&short).unwrap();
+        assert!(says(false), "its list is how it comes back");
         actor.shutdown();
     }
     const RED: &str = "7a37bb09-0bbb-404a-ae16-8883a046ebb5";
