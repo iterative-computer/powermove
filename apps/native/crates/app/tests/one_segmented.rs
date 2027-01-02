@@ -87,13 +87,12 @@ fn every_native_segmented_control_is_the_glass_one() {
     }
     // A row of options drawn as radio buttons in Rust (a two-word toggle as
     // segments) is a segmented control of its own. The kit's lone radio
-    // button, and choices that are pictures (the first launch's cards,
-    // Settings' interfaces, the faces of Change Picture) are other controls.
+    // button, the radios of a Linux sheet, the pictures of a Linux settings page
+    // and the first-launch choice cards are other controls.
     for file in &sources {
         let name = file.file_name().unwrap().to_string_lossy().to_string();
         let welcome = file.components().any(|c| matches!(c.as_os_str().to_str(), Some("welcome_view" | "welcome_view.rs")));
-        let pictures = ["settings_window/form/drawn/interfaces.rs", "sheets/view.rs"].iter().any(|own| file.ends_with(own));
-        if name == "kit.rs" || welcome || pictures || name.contains("test") {
+        if name == "kit.rs" || file.ends_with("sheets/view.rs") || file.ends_with("drawn/interfaces.rs") || welcome || name.contains("test") {
             continue;
         }
         let text = std::fs::read_to_string(file).unwrap();
