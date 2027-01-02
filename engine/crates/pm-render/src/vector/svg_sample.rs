@@ -378,6 +378,14 @@ mod tests {
         SvgDocument::parse(svg.as_bytes()).unwrap()
     }
 
+    /// Of a file this long, drawn with these fonts where the system has a say.
+    fn stamp(length: u64, _fonts: u64) -> Stamp {
+        #[cfg(target_os = "linux")]
+        return (length, 1, (0, _fonts));
+        #[cfg(not(target_os = "linux"))]
+        (length, 1)
+    }
+
     fn corners(transform: Affine, [x0, y0, x1, y1]: [f64; 4]) -> [Point; 4] {
         [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| transform * Point::new(x, y))
     }
@@ -395,15 +403,16 @@ mod tests {
                 .unwrap()
                 .key
         };
-        let base = key((1, 1, (0, 0)), Affine::scale(2.1), window);
+        let base = key(stamp(1, 0), Affine::scale(2.1), window);
         let moved = Affine::translate((31.25, 19.5)) * Affine::rotate(0.4) * Affine::scale(2.1);
-        assert_eq!(base, key((1, 1, (0, 0)), moved, window));
+        assert_eq!(base, key(stamp(1, 0), moved, window));
         // Within one √2 bucket the raster is shared; beyond it, repainted.
-        assert_eq!(base, key((1, 1, (0, 0)), Affine::scale(2.6), window));
-        assert_ne!(base, key((1, 1, (0, 0)), Affine::scale(3.0), window));
-        assert_ne!(base, key((2, 1, (0, 0)), Affine::scale(2.1), window));
-        assert_ne!(base, key((1, 1, (0, 1)), Affine::scale(2.1), window));
-        assert_ne!(base, key((1, 1, (0, 0)), moved, [2.0, 1.0, 7.5, 9.0]));
+        assert_eq!(base, key(stamp(1, 0), Affine::scale(2.6), window));
+        assert_ne!(base, key(stamp(1, 0), Affine::scale(3.0), window));
+        assert_ne!(base, key(stamp(2, 0), Affine::scale(2.1), window));
+        #[cfg(target_os = "linux")]
+        assert_ne!(base, key(stamp(1, 1), Affine::scale(2.1), window));
+        assert_ne!(base, key(stamp(1, 0), moved, [2.0, 1.0, 7.5, 9.0]));
     }
 
     #[test]
@@ -414,7 +423,7 @@ mod tests {
             plan_with_clip(
                 &doc,
                 std::path::Path::new("large.svg"),
-                (1, 1, (0, 0)),
+                stamp(1, 0),
                 t,
                 &corners(t, [0.0, 0.0, 10.0, 10.0]),
                 &wgpu::Limits::default(),
@@ -435,7 +444,7 @@ mod tests {
         let plan = plan_with_clip(
             doc,
             std::path::Path::new("playback.svg"),
-            (1, 1, (0, 0)),
+            stamp(1, 0),
             transform,
             &clip,
             &gpu.device.limits(),
