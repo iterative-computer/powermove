@@ -237,6 +237,12 @@ pub enum Error {
     Exists(PathBuf),
     #[error("file error: {0}")]
     Io(String),
+    /// The file met the largest size (in bytes) its volume can hold.
+    #[error(
+        "This drive's format can't hold a file over {} GB. Export to another drive, or make the file smaller.",
+        .0.div_ceil(1 << 30)
+    )]
+    TooLarge(u64),
     #[error("encoder: {0}")]
     Encode(String),
     #[error("encoder: {0}")]
