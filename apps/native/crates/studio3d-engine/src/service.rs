@@ -2454,7 +2454,7 @@ impl StudioService {
             self.last_instant_export = None;
         }
         #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
-        let _ = (instant_export, temporal_motion, instant_cycles, features, heavy, prior_preview, prior_trace_size, preview_camera, preview_shading_cut, live_quality);
+        let _ = (instant_export, temporal_motion, instant_cycles, features, heavy, prior_preview, prior_trace_size, preview_camera, live_quality);
         let r = self.renderer.as_mut().unwrap();
         r.live = live;
         r.sampling_policy=quality.map_or(Default::default(),|q|q.sampling);
@@ -2482,6 +2482,17 @@ impl StudioService {
             r.caustics_enabled = true;
             r.set_precomputed_caustics(false);
             r.set_adaptive_sampling(adaptive);
+        }
+        // The mean of the last frames finds a surface again, not the light on
+        // it: a lamp that left would shine on for a second. This frame gathers
+        // its own, with more paths unless another one just did.
+        self.next_opening = self.next_opening.saturating_sub(1);
+        if live && preview_shading_cut {
+            r.invalidate_history();
+            if self.next_opening == 0 {
+                samples *= 4;
+                self.next_opening = OPENING_APART;
+            }
         }
         r.set_time_seed(salt);
         // Plain Monte Carlo, to separate transport from reconstruction.
