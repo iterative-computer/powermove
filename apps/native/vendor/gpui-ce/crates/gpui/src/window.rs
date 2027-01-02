@@ -10460,6 +10460,8 @@ mod tests {
         cx.update_window(window.into(), |_, window, _| window.set_outer_margin(px(24.), px(10.)))
             .unwrap();
         platform.simulate_frame_request(RequestFrameOptions::default());
+        // As in the app, the window has no margin for a while before its frame shows that.
+        cx.update(|cx| cx.set_draws_on_frames(true));
         platform.0.lock().pointer = Some(point(px(34.), px(44.)));
         platform.0.lock().client_decorations = Some(crate::Tiling::tiled());
         platform.simulate_resize(full);
