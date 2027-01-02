@@ -12,8 +12,9 @@ use pm_media::interpret::{AlphaChoice, Interpretation};
 use pm_media::pool::FramePool;
 use pm_protocol::color::{AlphaMode, Transfer};
 
-use super::{Cutout, Finder, NOTHING, Reading, Subject, fail};
+use super::{Cutout, NOTHING, Reading, Subject, fail};
 use crate::Error;
+use crate::mac::cutout::Finder;
 use crate::mac::pixbuf::{PixelBuffer, Pool};
 
 /// The file gamma linear light is stored with (`gAMA`).

@@ -5,13 +5,11 @@
 //! the source's own, so the cutout sits exactly over the clip it came from.
 //! Times are the clip's that plays the source ([`played`]): outside the range
 //! asked for, one empty frame is held, so a layer that plays the source plays
-//! the cutout with nothing but its media changed. A still is cut out into a PNG ([`cut_out_still`]).
+//! the cutout with nothing but its media changed. A still is cut out into a PNG ([`crate::cutout::cut_out_still`]).
 
 #![allow(deprecated)]
 
 mod played;
-mod still;
-pub use still::cut_out_still;
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -32,112 +30,20 @@ use super::cf::{self, Dict};
 use super::pixbuf::{self, PixelBuffer, Pool};
 use played::Played;
 use crate::Error;
-use crate::cutout::{Cutout, Reading, Subject};
+use crate::cutout::{Cutout, FAST, Mask, NOTHING, Reading, Subject, empties, fail, nothing_found, within};
 use crate::settings::InputFormat;
 
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
 
-/// A mask value at or above this counts as the subject.
-const INSIDE: u8 = 128;
-/// Less than this share of the picture is no subject.
-const NOTHING: f64 = 0.002;
 /// How sure Vision has to be that someone is a person.
 const SURE: f32 = 0.5;
-/// Above this many frames a second, every other frame takes a mask between
-/// its neighbours': so little moves in that time that finding the subject in
-/// each only takes twice as long.
-const FAST: f64 = 45.0;
-
-fn fail(what: &str, detail: impl std::fmt::Display) -> Error {
-    Error::Encode(format!("{what}: {detail}"))
-}
-
-/// Nothing in the `shot` or `picture` is a subject.
-fn nothing_found(what: &str) -> Error {
-    Error::InvalidSpec(format!("nothing in the {what} stands out enough to cut out"))
-}
 
 fn av<T>(constant: Option<&'static T>) -> &'static T
 where
     T: ?Sized,
 {
     constant.expect("AVFoundation constant")
-}
-
-/// An 8-bit mask, rows tightly packed, the way the frame's samples lie.
-struct Mask {
-    data: Vec<u8>,
-    w: usize,
-    h: usize,
-}
-
-impl Mask {
-    fn coverage(&self) -> f64 {
-        self.data.iter().filter(|&&v| v >= INSIDE).count() as f64 / self.data.len().max(1) as f64
-    }
-
-    /// Halfway between this one and `next`, unless they are of different
-    /// shots or something moves too fast to say.
-    fn between(&self, next: &Self) -> Option<Self> {
-        if (self.w, self.h) != (next.w, next.h) {
-            return None;
-        }
-        let pairs = || self.data.iter().zip(&next.data);
-        let apart = pairs().filter(|&(&a, &b)| a.abs_diff(b) > 100).count();
-        if apart * 200 > self.data.len() {
-            return None;
-        }
-        Some(Self { data: pairs().map(|(&a, &b)| a.midpoint(b)).collect(), ..*self })
-    }
-
-    /// The mask at `w` × `h`, bilinear.
-    fn scaled(&self, w: usize, h: usize) -> Vec<u8> {
-        if (self.w, self.h) == (w, h) {
-            return self.data.clone();
-        }
-        let taps = |out: usize, len: usize| -> Vec<(usize, usize, u32)> {
-            (0..out)
-                .map(|i| {
-                    let at = ((i as f64 + 0.5) * len as f64 / out as f64 - 0.5)
-                        .clamp(0.0, (len - 1) as f64);
-                    let low = at as usize;
-                    (low, (low + 1).min(len - 1), ((at - low as f64) * 256.0) as u32)
-                })
-                .collect()
-        };
-        let (across, down) = (taps(w, self.w), taps(h, self.h));
-        let mut out = vec![0u8; w * h];
-        for (row, &(y0, y1, fy)) in out.chunks_exact_mut(w).zip(&down) {
-            let (a, b) = (&self.data[y0 * self.w..][..self.w], &self.data[y1 * self.w..][..self.w]);
-            for (d, &(x0, x1, fx)) in row.iter_mut().zip(&across) {
-                let mix = |r: &[u8]| u32::from(r[x0]) * (256 - fx) + u32::from(r[x1]) * fx;
-                *d = ((mix(a) * (256 - fy) + mix(b) * fy + (1 << 15)) >> 16) as u8;
-            }
-        }
-        out
-    }
-
-    /// An upright mask turned to lie like a buffer that is shown with `orientation`.
-    fn as_stored(self, orientation: u32) -> Self {
-        let (uw, uh) = (self.w, self.h);
-        let (w, h) = if matches!(orientation, 6 | 8) { (uh, uw) } else { (uw, uh) };
-        if orientation == 1 {
-            return self;
-        }
-        let mut data = Vec::with_capacity(w * h);
-        for y in 0..h {
-            for x in 0..w {
-                let (ux, uy) = match orientation {
-                    6 => (uw - 1 - y, x),
-                    8 => (y, uh - 1 - x),
-                    _ => (uw - 1 - x, uh - 1 - y),
-                };
-                data.push(self.data[uy * uw + ux]);
-            }
-        }
-        Self { data, w, h }
-    }
 }
 
 /// The EXIF orientation of a track that is shown through `t`.
@@ -157,7 +63,7 @@ fn vision(name: &std::ffi::CStr) -> Result<Retained<AnyObject>, Error> {
 }
 
 /// Finds the subject in each frame, one after the other.
-struct Finder {
+pub(crate) struct Finder {
     subject: Subject,
     orientation: u32,
     request: Retained<AnyObject>,
@@ -194,7 +100,7 @@ fn shows_people(frame: &PixelBuffer, orientation: u32) -> Result<bool, Error> {
 }
 
 impl Finder {
-    fn new(subject: Subject, orientation: u32) -> Result<Self, Error> {
+    pub fn new(subject: Subject, orientation: u32) -> Result<Self, Error> {
         let request = if subject == Subject::Object {
             vision(c"VNGenerateForegroundInstanceMaskRequest")?
         } else {
@@ -209,7 +115,7 @@ impl Finder {
         Ok(Self { subject, orientation, request, sequence: vision(c"VNSequenceRequestHandler")? })
     }
 
-    fn mask(&self, frame: &PixelBuffer) -> Result<Mask, Error> {
+    pub fn mask(&self, frame: &PixelBuffer) -> Result<Mask, Error> {
         let buffer: &CVPixelBuffer = &frame.0;
         let requests = NSArray::from_retained_slice(&[self.request.clone()]);
         let mut error: *mut NSError = std::ptr::null_mut();
@@ -554,29 +460,6 @@ pub fn cut_out(
     done
 }
 
-/// Which of the `tail` times get an empty frame: those after the last picture,
-/// `drawn`, and before the video's end, each after the one before. A second
-/// sample at a picture's time, or an earlier one, fails the whole movie.
-fn empties<T>(tail: [(T, f64); 2], drawn: f64, length: f64) -> impl Iterator<Item = T> {
-    let mut after = drawn;
-    tail.into_iter().filter_map(move |(at, seconds)| {
-        let fits = seconds > after + 1e-3 && seconds < length - 1e-3;
-        if fits {
-            after = seconds;
-        }
-        fits.then_some(at)
-    })
-}
-
-/// The seconds of `range` to cut out of a video of `length`. Its last picture,
-/// one of `every` seconds that stops at `pictures`, shows from then on, so a
-/// clip of what comes after is a clip of that one. None when nothing shows.
-fn within(range: (f64, f64), pictures: f64, length: f64, every: f64) -> Option<(f64, f64)> {
-    let last = (pictures - every / 2.0).max(0.0);
-    let (from, to) = (range.0.clamp(0.0, last), range.1.min(length));
-    (range.0 < range.1 && from < to).then_some((from, to))
-}
-
 /// When to look for people between `from` and `to`, the middle first: one may
 /// come or go. A moment takes one look.
 fn looks(from: f64, to: f64) -> impl Iterator<Item = f64> {
@@ -795,33 +678,6 @@ fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cutout::reason;
-
-    #[test]
-    fn a_failed_cutout_says_why_in_a_sentence() {
-        assert_eq!(reason(&nothing_found("shot")), "Nothing in the shot stands out enough to cut out.");
-        assert_eq!(reason(&fail("reading the video", "Disk full.")), "Reading the video: Disk full.");
-    }
-
-    #[test]
-    fn the_empty_frames_after_a_cutout_never_land_on_its_last_picture() {
-        let times = |tail: [f64; 2], drawn, length| empties(tail.map(|t| (t, t)), drawn, length).collect::<Vec<_>>();
-        // Cut out in the middle of a 10 s video at 10 fps.
-        assert_eq!(times([5.0, 9.9], 4.9, 10.0), [5.0, 9.9]);
-        // Almost up to its last frame: nothing fits after.
-        assert!(times([10.0, 9.9], 9.9, 10.0).is_empty());
-    }
-
-    #[test]
-    fn a_clip_of_what_comes_after_the_last_picture_is_a_clip_of_that_picture() {
-        // Two seconds of picture at 10 fps, and five of sound.
-        let within = |from, to| within((from, to), 2.0, 5.0, 0.1);
-        assert_eq!(within(0.5, 1.5), Some((0.5, 1.5)));
-        assert_eq!(within(-0.1, 9.0), Some((0.0, 5.0)));
-        assert_eq!(within(3.0, 4.0), Some((1.95, 4.0)));
-        assert_eq!(within(7.0, 8.0), Some((1.95, 5.0)));
-        assert!(within(1.0, 1.0).is_none() && within(-2.0, -1.0).is_none());
-    }
 
     #[test]
     fn people_are_looked_for_all_through_a_shot() {
@@ -863,21 +719,5 @@ mod tests {
         );
         println!("{made:?}");
         made.unwrap();
-    }
-
-    #[test]
-    fn a_mask_scales_and_turns_with_its_frame() {
-        let (a, b) = (Mask { data: vec![0, 255], w: 2, h: 1 }, Mask { data: vec![100, 255], w: 2, h: 1 });
-        assert_eq!(a.between(&b).unwrap().data, [50, 255]);
-        assert!(a.between(&Mask { data: vec![255, 0], w: 2, h: 1 }).is_none());
-        let m = Mask { data: vec![0, 255], w: 2, h: 1 };
-        assert_eq!(m.scaled(4, 2), [0, 64, 191, 255, 0, 64, 191, 255]);
-        // Shown a quarter turn clockwise, the picture's top right is stored top left.
-        let upright = |o| Mask { data: vec![1, 2, 3, 4, 5, 6], w: 2, h: 3 }.as_stored(o);
-        let right = upright(6);
-        assert_eq!((right.w, right.h, right.data), (3, 2, vec![2, 4, 6, 1, 3, 5]));
-        let left = upright(8);
-        assert_eq!((left.w, left.h, left.data), (3, 2, vec![5, 3, 1, 6, 4, 2]));
-        assert_eq!(upright(3).data, [6, 5, 4, 3, 2, 1]);
     }
 }
