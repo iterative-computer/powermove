@@ -1,0 +1,337 @@
+What Cut Out Subject needs of ggml and upstream hasn't got:
+- ggml_conv_2d_deform: a convolution that reads its input at moved places, on
+  the processor and with Vulkan. CONV_2D with two more sources.
+- A card that runs out of memory inside a graph is an error of that graph, not
+  an exception that ends the program. Captions then go on at the processor too.
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 0007fa1..1665a4f 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2034,6 +2034,18 @@ extern "C" {
+             int                   d0,  // dilation dimension 0
+             int                   d1); // dilation dimension 1
+ 
++    // conv_2d whose kernel reads the input at moved places (deformable convolution v2)
++    GGML_API struct ggml_tensor * ggml_conv_2d_deform(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,       // convolution kernel [KW, KH, IC, OC]
++            struct ggml_tensor  * b,       // input data [W, H, C, N]
++            struct ggml_tensor  * offset,  // y and x of each kernel place [OW, OH, 2*KW*KH, N]
++            struct ggml_tensor  * mask,    // weight of each kernel place [OW, OH, KW*KH, N]
++            int                   s0,      // stride dimension 0
++            int                   s1,      // stride dimension 1
++            int                   p0,      // padding dimension 0
++            int                   p1);     // padding dimension 1
++
+     GGML_API struct ggml_tensor * ggml_conv_3d_direct(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * a,   // kernel [KW, KH, KD, IC * OC]
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 72dd3e6..0bb7fb9 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -7447,6 +7447,19 @@ void ggml_compute_forward_col2im_1d(
+ 
+ // ggml_compute_forward_conv_2d
+ 
++// between the four pixels around (x, y); what lies outside is zero
++static float ggml_bilinear_f32(const float * src, int64_t w, int64_t h, float x, float y) {
++    if (!(x > -1 && x < w && y > -1 && y < h)) {
++        return 0.0f;
++    }
++    const int64_t x0 = (int64_t) floorf(x);
++    const int64_t y0 = (int64_t) floorf(y);
++    const float   dx = x - x0;
++    const float   dy = y - y0;
++    const auto at = [&](int64_t x, int64_t y) { return x >= 0 && x < w && y >= 0 && y < h ? src[y * w + x] : 0.0f; };
++    return (at(x0, y0)     * (1.0f - dx) + at(x0 + 1, y0)     * dx) * (1.0f - dy)
++         + (at(x0, y0 + 1) * (1.0f - dx) + at(x0 + 1, y0 + 1) * dx) * dy;
++}
+ 
+ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params,
+                                               const ggml_tensor *         kernel,  // [KW, KH, IC, OC]
+@@ -7480,6 +7493,10 @@ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params
+     void  * knl_data       = kernel->data;
+     float * dst_data       = (float *) dst->data;
+ 
++    // ggml_conv_2d_deform
++    const float * offset = dst->src[2] ? (const float *) dst->src[2]->data : nullptr;
++    const float * mask   = dst->src[3] ? (const float *) dst->src[3]->data : nullptr;
++
+     const int64_t knl_n           = knl_w * knl_h * c_in;
+     const int64_t patch_total     = dst->ne[3] * dst_w * dst_h;
+ 
+@@ -7512,6 +7529,21 @@ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params
+             const float * src_base = (const float *)((const char *)src_data + batch_n * src->nb[3]);
+             float *       dst_row  = (float *) tmp + (p % patches_per_batch) * knl_n;
+ 
++            if (offset) {
++                const int64_t area = dst_w * dst_h;
++                const int64_t knl  = knl_w * knl_h;
++                for (int64_t k = 0; k < knl; ++k) {
++                    const int64_t at  = batch_n * area * knl + k * area + p % area;
++                    const int64_t off = batch_n * area * knl * 2 + k * 2 * area + p % area;
++                    const float   sy  = src_x * stride_y + k / knl_w - pad_y + offset[off];
++                    const float   sx  = src_y * stride_x + k % knl_w - pad_x + offset[off + area];
++                    for (int64_t ic = 0; ic < c_in; ++ic) {
++                        dst_row[ic * knl + k] = mask[at] * ggml_bilinear_f32(src_base + ic * src_w * src_h, src_w, src_h, sx, sy);
++                    }
++                }
++                continue;
++            }
++
+             for (int64_t ic = 0; ic < c_in; ++ic) {
+                 for (int64_t ky = 0; ky < knl_h; ++ky) {
+                     for (int64_t kx = 0; kx < knl_w; ++kx) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index 026ad89..7592819 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -1166,8 +1166,9 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context *
+     p.src_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+     p.dst_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+ 
+-    GGML_UNUSED(src2);
+-    GGML_UNUSED(src3);
++    // ggml_conv_2d_deform
++    GGML_ASSERT(!src2 || get_misalign_bytes(ctx, src2) == 0);
++    GGML_ASSERT(!src3 || get_misalign_bytes(ctx, src3) == 0);
+ }
+ 
+ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_conv3d_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index a1e5236..79c6489 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1028,6 +1028,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_opt_step_sgd_f32;
+     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
+     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f16_f32[CONV_SHAPE_COUNT];
++    std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_deform_f32[CONV_SHAPE_COUNT];
++    std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_deform_f16_f32[CONV_SHAPE_COUNT];
+     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv_transpose_2d_f32[CONV_SHAPE_COUNT];
+     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv_transpose_2d_f16_f32[CONV_SHAPE_COUNT];
+     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f32[CONV_SHAPE_COUNT];
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 2d0ca69..4136115 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4416,7 +4416,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         // cm1 needs a fixed subgroup width to match the WG_SIZE we computed
+         const uint32_t conv2d_required_subgroup_size = conv2d_use_cm1 ? device->subgroup_size : 0;
+ 
+-#define CREATE_CONV(name, type_suffix, spv_suffix) \
++#define CREATE_CONV(name, type_suffix, spv_suffix, bindings) \
+         for (auto &c : device->pipeline_##name##type_suffix[s]) { \
+             const vk_conv2d_pipeline_state &state = c.first;  \
+             std::vector<uint32_t> spec_constants_cpy = spec_constants; \
+@@ -4434,14 +4434,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             spec_constants_cpy.push_back(conv2d_WN); \
+             ggml_vk_create_pipeline( \
+                 device, c.second, #name #type_suffix, \
+-                name##type_suffix##spv_suffix##_len, name##type_suffix##spv_suffix##_data, "main", 3, \
++                name##type_suffix##spv_suffix##_len, name##type_suffix##spv_suffix##_data, "main", bindings, \
+                 sizeof(vk_op_conv2d_push_constants), wg_denoms, spec_constants_cpy, 1, true, use_collectives || conv2d_required_subgroup_size, conv2d_required_subgroup_size);    \
+         }
+ #define CREATE_CONVS(spv_suffix) \
+-        CREATE_CONV(conv2d, _f32, spv_suffix) \
+-        CREATE_CONV(conv2d, _f16_f32, spv_suffix) \
+-        CREATE_CONV(conv_transpose_2d, _f32, spv_suffix) \
+-        CREATE_CONV(conv_transpose_2d, _f16_f32, spv_suffix)
++        CREATE_CONV(conv2d, _f32, spv_suffix, 3) \
++        CREATE_CONV(conv2d, _f16_f32, spv_suffix, 3) \
++        CREATE_CONV(conv2d_deform, _f32, spv_suffix, 5) \
++        CREATE_CONV(conv2d_deform, _f16_f32, spv_suffix, 5) \
++        CREATE_CONV(conv_transpose_2d, _f32, spv_suffix, 3) \
++        CREATE_CONV(conv_transpose_2d, _f16_f32, spv_suffix, 3)
+ #if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
+         if (device->coopmat2) {
+             CREATE_CONVS(_cm2)
+@@ -10330,7 +10332,13 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+             vk_conv2d_pipeline_state conv2d_pipeline_state(s0, s1, p0, p1, d0, d1, KW, KH, aligned);
+ 
+             std::map<vk_conv2d_pipeline_state, vk_pipeline> *pipelines = nullptr;
+-            if (op == GGML_OP_CONV_2D) {
++            if (op == GGML_OP_CONV_2D && src2) {
++                if (src0->type == GGML_TYPE_F32) {
++                    pipelines = &ctx->device->pipeline_conv2d_deform_f32[shape];
++                } else if (src0->type == GGML_TYPE_F16) {
++                    pipelines = &ctx->device->pipeline_conv2d_deform_f16_f32[shape];
++                }
++            } else if (op == GGML_OP_CONV_2D) {
+                 if (src0->type == GGML_TYPE_F32) {
+                     pipelines = &ctx->device->pipeline_conv2d_f32[shape];
+                 } else if (src0->type == GGML_TYPE_F16) {
+@@ -13214,7 +13222,7 @@ void ggml_vk_conv_2d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
+     p.nb2 = static_cast<uint32_t>(nb2 / nb0);
+     p.nb3 = static_cast<uint32_t>(nb3 / nb0);
+ 
+-    ggml_vk_op_f32(ctx, subctx, src0, src1, nullptr, nullptr, dst, dst->op, std::move(p));
++    ggml_vk_op_f32(ctx, subctx, src0, src1, dst->src[2], dst->src[3], dst, dst->op, std::move(p));
+ }
+ 
+ void ggml_vk_conv_3d(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
+@@ -15506,7 +15514,7 @@ static int32_t find_first_set(uint32_t x) {
+     return ret;
+ }
+ 
+-static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
++static ggml_status ggml_backend_vk_graph_compute_unguarded(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
+@@ -16022,6 +16030,16 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     UNUSED(backend);
+ }
+ 
++// A card that runs out of memory on the way is an error of this graph, not the end of the program.
++static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
++    try {
++        return ggml_backend_vk_graph_compute_unguarded(backend, cgraph);
++    } catch (const vk::SystemError & e) {
++        GGML_LOG_ERROR("ggml_vulkan: %s\n", e.what());
++        return GGML_STATUS_ALLOC_FAILED;
++    }
++}
++
+ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params)
+ {
+     VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/conv2d_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/conv2d_mm.comp
+index 5ed15a2..ea9a160 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/conv2d_mm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/conv2d_mm.comp
+@@ -30,7 +30,19 @@ layout(binding = 1) readonly buffer B {
+     B_TYPE src_data[];
+ };  // src1 - input:    [W, H, Cin, N] -- channel_first format
+ 
++#ifdef DEFORM
++layout(binding = 2) readonly buffer O {
++    B_TYPE off_data[];
++};  // src2 - offset:   [OW, OH, 2*KW*KH, N] -- y, then x of each kernel place
++
++layout(binding = 3) readonly buffer M {
++    B_TYPE mask_data[];
++};  // src3 - mask:     [OW, OH, KW*KH, N]
++
++layout(binding = 4) writeonly buffer D {
++#else
+ layout(binding = 2) writeonly buffer D {
++#endif
+     D_TYPE dst_data[];
+ };  // dst - result:    [OW, OH, Cout, N]
+ 
+@@ -124,6 +136,23 @@ const bool stride_in_bounds = (s0 == 1) && (s1 == 1);
+ const bool stride_in_bounds = true;
+ #endif
+ 
++#ifdef DEFORM
++// zero outside; coordinates below zero wrap to large ones
++float src_at(uvec2 at, uint32_t base) {
++    return at.x < p.W && at.y < p.H ? float(src_data[base + at.y * p.nb11 + at.x]) : 0.0;
++}
++
++// between the four pixels around a place
++float src_between(vec2 place, uint32_t base) {
++    const vec2  low = floor(place);
++    const vec2  d   = place - low;
++    const uvec2 a   = uvec2(ivec2(low));
++    const uvec2 b   = a + 1;
++    return mix(mix(src_at(a, base),                src_at(uvec2(b.x, a.y), base), d.x),
++               mix(src_at(uvec2(a.x, b.y), base),  src_at(b, base),               d.x), d.y);
++}
++#endif
++
+ uint32_t       tid     = gl_LocalInvocationID.x;
+ const uint32_t WG_SIZE = gl_WorkGroupSize.x;
+ 
+@@ -332,6 +361,19 @@ void main() {
+             KW_idx_b               = CRS_remainder % KW;
+ #endif
+ 
++#ifdef DEFORM
++            float val = 0.0;
++            if (aligned != 0 || (CRS_idx_b < CRS && NPQ_idx < NPQ)) {
++                const uint32_t area  = p.OH * p.OW;
++                const uint32_t k_idx = KH_idx_b * KW + KW_idx_b;
++                const uint32_t place = OH_idx * p.OW + OW_idx;
++                const uint32_t off   = (N_idx * KW * KH + k_idx) * 2 * area + place;
++                const vec2 at = vec2(OW_idx * s0 + KW_idx_b, OH_idx * s1 + KH_idx_b) - vec2(p0, p1)
++                              + vec2(off_data[off + area], off_data[off]);
++                val = float(mask_data[(N_idx * KW * KH + k_idx) * area + place])
++                    * src_between(at, p.src_offset + Cin_idx_b * p.nb12 + N_idx * p.nb13);
++            }
++#else
+ #ifdef TRANSPOSE
+             uint32_t H_idx_x_s1 = OH_idx - KH_idx_b * d1 + p1;
+             uint32_t W_idx_x_s0 = OW_idx - KW_idx_b * d0 + p0;
+@@ -364,6 +406,7 @@ void main() {
+             if (oob) {
+                 val = 0.0;
+             }
++#endif
+             Bsh[B_ly * Bsh_stride + B_lx] = SHMEM_TYPE(val);
+         }
+         barrier();
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index fb99f8f..72b26ee 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1160,16 +1160,16 @@ void process_shaders() {
+ 
+     string_to_spv("solve_tri_f32", "solve_tri.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+ 
+-    for (auto transpose : {false, true}) {
++    for (std::string variant : {"conv2d", "conv2d_deform", "conv_transpose_2d"}) {
+         for (auto unroll : {false, true}) {
+             for (auto a_f16 : {false, true}) {
+                 std::map<std::string, std::string> defines = {
+                     {"A_TYPE", a_f16 ? "float16_t" : "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"},
+                     {"USE_COLLECTIVES", "1"}, {"UNROLL", unroll ? "[[unroll]]" : ""},
+                 };
+-                if (transpose) defines["TRANSPOSE"] = "1";
+-                std::string name = std::string(transpose ? "conv_transpose_2d": "conv2d")
+-                    + (a_f16 ? "_f16" : "") + "_f32";
++                if (variant == "conv_transpose_2d") defines["TRANSPOSE"] = "1";
++                if (variant == "conv2d_deform") defines["DEFORM"] = "1";
++                std::string name = variant + (a_f16 ? "_f16" : "") + "_f32";
+                 string_to_spv(name + (unroll ? "_unroll" : ""), "conv2d_mm.comp", defines);
+ #if defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
+                 if (unroll) {
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index c616fa3..472be8a 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4927,6 +4927,31 @@ struct ggml_tensor * ggml_conv_2d_direct(
+     return result;
+ }
+ 
++// ggml_conv_2d_deform
++
++struct ggml_tensor * ggml_conv_2d_deform(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * b,
++        struct ggml_tensor  * offset,
++        struct ggml_tensor  * mask,
++        int                   s0,
++        int                   s1,
++        int                   p0,
++        int                   p1) {
++    struct ggml_tensor * result = ggml_conv_2d_direct(ctx, a, b, s0, s1, p0, p1, 1, 1);
++
++    struct ggml_tensor * extra[2] = { offset, mask };
++    for (int i = 0; i < 2; i++) {
++        GGML_ASSERT(extra[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(extra[i]));
++        GGML_ASSERT(extra[i]->ne[0] == result->ne[0] && extra[i]->ne[1] == result->ne[1]);
++        GGML_ASSERT(extra[i]->ne[2] == (2 - i) * a->ne[0] * a->ne[1] && extra[i]->ne[3] == b->ne[3]);
++        result->src[2 + i] = extra[i];
++    }
++
++    return result;
++}
++
+ // ggml_conv_3d_direct
+ 
+ struct ggml_tensor * ggml_conv_3d_direct(

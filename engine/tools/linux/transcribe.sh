@@ -2,6 +2,7 @@
 # transcribe.sh <out> <work>  —  sets up <out>/transcribe for PM_TRANSCRIBE_RUNTIME.
 # Same transcribe.cpp release as apps/native/packaging/release-inputs.json.
 # Use upstream's native bundle target for its contract and relocatable libraries.
+# transcribe.patch says what ours has more than upstream.
 set -euo pipefail
 export CC=clang CXX=clang++
 out=$1/transcribe
@@ -20,6 +21,9 @@ src=$work/src
 rm -rf "$src" "$work/build" "$work/install"
 mkdir "$src"
 tar -xf "$archive" -C "$src" --strip-components=1 --no-same-owner
+# The ceiling: inside another repository, git would skip files that aren't that one's.
+patch=$(realpath "$(dirname "${BASH_SOURCE[0]}")/transcribe.patch")
+GIT_CEILING_DIRECTORIES=$(realpath "$work") git -C "$src" apply "$patch"
 # Load Vulkan separately so a machine without a driver can use the best
 # CPU module it supports, including the baseline on machines without AVX.
 TRANSCRIBE_WHEEL_LANE=cpu-vulkan cmake -G Ninja -S "$src" -B "$work/build" \
