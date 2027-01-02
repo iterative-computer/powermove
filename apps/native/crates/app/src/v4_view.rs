@@ -821,6 +821,9 @@ pub struct SurfaceView {
     /// Told when a new tree is installed: the timeline's native timecode
     /// layer steps aside while its time field is open, and back after.
     pub(crate) installed: Option<async_channel::Sender<()>>,
+    /// While the app itself writes the status bar's rate (`status-rate`):
+    /// where it learns the room, and the node's text isn't shown.
+    pub(crate) rate_room: Option<pm_shell::integration::LiveSlot>,
     /// The host draws no header for this panel (an extension hid it with
     /// `panelHeader.modify`): the header's subtree counts as hidden.
     header_hidden: bool,
@@ -1072,6 +1075,7 @@ impl SurfaceView {
             focus_requested: None,
             reveal: None,
             installed: None,
+            rate_room: None,
             header_hidden: false,
             slots: BTreeMap::new(),
             header_tabbed: false,
@@ -8318,6 +8322,10 @@ impl SurfaceView {
                     ));
             } else if node.recipe_italic {
                 element = element.child(div().italic().child(text.clone()));
+            } else if let Some(room) = self.rate_room.as_ref()
+                && node.semantic.as_deref() == Some("status-rate")
+            {
+                element = element.child(pm_shell::view::live_room(room.clone()));
             } else {
                 element = element.child(self.plain_or_quote_text(node.id, text));
             }

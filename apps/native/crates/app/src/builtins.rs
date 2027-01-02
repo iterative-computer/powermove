@@ -3051,6 +3051,7 @@ impl Controller {
         // The default fork source suppresses its duplicate alert in this case.
         state["protectedOffline"] = json!(protected_alert.is_some());
         let use_native_style = state["nativeStyleOverride"] == true && !forked;
+        let rate = state["rate"].is_string().then(|| self.frame_facts.rate_room.clone());
         runtime.update_status_bar(state);
         // Native style overrides retain their exact look in the stock bar.
         // A fork is still drawn; its author sees the resolved native styles.
@@ -3109,6 +3110,7 @@ impl Controller {
             v.attach(window, cx);
             v.bind_chrome_focus("status-workspace", workspace_focus.clone());
             v.set_chrome_mounts(mounts, mount_stamp, cx);
+            v.rate_room = rate;
             if *v.tokens() != tokens || v.controls() != &controls {
                 v.retheme_with_controls(tokens, controls, cx);
             }

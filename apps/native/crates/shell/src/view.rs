@@ -8174,6 +8174,7 @@ impl Editor {
                 )
             })
             .flatten();
+        let live = live.filter(|(text, _)| dimensions.as_ref().is_some_and(|facts| facts.starts_with(text)));
         let mut has_center = false;
         let mut status_slot_ids = Vec::new();
         let mut status_zones = [
@@ -8467,6 +8468,7 @@ impl Editor {
             "state": left,
             "offline": offline,
             "dimensions": dimensions,
+            "rate": live.as_ref().map(|(text, _)| text),
             "workspace": workspace,
             "items": (["left", "center", "right"].into_iter()
                 .flat_map(|side| status_items(&status_items_list, side)).collect::<Vec<_>>()),
@@ -8542,11 +8544,7 @@ impl Editor {
                         .child(alert)
                 }))
                 .children(dimensions.filter(|s| !s.is_empty()).map(|facts| {
-                    let live = live.and_then(|(text, room)| {
-                        let rest = facts.strip_prefix(&text)?.to_owned();
-                        Some((live_room(text, room), rest))
-                    });
-                    let (live, facts) = live.map_or((None, facts), |(live, rest)| (Some(live), rest));
+                    let rest = facts[live.as_ref().map_or(0, |(text, _)| text.len())..].to_owned();
                     div()
                         .flex()
                         .flex_none()
@@ -8554,8 +8552,8 @@ impl Editor {
                             "tnum".into(),
                             1,
                         )])))
-                        .children(live)
-                        .child(facts)
+                        .children(live.map(|(_, room)| live_room(room)))
+                        .child(rest)
                 }))
                 .children(workspace.map(|workspace| {
                     let ws_hover = ws_style.hover_fill.unwrap_or(c.hover);
@@ -13592,8 +13590,10 @@ pub struct PanelHeaderMod {
     pub hidden: Option<bool>,
 }
 
-/// The room `text` takes, without showing it: the app writes it there.
-fn live_room(text: String, room: crate::integration::LiveSlot) -> Div {
+/// The room the playback rate takes, without showing it: the app writes it
+/// there, at the right end. It is as wide as the longest rate, so nothing beside
+/// it moves when the rate changes.
+pub fn live_room(room: crate::integration::LiveSlot) -> Div {
     let tell = move |bounds, _, window: &mut Window, _: &mut App| {
         let style = window.text_style();
         let size = style.font_size.to_pixels(window.rem_size());
@@ -13601,7 +13601,9 @@ fn live_room(text: String, room: crate::integration::LiveSlot) -> Div {
     };
     div()
         .relative()
-        .child(div().opacity(0.).child(text))
+        .flex()
+        .flex_none()
+        .child(div().opacity(0.).child("Measuring FPS…").child(div().h_0().child("Preview 120 fps")))
         .child(canvas(|_, _, _| (), tell).absolute().inset_0())
 }
 

@@ -10,6 +10,9 @@ contributed items. It is mounted by the shell, not added to the dock.
   (occupied extension slot ids), `leadingMount`, `trailingMount`, and
   `componentState` (the native component's live values), `statusStyle` and
   `workspaceStyle` (the resolved native style overrides).
+- While playing, `dimensions` begins with `rate` ("Preview 24 fps"). Put that
+  part in a text of its own with the id `status-rate`, and the app keeps it
+  live there. Without one, the rate is as new as the last snapshot.
 - `env.platform("chrome.statusBar.action", {kind, x, y, command})` routes
   `workspace` to the native workspace menu, `offline` to the offline-media
   dialog, and `command` to the editor's existing command dispatcher.
