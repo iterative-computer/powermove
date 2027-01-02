@@ -49,6 +49,18 @@ fn mesa(driver: &str) -> Option<[u32; 3]> {
     Some([parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)])
 }
 
+/// Whether the app draws 3D on this card at all, however much of its memory is
+/// free; `Err` is the sentence for the person. A Mac draws without asking.
+pub fn card(device: &wgpu::Device) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    if !traces(device) {
+        return Err("3D needs a graphics card with hardware ray tracing, and Powermove found none".into());
+    }
+    tried(&device.adapter_info(), std::env::var_os("PM_3D_ANY_CARD").is_some_and(|v| v == "1"))
+}
+
 /// The sentence of [`may_draw`] at the end of a failure that names the layer.
 pub fn refusal(failure: &str) -> Option<&str> {
     let why = failure.rsplit_once(": ").map_or(failure, |(_, why)| why);
@@ -104,10 +116,7 @@ fn ask(
     if held.as_ref().is_some_and(enough) {
         return Ok(());
     }
-    if !traces(device) {
-        return Err("3D needs a graphics card with hardware ray tracing, and Powermove found none".into());
-    }
-    tried(&device.adapter_info(), std::env::var_os("PM_3D_ANY_CARD").is_some_and(|v| v == "1"))?;
+    card(device)?;
     let mut shared = ROOM.lock().unwrap();
     let room = shared.upgrade();
     if !room.as_ref().is_some_and(enough) {
