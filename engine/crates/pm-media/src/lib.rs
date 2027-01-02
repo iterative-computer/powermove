@@ -25,6 +25,8 @@ pub mod cache;
 pub mod clip;
 pub mod dav1d;
 pub mod decode;
+#[cfg(not(target_os = "macos"))]
+pub mod encode;
 pub mod elsewhere;
 pub mod error;
 pub mod facts;

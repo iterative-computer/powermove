@@ -22,6 +22,12 @@ pub trait Sink {
     fn video_owned(&mut self, index: u64, input: EncoderInput) -> Result<(), Error> {
         self.video(index, &input)
     }
+    /// A Linux movie going to a hardware encoder can take compact
+    /// GPU-converted planes. Test sinks and software encoders keep the CPU reference.
+    #[cfg(all(feature = "engine", target_os = "linux"))]
+    fn compact_readback(&self) -> bool {
+        false
+    }
     /// Cloneable handle to a `CVPixelBufferPool` when the sink accepts
     /// GPU-written zero-copy `CVPixelBuffer`s directly (macOS VideoToolbox).
     #[cfg(all(feature = "engine", target_os = "macos"))]
