@@ -122,6 +122,47 @@ fn a_blurred_object_leaves_no_slit_where_the_layers_have_effects() {
     assert!(all.iter().all(|a| a.2 < 0.2), "{all:?}");
 }
 
+/// A mask, a matte or a blend mode gives a layer a target of its own just like
+/// an effect. None of these changes the picture by itself.
+#[test]
+fn a_blurred_object_leaves_no_slit_beside_a_mask_a_matte_or_a_blend_mode() {
+    let value = |v: Value| json!({"v":v,"kf":[],"expr":null});
+    let (w, h) = (SIZE.0, SIZE.1);
+    let order = ["card", "floor", "world"];
+    let mut all = Vec::new();
+    for way in [Way::Viewer, Way::Still, Way::Video] {
+        let plain = render(&scene(&order, false, false, |_, _| {}), way);
+        for kind in ["mask", "matte", "blend mode"] {
+            let mut project = scene(&order, false, false, |id, layer| match (kind, id) {
+                ("mask", "card") => layer["masks"] = json!([{"id":"m","shape":"rect","mode":"add","on":true,"p":{
+                    "x":value(json!(w / 2)),"y":value(json!(h / 2)),"w":value(json!(w * 2)),"h":value(json!(h * 2)),
+                    "rotation":value(json!(0)),"feather":value(json!(0))}}]),
+                ("matte", "card") => {
+                    layer["matteSource"] = json!("matte");
+                    layer["matteMode"] = value(json!("alpha"));
+                }
+                // Under the sky is black.
+                ("blend mode", "world") => layer["blend"] = json!("screen"),
+                _ => {}
+            });
+            if kind == "matte" {
+                let transform: serde_json::Map<_, _> = [("position.x", 0.), ("position.y", 0.), ("anchor.x", 0.), ("anchor.y", 0.),
+                    ("scale.x", 100.), ("scale.y", 100.), ("rotation", 0.), ("opacity", 100.)]
+                    .map(|(name, v)| (name.to_owned(), value(json!(v)))).into_iter().collect();
+                project["comps"]["c"]["layers"].as_array_mut().unwrap().push(json!({"id":"matte","type":"solid","name":"matte","from":0,"dur":1,
+                    "on":true,"p":transform,"fx":[],"masks":[],"d":{"w":w,"h":h,"color":"#FFFFFF"}}));
+            }
+            let drawn = render(&project, way);
+            keep(&format!("beside-{kind}-{way:?}-plain"), &plain);
+            keep(&format!("beside-{kind}-{way:?}-drawn"), &drawn);
+            let off = apart(&plain, &drawn);
+            eprintln!("beside a {kind}, {way:?}: {off:.3}");
+            all.push((kind, way, off));
+        }
+    }
+    assert!(all.iter().all(|a| a.2 < 0.2), "{all:?}");
+}
+
 /// The sky drawn over what stands before it: a video draws it whole, and it is
 /// seen only as far as nothing covers it. The three ways agree, whatever the
 /// outline is of.

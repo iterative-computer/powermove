@@ -1540,6 +1540,9 @@ impl Exec<'_> {
             return;
         };
         let moments = level.moments();
+        if moments.is_none() && !level.effects {
+            return;
+        }
         let layers = moments.as_ref().map_or(&level.layers, |moments| &moments[0]);
         let Some(objects) = layers.iter().map(exposure::traced).collect::<Option<Vec<_>>>() else {
             return;
@@ -1554,7 +1557,7 @@ impl Exec<'_> {
         else {
             return;
         };
-        let sky = kinds.iter().position(|kind| *kind == Picture::Sky);
+        let sky = kinds.iter().position(|kind| *kind == Picture::Sky && level.effects);
         let moments = moments.filter(|_| kinds.contains(&Picture::Divided)).unwrap_or_default();
         if moments.is_empty() && sky.is_none() {
             return;

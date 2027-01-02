@@ -163,12 +163,15 @@ pub(crate) fn expose(draws: &[Draw]) -> Option<(usize, Draw)> {
     ))
 }
 
-/// A level whose Studio layers an effect keeps from being one picture.
+/// A level whose Studio layers are several pictures, as one has a target of its
+/// own: for an effect, a mask, a matte or a blend mode.
 pub(crate) struct Level {
     /// From the bottom: where the draws of each picture start and how many they
     /// are, and which of `layers` it holds.
     pub pictures: Vec<(usize, usize, Range<usize>)>,
     pub layers: Vec<Draw>,
+    /// One of them has an effect.
+    pub effects: bool,
 }
 
 /// What draws a picture of `draws`, out of its node if it has one.
@@ -198,18 +201,10 @@ pub(crate) fn traced(draw: &Draw) -> Option<&super::Object3dPlan> {
     }
 }
 
-/// The Studio layers of `draws` where one of them has an effect and they are
-/// several pictures.
+/// The Studio layers of `draws` where they are several pictures.
 pub(crate) fn level(draws: &[Draw]) -> Option<Level> {
-    let has_effects = |draw: &Draw| {
-        matches!(&draw.content, Content::Composite(node)
-            if matches!(&**node, Node::Layer(n) if n.effects.is_some() && n.content.iter().any(|d| traced(d).is_some())))
-    };
-    if !draws.iter().any(has_effects) {
-        return None;
-    }
-    let mut level = Level { pictures: Vec::new(), layers: Vec::new() };
-    let mut plain = false;
+    let mut level = Level { pictures: Vec::new(), layers: Vec::new(), effects: false };
+    let (mut plain, mut apart) = (false, false);
     for (at, draw) in draws.iter().enumerate() {
         let inner = alone(draw);
         if traced(inner.unwrap_or(draw)).is_none() {
@@ -217,6 +212,8 @@ pub(crate) fn level(draws: &[Draw]) -> Option<Level> {
             continue;
         }
         level.layers.push(inner.unwrap_or(draw).clone());
+        apart |= inner.is_some();
+        level.effects |= matches!(&draw.content, Content::Composite(node) if matches!(&**node, Node::Layer(n) if n.effects.is_some()));
         let end = level.layers.len();
         match level.pictures.last_mut().filter(|_| plain && inner.is_none()) {
             Some((_, covered, held)) => {
@@ -228,7 +225,7 @@ pub(crate) fn level(draws: &[Draw]) -> Option<Level> {
         plain = inner.is_none();
     }
     let together = level.layers.iter().all(|draw| draw.matrix == level.layers[0].matrix);
-    (together && level.pictures.len() > 1).then_some(level)
+    (together && apart && level.pictures.len() > 1).then_some(level)
 }
 
 impl Level {
@@ -456,11 +453,12 @@ mod tests {
     }
 
     #[test]
-    fn only_blur_beside_an_effect_needs_moments() {
+    fn only_blur_beside_a_layer_of_its_own_needs_moments() {
         let (ball, wall) = (|| blur("ball", &[90, 110]), || layer("wall", 100, 1.));
         let moments = |draws: &[Draw]| level(draws).map(|l| l.moments().is_some());
         assert_eq!(moments(&[ball(), wall()]), None);
-        assert_eq!(moments(&[apart(ball(), false), wall()]), None);
+        assert_eq!(moments(&[apart(ball(), false), wall()]), Some(true));
+        assert_eq!(moments(&[apart(layer("ball", 100, 1.), false), wall()]), Some(false));
         assert_eq!(moments(&[apart(ball(), true)]), None);
         assert_eq!(moments(&[apart(layer("ball", 100, 1.), true), wall()]), Some(false));
         assert_eq!(moments(&[apart(ball(), true), layer("wall", 100, 0.5)]), Some(false));
