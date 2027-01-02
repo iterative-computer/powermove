@@ -11,7 +11,7 @@ publish.workspace = true
 default = ["system", "level2"]
 # The native font registry (CoreText on macOS, Fontconfig on Linux). Off for `pm-wasm`, which
 # answers registry queries from answers and subsets main serves.
-system = ["dep:fontique"]
+system = ["dep:fontique", "dep:yeslogic-fontconfig-sys"]
 # Level 2 layout on Parley.
 level2 = ["dep:parley", "dep:parlance"]
 # The corpus tool (`pm-text-corpus`): fixtures, comparisons, WASM exports.
@@ -47,6 +47,8 @@ pm-color = { path = "../pm-color", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fontique = { version = "0.12", optional = true }
+# The one fontique links, asked what its answer depends on.
+yeslogic-fontconfig-sys = { version = "6", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 memmap2 = "0.9"

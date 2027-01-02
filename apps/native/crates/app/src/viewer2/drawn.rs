@@ -3,8 +3,8 @@
 use super::*;
 use gpui::{
     App, Bounds, DevicePixels, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Render, Size, Styled as _, TitlebarOptions, WeakEntity, Window,
-    WindowBounds, WindowHandle, WindowOptions, canvas, div, prelude::*, px, size,
+    ParentElement as _, Pixels, Render, Size, Styled as _, Task, TitlebarOptions, WeakEntity,
+    Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, prelude::*, px, size,
 };
 use pm_engine_service::{
     Output, Viewer,
@@ -56,6 +56,7 @@ impl Popout {
             second: second.clone(),
             shown: None,
             asked: false,
+            wake: None,
             focus: cx.focus_handle(),
         };
         let options = WindowOptions::new()
@@ -114,6 +115,8 @@ struct Picture {
     shown: Option<ScreenPicture>,
     /// A frame is asked for.
     asked: bool,
+    /// Asks for one when the next picture may be taken.
+    wake: Option<Task<()>>,
     focus: FocusHandle,
 }
 impl Picture {
@@ -143,8 +146,12 @@ impl Picture {
         if fits != self.output.get() || self.second.missed() {
             let _ = self.controller.update(cx, |v, _| v.options_applied());
         }
-        let context = gpui_wgpu::WgpuContextHandle::from_window(window);
-        if let Some(new) = context.and_then(|context| self.second.picture(context.device()))
+        let Some(context) = gpui_wgpu::WgpuContextHandle::from_window(window) else { return };
+        // A window on a new device can't paint the one it had.
+        if self.shown.as_ref().is_some_and(|old| old.device != *context.device()) {
+            self.shown = None;
+        }
+        if let Some(new) = self.second.picture(context.device())
             && Some((new.output.width, new.output.height))
                 == self.output.get().map(|o| (o.width, o.height))
             && self.shown.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.texture, &new.texture))
@@ -152,9 +159,14 @@ impl Picture {
             self.shown = Some(new);
             cx.notify();
         }
-        if self.second.waits() {
-            self.ask(window, cx);
-        }
+        // A frame asked for now would come before the picture's time or, as
+        // nothing is drawn meanwhile, well after it.
+        self.wake = self.second.next_in().map(|wait| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update_in(cx, |this, window, cx| this.ask(window, cx));
+            })
+        });
     }
     fn paint(&mut self, place: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let scale = window.scale_factor();

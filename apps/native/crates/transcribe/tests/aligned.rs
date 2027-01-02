@@ -3,6 +3,7 @@
 //! - `downloads_land_checked`: downloads the entries named in
 //!   `PM_REAL_DOWNLOAD` (comma-separated ids, e.g. `wav2vec2-base-960h`)
 //!   from Hugging Face into a scratch store and checks each file's SHA-256.
+//!   Set `PM_TRANSCRIBE_RUNTIME` to load the downloaded aligner.
 //! - `aligned_words_start_on_their_sound`: a speech model
 //!   (`PM_TRANSCRIBE_MODEL`, with `PM_TRANSCRIBE_RUNTIME`) through the app's
 //!   pipeline with the aligner (`PM_ALIGNER`) on spoken words after silence.
@@ -34,7 +35,8 @@ fn downloads_land_checked() {
         assert_eq!(store.status()["models"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap()["state"], "ready");
         if id == "wav2vec2-base-960h" {
             let file = store.aligner_file().unwrap();
-            Aligner::load(&file).expect("the downloaded aligner loads");
+            let runtime = Runtime::load(&PathBuf::from(std::env::var_os("PM_TRANSCRIBE_RUNTIME").unwrap())).unwrap();
+            Aligner::load(&runtime, &file, true).expect("the downloaded aligner loads");
         }
         store.remove(id).unwrap();
     }
@@ -64,7 +66,7 @@ fn aligned_words_start_on_their_sound() {
     let var = |n: &str| PathBuf::from(std::env::var_os(n).unwrap_or_else(|| panic!("set {n}")));
     let runtime = Runtime::load(&var("PM_TRANSCRIBE_RUNTIME")).unwrap();
     let mut model = runtime.model(&var("PM_TRANSCRIBE_MODEL"), 4).unwrap();
-    let aligner = Aligner::load(&var("PM_ALIGNER")).unwrap();
+    let aligner = Aligner::load(&runtime, &var("PM_ALIGNER"), false).unwrap();
     // 1.5 s of silence, a sentence, 2 s of silence, another.
     let mut audio = vec![0f32; 24_000];
     audio.extend(common::say("Um, so the quick brown fox jumps over the lazy dog."));

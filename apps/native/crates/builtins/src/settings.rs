@@ -1615,11 +1615,8 @@ pub(crate) fn cloud_rows(cloud: &Value) -> Vec<Value> {
     account["target"] = json!(identity);
     account["action"] = json!("account.sign-out");
     account["actionLabel"] = json!("Sign Out");
-    // Its sheet is the Mac's so far.
-    if cfg!(target_os = "macos") {
-        account["secondaryAction"] = json!("account.picture");
-        account["secondaryActionLabel"] = json!("Change Picture…");
-    }
+    account["secondaryAction"] = json!("account.picture");
+    account["secondaryActionLabel"] = json!("Change Picture…");
     if identity != email {
         account["detail"] = json!(email);
     }

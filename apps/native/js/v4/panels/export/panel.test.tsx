@@ -1517,6 +1517,19 @@ test("off the Mac nothing speaks of a Mac", async () => {
   await f.root.dispose();
 });
 
+test("a small 4K processor target warns about file size beside Quality", async () => {
+  const s = initial();
+  s.options.quality = "draft";
+  Object.assign(s.project!, { width: 3840, height: 2160, note: "4K files can be much larger." });
+  s.capabilities.mp4 = {
+    available: true, noHevc: true, needsOpenH264: true,
+    processorMbps: { high: 24, max: 60 },
+  };
+  const f = await mounted(s);
+  expect([...f.root.host.nodes.values()].some((n) => n.textContent === s.project!.note)).toBe(true);
+  await f.root.dispose();
+});
+
 test("the processor codec has its own control and Cisco credit", async () => {
   const s = initial();
   s.openH264 = true;

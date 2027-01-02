@@ -1603,6 +1603,9 @@ fn unanswered(c: &Entity<Controller>, window: &Window, cx: &App) -> Result<()> {
     uncovered(c, cx)?;
     match pm_shell::menu_open(window) {
         true => Err(Error::invalid("A menu is open over the panel. It waits for the person; use run_command instead.")),
+        false if c.read(cx).host.borrow().versions_open() => Err(Error::invalid(
+            "What would be pushed or pulled, the branches or the project history is open. It waits for the person.",
+        )),
         false => Ok(()),
     }
 }

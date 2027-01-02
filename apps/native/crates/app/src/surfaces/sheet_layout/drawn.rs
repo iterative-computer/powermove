@@ -3,6 +3,7 @@
 //! the person changes is written back here before anybody hears of it.
 use super::*;
 use pm_kernel::error::local;
+use pm_shell::avatar::Avatar;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 /// A control by what it is and what it shows. Its look is the kit's.
@@ -20,6 +21,8 @@ pub enum Control {
     /// Several lines on a card of their own: source text, or prose.
     Editor { value: String, lines: usize, code: bool },
     Button { title: String, symbol: Option<(&'static str, bool)>, default: bool, cancel: bool },
+    /// One of several pictures by their names, `across` in a row.
+    Pictures { all: Vec<(String, Avatar)>, across: usize, chosen: Option<usize> },
 }
 impl Control {
     /// What a field holds.
@@ -67,7 +70,7 @@ pub enum Unit {
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     /// Whose row it is, before the title.
-    pub picture: Option<pm_shell::avatar::Avatar>,
+    pub picture: Option<Avatar>,
     /// Empty where the control is its own title (a radio).
     pub title: String,
     /// Under the title, by their place in `Model::words`.
@@ -91,6 +94,9 @@ pub enum Item {
     Editor(String),
     /// Code to read, each line in its colour, so many of them at a time.
     Reader { label: String, text: Vec<(String, u32)>, lines: usize },
+    /// A large picture over the choice `under` it, as wide as that, and the
+    /// choice `beside` both: each picture `side` large, `apart` from it.
+    Pictures { large: Option<Avatar>, under: String, beside: String, side: f32, apart: f32 },
 }
 /// A canvas on a card of its own before the rows, over its proportions.
 #[derive(Clone, Debug)]
@@ -278,7 +284,7 @@ impl Sheet {
         model.write(|m| m.words[at].swatch = Some((before.into(), swatch)));
     }
     /// Somebody's picture before the last row's title.
-    pub fn picture(&mut self, of: &pm_shell::avatar::Avatar) {
+    pub fn picture(&mut self, of: &Avatar) {
         self.model.write(|m| {
             if let Some(Item::Row(row)) = m.items.last_mut() {
                 row.picture = Some(of.clone());
@@ -304,6 +310,14 @@ impl Sheet {
     }
     fn row(&self, row: Row) {
         self.model.write(|m| m.items.push(Item::Row(row)));
+    }
+    /// Two choices of pictures, the first beside the second and a large one
+    /// over that: their ids, names and how many are in a row.
+    pub fn pictures(&mut self, [beside, under]: [(&str, &str, usize); 2], [side, apart]: [f32; 2]) {
+        for (id, label, across) in [beside, under] {
+            self.part(id, label, Control::Pictures { all: vec![], across, chosen: None }, true);
+        }
+        self.model.write(|m| m.items.push(Item::Pictures { large: None, under: under.0.into(), beside: beside.0.into(), side, apart }));
     }
     /// A row that says something and has no control.
     pub fn fact(&mut self, label: &str, value: &str) {

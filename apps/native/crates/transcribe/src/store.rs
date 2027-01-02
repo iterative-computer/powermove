@@ -800,7 +800,7 @@ impl Store {
             .spawn(move || {
                 let outcome = store.fetch(&model, &received, &cancel);
                 #[cfg(target_os = "linux")]
-                let installed = outcome.is_ok() && !model.is_aligner();
+                let installed = outcome.is_ok();
                 let mut state = store.state.lock().unwrap();
                 state.downloads.remove(&model.id);
                 let mut next = None;
@@ -1387,7 +1387,12 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let (model, dir) = store.active().unwrap();
-            assert_eq!(*INSTALLED.lock().unwrap(), [dir.join(&model.files[0].name)]);
+            for _ in 0..100 {
+                if INSTALLED.lock().unwrap().len() == 2 { break }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let expected = [dir.join(&model.files[0].name), store.aligner_file().unwrap()];
+            assert_eq!(*INSTALLED.lock().unwrap(), expected);
         }
         // The aligner's own landing brings nothing more.
         assert!(store.state.lock().unwrap().downloads.is_empty());

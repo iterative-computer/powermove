@@ -813,24 +813,12 @@ impl Controller {
                 crate::comments::CommentsSurface::new(kernel, project.clone(), tokens.clone(), host.clone())
             });
             let editor = cx.entity().downgrade();
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (editor, host, tokens);
-                self.builtins.natives.views.borrow_mut().insert("viewer.comments".into(), comments.clone().into());
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let clients = cx.new(|cx| crate::review::notes::LinkNotes::new(editor, host, comments.clone(), tokens, cx));
-                self.builtins
-                    .natives
-                    .views
-                    .borrow_mut()
-                    .insert("viewer.comments".into(), clients.clone().into());
-                let switch = cx.new(|cx| crate::review::notes::Switch::new(clients.clone(), cx));
-                self.builtins.natives.views.borrow_mut().insert(crate::review::notes::SWITCH.into(), switch.clone().into());
-                self.builtins.client_switch = Some(switch);
-                self.builtins.link_notes = Some(clients);
-            }
+            let clients = cx.new(|cx| crate::review::notes::LinkNotes::new(editor, host, comments.clone(), tokens, cx));
+            self.builtins.natives.views.borrow_mut().insert("viewer.comments".into(), clients.clone().into());
+            let switch = cx.new(|cx| crate::review::notes::Switch::new(clients.clone(), cx));
+            self.builtins.natives.views.borrow_mut().insert(crate::review::notes::SWITCH.into(), switch.clone().into());
+            self.builtins.client_switch = Some(switch);
+            self.builtins.link_notes = Some(clients);
             comments.update(cx, |c, cx| c.refresh(cx));
             self.builtins.comments = Some(comments);
             let host: Rc<dyn crate::gizmo::Host> =
