@@ -2382,13 +2382,15 @@ impl Backend {
         let width = n("w", 1920.) as u32;
         let height = n("h", 1080.) as u32;
         let fps = n("fps", 30.);
-        let name = root
-            .get("name")
-            .and_then(|n| match n.kind() {
+        let facts = self.native.facts.clone();
+        let draft = &facts["exportDraft"];
+        let draft = (draft["id"].as_str() == Some(p.project.as_str())).then_some(draft);
+        let name = draft.and_then(|d| d["name"].as_str()).map(str::to_owned).or_else(|| {
+            root.get("name").and_then(|n| match n.kind() {
                 pm_model::NodeKind::String(s) => Some(s.to_string_lossy()),
                 _ => None,
             })
-            .unwrap_or_default();
+        }).unwrap_or_default();
         if self.native.export.is_null() {
             let fields = self.fields(&json!([
                 "format",
@@ -2465,6 +2467,9 @@ impl Backend {
                 options = fresh;
             }
             self.native.export = json!({"version":1,"sequence":1,"project":null,"options":options,"bindings":fields,"presets":[],"capabilities":{},"run":{"phase":"idle"}});
+            if let Some(chosen) = draft.map(|d| &d["destination"]).filter(|d| d.is_object()) {
+                self.native.export["destination"] = chosen.clone();
+            }
         }
         #[cfg(target_os = "linux")]
         {

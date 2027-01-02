@@ -179,7 +179,8 @@ pub fn builtin_panel(id: &str) -> Option<&'static BuiltinPanel> {
 }
 /// App facts only the app's own panels show: the account, the sign-ins, this
 /// Mac's settings and folders, and where its projects are.
-const PRIVATE_FACTS: [&str; 10] = [
+const PRIVATE_FACTS: [&str; 11] = [
+    "exportDraft",
     "cloud",
     "workspaces",
     "provider",

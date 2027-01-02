@@ -1380,6 +1380,34 @@ fn a_card_that_refuses_3d_leaves_the_export_sheet_with_just_the_flat_estimate() 
 }
 
 #[test]
+fn export_follows_the_project_title_and_keeps_a_chosen_filename() {
+    let actor = actor();
+    let identity = pm_surface::host_api::Identity {
+        realm: "export".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "export", false).unwrap();
+    let title = |name: &str| json!({"exportDraft":{"id":"synthetic","name":name}});
+    backend.native.facts = title("Untitled").into();
+    assert_eq!(backend.export_snapshot().unwrap()["project"]["name"], "Untitled");
+    backend.native.facts = title("Holiday film").into();
+    let saved = backend.export_snapshot().unwrap();
+    assert_eq!(saved["project"]["name"], "Holiday film");
+    assert!(saved.get("destination").is_none());
+
+    let chosen = json!({"format":"mp4","path":"/Exports/My cut.mp4"});
+    backend.native.export["destination"] = chosen.clone();
+    let mut renamed = title("Holiday film 2");
+    renamed["exportDraft"]["destination"] = chosen.clone();
+    backend.native.facts = renamed.into();
+    assert_eq!(backend.export_snapshot().unwrap()["destination"], chosen);
+    // A parked sheet mounts again with no previous projection.
+    backend.native.export = Value::Null;
+    assert_eq!(backend.export_snapshot().unwrap()["destination"], chosen);
+}
+
+#[test]
 fn the_export_sheet_opens_on_the_projects_output() {
     let actor = actor();
     let kernel = actor.handle();

@@ -280,6 +280,21 @@ impl AgentExport {
     }
 }
 impl Controller {
+    /// The name in the title bar, including the first save of an untitled project.
+    fn export_title(&self) -> String {
+        crate::library_surface::model::shown_name(&self.project_name(), self.path.as_deref())
+    }
+
+    /// A reopened sheet starts with a fresh panel. Restore the same choice
+    /// that Export will use, without carrying it across documents.
+    pub(crate) fn export_draft(&self) -> Value {
+        let Some(p) = &self.published else { return Value::Null };
+        let chosen = self.builtins.export_destination.as_ref()
+            .filter(|d| d.document == p.snapshot.doc_id)
+            .map(|d| json!({"format":d.format, "path":d.path.to_string_lossy()}));
+        json!({"id":p.project, "name":self.export_title(), "destination":chosen})
+    }
+
     pub fn choose_builtin_export_destination(&mut self, options: Value, cx: &mut Context<Self>) {
         let Some(runtime) = self.builtins.runtime.clone() else { return; };
         let Some(p) = self.published.clone() else { return; };
@@ -288,8 +303,7 @@ impl Controller {
             _ => { let _ = runtime.observe_export_destination(Value::Null); return; }
         };
         let document = p.snapshot.doc_id;
-        let filename = format!("{}.{}", p.snapshot.root().and_then(|r| r.get("name"))
-            .and_then(crate::node_string).unwrap_or("Untitled"), typed.format.extension());
+        let filename = format!("{}.{}", self.export_title(), typed.format.extension());
         let profile = self.profile.clone();
         let project_path = self.path.clone();
         let project = p.project.clone();
@@ -398,15 +412,7 @@ impl Controller {
         }
         let without_offline = saved.as_ref().is_some_and(|f| f.without_offline)
             || self.builtins.export_without_offline.contains(&p.project);
-        let filename = format!(
-            "{}.{}",
-            p.snapshot
-                .root()
-                .and_then(|r| r.get("name"))
-                .and_then(crate::node_string)
-                .unwrap_or("Untitled"),
-            typed.format.extension()
-        );
+        let filename = format!("{}.{}", self.export_title(), typed.format.extension());
         let chosen = if saved.is_none() {
             self.builtins.export_destination.as_mut()
                 .filter(|d| d.document == p.snapshot.doc_id && d.format == typed.format)

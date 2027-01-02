@@ -1400,6 +1400,9 @@ impl Controller {
             .map(|gizmo| gizmo.read(cx).vector_facts(editing_points))
             .unwrap_or_default();
         let mut facts = facts;
+        if self.builtins.opening_windows.contains("export") || self.builtins.windows.contains_key("export") {
+            facts["exportDraft"] = self.export_draft();
+        }
         #[cfg(target_os = "linux")]
         if self.engine.refuses_3d() {
             facts["studioRefused"] = json!(true);
