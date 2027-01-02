@@ -2,7 +2,7 @@
 use core::mem;
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     ffi::c_void,
     io::Write,
     os::fd::AsFd,
@@ -21,7 +21,7 @@ use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
-    Proxy,
+    Connection, Proxy,
     protocol::{wl_callback, wl_output, wl_seat, wl_shm, wl_surface},
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport;
@@ -38,7 +38,7 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
-use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
+use crate::linux::wayland::{client::OriginSeen, display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, ExternalDragPayload, GpuSpecs,
@@ -48,7 +48,7 @@ use gpui::{
     WindowControls, WindowDecorations, WindowKind, WindowParams,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
-    px, size,
+    point, px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
@@ -102,6 +102,32 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+/// Powermove: how far the window's start on its surface moved in frames the
+/// compositor doesn't have yet. Until it has them, it says where the pointer is
+/// by the frame before.
+#[derive(Default)]
+struct OriginMoves {
+    drawn: Point<Pixels>,
+    sent: VecDeque<Point<Pixels>>,
+}
+
+impl OriginMoves {
+    /// What a place the compositor gives now lacks.
+    fn ahead(&self) -> Point<Pixels> {
+        self.sent.iter().fold(self.drawn, |sum, by| sum + *by)
+    }
+
+    /// A frame went to the compositor: whether it has to confirm a move.
+    fn send(&mut self) -> bool {
+        let by = mem::take(&mut self.drawn);
+        let moved = by != Point::default();
+        if moved {
+            self.sent.push_back(by);
+        }
+        moved
+    }
+}
+
 pub struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
@@ -149,6 +175,7 @@ pub struct WaylandWindowState {
     /// The size a window about to show was asked for, without its shadow,
     /// until the first configure says whether there is one.
     asked_size: Option<Size<Pixels>>,
+    origin_moves: OriginMoves,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
     icon: Option<Arc<ImageBuffer<Rgba<u8>, Vec<u8>>>>,
     generated_icons: Vec<FileDescriptor>,
@@ -701,6 +728,7 @@ impl WaylandWindowState {
             window_controls: WindowControls::default(),
             client_inset: None,
             asked_size: Some(options.bounds.size),
+            origin_moves: OriginMoves::default(),
             accesskit_adapter: None,
         };
         window.fit_drawable();
@@ -878,6 +906,33 @@ mod presentation_state_tests {
         assert!(!PresentationState::Presented.requires_presentation());
         assert!(PresentationState::RetryBeforeFirstPresent.requires_presentation());
         assert!(PresentationState::RetryAfterPresent.requires_presentation());
+    }
+}
+
+#[cfg(test)]
+mod origin_moves_tests {
+    use super::{OriginMoves, point, px};
+
+    /// A window maximized as it opens: the pointer's place was on its way while
+    /// the frame without a shadow was drawn.
+    #[test]
+    fn a_place_counts_from_the_frame_the_compositor_has() {
+        let (none, gone) = (point(px(0.), px(0.)), point(px(-40.), px(-40.)));
+        let mut moves = OriginMoves::default();
+        assert!(!moves.send());
+        moves.drawn += gone;
+        assert_eq!(moves.ahead(), gone);
+        assert!(moves.send());
+        assert!(!moves.send());
+        assert_eq!(moves.ahead(), gone);
+        // Back to its own size before that was confirmed.
+        moves.drawn += none - gone;
+        assert_eq!(moves.ahead(), none);
+        assert!(moves.send());
+        moves.sent.pop_front();
+        assert_eq!(moves.ahead(), none - gone);
+        moves.sent.pop_front();
+        assert_eq!(moves.ahead(), none);
     }
 }
 
@@ -1146,6 +1201,15 @@ impl WaylandWindowStatePtr {
         }
 
         self.frame_loop.set(FrameLoop::Parked);
+    }
+
+    /// Where the pointer is, by the frame drawn last.
+    pub fn pointer_place(&self, x: f64, y: f64) -> Point<Pixels> {
+        point(px(x as f32), px(y as f32)) + self.state.borrow().origin_moves.ahead()
+    }
+
+    pub fn origin_seen(&self) {
+        self.state.borrow_mut().origin_moves.sent.pop_front();
     }
 
     pub fn frame_callback_fired(&self) {
@@ -2289,6 +2353,12 @@ impl PlatformWindow for WaylandWindow {
         }
         state.trim_picture(true);
         if state.renderer.draw(scene) {
+            if state.origin_moves.send()
+                && let Some(backend) = state.surface.backend().upgrade()
+            {
+                let seen = OriginSeen(state.surface.id());
+                Connection::from_backend(backend).display().sync(&state.globals.qh, seen);
+            }
             state.presentation = PresentationState::Presented;
             self.0.frame_loop.set(FrameLoop::AwaitingCallback);
         } else {
@@ -2455,7 +2525,10 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn surface_origin_moved(&self, by: Point<Pixels>) {
-        let client = self.borrow().client.get_client();
+        let mut state = self.borrow_mut();
+        state.origin_moves.drawn += by;
+        let client = state.client.get_client();
+        drop(state);
         client.borrow_mut().surface_origin_moved(&self.0, by);
     }
 

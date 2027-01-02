@@ -1514,6 +1514,26 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
     }
 }
 
+/// The compositor has the frame that moved this surface's origin.
+pub(super) struct OriginSeen(pub(super) ObjectId);
+
+impl Dispatch<WlCallback, OriginSeen> for WaylandClientStatePtr {
+    fn event(
+        state: &mut WaylandClientStatePtr,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        OriginSeen(surface_id): &OriginSeen,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = state.get_client();
+        let window = get_window(&mut client.borrow_mut(), surface_id);
+        if let Some(window) = window {
+            window.origin_seen();
+        }
+    }
+}
+
 pub(crate) fn get_window(
     state: &mut RefMut<WaylandClientState>,
     surface_id: &ObjectId,
@@ -2167,12 +2187,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 surface_y,
                 ..
             } => {
-                let position = point(px(surface_x as f32), px(surface_y as f32));
+                let window = get_window(&mut state, &surface.id());
+                let position = window.as_ref().map_or_else(
+                    || point(px(surface_x as f32), px(surface_y as f32)),
+                    |window| window.pointer_place(surface_x, surface_y),
+                );
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
 
-                if let Some(window) = get_window(&mut state, &surface.id()) {
+                if let Some(window) = window {
                     state.mouse_focused_window = Some(window.clone());
 
                     if state.enter_token.is_some() {
@@ -2226,10 +2250,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 surface_y,
                 ..
             } => {
-                if state.mouse_focused_window.is_none() {
+                let Some(focused) = &state.mouse_focused_window else {
                     return;
-                }
-                state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
+                };
+                let position = focused.pointer_place(surface_x, surface_y);
+                state.mouse_location = Some(position);
                 state.restore_cursor_after_hide();
                 let kinetic_input = state.kinetic_scroll.cancel();
 
