@@ -1644,13 +1644,16 @@ impl Controller {
         }
         // A thread of another composition opens there.
         if let Some(panel) = panel {
-            let hidden = self
-                .shell
-                .as_ref()
-                .and_then(|shell| shell.upgrade())
-                .is_some_and(|shell| shell.read(cx).region(&panel).is_none());
-            if action == "open" && hidden {
-                self.host.borrow().send_command(&format!("panel:show:{panel}"), vec![]);
+            if action == "open"
+                && let Some(shell) = self.shell.as_ref().and_then(|shell| shell.upgrade())
+            {
+                let host = self.host.clone();
+                // The shell runs this command: it is read after its update.
+                cx.defer(move |cx| {
+                    if shell.read(cx).region(&panel).is_none() {
+                        host.borrow().send_command(&format!("panel:show:{panel}"), vec![]);
+                    }
+                });
             }
         } else if action == "open"
             && let Some(comp) = self.published.as_ref().and_then(|p| {
