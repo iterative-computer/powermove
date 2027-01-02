@@ -659,7 +659,7 @@ pub fn capabilities(
             let plan = pm_export::render::plan_export_with(&job, &probe_check)
                 .map_err(|e| e.to_string())?;
             use pm_export::CardLacks::{Encoder, Hevc, TenBit};
-            match pm_export::OutputSink::new(&plan.spec) {
+            match pm_export::OutputSink::check(&plan.spec, stopped) {
                 // A previous recording may have loaded the codec here.
                 #[cfg(target_os = "linux")]
                 Ok(pm_export::OutputSink::Movie(sink)) => {

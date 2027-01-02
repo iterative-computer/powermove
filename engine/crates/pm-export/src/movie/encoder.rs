@@ -129,7 +129,15 @@ impl Encoder {
         self.backend
     }
 
-    pub fn new(spec: &ExportSpec, prepare: Option<&Prepare>) -> Result<Self, Error> {
+    /// `stopped` is asked before each encoder is opened.
+    pub fn new(
+        spec: &ExportSpec,
+        prepare: Option<&Prepare>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        if stopped() {
+            return Err(Error::Cancelled);
+        }
         if cfg!(feature = "lossless") {
             return Self::open(spec, Backend::Ffv1);
         }
@@ -140,15 +148,17 @@ impl Encoder {
             choices.skip_hardware();
         } else if prefer_p5(spec)
             && Self::check_speed(spec, Backend::Nvenc, Preset::P5).is_ok()
+            && !stopped()
             && let Ok(encoder) = Self::with_preset(spec, Backend::Nvenc, Preset::P5)
         {
             return Ok(encoder);
         }
-        if let Some(encoder) = Self::select(spec, choices, prepare)? {
+        if let Some(encoder) = Self::select(spec, choices, prepare, stopped)? {
             return Ok(encoder);
         }
         memory?;
-        Err(Error::Card(lacks(spec)))
+        let lacks = lacks(spec, stopped);
+        if stopped() { Err(Error::Cancelled) } else { Err(Error::Card(lacks)) }
     }
 
     pub fn retry(&mut self, spec: &ExportSpec, prepare: Option<&Prepare>) -> Result<bool, Error> {
@@ -164,7 +174,7 @@ impl Encoder {
         if preset != Preset::P5 {
             choices.find(|&backend| backend == previous);
         }
-        match Self::select(spec, choices, prepare)? {
+        match Self::select(spec, choices, prepare, &|| false)? {
             Some(next) => {
                 *self = next;
                 Ok(true)
@@ -177,8 +187,12 @@ impl Encoder {
         spec: &ExportSpec,
         mut choices: Encoders,
         prepare: Option<&Prepare>,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<Option<Self>, Error> {
-        while let Some(backend) = Self::next(spec, &mut choices) {
+        while let Some(backend) = Self::next(spec, &mut choices, stopped) {
+            if stopped() {
+                return Err(Error::Cancelled);
+            }
             if backend == Backend::OpenH264 {
                 return Self::software(spec, prepare).map(Some);
             }
@@ -186,11 +200,17 @@ impl Encoder {
                 return Ok(Some(encoder));
             }
         }
-        Ok(None)
+        if stopped() { Err(Error::Cancelled) } else { Ok(None) }
     }
 
-    pub(super) fn next(spec: &ExportSpec, choices: &mut Encoders) -> Option<Backend> {
-        while let Some(backend) = choices.next() {
+    pub(super) fn next(
+        spec: &ExportSpec,
+        choices: &mut Encoders,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<Backend> {
+        while !stopped()
+            && let Some(backend) = choices.next()
+        {
             if !backend.hardware() {
                 return Some(backend);
             }
@@ -613,12 +633,12 @@ pub fn room(spec: &ExportSpec, available: Option<u64>) -> Result<(), Error> {
 
 /// What kept the card from opening an encoder for `spec`: smaller and
 /// simpler ones are tried until one opens.
-fn lacks(spec: &ExportSpec) -> CardLacks {
+fn lacks(spec: &ExportSpec, stopped: &dyn Fn() -> bool) -> CardLacks {
     let opens = |codec| {
         let mut small = spec.clone();
         (small.width, small.height, small.codec) = (640, 360, codec);
         // This diagnostic asks only what hardware can do.
-        Encoder::select(&small, Encoders::hardware_only(), None).is_ok_and(|e| e.is_some())
+        Encoder::select(&small, Encoders::hardware_only(), None, stopped).is_ok_and(|e| e.is_some())
     };
     let bitrate_bps = 4_000_000;
     let hevc = Codec::Hevc {

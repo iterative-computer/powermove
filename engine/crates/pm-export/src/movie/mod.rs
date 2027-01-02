@@ -49,7 +49,7 @@ pub fn next_for_copy(
             ten_bit: true,
         };
     }
-    encoder::Encoder::next(&spec, choices)
+    encoder::Encoder::next(&spec, choices, &|| false)
 }
 
 /// The sink of a movie off the Mac.
@@ -71,7 +71,12 @@ pub struct MovieSink {
 
 impl MovieSink {
     pub fn new(spec: &ExportSpec) -> Result<Self, Error> {
-        Self::open(spec, None)
+        Self::open(spec, None, &|| false)
+    }
+
+    /// For a check: see [`OutputSink::check`](crate::OutputSink::check).
+    pub fn check(spec: &ExportSpec, stopped: &dyn Fn() -> bool) -> Result<Self, Error> {
+        Self::open(spec, None, stopped)
     }
 
     /// A recording in the app has its own cancellation and progress.
@@ -80,10 +85,14 @@ impl MovieSink {
         spec: &ExportSpec,
         prepare: impl Fn() -> Result<(), Error> + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        Self::open(spec, Some(Box::new(prepare)))
+        Self::open(spec, Some(Box::new(prepare)), &|| false)
     }
 
-    fn open(spec: &ExportSpec, prepare: Option<encoder::Prepare>) -> Result<Self, Error> {
+    fn open(
+        spec: &ExportSpec,
+        prepare: Option<encoder::Prepare>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
         spec.validate()?;
         let refused = match spec.codec {
             Codec::H264 { .. } | Codec::Hevc { .. } if spec.alpha != AlphaOutput::None => {
@@ -101,7 +110,7 @@ impl MovieSink {
             return Err(Error::MacOnly(what));
         }
         pm_media::ff::init();
-        let encoder = encoder::Encoder::new(spec, prepare.as_ref())?;
+        let encoder = encoder::Encoder::new(spec, prepare.as_ref(), stopped)?;
         let mut sink = Self::with_encoder(spec, encoder)?;
         sink.prepare = prepare;
         Ok(sink)

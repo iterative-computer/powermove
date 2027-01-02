@@ -452,6 +452,23 @@ fn a_webm_passes_the_check() {
     assert_eq!(dir.names().len(), 2);
 }
 
+/// A check called off before its first encoder opens none, whatever the card.
+#[test]
+fn a_check_that_was_called_off_opens_no_encoder() {
+    let dir = Scratch::new("called-off");
+    for mut spec in [h264(), hevc()] {
+        spec.destination = dir.0.join("film");
+        let asked = std::cell::Cell::new(0);
+        let stopped = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert!(matches!(crate::OutputSink::check(&spec, &stopped), Err(Error::Cancelled)));
+        assert_eq!(asked.get(), 1, "it went on after the first question");
+        assert_eq!(dir.names(), [""; 0]);
+    }
+}
+
 /// A machine with only a processor still has H.264. Test every encoder that
 /// opens here, including the ones behind the preferred one.
 #[cfg(not(feature = "lossless"))]
@@ -502,7 +519,7 @@ fn every_movie_encoder_passes_the_same_check() {
             println!("{backend:?} {name}: {} bytes, {}", made.report.bytes, made.report.codec);
             keep(&spec.destination);
         }
-        match (first, Encoder::new(&spec, None)) {
+        match (first, Encoder::new(&spec, None, &|| false)) {
             (Some(hardware), Ok(encoder)) => assert_eq!(encoder.hardware(), hardware),
             (None, Err(Error::NeedsOpenH264)) if h264 => (),
             (None, Err(Error::Card(_))) if !h264 => (),
@@ -658,7 +675,7 @@ fn a_lossless_movie_holds_the_very_frames() {
             destination: dir.0.join(name),
             ..spec
         };
-        let _ = Encoder::new(&spec, None).unwrap();
+        let _ = Encoder::new(&spec, None, &|| false).unwrap();
         let mut export = export(spec.clone()).unwrap();
         let given = frames(&spec);
         for input in &given {
