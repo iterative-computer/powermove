@@ -13,7 +13,7 @@ mod played;
 mod still;
 pub use still::cut_out_still;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -795,6 +795,7 @@ fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cutout::reason;
 
     #[test]
     fn a_failed_cutout_says_why_in_a_sentence() {
