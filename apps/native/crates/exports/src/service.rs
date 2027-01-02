@@ -5,6 +5,7 @@ use crate::{
     Error, ExportChild, ExportJobs, FrozenProject, Pending, Result, VideoExportRequest,
     VideoOptions, captions, export_file_name,
     project::{composition_snapshot, document_json},
+    request::write_text,
 };
 use pm_kernel::Published;
 use serde_json::{Map, Value, json};
@@ -259,7 +260,7 @@ impl Service {
         let replace = options.get("replace") == Some(&json!(true));
         let path = folder.join(export_file_name(folder, &name, format, replace));
         let text = result["text"].as_str().unwrap_or_default().to_owned();
-        std::fs::write(&path, text.as_bytes())?;
+        write_text(&path, &text, replace)?;
         result["path"] = json!(path);
         result["bytes"] = json!(text.len());
         if let Some(result) = result.as_object_mut() {

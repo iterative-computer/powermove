@@ -5,13 +5,12 @@ import { encodeCommit, encodeLoose, encodeTree, hashObject, sha256Hex } from '@p
 import { extensions, moderationLog, objectLeases, refs, releaseObjects, releases, reports, repos } from '../src/db/schema';
 import { createApp } from '../src/app';
 import { RULES } from '../src/abuse';
-import { ICON_MAX_SIDE, storeIcon } from '../src/objects/icon';
+import { ICON_MAX_SIDE, readIcon } from '../src/objects/icon';
 import { presentShas } from '../src/objects/presence';
 import { withData } from './db';
 import { makeEnv } from './env';
 import { seedAdmin } from './helpers';
 import { files, iconPng, publisher, publishRequest, uploadTree, v4Files } from './publish-fixture';
-import { FakeR2 } from './r2';
 const txt = (s: string) => new TextEncoder().encode(s);
 test('rejects a reserved extension slug at publish', () =>
   withData(async data => {
@@ -418,11 +417,9 @@ test('icon is content addressed and served with bounded cache', () =>
     expect((await app.request(listing.iconUrl, { headers: a.headers }, env)).status).toBe(404);
   }));
 test('an icon is a PNG whose first chunk is a standard header with no side over 1024 pixels', async () => {
-  const bucket = new FakeR2(), stored = async () => (await bucket.list()).objects.length;
   for (const accepted of [iconPng(), iconPng(1, 1), iconPng(ICON_MAX_SIDE, ICON_MAX_SIDE), iconPng(64, 64, { depth: 1, colour: 0 }), iconPng(64, 64, { interlace: 1 })]) {
-    expect(await storeIcon(bucket, accepted)).toMatch(/^[a-f0-9]{64}\.png$/);
+    expect((await readIcon(accepted))?.key).toMatch(/^[a-f0-9]{64}\.png$/);
   }
-  const kept = await stored();
   const refused = [
     iconPng(ICON_MAX_SIDE + 1, 64), iconPng(64, ICON_MAX_SIDE + 1), iconPng(16384, 16384, { depth: 1, colour: 0 }), iconPng(0, 64), iconPng(64, 0),
     iconPng(0xffffffff, 0xffffffff), iconPng(64, 64, { type: 'IDAT' }), iconPng(64, 64, { length: 12 }), iconPng(64, 64, { colour: 5 }),
@@ -431,9 +428,8 @@ test('an icon is a PNG whose first chunk is a standard header with no side over 
     btoa(String.fromCharCode(137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0)), btoa(atob(iconPng()).slice(0, 32)),
   ];
   for (const icon of refused) {
-    await expect(storeIcon(bucket, icon)).rejects.toMatchObject({ body: { error: 'bad_request', detail: 'invalid PNG' } });
+    await expect(readIcon(icon)).rejects.toMatchObject({ body: { error: 'bad_request', detail: 'invalid PNG' } });
   }
-  expect(await stored()).toBe(kept);
 });
 test('an icon is stored when its publish commits, not when the commit fails', () =>
   withData(async (data) => {

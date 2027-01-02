@@ -132,9 +132,15 @@ impl MovieSink {
         })
     }
 
+    /// `error`, or that the file met the largest its drive can hold.
+    fn outgrown(&self, error: Error) -> Error {
+        crate::atomic::outgrown(self.output.temp_path()).unwrap_or(error)
+    }
+
     fn complete(mut self, cancel: &AtomicBool) -> Result<Delivered, Error> {
         let muxer = &mut self.muxer;
-        self.encoder.finish(|packet, unit| muxer.video(packet, unit)).map_err(stopped)?;
+        let ended = self.encoder.finish(|packet, unit| muxer.video(packet, unit));
+        ended.map_err(|e| self.outgrown(stopped(e)))?;
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -144,7 +150,7 @@ impl MovieSink {
         if let Some(light) = light {
             self.spec.tags = self.spec.tags.with_content_light(light);
         }
-        let sound = self.muxer.finish(self.spec.tags.hdr_metadata())?;
+        let sound = self.muxer.finish(self.spec.tags.hdr_metadata()).map_err(|e| self.outgrown(e))?;
         let temp = self.output.temp_path();
         let (mut report, problems) =
             examine(temp, &self.spec, self.evidence, sound, cancel, &self.checked)?;
@@ -226,11 +232,11 @@ impl Sink for MovieSink {
                         self.output.temp_path(), &self.spec, self.encoder.parameters(),
                     )?;
                 }
-                Err(error) => return Err(stopped(error)),
+                Err(error) => return Err(self.outgrown(stopped(error))),
             }
         }
         if let Some(audio) = self.leading_audio.take() && !audio.is_empty() {
-            self.muxer.sound(&audio)?;
+            self.audio(&audio)?;
         }
         Ok(())
     }
@@ -240,7 +246,7 @@ impl Sink for MovieSink {
             audio.extend_from_slice(interleaved);
             return Ok(());
         }
-        self.muxer.sound(interleaved)
+        self.muxer.sound(interleaved).map_err(|e| self.outgrown(e))
     }
 
     fn count_checked(&mut self, checked: Arc<AtomicU64>) {

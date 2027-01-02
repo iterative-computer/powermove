@@ -230,6 +230,8 @@ pub struct McpSession {
     /// its next session works there, whichever window is in front by then.
     opened: Option<String>,
     aero_revision: Option<u64>,
+    /// The record of what the file about to be imported was cut out of.
+    cut_out_of: Option<Value>,
     /// While a script runs: when its time is up. Its calls wait at most
     /// until then, and nothing it asked for lands after.
     script_deadline: Option<std::time::Instant>,
@@ -436,6 +438,7 @@ impl McpSession {
             aero_project: None,
             opened: None,
             aero_revision: None,
+            cut_out_of: None,
             aero_captions: false,
             rolled_back: false,
             script_deadline: None,
@@ -2220,6 +2223,7 @@ impl McpSession {
                     writer: self.writer,
                     sequence: args["sequence"]["fps"].as_f64(),
                     svg,
+                    cut_out_of: self.cut_out_of.take(),
                 })?;
                 // Media Undo is separate from run grouping, like manage_media.
                 session.external_actions = true;

@@ -7,6 +7,8 @@
 // the same lamps. All but their difference cancels. surface-grain.wgsl adds it to
 // the denoised picture. Follows trace.wgsl; the points are the same in every
 // pixel and frame, so what they miss stays still.
+// Light from around is not in this: where it is most of the light, the share of
+// the lamps in the picture is small, and so is what the relief adds to it.
 @group(2) @binding(0) var<storage, read_write> relief: array<vec4u>;
 override grooves: bool = false;
 // The sign of the last half float marks a pixel with grooves.
@@ -306,12 +308,17 @@ fn light_relief(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invoca
       let points = select(most, max(most / 4u, 1u), part <= DIM * whole);
       let lamp = light_at(i);
       var hidden = false;
+      var reaches = vec3f(1.);
       for (var k = 0u; k < points; k++) {
         let s = sample_light_proposal(lamp, p, fract((f32(k * moments + P.dims.z) + .5) * vec2f(.75487767, .56984029)), aim);
         if (s.pdf <= 0. || dot(ng, s.dir) <= 0.) { continue; }
-        if (k % 4u == 0u) { hidden = lamp_hidden(p, s); }
-        if (hidden) { continue; }
-        let light = s.radiance / (s.pdf * f32(points));
+        if (k % 4u == 0u) {
+          hidden = lamp_hidden(p, s);
+          // A lamp outside a room does not light the relief of its walls.
+          if (!hidden) { reaches = lamp_visibility(lamp, p, s.dir, s.dist); }
+        }
+        if (hidden || all(reaches <= vec3f(0.))) { continue; }
+        let light = s.radiance * reaches / (s.pdf * f32(points));
         if (dot(n, s.dir) > 0.) { gain += light * eval_reflect_pdf(m, lobes, n, v, s.dir).total; }
         if (dot(flat_n, s.dir) > 0.) {
           let e = light * eval_reflect_pdf(m, flat_lobes, flat_n, v, s.dir).total;

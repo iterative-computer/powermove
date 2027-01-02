@@ -65,10 +65,13 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_layers(json!([]))
+    }
+    fn with_layers(layers: Value) -> Self {
         let root = tempfile::tempdir().unwrap();
         let actor = KernelActor::spawn(KernelConfig::default());
         let kernel = actor.handle();
-        let project = json!({"id": PROJECT, "name": "Film", "w": 1920, "h": 1080, "fps": 30, "dur": 10, "layers": []});
+        let project = json!({"id": PROJECT, "name": "Film", "w": 1920, "h": 1080, "fps": 30, "dur": 10, "layers": layers});
         kernel
             .open(PROJECT, OpenSource::Untitled(pm_exports::project::model(&project)))
             .wait()
@@ -161,6 +164,89 @@ fn a_project_file_is_written_beside_the_one_there() {
     assert_eq!(done["path"], json!(path.with_file_name("Film 2.pmv")));
     assert_eq!(done["bytes"], json!("the project".len()));
     assert_eq!(fs::read_to_string(&path).unwrap(), "someone's project");
+}
+
+/// A captions layer with one cue, and what `folder`'s export archive holds.
+fn captions(text: &str) -> Value {
+    json!([{"id": "cc", "type": "captions", "name": "Captions", "on": true, "from": 0, "dur": 10,
+        "d": {"cues": [{"id": "1", "start": 0, "end": 2, "text": text}]}}])
+}
+fn archived(folder: &Path) -> Vec<String> {
+    fs::read_dir(folder.join(".powermove-export-archive")).map_or_else(
+        |_| vec![],
+        |files| files.map(|file| fs::read_to_string(file.unwrap().path()).unwrap()).collect(),
+    )
+}
+
+/// Caption files an extension or an agent writes: a file already there stays
+/// unless told to replace it, and then the old one goes to the archive.
+#[test]
+fn a_replaced_caption_file_is_archived() {
+    let f = Fixture::with_layers(captions("New words"));
+    let by_extension = f.desktop();
+    let extension = |replace: bool| {
+        let path = by_extension.join("Film.srt");
+        f.start(json!({"replace": replace}), Some(path)).unwrap()["path"].clone()
+    };
+    let by_agent = f.root.path().join("agent");
+    let document = json!({"layers": captions("New words")});
+    let agent = |replace: bool| {
+        let args = json!({"layerId": "cc", "path": "Film.srt", "replace": replace});
+        pm_exports::captions::export(&document, &args, f.child.as_ref(), &by_agent).unwrap()["path"].clone()
+    };
+    for (folder, export) in
+        [(&by_extension, &extension as &dyn Fn(bool) -> Value), (&by_agent, &agent)]
+    {
+        fs::create_dir_all(folder).unwrap();
+        let film = folder.join("Film.srt");
+        fs::write(&film, "corrected by hand").unwrap();
+        assert_eq!(export(false), json!(folder.join("Film 2.srt")));
+        assert_eq!(fs::read_to_string(&film).unwrap(), "corrected by hand");
+        assert!(archived(folder).is_empty());
+        assert_eq!(export(true), json!(film));
+        assert!(fs::read_to_string(&film).unwrap().contains("New words"));
+        assert_eq!(archived(folder), ["corrected by hand"], "{}", folder.display());
+    }
+}
+
+/// Captions with nothing to show are still a file, if an empty one.
+#[test]
+fn captions_without_words_are_written_empty() {
+    let f = Fixture::with_layers(captions(""));
+    let path = f.desktop().join("Film.srt");
+    fs::write(&path, "earlier").unwrap();
+    f.start(json!({"replace": true}), Some(path.clone())).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    assert_eq!(archived(&f.desktop()), ["earlier"]);
+}
+
+/// Every stem of an export is a file of its own, whatever its track is called.
+#[test]
+fn stems_never_share_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let long = "a".repeat(130);
+    for replace in [false, true] {
+        let taken = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir_in(root.path()).unwrap();
+        fs::write(out.path().join("Film - Voice.wav"), "earlier").unwrap();
+        let stem = |name: &str| {
+            let file = pm_exports::stem_file_name(out.path(), name, "wav", replace, taken.path()).unwrap();
+            assert!(replace || !out.path().join(&file).exists(), "{file}");
+            file
+        };
+        let names = [
+            "Film - Voice", "Film - voice", "Film - Voice", "Film - Caf\u{e9}", "Film - Cafe\u{301}",
+            &long, &long, &long,
+        ];
+        let files: std::collections::HashSet<_> = names.iter().map(|name| stem(name)).collect();
+        assert_eq!(files.len(), names.len(), "{files:?}");
+        // Written only now, as an export's files are: the disk keeps them apart too.
+        for file in &files {
+            fs::write(out.path().join(file), "stem").unwrap();
+        }
+        let there = fs::read_dir(out.path()).unwrap().count();
+        assert_eq!(there, names.len() + usize::from(!replace));
+    }
 }
 
 /// A project that closed, or another opened in its place, exports nothing.

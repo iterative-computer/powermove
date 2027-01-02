@@ -40,7 +40,7 @@ windows-manifest = ["dep:embed-resource"]
 profiler = ["dep:hdrhistogram"]
 stacker = ["dep:stacksafe"]
 embedded-assets = ["dep:rust-embed"]
-hot-patching = ["dep:dioxus-devtools", "dep:subsecond"]
+hot-patching = ["dep:dioxus-devtools", "dep:subsecond", "dep:memmap2", "dep:object"]
 image-default-formats = ["image/default-formats"]
 
 [lib]
@@ -136,6 +136,8 @@ core-text = "21"
 font-kit = { version = "0.14.1-zed", package = "zed-font-kit", optional = true }
 foreign-types = "0.5"
 log.workspace = true
+memmap2 = { version = "0.9", optional = true }
+object = { version = "0.40", default-features = false, features = ["macho", "read_core", "std"], optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-metal = { version = "0.3", optional = true }
 

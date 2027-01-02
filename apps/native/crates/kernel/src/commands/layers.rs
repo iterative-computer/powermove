@@ -948,6 +948,67 @@ pub(super) fn plan_start(
     ))])
 }
 
+fn static_eq(l: &Value, key: &str, expected: f64) -> bool {
+    let Some(prop) = l.get("p").and_then(|p| p.get(key)) else {
+        return true;
+    };
+    if prop.get("expr").is_some_and(Value::is_truthy) {
+        return false;
+    }
+    if prop
+        .get("kf")
+        .and_then(Value::as_array)
+        .is_some_and(|k| !k.is_empty())
+    {
+        return false;
+    }
+    prop.get("v")
+        .and_then(Value::as_f64)
+        .is_none_or(|v| (v - expected).abs() < 1e-6)
+}
+
+/// When a camera sees a linked text plane from behind, enabling 3D can
+/// mirror the glyphs. Orient the plane once at the playhead, leaving its
+/// planar rotation, scale (including intentional mirrors) and animation alone.
+fn linked_text_orientation(
+    scope: &mut pm_eval::Scope<'_, '_>,
+    index: usize,
+    time: f64,
+) -> pm_eval::JsResult<Option<f64>> {
+    let layer = &scope.layers()[index];
+    if scope
+        .group_ancestors(layer)?
+        .iter()
+        .any(|g| pm_eval::node::truthy(g.get("threeD")))
+    {
+        return Ok(None); // Already projected through a 3D group.
+    }
+    let [a, b, c, d, ..] = scope.world_matrix(layer, time)?;
+    let m = scope.plane_matrix(layer, time, false)?;
+    let ax = scope.num(layer, "anchor.x", time)?;
+    let ay = scope.num(layer, "anchor.y", time)?;
+    if m[2] * ax + m[5] * ay + m[8] <= 1e-6 {
+        return Ok(None);
+    }
+    // Projected X and Y tangents at the anchor, up to a common positive factor.
+    let (x, y) = pm_eval::space3d::project_point(&m, ax, ay);
+    let (xx, xy) = (m[0] - x * m[2], m[1] - y * m[2]);
+    let (yx, yy) = (m[3] - x * m[5], m[4] - y * m[5]);
+    let det = xx * yy - xy * yx;
+    if det.abs() < 1e-10 || (a * d - b * c) * det >= 0. {
+        return Ok(None);
+    }
+    // A half turn about local X restores handedness. Map the original
+    // baseline back through the projection, then through local scale/skew,
+    // to recover its bearing even for rotated text.
+    let u = (yy * a - yx * b) / det;
+    let v = (xx * b - xy * a) / det;
+    let ratio = scope.num(layer, "scale.y", time)? / scope.num(layer, "scale.x", time)?;
+    let skew = scope.num(layer, "skew", time)?.to_radians().tan();
+    let angle = (v * ratio).atan2(u + v * ratio * skew).to_degrees();
+    Ok(angle.is_finite().then_some(angle))
+}
+
 /// `setLayer(command)` with `policyCommand`'s lock rule.
 fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), CommandError> {
     let (loc, layer) = cx.layer(layer_id)?;
@@ -1120,29 +1181,38 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
             }
         }
         cx.set(at("threeD"), Value::Bool(three_d))?;
+        if three_d
+            && layer_type == "text"
+            && !values::flag(&layer, "threeD")
+            && values::text(&layer, "parent").is_some_and(|id| !id.is_empty())
+            && [
+                "rotation.x",
+                "rotation.y",
+                "orientation.x",
+                "orientation.y",
+                "orientation.z",
+            ]
+            .iter()
+            .all(|key| static_eq(&layer, key, 0.))
+        {
+            let angle = cx.kernel(comp.as_deref(), |edit| {
+                edit.read(|scope| linked_text_orientation(scope, loc.index, p.time))
+            })?;
+            if let Some(angle) = angle {
+                for (key, degrees) in [("orientation.x", 180.), ("orientation.z", angle)] {
+                    if degrees.abs() > 1e-8 {
+                        let mut path = at("p");
+                        path.extend([key.into(), "v".into()]);
+                        cx.set(path, n(degrees))?;
+                    }
+                }
+            }
+        }
         // When enabling 3D on a group whose Z pivot is still untouched at 0,
         // center anchor.z and position.z on its 3D children's depth midpoint
         // (an exact identity transform when rotation.x/y == 0 and scale.z == 100)
         // so 3D rotation orbits cleanly around the group's children.
         if three_d && layer_type == "group" {
-            let static_eq = |l: &Value, key: &str, expected: f64| -> bool {
-                let Some(prop) = l.get("p").and_then(|p| p.get(key)) else {
-                    return true;
-                };
-                if prop.get("expr").is_some_and(Value::is_truthy) {
-                    return false;
-                }
-                if prop
-                    .get("kf")
-                    .and_then(Value::as_array)
-                    .is_some_and(|k| !k.is_empty())
-                {
-                    return false;
-                }
-                prop.get("v")
-                    .and_then(Value::as_f64)
-                    .is_none_or(|v| (v - expected).abs() < 1e-6)
-            };
             let untouched_z = static_eq(&layer, "anchor.z", 0.0)
                 && static_eq(&layer, "position.z", 0.0)
                 && static_eq(&layer, "rotation.x", 0.0)
@@ -1252,61 +1322,22 @@ fn set_parent(cx: &mut Cx<'_>, layer_id: &str, change: &ParentChange) -> Result<
     if current == change.parent.as_deref() {
         return Ok(());
     }
-    if let Some(pidx) = parent_index
+    // Only the child is rebased. The link records the parent's units when they
+    // differ, so the parent keeps its channels, 2D/3D state and place.
+    // The one thing ever written to a parent is the removal of a stale mark:
+    // linking a 3D object used to call a null placed in pixels a 3D one, which
+    // only misplaces its gizmo (`in_scene_units` already sees through it).
+    if let Some(parent) = parent_index.map(|i| &layers[i])
         && is_studio_3d_layer(&layer)
-        && values::text(&layers[pidx], "type") == Some("null")
+        && values::text(parent, "type") == Some("null")
+        && values::flag(parent, "threeD")
+        && parent.get("d").is_some_and(|d| values::flag(d, "studio3d"))
     {
-        let parent_layer = &layers[pidx];
-        let parent_id = values::text(parent_layer, "id").unwrap_or_default();
-        let (ploc, _) = cx.layer(parent_id)?;
-        let mut transform = parent_layer
-            .get("p")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let mut changed_p = false;
-        for (path, default) in CHANNELS_3D.into_iter().chain(PLANAR_CHANNELS) {
-            if !transform.contains_key(path) {
-                transform.insert(path, property(n(default)));
-                changed_p = true;
-            }
-        }
-        // A null nobody has placed yet becomes a 3D null at the scene's
-        // origin. One that has been moved or already carries layers stays in
-        // pixels, where its gizmo and other children are, and the link
-        // converts (`pose::link`).
-        let (w, h) = comp_dimensions(cx, comp.as_deref());
-        let in_scene = pm_eval::parenting::in_scene_units(cx.layer_node(&ploc)?);
-        let unplaced = !in_scene && is_unplaced_null(parent_layer, &layers, w, h);
-        if unplaced {
-            set_channel_number(&mut transform, "position.x", 0.0);
-            set_channel_number(&mut transform, "position.y", 0.0);
-            set_channel_number(&mut transform, "position.z", 0.0);
-            set_channel_number(&mut transform, "anchor.x", 0.0);
-            set_channel_number(&mut transform, "anchor.y", 0.0);
-            set_channel_number(&mut transform, "anchor.z", 0.0);
-            changed_p = true;
-        }
-        if changed_p {
-            let mut p_path = ploc.path();
-            p_path.push("p".into());
-            cx.replace(p_path, Value::Object(transform))?;
-        }
-        if !values::flag(parent_layer, "threeD") {
-            let mut td_path = ploc.path();
-            td_path.push("threeD".into());
-            cx.set(td_path, Value::Bool(true))?;
-        }
-        let marked = parent_layer
-            .get("d")
-            .and_then(|d| d.get("studio3d"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        if marked != (in_scene || unplaced) {
-            let mut d_path = ploc.path();
-            d_path.push("d".into());
-            d_path.push("studio3d".into());
-            cx.set(d_path, Value::Bool(!marked))?;
+        let (ploc, _) = cx.layer(values::text(parent, "id").unwrap_or_default())?;
+        if !pm_eval::parenting::in_scene_units(cx.layer_node(&ploc)?) {
+            let mut path = ploc.path();
+            path.extend(["d".into(), "studio3d".into()]);
+            cx.set(path, Value::Bool(false))?;
         }
     }
     let time = values::finite(change.time, "time")?;
@@ -1418,50 +1449,6 @@ fn set_channel_number(transform: &mut Map, key: &str, value: f64) {
     } else {
         transform.insert(key, property(n(value)));
     }
-}
-
-/// True when a null still sits where it was made, at the middle of the frame
-/// (`(w/2, h/2, 0)` with anchor `(50, 50, 0)`) or at the scene's origin (all
-/// zero), has no keyframes or expressions on position/anchor, and has no
-/// parent or children yet.
-fn is_unplaced_null(layer: &Value, layers: &[Value], w: f64, h: f64) -> bool {
-    let id = values::text(layer, "id").unwrap_or_default();
-    if values::text(layer, "parent").is_some_and(|p| !p.is_empty()) {
-        return false;
-    }
-    if layers
-        .iter()
-        .any(|other| values::text(other, "parent") == Some(id))
-    {
-        return false;
-    }
-    let Some(p) = layer.get("p") else {
-        return false;
-    };
-    let check = |key: &str, expected: f64| -> bool {
-        let Some(ch) = p.get(key) else {
-            return expected == 0.0;
-        };
-        let val = ch.get("v").and_then(Value::as_f64).unwrap_or(f64::NAN);
-        let has_kf = ch
-            .get("kf")
-            .and_then(Value::as_array)
-            .is_some_and(|kf| !kf.is_empty());
-        let has_expr = ch
-            .get("expr")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        !has_kf && !has_expr && (val - expected).abs() < 1e-6
-    };
-    let at = |x: f64, y: f64, anchor: f64| {
-        check("position.x", x)
-            && check("position.y", y)
-            && check("position.z", 0.0)
-            && check("anchor.x", anchor)
-            && check("anchor.y", anchor)
-            && check("anchor.z", 0.0)
-    };
-    at(w / 2.0, h / 2.0, 50.0) || at(0.0, 0.0, 0.0)
 }
 
 /// `addLayer(command)`.

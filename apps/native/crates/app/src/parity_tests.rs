@@ -568,6 +568,16 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     // A video that carries its soundtrack.
     desk.select(&["v"]);
     let video = labels(&menu(&desk, "v", 1.));
+    // Only pictures have a subject to cut out.
+    assert_eq!(video[8..10], ["Pre-compose…", "Cut Out Subject"]);
+    let off = || crate::layer_commands::disabled(Some(&desk.published()), &desk.layers());
+    assert!(!off().contains("cutOutSubject"));
+    desk.select(&["v", "a"]);
+    assert!(!labels(&menu(&desk, "v", 1.)).contains(&"Cut Out Subject".to_owned()));
+    assert!(!off().contains("cutOutSubject"), "the menu bar's takes the clips among them");
+    desk.select(&["a"]);
+    assert!(off().contains("cutOutSubject"));
+    desk.select(&["v"]);
     let at = video
         .iter()
         .position(|l| l == "Mute Audio")

@@ -87,6 +87,13 @@
       "breakpoints": true
     },
     {
+      "idx": 12,
+      "version": "7",
+      "when": 1798000000000,
+      "tag": "0012_publisher_profiles",
+      "breakpoints": true
+    },
+    {
       "idx": 13,
       "version": "7",
       "when": 1798112686086,

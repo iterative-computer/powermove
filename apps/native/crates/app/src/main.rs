@@ -111,6 +111,7 @@ mod insets;
 mod overlays;
 mod captions_panel;
 mod cut_review;
+mod cutout;
 mod see_changes;
 mod transcript_panel;
 #[cfg(test)]

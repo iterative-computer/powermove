@@ -6,6 +6,7 @@ use anyhow::{Context, Result as AnyResult};
 use pm_cloud_client::wire::renders::RenderFailure;
 use pm_engine_service::jobs::{ExportHandle, ExportRequest, JobSession};
 use pm_engine_service::project_fonts::JobFontSet;
+use pm_export::atomic::AtomicOutput;
 use pm_kernel::media_archive::Archive;
 use pm_kernel::{KernelHandle, Published};
 use pm_mcp::{
@@ -1475,6 +1476,13 @@ fn failed(error: impl std::fmt::Display) -> Error {
         backing: Some("pm-engine-service".into()),
     }
 }
+fn export_cancelled() -> Error {
+    Error {
+        code: "export_cancelled".into(),
+        message: "Export cancelled.".into(),
+        backing: None,
+    }
+}
 /// A finished export's file and what the person is told with it.
 fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
     let status = handle.wait().map_err(failed)?;
@@ -1539,13 +1547,18 @@ impl EngineJobs {
         );
         let cache = pm_audio::SourceCache::new(64 << 20, 0);
         let document = published.snapshot.document.clone();
-        // One file from one graph: a wav, or a wav made into AAC.
-        let write = |graph: pm_audio::MixGraph, out: &std::path::Path| -> Result<u64> {
-            let wav = if m4a {
-                out.with_file_name(format!(".{}.wav", out.file_stem().unwrap_or_default().to_string_lossy()))
-            } else {
-                out.to_path_buf()
-            };
+        let overwrite = pm_mcp::services::overwrite(options.replace);
+        // Out of sight: the sound AAC is made from, and the names this export
+        // has given its files.
+        std::fs::create_dir_all(self.cache.as_path())?;
+        let scratch = tempfile::tempdir_in(self.cache.as_path())?;
+        let taken = scratch.path().join("names");
+        std::fs::create_dir(&taken)?;
+        // One file from one graph, a wav or a wav made into AAC, beside its
+        // place until every file is ready.
+        let write = |graph: pm_audio::MixGraph, out: &std::path::Path| -> Result<(AtomicOutput, u64)> {
+            let output = AtomicOutput::new(out, overwrite, None).map_err(failed)?;
+            let wav = if m4a { scratch.path().join("sound.wav") } else { output.temp_path().to_path_buf() };
             let mut mixer = pm_audio::Mixer::new(
                 pm_audio::MixFormat::stereo(RATE),
                 document.clone(),
@@ -1567,16 +1580,15 @@ impl EngineJobs {
                 let made = std::process::Command::new("/usr/bin/afconvert")
                     .args(["-f", "m4af", "-d", "aac", "-b", &(kbps * 1000).to_string()])
                     .arg(&wav)
-                    .arg(out)
+                    .arg(output.temp_path())
                     .output();
-                let _ = std::fs::remove_file(&wav);
                 match made {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => return Err(failed(format!("AAC encoding failed: {}", String::from_utf8_lossy(&o.stderr).trim()))),
                     Err(e) => return Err(failed(format!("AAC encoding failed: {e}"))),
                 }
             }
-            Ok(clipped)
+            Ok((output, clipped))
         };
         let result = (|| -> Result<pm_mcp::services::VideoDelivered> {
             let graph = pm_audio::MixGraph::build(&document, &comp_id, &mut pm_eval::Evaluator::new(), &cache, &resolver)
@@ -1586,13 +1598,16 @@ impl EngineJobs {
                 .iter()
                 .map(|(layer, _, why)| format!("{layer} is silent in the file: {why}"))
                 .collect();
-            let mix = request.directory.join(pm_mcp::services::export_file_name(&request.directory, &name, ext, options.replace));
-            let clipped = write(graph.clone(), &mix)?;
+            let file = pm_mcp::services::export_file_name(&request.directory, &name, ext, options.replace);
+            pm_mcp::services::take_name(&taken, &file)?;
+            let mix = request.directory.join(file);
+            let (output, clipped) = write(graph.clone(), &mix)?;
+            let mut outputs = vec![output];
             if clipped > 0 {
                 notes.push(format!("{clipped} samples clipped: lower the mix or turn on the limiter (pm.audio.mixLoudness)."));
             }
             if options.stems {
-                let mut stems = vec![];
+                let mut stems: Vec<PathBuf> = vec![];
                 for strip in &graph.strips {
                     let voices: Vec<_> = graph.voices.iter().filter(|v| &v.strip == strip).cloned().collect();
                     if voices.is_empty() {
@@ -1615,17 +1630,24 @@ impl EngineJobs {
                         _ => track,
                     };
                     let alone = pm_audio::MixGraph { voices, master: 1., limit: None, ..graph.clone() };
-                    let path = request.directory.join(pm_mcp::services::export_file_name(
+                    let file = pm_mcp::services::stem_file_name(
                         &request.directory,
                         &format!("{name} - {track}"),
                         ext,
                         options.replace,
-                    ));
-                    write(alone, &path)?;
-                    stems.push(path.display().to_string());
+                        &taken,
+                    )?;
+                    let path = request.directory.join(file);
+                    outputs.push(write(alone, &path)?.0);
+                    stems.push(path);
                 }
+                let stems: Vec<_> = stems.iter().map(|path| path.display().to_string()).collect();
                 notes.push(format!("Stems: {}", stems.join(" | ")));
             }
+            if request.cancel.load(Ordering::Acquire) {
+                return Err(export_cancelled());
+            }
+            pm_export::atomic::commit_all(outputs).map_err(failed)?;
             Ok(pm_mcp::services::VideoDelivered {
                 path: mix,
                 size: None,
@@ -1644,11 +1666,7 @@ impl EngineJobs {
 impl ExportChild for EngineJobs {
     fn video(&self, request: &VideoExportRequest) -> Result<pm_mcp::services::VideoDelivered> {
         let frozen = &request.snapshot;
-        let cancelled = || Error {
-            code: "export_cancelled".into(),
-            message: "Export cancelled.".into(),
-            backing: None,
-        };
+        let cancelled = export_cancelled;
         if request.cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(cancelled());
         }
@@ -1766,7 +1784,7 @@ impl ExportChild for EngineJobs {
             .or_else(|| project["name"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "Untitled".into());
         let replace = request.options.replace;
-        // A jpeg still is written as png beside it, then converted.
+        // A jpeg still is drawn as png, then converted.
         let jpeg = request.options.format == "jpeg";
         let animation = request.options.format == "gif";
         let sequence = request.options.format == "png-sequence";
@@ -1787,38 +1805,39 @@ impl ExportChild for EngineJobs {
                 "“{shown}” is already there, and a folder is never replaced: give the image sequence another name."
             )));
         }
-        // A gif's frames are drawn out of sight first.
-        let frames_of_gif = animation
+        let out = request.directory.join(&shown);
+        // What a gif or a jpeg is made from is drawn out of sight first.
+        let scratch = (animation || jpeg)
             .then(|| {
                 std::fs::create_dir_all(self.cache.as_path())?;
                 tempfile::tempdir_in(self.cache.as_path())
             })
             .transpose()?;
-        let destination = match &frames_of_gif {
-            Some(folder) => folder.path().join("frame"),
-            None if jpeg => request.directory.join(format!(".{}.png", shown.trim_end_matches(".jpg"))),
-            None => request.directory.join(&shown),
+        let destination = match &scratch {
+            Some(folder) => folder.path().join(if jpeg { "still.png" } else { "frame" }),
+            None => out.clone(),
         };
-        // Caption files beside the video, as a person's export writes them.
+        // Caption files beside the video, as a person's export writes them;
+        // a gif or a jpeg has none.
         let sidecar = match options.captions_sidecar.as_str() {
             "srt" => Some(pm_captions::CaptionFormat::Srt),
             "vtt" => Some(pm_captions::CaptionFormat::Vtt),
             _ => None,
         };
         let sidecars = sidecar
-            .filter(|_| plan.captions > 0)
+            .filter(|_| plan.captions > 0 && scratch.is_none())
             .map(|format| {
                 crate::export_coordinator::sidecar_files(
                     &published,
                     &options.range,
                     format,
-                    &destination,
+                    &out,
                 )
             })
             .unwrap_or_default();
         // Told before the encode: nothing already there is replaced unless
         // the agent asked to.
-        let existing = crate::export_coordinator::existing_outputs(&destination, &sidecars);
+        let existing = crate::export_coordinator::existing_outputs(&out, &sidecars);
         if !replace && let Some(first) = existing.first() {
             return Err(Error::invalid(format!(
                 "“{}” is already in the export folder, and nothing there is replaced without replace true.",
@@ -1900,28 +1919,25 @@ impl ExportChild for EngineJobs {
         let fps = settings_rate.num as f64 / settings_rate.den as f64;
         let seconds = plan.frames as f64 / fps.max(1e-6);
         let result = finished(handle).and_then(|(path, notes)| {
-            if animation {
-                // Beside its place first: a gif cut off is never left there,
-                // and one it replaces goes to the export archive.
-                let out = request.directory.join(&shown);
-                let overwrite = if replace { pm_export::Overwrite::Replace } else { pm_export::Overwrite::Fail };
-                let output = pm_export::atomic::AtomicOutput::new(&out, overwrite, None).map_err(failed)?;
-                write_gif(&path, output.temp_path(), fps, &|| task.cancelled())
-                    .map_err(|error| if task.cancelled() { cancelled() } else { error })?;
-                output.commit().map_err(failed)?;
-                return Ok((out, notes));
-            }
-            if !jpeg {
+            if scratch.is_none() {
                 return Ok((path, notes));
             }
-            let picture = image::open(&path).map_err(failed)?.to_rgb8();
-            let out = request.directory.join(&shown);
-            let file = std::fs::File::create(&out)?;
-            image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(file), 92)
-                .encode_image(&picture)
-                .map_err(failed)?;
-            let _ = std::fs::remove_file(&path);
-            Ok((out, notes))
+            // Beside its place first: one cut off is never left there, and
+            // one it replaces goes to the export archive.
+            let output = AtomicOutput::new(&out, pm_mcp::services::overwrite(replace), None).map_err(failed)?;
+            if animation {
+                write_gif(&path, output.temp_path(), fps, &|| task.cancelled())
+                    .map_err(|error| if task.cancelled() { cancelled() } else { error })?;
+            } else {
+                let picture = image::open(&path).map_err(failed)?.to_rgb8();
+                let mut file = std::io::BufWriter::new(std::fs::File::create(output.temp_path())?);
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 92)
+                    .encode_image(&picture)
+                    .map_err(failed)?;
+                std::io::Write::flush(&mut file)?;
+            }
+            output.commit().map_err(failed)?;
+            Ok((out.clone(), notes))
         }).and_then(|(path, mut notes)| {
             crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
             // The file read back: its words heard against the edit's, every
@@ -2703,7 +2719,12 @@ impl MediaImporter for EngineJobs {
         };
         if request.replace.is_none()
             && let Some(entry) = published.media.iter().find(|entry| {
-                same_bytes(entry) && project["assets"][entry.id.to_string()].is_object()
+                let asset = &project["assets"][entry.id.to_string()];
+                same_bytes(entry)
+                    && asset.is_object()
+                    && request.cut_out_of.as_ref().is_none_or(|source| {
+                        pm_builtins::media_import::reads_as_source(asset, source)
+                    })
             })
         {
             let asset = entry.id.to_string();
@@ -2807,6 +2828,9 @@ impl MediaImporter for EngineJobs {
                 &mut metadata,
                 video.and_then(|v| pm_media::interpret::camera_log_record(&v.color)),
             );
+        }
+        if let Some(source) = &request.cut_out_of {
+            pm_builtins::media_import::read_as_source(&mut metadata, source);
         }
         let (layer, place, report) = placement(&id)?
             .map_or((None, vec![], None), |(layer, command, report)| {
@@ -3696,8 +3720,6 @@ impl EngineHook for EngineJobs {
             layer: None,
         })
     }
-    /// Only the Mac finds a subject: elsewhere the tool says it can’t.
-    #[cfg(target_os = "macos")]
     fn cut_out(
         &self,
         request: &MediaRequest,
@@ -3707,23 +3729,34 @@ impl EngineHook for EngineJobs {
         progress: &dyn Fn(f64),
         stop: &pm_mcp::media_tools::Stop,
     ) -> Result<pm_mcp::services::Cutout> {
-        use pm_export::mac::cutout::{Subject, cut_out};
+        use pm_export::cutout::{ABSENT, Subject, cut_out, cut_out_still, reason};
+        if let Some(why) = ABSENT {
+            return Err(Error::invalid(why));
+        }
         let subject = match subject {
             "person" => Subject::Person,
             "object" => Subject::Object,
             _ => Subject::Auto,
         };
-        let (path, true) = self.source(request)? else {
+        let (source, true) = self.source(request)? else {
             return Err(Error::invalid(
                 "This media's original isn't on this Mac, only its proxy. Cutting out needs the original.",
             ));
         };
-        let made = cut_out(&path, out, range, subject, progress, &|| stop.now())
-            .map_err(|e| Error::invalid(format!("Cutting out the subject: {e}")))?;
+        let stop = || stop.now();
+        let record = request.asset.clone().unwrap_or_default();
+        let interp = crate::cutout::interpretation(&record);
+        let made = if record["kind"] == "image" {
+            cut_out_still(&source, out, subject, &interp, &stop)
+        } else {
+            cut_out(&source, out, range, subject, &interp, progress, &stop)
+        }
+        .map_err(|e| Error::invalid(format!("Couldn’t cut out the subject. {}", reason(&e))))?;
         Ok(pm_mcp::services::Cutout {
             person: made.subject == Subject::Person,
             coverage: made.coverage,
             frames: made.frames,
+            source: crate::cutout::source_record(&record, &made.reading),
         })
     }
     fn probe(&self, request: &MediaRequest, _: &MediaSource) -> Result<Probe> {
@@ -5816,6 +5849,7 @@ mod relink_tests {
                 expected_fingerprint: None,
                 writer: 1,
                 sequence: None,
+                cut_out_of: None,
                 svg: None,
             })
         };
@@ -5917,6 +5951,7 @@ mod relink_tests {
                 expected_fingerprint: None,
                 writer: 1,
                 sequence: None,
+                cut_out_of: None,
                 svg: None,
             })
             .unwrap()

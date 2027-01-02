@@ -115,6 +115,7 @@ pub fn refused(command: &str) -> Option<Option<&'static str>> {
         "generateCaptions" => Some("generate_captions"),
         "export" => Some("export_video"),
         "exportCaptions" => Some("export_captions"),
+        "cutOutSubject" => Some("pm.media.cutout (run_script)"),
         "compositionSettings" => Some("set_composition (apply_commands)"),
         "newComposition" => Some("run_command composition.new"),
         "precompose" => Some("run_command precompose.selection"),

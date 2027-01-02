@@ -314,7 +314,7 @@ fn reduced(still: StillImage, pool: &FramePool, edge: usize) -> Result<StillImag
     let straight = still.color.alpha == AlphaMode::Straight;
     let mut out = vec![0f32; sw * sh * 4];
     let (mut y, mut line) = (0, vec![[0f32; 4]; sw]);
-    super::rgba_rows(&still.frame, |row| {
+    super::rgba_unit_rows(&still.frame, |row| {
         let mut pixels = row.chunks_exact(4).zip(&columns);
         line.fill([0.0; 4]);
         for (px, &(x, here, next)) in &mut pixels {

@@ -20,6 +20,7 @@ pub mod ext_write;
 pub mod files;
 pub mod host;
 mod image;
+pub use image::picture;
 pub mod library_mac;
 pub mod live;
 mod loads;

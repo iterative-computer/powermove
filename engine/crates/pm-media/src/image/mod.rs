@@ -438,12 +438,13 @@ pub enum Rgba<'a> {
 /// maximum code; floats as stored).
 pub fn rgba_unit(f: &DecodedFrame) -> Result<Vec<f32>> {
     let mut out = Vec::with_capacity(f.format.width * f.format.height * 4);
-    rgba_rows(f, |row| out.extend_from_slice(row))?;
+    rgba_unit_rows(f, |row| out.extend_from_slice(row))?;
     Ok(out)
 }
 
-/// [`rgba_unit`] a row at a time, from the top.
-fn rgba_rows(f: &DecodedFrame, mut each: impl FnMut(&[f32])) -> Result<()> {
+/// [`rgba_unit`] a row at a time, top to bottom: a large picture is never held
+/// whole as floats.
+pub fn rgba_unit_rows(f: &DecodedFrame, mut each: impl FnMut(&mut [f32])) -> Result<()> {
     let (w, h) = (f.format.width, f.format.height);
     let format = f.format.planes[0].format;
     let max = ((1u32 << f.format.bits.clamp(1, 16)) - 1) as f32;
@@ -472,7 +473,7 @@ fn rgba_rows(f: &DecodedFrame, mut each: impl FnMut(&[f32])) -> Result<()> {
                         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
                 ),
             }
-            each(&out);
+            each(&mut out);
         }
     })
 }

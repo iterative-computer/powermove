@@ -95,6 +95,8 @@ fn configure_native(r: &mut Renderer, q: &crate::extract::FinalQuality, caustics
     r.live = false;
     r.sampling_policy = q.sampling;
     r.whole_paths = q.high;
+    // No limit, until a still turns out to be of a room that needs one.
+    (r.rays_mean, r.rays_free, r.one_if_held) = (0., 0., false);
     r.detail_samples = q.max_samples;
     r.caustics_enabled = caustics;
     r.set_precomputed_caustics(caustics);
@@ -105,12 +107,18 @@ fn configure_native(r: &mut Renderer, q: &crate::extract::FinalQuality, caustics
 
 /// How often a still is taken in High. Nine times, as for a video's frames, come
 /// hardly closer to the truth: 4% on a phone, 2% on a chrome ball. Once is half
-/// as close.
+/// as close. Averaging takes out what the denoiser makes of few rays, but cannot
+/// bring back fine texture that each lost to it: where a room asks for more rays
+/// than it can have, and has pictures on its surfaces, one take gets them all.
+///
+/// In Fast, three take three times as long and come 2 to 30% closer, so one does.
 #[cfg(feature = "oidn")]
 const TAKES: usize = 3;
-/// And in Fast, where three take three times as long and come 2 to 30% closer.
+/// The least and the mean rays of a Fast still of a room lit by what its walls
+/// pass on, and their bounces: with the usual ones such a room is too dark. See
+/// [`Renderer::lit_by_bounces`].
 #[cfg(feature = "oidn")]
-const FAST_TAKES: usize = 1;
+const FAST_ROOM: (u32, f32, u32) = (8, 32., 16);
 
 /// Take the same instant `takes` times, each with other rays, and average them
 /// as [`Renderer::lay_over`] does a video's frames. `budget_ms` ends it early
@@ -139,6 +147,10 @@ fn take_film(
                 failed = Some(error);
                 break;
             }
+        }
+        // It was held to fewer rays than it asked for, and got those of all takes.
+        if r.takes == 1 {
+            break;
         }
         let spent = start.elapsed().as_millis() as u64;
         // Not another one that would end far past the limit. The first may have
@@ -2038,14 +2050,32 @@ impl StudioService {
                 None => vec![LayerTexture { layer: layer_name.clone(), texture: own_copy(r, texture) }],
             };
             let ic_result = if film {
-                take_film(r, if q.high { TAKES } else { FAST_TAKES }, adaptive_cfg.budget_ms, salt, |r| {
+                let scale = q.video_scale(features.native_scale(q.max_samples));
+                let room = r.lit_by_bounces(scale, bounces.min(8), cancel_opt);
+                if q.high && room {
+                    r.rays_mean = pm_studio::gpu::HIGH_MEAN;
+                    r.rays_free = pm_studio::gpu::HIGH_FREE;
+                    r.one_if_held = self.uploaded_maps.is_some();
+                }
+                take_film(r, if q.high { TAKES } else { 1 }, adaptive_cfg.budget_ms, salt, |r| {
                     if q.high {
                         let (texture, _) = r.render_instant_cycles_adaptive_texture_interruptible(
-                            1, bounces, pm_studio::oidn::Quality::Balanced, flip_y, high_sampling(&q), cancel_opt,
+                            1, bounces, if !r.on_studio_floor() { pm_studio::oidn::Quality::High } else { pm_studio::oidn::Quality::Balanced }, flip_y, high_sampling(&q), cancel_opt,
                         )?;
                         return Ok(layers_of(r, &texture));
                     }
-                    let scale = q.video_scale(features.native_scale(q.max_samples));
+                    if room {
+                        r.whole_paths = true;
+                        r.rays_mean = FAST_ROOM.1;
+                        r.sampling_policy = pm_studio::sampling::SamplingPolicy {
+                            diffuse_bounces: FAST_ROOM.2 / 2, glossy_bounces: FAST_ROOM.2, transmission_bounces: FAST_ROOM.2, ..q.sampling
+                        };
+                        let (texture, _) = r.render_instant_cycles_adaptive_texture_interruptible(
+                            1, bounces.max(FAST_ROOM.2), pm_studio::oidn::Quality::High, flip_y,
+                            pm_studio::gpu::AdaptiveConfig { min_samples: FAST_ROOM.0, max_samples: 256, ..high_sampling(&q) }, cancel_opt,
+                        )?;
+                        return Ok(layers_of(r, &texture));
+                    }
                     let (texture, _) = r.render_instant_cycles_texture_interruptible(
                         scale, bounces, pm_studio::oidn::Quality::Balanced, flip_y, cancel_opt,
                     )?;

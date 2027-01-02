@@ -15,7 +15,7 @@ export function extensionState(e: AdminExtension): string {
 
 const ACTIONS: Record<string, string> = {
   hide: 'Hidden', unhide: 'Restored', remove: 'Removed', yank: 'Version withdrawn', tombstone: 'Deleted by owner',
-  verify: 'Verified', unverify: 'Unverified', grant_admin: 'Admin granted', revoke_admin: 'Admin revoked', unblock_aero: 'Aero unblocked',
+  verify: 'Verified', unverify: 'Unverified', clear_profile: 'Profile cleared', grant_admin: 'Admin granted', revoke_admin: 'Admin revoked', unblock_aero: 'Aero unblocked',
   suspend: 'Suspended', unsuspend: 'Suspension lifted',
 };
 export const actionLabel = (action: string) => ACTIONS[action] ?? action;

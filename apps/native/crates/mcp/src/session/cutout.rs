@@ -1,4 +1,4 @@
-//! `pm.media.cutout`: the subject of a video cut out into a movie of its own,
+//! `pm.media.cutout`: the subject of a video or a still cut out into a file of its own,
 //! added to the project's media.
 use super::*;
 use std::cell::RefCell;
@@ -7,7 +7,7 @@ use std::cell::RefCell;
 pub const CUTOUT: &str = "script.cutout";
 
 impl McpSession {
-    /// Runs without the host lock and stops when the script does. The movie
+    /// Runs without the host lock and stops when the script does. The file
     /// is made in a folder of its own, copied into the project's media and
     /// thrown away.
     pub(crate) fn script_cutout(&mut self, args: &Value) -> Result<Value> {
@@ -36,6 +36,9 @@ impl McpSession {
             };
             (engine, request)
         };
+        if request.asset.as_ref().is_some_and(|a| a["imageSequence"].is_object()) {
+            return Err(Error::invalid("pm.media.cutout: an image sequence can’t be cut out yet."));
+        }
         let [start, end] = ["start", "end"].map(|k| args[k].as_f64());
         let (Some(start), Some(end)) = (start, end) else {
             return Err(Error::invalid("pm.media.cutout: which seconds of the media."));
@@ -43,7 +46,9 @@ impl McpSession {
         let name = request.asset.as_ref().and_then(|a| a["name"].as_str()).unwrap_or("Video");
         let stem = std::path::Path::new(name).file_stem().map_or(name.into(), |s| s.to_string_lossy());
         let folder = tempfile::tempdir().map_err(|e| Error::invalid(format!("pm.media.cutout: {e}")))?;
-        let file = folder.path().join(format!("{} cutout.mov", stem.replace(['/', ':'], "-")));
+        let still = request.asset.as_ref().is_some_and(|a| a["kind"] == "image");
+        let kind = if still { "png" } else { "mov" };
+        let file = folder.path().join(format!("{} cutout.{kind}", stem.replace(['/', ':'], "-")));
         let stop = self.watch_stop();
         let made = {
             let sink = RefCell::new((self.progress_sink.as_mut(), -1i64));
@@ -62,7 +67,10 @@ impl McpSession {
         };
         // Work the person did meanwhile is where the project is now.
         self.dispatch("get_timeline", &json!({"limit":1}))?;
-        let added = self.dispatch("import_media", &json!({"path":file}))?;
+        self.cut_out_of = Some(made.source);
+        let added = self.dispatch("import_media", &json!({"path":file}));
+        self.cut_out_of = None;
+        let added = added?;
         Ok(json!({
             "assetId": added["assetId"],
             "subject": if made.person { "person" } else { "object" },

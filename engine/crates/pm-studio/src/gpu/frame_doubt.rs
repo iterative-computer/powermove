@@ -53,7 +53,37 @@ fn missing(first: u32, noisy: f32, some: f32, all: f32, most: u32, limit: u32) -
     ((share.min(limit as f32) - 1.) * first as f32 / 4.).round() as u32 * 4
 }
 
+/// The part of a frame that is noisy in a room lit by what its walls pass on.
+const BOUNCED: f32 = 0.95;
+/// How many times smaller, either way, the picture is that tells.
+const GLANCE: u32 = 4;
+
 impl Renderer {
+    /// Whether lamps light the scene, and nearly all of the picture has its light
+    /// from what walls pass on. Then whole paths get a still further in less time
+    /// than the few rays of Fast and a second look at nearly everything. Lamps that
+    /// are glowing meshes are found far better by those few. Takes a small picture,
+    /// for a sixteenth of the time of a first look.
+    pub fn lit_by_bounces(&mut self, sample_scale: u32, bounces: u32, cancelled: Option<&dyn Fn() -> bool>) -> bool {
+        if self.light_count == 0 || self.on_studio_floor() || !self.refine || !self.uses_hardware_rt()
+            || self.effective_scene_caps() & super::CAP_VOLUMES != 0 || self.width.min(self.height) < 64 * GLANCE { return false; }
+        let size = (self.width, self.height);
+        let modes = (self.live, self.instant_neural, self.instant_cycles, self.whole_paths);
+        (self.width, self.height) = (size.0 / GLANCE, size.1 / GLANCE);
+        (self.live, self.instant_neural, self.instant_cycles, self.whole_paths) = (false, false, true, false);
+        self.note_doubt = true;
+        self.noisy_part = 0.;
+        self.trace_impl(sample_scale.max(1), bounces, true, 64, 0, 0, &|| cancelled.is_some_and(|c| c()), true, None);
+        (self.width, self.height) = size;
+        (self.live, self.instant_neural, self.instant_cycles, self.whole_paths) = modes;
+        self.refine_noted = None;
+        self.doubt_in_film = false;
+        self.noisy_shot = false;
+        self.more_rays = 0;
+        self.film_reset = true;
+        self.noisy_part >= BOUNCED
+    }
+
     /// Rays each of a frame's `moments` still lacks after `first` ones. Those of
     /// one moment must be submitted and have noted their doubt. Waits for them.
     pub(super) fn missing_rays(&mut self, first: u32, moments: u32) -> u32 {
@@ -98,7 +128,8 @@ impl Renderer {
             // Pictures averaged later share the rays of one.
             takes => limit.div_ceil(takes.max(1)),
         };
-        missing(first, noisy / blocks.max(1.), SOME, all, most, limit)
+        self.noisy_part = noisy / blocks.max(1.);
+        missing(first, self.noisy_part, SOME, all, most, limit)
     }
 }
 
@@ -129,7 +160,7 @@ impl Pass {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "oidn"))]
 mod tests {
     use super::*;
 
@@ -144,5 +175,67 @@ mod tests {
         assert_eq!(missing(4, 0.39, SOME, ALL, MOST, MOST_GLASS), 4);
         assert_eq!(missing(4, 1., SOME, ALL, MOST, MOST_GLASS), 12);
         assert_eq!(missing(4, 0.76, SOME, ALL_HAIR, MOST_HAIR, MOST_HAIR), 44);
+    }
+
+    fn traced(name: &str) -> Option<Renderer> {
+        let mut r = Renderer::new(512, 288).ok()?;
+        if !r.has_hardware_rt() || !r.has_zero_copy_oidn() { return None }
+        let scene = crate::corpus::scene(name).unwrap();
+        r.set_scene(&scene, &scene.prepare());
+        Some(r)
+    }
+
+    #[test]
+    fn a_small_picture_tells_a_room_from_an_open_place() {
+        for (name, room) in [("interior", true), ("glass", false)] {
+            let Some(mut r) = traced(name) else { return };
+            assert_eq!(r.lit_by_bounces(4, 8, None), room, "{name}: {}", r.noisy_part);
+            // High asks the same way. And leaves the picture as it was asked for.
+            r.whole_paths = true;
+            assert_eq!(r.lit_by_bounces(4, 8, None), room, "{name} in High: {}", r.noisy_part);
+            assert!(r.whole_paths);
+            assert_eq!(r.size(), (512, 288));
+        }
+    }
+
+    #[test]
+    fn rays_are_shared_by_what_pixels_ask_for() {
+        use crate::gpu::{extra_rays, fit_rays};
+        // All want more than 32, half more than 64, a tenth more than 128.
+        let more = [1., 0.5, 0.1, 0.];
+        let all = extra_rays(&more, 32, 4096, 1.);
+        assert_eq!(fit_rays(&more, 32, 4096, all), 1.);
+        let half = fit_rays(&more, 32, 4096, all / 2.);
+        assert!(half < 1. && (extra_rays(&more, 32, 4096, f64::from(half)) - all / 2.).abs() < 0.1);
+        assert_eq!(extra_rays(&more, 32, 4096, f64::from(fit_rays(&more, 32, 4096, 0.))), 0.);
+    }
+
+    /// In a room every pixel would ask for the most rays there are.
+    #[test]
+    fn a_high_frame_keeps_to_its_rays() {
+        let Some(mut r) = traced("interior") else { return };
+        r.whole_paths = true;
+        let sampling = crate::gpu::AdaptiveConfig {
+            min_samples: 8, max_samples: 1024, relative_error: 0., absolute_error: 0., budget_ms: 0, fast_adaptive: false,
+        };
+        for most in [24f32, 48.] {
+            r.rays_mean = most;
+            let (_, _, mean, _) = r.trace_adaptive_variable(sampling, 8, 64, false, None).unwrap();
+            assert!(mean > 0.6 * f64::from(most) && mean < 1.1 * f64::from(most), "{mean} of {most}");
+        }
+        // One that asks for less than may be had for free gets it all, in all takes.
+        (r.rays_mean, r.one_if_held) = (24., true);
+        for (free, takes) in [(1e6, 3), (0., 1)] {
+            (r.rays_free, r.takes) = (free, 3);
+            let (_, _, mean, _) = r.trace_adaptive_variable(sampling, 8, 64, false, None).unwrap();
+            assert_eq!(r.takes, takes);
+            assert_eq!(mean > 100., takes == 3, "{mean} with {free} free");
+        }
+        r.takes = 1;
+        // A frame of a video with motion blur, taken next, has its own rays.
+        assert!(r.rays_share < 1.);
+        r.moment = Some((0, 4));
+        r.trace_adaptive_variable(sampling, 8, 64, false, None).unwrap();
+        assert_eq!(r.rays_share, 1.);
     }
 }

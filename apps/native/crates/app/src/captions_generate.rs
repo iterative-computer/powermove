@@ -46,6 +46,12 @@ fn animated(v: &Value) -> bool {
         && (v["kf"].as_array().is_some_and(|k| !k.is_empty())
             || v["expr"].as_str().is_some_and(|e| !e.is_empty()))
 }
+/// A switch as the document holds it: plain, or a property as Time Remap,
+/// Freeze Frame and Time-Reverse Layer write it.
+fn switched_on(v: &Value) -> bool {
+    let plain = if v.is_object() { &v["v"] } else { v };
+    animated(v) || plain.as_bool().unwrap_or_else(|| plain.as_f64().is_some_and(|n| n != 0.))
+}
 fn number(v: &Value, fallback: f64) -> f64 {
     if v.is_object() { &v["v"] } else { v }
         .as_f64()
@@ -68,8 +74,8 @@ pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
         })
         .map(|(index, l)| {
             let d = &l["d"];
-            let remapped = d["timeRemap"] == true && d["sourceTime"].is_object();
-            let varying = animated(&d["speed"]) || remapped;
+            let remapped = switched_on(&d["timeRemap"]) && d["sourceTime"].is_object();
+            let varying = animated(&d["speed"]) || animated(&d["trim"]) || remapped;
             let speed = number(&d["speed"], 1.);
             Target {
                 name: l["name"].as_str().unwrap_or("Clip").into(),
@@ -734,6 +740,9 @@ mod tests {
         assert_eq!(found[0].linear, Some((3., 2.)));
         assert_eq!(found[0].index, 0);
         assert_eq!(found[1].linear, None);
+        let keyed = json!({"layers":[{"id":"a","type":"video","name":"A","from":0,"dur":4,
+            "d":{"asset":"m1","trim":{"v":0,"kf":[{"t":0,"v":0},{"t":4,"v":10}]}}}]});
+        assert_eq!(targets(&keyed, &["a".into()])[0].linear, None, "its trim is read at each time");
         assert!(targets(&comp, &["b".into()]).is_empty());
     }
     /// A vertical composition's captions are cut for short lines: w188's

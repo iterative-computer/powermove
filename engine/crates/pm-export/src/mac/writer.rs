@@ -65,6 +65,10 @@ impl Input {
 }
 
 fn writer_error(writer: &AVAssetWriter, what: &str) -> Error {
+    let file = unsafe { writer.outputURL() }.path();
+    if let Some(e) = file.and_then(|p| crate::atomic::outgrown(Path::new(&p.to_string()))) {
+        return e;
+    }
     let detail = unsafe { writer.error() }
         .map(|e| format!("{} ({})", e.localizedDescription(), cf::describe(&e)))
         .unwrap_or_default();

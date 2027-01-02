@@ -26,6 +26,9 @@ dev-cloud-origin = [
     "pm-compat-runner/dev-cloud-origin",
     "pm-services/dev-cloud-origin",
 ]
+# Swaps changed Rust functions into the running app (tools/dev-ui). GPUI compiles
+# it only with debug assertions, and no shipped build turns it on.
+hot-reload = ["gpui/hot-patching"]
 
 [dependencies]
 pm-environment = { path = "../environment" }

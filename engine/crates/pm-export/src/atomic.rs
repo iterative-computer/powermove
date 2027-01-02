@@ -4,7 +4,10 @@
 //! final move is a rename on the same volume. Nothing appears at the destination
 //! until the file is complete and verified; a failed or cancelled export removes the
 //! temporary file. With [`Overwrite::Fail`] the move is no-clobber (a hard link, then
-//! unlinking the temporary name), so an existing file is never replaced.
+//! unlinking the temporary name), so an existing file is never replaced. Only a volume
+//! with neither hard links nor an exclusive rename (exFAT, some network shares) has the
+//! finished file copied into a name created for it: an app killed during that copy
+//! leaves it incomplete there.
 //!
 //! PNG sequences are folders: the frames go into a temporary folder
 //! `.<name>.<random>.partial` beside the destination, which becomes the destination
@@ -47,6 +50,16 @@ fn unique_suffix() -> String {
     format!("{mixed:016x}")
 }
 
+/// The start of a name, short enough that a temporary's or an archived file's
+/// own additions still fit a file name's 255 bytes.
+fn shortened(name: &str) -> &str {
+    let mut end = name.len().min(200);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 impl AtomicOutput {
     /// Prepares a temporary path next to `destination`. Fails when the folder does not
     /// exist or, with [`Overwrite::Fail`], when the destination already exists.
@@ -78,7 +91,7 @@ impl AtomicOutput {
             Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
             _ => (name.clone(), String::new()),
         };
-        let temp = folder.join(format!(".{stem}.{}.partial{ext}", unique_suffix()));
+        let temp = folder.join(format!(".{}.{}.partial{ext}", shortened(&stem), unique_suffix()));
         Ok(Self {
             ledger: record(&temp, false),
             destination: destination.to_path_buf(),
@@ -167,7 +180,7 @@ impl AtomicOutput {
         }
         let temp = match overwrite {
             Overwrite::InPlace => parent.join(format!("{name}.{}.partial", unique_suffix())),
-            _ => parent.join(format!(".{name}.{}.partial", unique_suffix())),
+            _ => parent.join(format!(".{}.{}.partial", shortened(&name), unique_suffix())),
         };
         let ledger = record(&temp, true);
         if let Err(e) = create_private_dir(&temp) {
@@ -245,7 +258,7 @@ impl AtomicOutput {
     }
 
     /// Moves the finished temporary file into place and returns the destination.
-    pub fn commit(mut self) -> Result<PathBuf, Error> {
+    pub fn commit(self) -> Result<PathBuf, Error> {
         if self.folder {
             return self.commit_folder();
         }
@@ -254,6 +267,10 @@ impl AtomicOutput {
         if meta.len() == 0 {
             return Err(Error::Io("the encoder wrote an empty file".into()));
         }
+        self.commit_file()
+    }
+
+    fn commit_file(mut self) -> Result<PathBuf, Error> {
         self.publish(|| self.move_file())?;
         self.committed = true;
         remove_sidecars(&self.temp);
@@ -291,6 +308,7 @@ impl AtomicOutput {
             .map_err(|e| io(e, &self.temp))?
             .map(|e| e.map(|e| e.path()).map_err(|e| io(e, &self.temp)))
             .collect::<Result<_, _>>()?;
+        files.retain(|f| !is_companion(f));
         files.sort();
         if files.is_empty() {
             return Err(Error::Io("the encoder wrote no files".into()));
@@ -315,7 +333,7 @@ impl AtomicOutput {
                     archive_existing(&to)?;
                     fs::rename(f, &to).map_err(|e| io(e, &to))?;
                 }
-                let _ = fs::remove_dir(&self.temp);
+                let _ = fs::remove_dir_all(&self.temp);
                 // Only after every new frame is in place: stale frames of the same
                 // sequence from an earlier, longer export.
                 remove_stale_frames(&self.destination, &names)?;
@@ -339,6 +357,36 @@ impl AtomicOutput {
         forget(self.ledger.take().as_deref());
         Ok(self.destination.clone())
     }
+}
+
+/// Moves the finished files of one export into place, in order. When one can't
+/// be, those already moved are taken away again, unless they may have replaced a
+/// file ([`Overwrite::Replace`]): that one is in the archive, and the new one stays.
+pub fn commit_all(outputs: Vec<AtomicOutput>) -> Result<(), Error> {
+    let mut placed = vec![];
+    for output in outputs {
+        let new = output.overwrite == Overwrite::Fail && !output.folder;
+        match output.commit() {
+            Ok(path) if new => placed.push(path),
+            Ok(_) => {}
+            Err(error) => {
+                for path in placed {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes `bytes`, which may be none, as the file at `destination`: whole or not
+/// at all, and a file it replaces is archived.
+pub fn write_file(destination: &Path, bytes: &[u8], overwrite: Overwrite) -> Result<(), Error> {
+    let output = AtomicOutput::new(destination, overwrite, None)?;
+    fs::write(output.temp_path(), bytes)
+        .map_err(|e| Error::Io(format!("{}: {e}", destination.display())))?;
+    output.commit_file().map(drop)
 }
 
 // A volume may deny flag changes. Never discard a verified export over this.
@@ -365,6 +413,62 @@ fn clear_hidden(file: &fs::File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Why writing `temp` failed, when it is the largest file its volume can hold
+/// (FAT32: 4 GiB): the writers' own errors do not say so.
+pub(crate) fn outgrown(temp: &Path) -> Option<Error> {
+    at_limit(temp, largest_file(temp.parent()?)?)
+}
+
+/// The largest file the volume of `folder` can hold, where it says.
+#[cfg(target_os = "macos")]
+fn largest_file(folder: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a NUL-terminated path that outlives the call.
+    let bits = unsafe { libc::pathconf(folder.as_ptr(), libc::_PC_FILESIZEBITS) };
+    // The bits of a signed size.
+    (2..=64).contains(&bits).then(|| (1 << (bits - 1)) - 1)
+}
+
+#[cfg(target_os = "linux")]
+fn largest_file(folder: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    // `pathconf` guesses here. Only FAT's limit is ever met.
+    // SAFETY: plain numbers, written for a path that outlives the call.
+    let (status, volume) = unsafe {
+        let mut volume = std::mem::zeroed::<libc::statfs>();
+        (libc::statfs(folder.as_ptr(), &mut volume), volume)
+    };
+    (status == 0 && volume.f_type == libc::MSDOS_SUPER_MAGIC).then_some(u32::MAX.into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn largest_file(_: &Path) -> Option<u64> {
+    None
+}
+
+/// The write that fails is the one that would pass the limit, so the file
+/// stops short of it by up to that write: a few large frames. An MP4 grows in
+/// its work file beside `temp` ([`sidecars`]).
+fn at_limit(temp: &Path, limit: u64) -> Option<Error> {
+    const LAST_WRITE: u64 = 64 << 20;
+    let written = sidecars(temp).into_iter().chain([temp.to_path_buf()]);
+    let longest = written
+        .filter_map(|p| Some(fs::metadata(p).ok()?.len()))
+        .max()?;
+    (longest >= limit.saturating_sub(LAST_WRITE)).then_some(Error::TooLarge(limit))
+}
+
+/// Whether `path` is the `._<name>` file macOS keeps beside `<name>` for its
+/// extended attributes on a volume without them (exFAT, FAT32). It is no
+/// output of ours: it moves and goes with its file.
+fn is_companion(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str()?.strip_prefix("._"))
+        .is_some_and(|name| fs::symlink_metadata(path.with_file_name(name)).is_ok())
 }
 
 /// `<name>_<digits>.<ext>` split into (name, digit count, ext).
@@ -426,10 +530,18 @@ pub fn archive_existing(path: &Path) -> Result<(), Error> {
         Err(e) => return Err(e),
     }
     let mut name = std::ffi::OsString::from(format!("{}-", unique_suffix()));
-    name.push(
-        path.file_name()
-            .ok_or_else(|| Error::InvalidSpec("archive source has no name".into()))?,
-    );
+    let own = path
+        .file_name()
+        .ok_or_else(|| Error::InvalidSpec("archive source has no name".into()))?;
+    if name.len() + own.len() <= 255 {
+        name.push(own);
+    } else {
+        name.push(shortened(&path.file_stem().unwrap_or(own).to_string_lossy()));
+        if let Some(extension) = path.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+    }
     let to = archive.join(name);
     let mut source = fs::File::open(path).map_err(|e| Error::Io(e.to_string()))?;
     let mut options = fs::OpenOptions::new();
@@ -448,6 +560,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::ffi::OsStrExt;
+        let source = from;
         let from = std::ffi::CString::new(from.as_os_str().as_bytes())
             .map_err(|e| Error::Io(e.to_string()))?;
         let target = std::ffi::CString::new(to.as_os_str().as_bytes())
@@ -467,11 +580,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
         if result == 0 {
             return Ok(());
         }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            return Err(Error::Exists(to.to_path_buf()));
-        }
-        Err(Error::Io(format!("atomic no-replace move: {error}")))
+        no_replace_refused(io::Error::last_os_error(), source, to)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -481,6 +590,45 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
             to.display()
         )))
     }
+}
+
+/// What follows when the system's no-replace rename answers `error`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn no_replace_refused(error: io::Error, from: &Path, to: &Path) -> Result<(), Error> {
+    match error.raw_os_error() {
+        _ if error.kind() == io::ErrorKind::AlreadyExists => Err(Error::Exists(to.to_path_buf())),
+        Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS) => copy_no_replace(from, to),
+        _ => Err(Error::Io(format!("atomic no-replace move: {error}"))),
+    }
+}
+
+/// The move where a volume has neither hard links nor an exclusive rename
+/// (exFAT, some network shares): creating the name is the one call left that
+/// refuses a taken one. A copy that fails is removed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_no_replace(from: &Path, to: &Path) -> Result<(), Error> {
+    let failed = |e: io::Error| Error::Io(format!("copying into {}: {e}", to.display()));
+    let mut source = fs::File::open(from).map_err(failed)?;
+    let mut target = fs::File::create_new(to).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => Error::Exists(to.to_path_buf()),
+        _ => failed(e),
+    })?;
+    // A network share may have no such sync: the copy is whole all the same.
+    let sync = |file: &fs::File| match file.sync_all() {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => Ok(()),
+        synced => synced,
+    };
+    if let Err(e) = io::copy(&mut source, &mut target).and_then(|_| sync(&target)) {
+        drop(target);
+        let _ = fs::remove_file(to);
+        return Err(failed(e));
+    }
+    // Such a volume may keep no permissions of its own.
+    if let Ok(meta) = source.metadata() {
+        let _ = target.set_permissions(meta.permissions());
+    }
+    let _ = fs::remove_file(from);
+    Ok(())
 }
 
 fn create_private_dir(path: &Path) -> Result<(), Error> {
@@ -596,21 +744,24 @@ pub fn clean_ledger(dir: &Path) -> Vec<PathBuf> {
     removed
 }
 
-/// Removes files named `<temp file name>.<anything>`: AVAssetWriter keeps a
+/// Files named `<temp file name>.<anything>`: AVAssetWriter keeps a
 /// `.sb-<uuid>` work file next to an MP4 it optimizes for network use, and leaves it
 /// behind when writing is cancelled.
-fn remove_sidecars(temp: &Path) {
+fn sidecars(temp: &Path) -> Vec<PathBuf> {
     let (Some(folder), Some(name)) = (temp.parent(), temp.file_name()) else {
-        return;
+        return vec![];
     };
     let prefix = format!("{}.", name.to_string_lossy());
-    let Ok(entries) = fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            let _ = fs::remove_file(entry.path());
-        }
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn remove_sidecars(temp: &Path) {
+    for path in sidecars(temp) {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -870,6 +1021,82 @@ mod tests {
     }
 
     #[test]
+    fn written_files_may_be_empty_and_archive_what_they_replace() {
+        let dir = scratch("write-file");
+        let dest = dir.join("Film.srt");
+        write_file(&dest, b"", Overwrite::Fail).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"");
+        fs::write(&dest, b"by hand").unwrap();
+        assert!(matches!(
+            write_file(&dest, b"new", Overwrite::Fail),
+            Err(Error::Exists(_))
+        ));
+        assert_eq!(fs::read(&dest).unwrap(), b"by hand");
+        write_file(&dest, b"new", Overwrite::Replace).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        let archived: Vec<_> = fs::read_dir(dir.join(".powermove-export-archive"))
+            .unwrap()
+            .map(|entry| fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(archived, [b"by hand"]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A name that fits the folder fits as an export, and as one replaced.
+    #[test]
+    fn names_as_long_as_a_folder_takes_are_written_and_archived() {
+        let dir = scratch("long-name");
+        let dest = dir.join(format!("{}.srt", "a".repeat(251)));
+        write_file(&dest, b"first", Overwrite::Fail).unwrap();
+        write_file(&dest, b"second", Overwrite::Replace).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"second");
+        let archived: Vec<_> = fs::read_dir(dir.join(".powermove-export-archive"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(fs::read(&archived[0]).unwrap(), b"first");
+        assert_eq!(archived[0].extension().unwrap(), "srt");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_with_a_long_name_is_written() {
+        let dir = scratch("long-folder");
+        let dest = dir.join("影".repeat(82));
+        let out = AtomicOutput::folder(&dest, Overwrite::Fail, None).unwrap();
+        fs::write(out.temp_path().join("f_00000.png"), b"frame").unwrap();
+        assert_eq!(out.commit().unwrap(), dest);
+        assert_eq!(fs::read(dest.join("f_00000.png")).unwrap(), b"frame");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_of_one_export_land_together_or_not_at_all() {
+        let dir = scratch("together");
+        let (mix, stem) = (dir.join("mix.wav"), dir.join("stem.wav"));
+        let outputs = |overwrite| {
+            [&mix, &stem]
+                .map(|path| {
+                    let out = AtomicOutput::new(path, overwrite, None).unwrap();
+                    fs::write(out.temp_path(), b"new").unwrap();
+                    out
+                })
+                .into()
+        };
+        let made: Vec<_> = outputs(Overwrite::Fail);
+        fs::write(&stem, b"raced user file").unwrap();
+        assert!(matches!(commit_all(made), Err(Error::Exists(_))));
+        assert!(!mix.exists());
+        assert_eq!(fs::read(&stem).unwrap(), b"raced user file");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing temporary is left");
+        commit_all(outputs(Overwrite::Replace)).unwrap();
+        assert_eq!((fs::read(&mix).unwrap(), fs::read(&stem).unwrap()), (b"new".to_vec(), b"new".to_vec()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn no_replace_rename_keeps_a_raced_destination() {
         let dir = scratch("rename-race");
         let from = dir.join("temp");
@@ -884,6 +1111,91 @@ mod tests {
         fs::remove_file(&to).unwrap();
         rename_no_replace(&from, &to).unwrap();
         assert_eq!(fs::read(&to).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_copy_into_place_keeps_a_raced_destination() {
+        let dir = scratch("copy-race");
+        let from = dir.join("temp");
+        let to = dir.join("destination");
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"raced user file").unwrap();
+        assert!(matches!(
+            copy_no_replace(&from, &to),
+            Err(Error::Exists(_))
+        ));
+        assert_eq!(fs::read(&to).unwrap(), b"raced user file");
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        fs::remove_file(&to).unwrap();
+        copy_no_replace(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn only_a_volume_without_the_rename_gets_a_copy_instead() {
+        let dir = scratch("refused");
+        let (from, to) = (dir.join("temp"), dir.join("destination"));
+        let answer = |code| no_replace_refused(io::Error::from_raw_os_error(code), &from, &to);
+        fs::write(&from, b"new").unwrap();
+        // A full disk, a read-only one or a taken name is no missing rename.
+        for code in [libc::ENOSPC, libc::EROFS, libc::EACCES] {
+            assert!(matches!(answer(code), Err(Error::Io(_))));
+        }
+        assert!(matches!(answer(libc::EEXIST), Err(Error::Exists(_))));
+        assert!(from.exists() && !to.exists());
+        // What exFAT and FAT32 answer: the export lands, never over a file.
+        fs::write(&to, b"user file").unwrap();
+        assert!(matches!(answer(libc::ENOTSUP), Err(Error::Exists(_))));
+        assert_eq!(fs::read(&to).unwrap(), b"user file");
+        fs::remove_file(&to).unwrap();
+        answer(libc::ENOTSUP).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_stopped_at_its_volumes_limit_says_so() {
+        let dir = scratch("limit");
+        let temp = dir.join("temp");
+        let file = fs::File::create(&temp).unwrap();
+        let limit = u64::from(u32::MAX);
+        // Sparse: nothing is written. One frame short of the limit, then a
+        // failure long before it, which has another reason.
+        file.set_len(limit - (8 << 20)).unwrap();
+        let why = at_limit(&temp, limit).expect("the limit").to_string();
+        assert!(why.contains("a file over 4 GB"), "{why}");
+        file.set_len(1 << 30).unwrap();
+        assert!(at_limit(&temp, limit).is_none());
+        assert!(outgrown(&temp).is_none());
+        // An MP4's bytes are in its work file until it is finished.
+        let work = fs::File::create(dir.join("temp.sb-1234")).unwrap();
+        work.set_len(limit - (8 << 20)).unwrap();
+        assert!(matches!(at_limit(&temp, limit), Some(Error::TooLarge(_))));
+        assert!(outgrown(&dir.join("missing")).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn companion_files_are_not_taken_for_frames() {
+        let dir = scratch("companions");
+        let dest = dir.join("Frames");
+        fs::create_dir(&dest).unwrap();
+        let out = AtomicOutput::folder(&dest, Overwrite::Replace, None).unwrap();
+        let temp = out.temp_path().to_path_buf();
+        fs::write(temp.join("Frames_00000.png"), b"frame").unwrap();
+        // What exFAT shows beside the frame; an empty one is no failed frame.
+        fs::write(temp.join("._Frames_00000.png"), b"").unwrap();
+        out.commit().unwrap();
+        assert_eq!(fs::read(dest.join("Frames_00000.png")).unwrap(), b"frame");
+        assert!(!temp.exists());
+        // A name that only looks like one is a file of its own.
+        fs::write(dir.join("._alone.png"), b"x").unwrap();
+        assert!(!is_companion(&dir.join("._alone.png")));
         fs::remove_dir_all(dir).unwrap();
     }
 

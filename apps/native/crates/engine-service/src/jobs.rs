@@ -603,8 +603,8 @@ fn disk_reserve() -> u64 {
 }
 /// Space an export may use on the volume that will hold `destination` (its
 /// nearest existing ancestor: a PNG folder does not exist yet). This is the
-/// figure Finder shows: free space plus what macOS purges on demand; elsewhere
-/// the space free to this user.
+/// figure Finder shows: free space plus what macOS purges on demand, or the
+/// plain free space where there is no such figure.
 pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
     let volume = destination
         .ancestors()
@@ -614,21 +614,26 @@ pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
 }
 #[cfg(target_os = "macos")]
 fn volume_free(volume: &Path) -> Result<u64> {
-    use objc2_foundation::{NSNumber, NSString, NSURL};
+    use objc2_foundation::{NSNumber, NSString, NSURL, NSURLResourceKey};
     objc2::rc::autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&volume.to_string_lossy()));
-        let mut value = None;
-        // SAFETY: the key is a resource key; the value it returns is an NSNumber.
-        unsafe {
-            url.getResourceValue_forKey_error(
-                &mut value,
+        let read = |key: &NSURLResourceKey| -> Result<Option<u64>> {
+            let mut value = None;
+            // SAFETY: the keys below are resource keys; each value is an NSNumber.
+            unsafe { url.getResourceValue_forKey_error(&mut value, key) }
+                .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
+            Ok(value
+                .and_then(|v| v.downcast::<NSNumber>().ok())
+                .map(|n| n.unsignedLongLongValue()))
+        };
+        // SAFETY: Foundation's own constants.
+        let (purgeable, plain) = unsafe {
+            (
                 objc2_foundation::NSURLVolumeAvailableCapacityForImportantUsageKey,
+                objc2_foundation::NSURLVolumeAvailableCapacityKey,
             )
-        }
-        .map_err(|e| anyhow::anyhow!("{}", e.localizedDescription()))?;
-        value
-            .and_then(|v| v.downcast::<NSNumber>().ok())
-            .map(|n| n.unsignedLongLongValue())
+        };
+        usable_bytes(read(purgeable)?, || read(plain))?
             .ok_or_else(|| anyhow::anyhow!("the destination volume does not report free space"))
     })
 }
@@ -645,6 +650,19 @@ fn volume_free(volume: &Path) -> Result<u64> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(stat.f_bavail * stat.f_frsize)
+}
+/// macOS answers 0 to the purgeable figure on volumes it does not purge (exFAT,
+/// FAT32, a disk mounted out of Finder's sight), however much is free: the
+/// plain figure decides there. A disk that is full has neither.
+#[cfg(any(test, target_os = "macos"))]
+fn usable_bytes(
+    purgeable: Option<u64>,
+    plain: impl FnOnce() -> Result<Option<u64>>,
+) -> Result<Option<u64>> {
+    match purgeable {
+        Some(free) if free > 0 => Ok(Some(free)),
+        _ => Ok(plain()?.or(purgeable)),
+    }
 }
 /// Stops an export (through `cancel`) once `free` drops below `reserve`,
 /// checking every `every` until `finished`.
@@ -3688,6 +3706,20 @@ mod tests {
     fn free_space_is_read_for_a_folder_that_does_not_exist_yet() {
         let dir = tempfile::tempdir().unwrap();
         assert!(free_bytes(&dir.path().join("frames/not-yet")).unwrap() > 0);
+    }
+    #[test]
+    fn a_volume_without_a_purgeable_figure_is_judged_by_its_plain_free_space() {
+        let plain = |free| move || Ok(free);
+        // exFAT and FAT32 answer 0 with gigabytes free.
+        assert_eq!(usable_bytes(Some(0), plain(Some(9))).unwrap(), Some(9));
+        assert_eq!(usable_bytes(None, plain(Some(9))).unwrap(), Some(9));
+        // A full disk stays full, and a volume that says nothing is unknown.
+        assert_eq!(usable_bytes(Some(0), plain(Some(0))).unwrap(), Some(0));
+        assert_eq!(usable_bytes(Some(0), plain(None)).unwrap(), Some(0));
+        assert_eq!(usable_bytes(None, plain(None)).unwrap(), None);
+        // Where macOS has the figure, it stands and nothing else is read.
+        let unread = || -> Result<Option<u64>> { panic!("read the plain figure") };
+        assert_eq!(usable_bytes(Some(5), unread).unwrap(), Some(5));
     }
     #[test]
     fn simultaneous_exports_never_share_a_pixel_file() {

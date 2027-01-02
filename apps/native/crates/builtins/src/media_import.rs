@@ -356,6 +356,16 @@ pub struct ImportRequest {
     /// instead of on top of each other ([`TrackRun`]).
     pub track_run: Option<TrackRun>,
     pub svg: SvgPlacement,
+    /// Cut Out Subject: what each of `paths` was cut out of, in order.
+    pub cutouts: Vec<CutoutOf>,
+}
+
+/// The layer a cutout's file goes right above, as a copy of it that shows
+/// the file, and the record of the media it was cut out of.
+#[derive(Clone, Debug, Default)]
+pub struct CutoutOf {
+    pub layer: String,
+    pub source: serde_json::Value,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1225,6 +1235,7 @@ impl Builtins {
             None => expand(std::mem::take(&mut request.paths)),
         };
         let total = paths.len();
+        let mut above = vec![];
         for (done, path) in paths.into_iter().enumerate() {
             if cancel.load(Ordering::Acquire) {
                 outcome.cancelled = true;
@@ -1319,6 +1330,9 @@ impl Builtins {
                     asset["timing"] = json!(pm_media::clip::ClipTiming::imported());
                     mark_new_video(&mut asset, pm_render::footage::detected_camera_log(&path));
                 }
+                if let Some(cutout) = request.cutouts.get(done) {
+                    read_as_source(&mut asset, &cutout.source);
+                }
                 if let Some(definition) = &request.layer_definition {
                     asset["layerDefinition"] = json!(definition);
                 }
@@ -1360,7 +1374,12 @@ impl Builtins {
                 })
             });
             match retained {
-                Ok(item) => items.push(item),
+                Ok(item) => {
+                    if let Some(cutout) = request.cutouts.get(done) {
+                        above.push((cutout.layer.clone(), item.id.to_string()));
+                    }
+                    items.push(item);
+                }
                 Err(error) => outcome.failed.push((name, error)),
             }
         }
@@ -1385,11 +1404,12 @@ impl Builtins {
             folder: request.folder.clone(),
             new_folders: folders,
         };
-        let names: Vec<String> = items
+        // Each with its asset: two clips of one file have cutouts of one name.
+        let mut names: Vec<(String, String)> = items
             .iter()
-            .filter_map(|item| Some(item.metadata.get("name")?.as_str()?.to_owned()))
+            .filter_map(|item| Some((item.id.to_string(), item.metadata.get("name")?.as_str()?.to_owned())))
             .collect();
-        let assets: Vec<String> = match &request.replace {
+        let mut assets: Vec<String> = match &request.replace {
             Some(id) => vec![id.clone()],
             None => items.iter().map(|item| item.id.to_string()).collect(),
         };
@@ -1403,6 +1423,32 @@ impl Builtins {
             let stamp = pm_panel_media::Catalog::published(&published)
                 .map_err(|_| "The project's media could not be read")?
                 .stamp;
+            if !above.is_empty() {
+                let root = published.snapshot.root().ok_or(SWITCHED)?;
+                // A cutout whose layer is gone by now has nowhere to go, and one
+                // locked can't be copied. Neither costs the others.
+                let mut why = LAYER_GONE;
+                above.retain(|(layer, asset)| {
+                    why = match pm_kernel::model::find_layer(root, layer) {
+                        None => LAYER_GONE,
+                        Some(at) if pm_kernel::model::is_locked(root, &at) => LAYER_LOCKED,
+                        Some(_) => return true,
+                    };
+                    if let Some(at) = items.iter().position(|item| item.id.to_string() == *asset) {
+                        let item = items.remove(at);
+                        let name = item.metadata.get("name").and_then(Value::as_str).unwrap_or_default();
+                        names.retain(|(id, _)| id != asset);
+                        assets.retain(|a| a != asset);
+                        outcome.failed.push((name.to_owned(), why.into()));
+                    }
+                    false
+                });
+                if above.is_empty() {
+                    return Err(why.into());
+                }
+            }
+            let cutouts = (!above.is_empty()).then(|| cutout_commands(&published, &above)).transpose()?;
+            let label = cutouts.is_some().then_some("Cut Out Subject");
             let model_only = request.place_at.is_none() && !request.models && !request.add_3d;
             let (layers, place, notices) = match request
                 .place_at
@@ -1439,8 +1485,10 @@ impl Builtins {
                 }
                 None => (vec![], vec![], vec![]),
             };
+            let (layers, place) = cutouts.unwrap_or((layers, place));
             let reply = self
-                .admit_media(
+                .admit_media_as(
+                    label,
                     &stamp,
                     items.clone(),
                     &into,
@@ -1501,7 +1549,7 @@ impl Builtins {
             let _ = self.broker.kernel.call(&project, request).wait();
         }
         outcome.svg = notices;
-        outcome.imported = names;
+        outcome.imported = names.into_iter().map(|(_, name)| name).collect();
         outcome.assets = assets;
         if let (Some(relinked), Some(sequence)) = (&relinked, &sequence)
             && let Some(note) = relinked.range_note(&sequence.asset)
@@ -1511,6 +1559,84 @@ impl Builtins {
         outcome.notes.extend(sequence.and_then(|s| s.missing));
         Ok(outcome)
     }
+}
+
+const LAYER_GONE: &str = "The layer was deleted while its subject was being cut out";
+const LAYER_LOCKED: &str = "The layer was locked while its subject was being cut out";
+
+fn layer_name(root: &pm_model::Node, layer: &str) -> Option<String> {
+    let at = pm_kernel::model::find_layer(root, layer)?;
+    let name = pm_kernel::model::layer_at(root, &at)?.get("name").map(|n| n.to_value());
+    Some(name.and_then(|n| n.as_str().map(str::to_owned)).unwrap_or_default())
+}
+
+/// A copy right above each layer, showing the asset paired with it: the
+/// copies' ids and the commands making them.
+fn cutout_commands(
+    published: &Published,
+    above: &[(String, String)],
+) -> Result<(Vec<String>, Vec<Command>), String> {
+    let root = published.snapshot.root().ok_or(SWITCHED)?;
+    let (mut ids, mut commands) = (vec![], vec![]);
+    for (layer, asset) in above {
+        let name = layer_name(root, layer).ok_or(LAYER_GONE)?;
+        let id = pm_kernel::commands::new_id("L");
+        commands.push(
+            LayerCommand::Duplicate { layer_ids: vec![layer.clone()], new_ids: vec![id.clone()] }.into(),
+        );
+        let mut patch = Map::new();
+        patch.insert("asset", Value::from(asset.as_str()));
+        // The sound stays with the clip.
+        patch.insert("embeddedAudio", Value::Bool(false));
+        commands.push(
+            pm_kernel::ContentCommand::Set { layer_id: id.clone(), patch, time: 0. }.into(),
+        );
+        let patch = pm_kernel::commands::layers::LayerPatch {
+            name: Some(format!("{name} cutout")),
+            ..Default::default()
+        };
+        commands.push(LayerCommand::Set { layer_id: id.clone(), patch }.into());
+        ids.push(id);
+    }
+    Ok((ids, commands))
+}
+/// A cutout holds its source's own colour codes at its source's own times,
+/// so it is read as the source is, with the same Interpret Footage choices.
+/// Only its alpha is its own. `source` is the source's record less what its
+/// cutout can't take over.
+pub fn read_as_source(asset: &mut serde_json::Value, source: &serde_json::Value) {
+    let Some(asset) = asset.as_object_mut() else {
+        return;
+    };
+    for key in ["timing", "videoColor", "cameraLog", "interpret"] {
+        match source.get(key) {
+            Some(value) => asset.insert(key.into(), value.clone()),
+            None => asset.remove(key),
+        };
+    }
+    // Beside its source in the Project panel.
+    if let Some(folder) = source.get("folder").filter(|f| f.is_string()) {
+        asset.insert("folder".into(), folder.clone());
+    }
+    // As long and as large as its source, which those choices count in.
+    for key in ["dur", "w", "h"] {
+        if let Some(value) = source.get(key).filter(|v| v.as_f64().is_some_and(|v| v > 0.)) {
+            asset.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(interpret) = asset.get_mut("interpret").and_then(|i| i.as_object_mut()) {
+        for key in ["alpha", "alphaMatte", "gainMap"] {
+            interpret.remove(key);
+        }
+    }
+}
+
+/// Whether `asset`, a cutout in the project already, is read as a new one of
+/// `source` would be ([`read_as_source`]).
+pub fn reads_as_source(asset: &serde_json::Value, source: &serde_json::Value) -> bool {
+    let mut anew = asset.clone();
+    read_as_source(&mut anew, source);
+    ["timing", "videoColor", "cameraLog", "interpret"].iter().all(|key| anew.get(key) == asset.get(key))
 }
 
 /// What a transient edit refuses, as opposed to what retrying cannot fix.
@@ -4582,6 +4708,98 @@ mod tests {
         let undo = Request::new(Caller::native(), pm_kernel::HistoryCall::Undo);
         kernel.call("p", undo).wait().unwrap().unwrap();
         assert_eq!(state(), (0, 0));
+    }
+
+    /// Cut Out Subject: the cutout is a copy of its clip right above it,
+    /// read as its media is, and one Undo takes both away.
+    #[test]
+    fn a_cutout_lands_right_above_its_clip_and_is_read_as_its_media_is() {
+        let (f, _) = opened(
+            r##"{"id":"p","name":"Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000",
+              "assetFolders":{"takes":{"id":"takes","name":"Takes"}},
+              "assets":{"talk":{"id":"talk","name":"talk.mov","kind":"video","dur":20}},"comps":{},"layers":[
+                {"id":"title","type":"text","name":"Title","from":0,"dur":4,"p":{},"d":{"text":"BIG"}},
+                {"id":"clip","type":"video","name":"Talk","from":1,"dur":4,"p":{},"d":{"asset":"talk","trim":2,"speed":1,"embeddedAudio":true}},
+                {"id":"under","type":"text","name":"Under","from":0,"dur":4,"p":{},"d":{"text":"LOW"}}]}"##,
+        );
+        let kernel = f.actor.handle();
+        let source = json!({"id":"talk","cameraLog":"slog3","dur":20,"folder":"takes",
+            "interpret":{"frameRate":24,"alpha":"ignore","gainMap":"sdrBase"}});
+        let layers = || {
+            let published = kernel.published("p").unwrap();
+            let root = published.snapshot.root().unwrap();
+            let comp = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref()).unwrap();
+            let comp: serde_json::Value =
+                serde_json::from_str(&pm_model::json::to_canonical_string(&comp.to_value())).unwrap();
+            comp["layers"].as_array().unwrap().clone()
+        };
+        let before = layers();
+        let cut_out = |source: serde_json::Value, second: &str| {
+            let staged = tempfile::tempdir().unwrap();
+            let request = ImportRequest {
+                // The second's layer is deleted by the time it is added.
+                paths: vec![
+                    write(staged.path(), "talk cutout.png", PNG),
+                    write(staged.path(), "gone cutout.png", &[PNG, b" "].concat()),
+                ],
+                cutouts: vec![
+                    CutoutOf { layer: "clip".into(), source },
+                    CutoutOf { layer: second.into(), source: json!({}) },
+                ],
+                staged: Some(staged),
+                ..Default::default()
+            };
+            f.runtime.import_media(document(&f), &f.root, request, &AtomicBool::new(false)).unwrap()
+        };
+        let outcome = cut_out(source.clone(), "gone");
+        let after = layers();
+        let names: Vec<_> = after.iter().map(|l| l["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Title", "Talk cutout", "Talk", "Under"]);
+        let (cutout, clip) = (&after[1], &after[2]);
+        let deleted = [("gone cutout.png".to_owned(), LAYER_GONE.to_owned())];
+        assert_eq!(outcome.failed, deleted);
+        assert_eq!((outcome.assets.len(), &outcome.imported[..]), (1, &["talk cutout.png".to_owned()][..]));
+        assert_eq!(kernel.published("p").unwrap().selection.layers(), [cutout["id"].as_str().unwrap()]);
+        assert_eq!(clip, &before[1], "the clip stays as it was");
+        assert_eq!((&cutout["from"], &cutout["dur"], &cutout["d"]["trim"]), (&clip["from"], &clip["dur"], &clip["d"]["trim"]));
+        assert_eq!(cutout["d"]["embeddedAudio"], false, "the sound stays with the clip");
+        let published = kernel.published("p").unwrap();
+        let root: serde_json::Value = serde_json::from_str(&pm_model::json::to_canonical_string(
+            &published.snapshot.root().unwrap().to_value(),
+        ))
+        .unwrap();
+        let asset = &root["assets"][cutout["d"]["asset"].as_str().unwrap()];
+        assert_eq!((&asset["name"], &asset["dur"]), (&json!("talk cutout.png"), &json!(20)));
+        assert_eq!(root["assets"].as_object().unwrap().len(), 2, "the deleted layer's cutout isn't added");
+        assert_eq!((&asset["cameraLog"], &asset["interpret"]), (&json!("slog3"), &json!({"frameRate":24})));
+        assert_eq!(asset["folder"], "takes");
+        assert!(reads_as_source(asset, &source));
+        let recoloured = json!({"cameraLog":"slog3","interpret":{"frameRate":24,"transfer":"linear"}});
+        assert!(!reads_as_source(asset, &recoloured), "its source is read another way since");
+        assert_eq!(published.history.undo_label.as_deref(), Some("Cut Out Subject"));
+        let undo = Request::new(Caller::native(), pm_kernel::HistoryCall::Undo);
+        kernel.call("p", undo).wait().unwrap().unwrap();
+        assert_eq!(layers(), before);
+        let root = kernel.published("p").unwrap().snapshot.root().unwrap().to_value();
+        assert_eq!(pm_kernel::asset_order::keys(&root).len(), 1);
+        // Its folder deleted while it was made: it is still added.
+        let mut source = source;
+        source["folder"] = json!("deleted");
+        let outcome = cut_out(source.clone(), "gone");
+        assert_eq!(outcome.failed, deleted);
+        assert_eq!(layers().len(), before.len() + 1);
+        // One locked while it was made doesn't cost the other.
+        let patch = pm_kernel::commands::layers::LayerPatch { locked: Some(true), ..Default::default() };
+        let lock = pm_kernel::Call::Transact {
+            label: None,
+            expected_revision: None,
+            body: pm_kernel::WriteBody::Commands(vec![LayerCommand::Set { layer_id: "under".into(), patch }.into()]),
+        };
+        kernel.call("p", Request::new(Caller::native(), lock)).wait().unwrap().unwrap();
+        let outcome = cut_out(source, "under");
+        assert_eq!(outcome.failed, [("gone cutout.png".to_owned(), LAYER_LOCKED.to_owned())]);
+        assert_eq!((outcome.assets.len(), outcome.imported.len()), (1, 1));
+        assert_eq!(layers().len(), before.len() + 2);
     }
 
     #[test]

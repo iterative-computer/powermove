@@ -13,7 +13,7 @@ import { extensions, objects, publishers, refs, releaseObjects, releases, repos 
 import { requireHuman } from '../turnstile';
 import { enforce } from '../abuse';
 import { presentShas } from '../objects/presence';
-import { putIcon, readIcon } from '../objects/icon';
+import { readIcon, storeIcon } from '../objects/icon';
 import { canReadFiles } from '../lifecycle';
 import { lineageFor, toListing, toRelease } from '../dto';
 import { requirePublisher, requireSession } from './session';
@@ -489,7 +489,7 @@ export function publishRoutes(deps: PublishDeps = {}) {
       // The icon is stored once its listing is: a publish that fails leaves none behind. The release stands if this
       // write fails; setting the icon again stores it.
       if (icon) {
-        await putIcon(c.env.ICONS, icon).catch((e) => console.error('icon store failed', e));
+        await storeIcon(c.var.data, c.env.ICONS, icon, async () => {}).catch((e) => console.error('icon store failed', e));
       }
       return c.json({
         repo: toListing(result.repo, result.extension, publisher, result.release, await lineageFor(db, result.repo)),

@@ -24,6 +24,12 @@
 // Table: leaf + 1, or halvings << 27 | where the leaves of its pieces start.
 var<private> glow_seen: GlowReceiver;
 
+// What one pixel of a High frame saw, its noise, and what aiming spared it.
+fn still_note(pixel: u32, note: vec4f) {
+  let bits = bitcast<vec4u>(note);
+  glow_memory[2u * pixel] = bits.xy;
+  glow_memory[2u * pixel + 1u] = bits.zw;
+}
 fn glow_on() -> bool { return cap_mask != 0xffffffffu && spec_on(0x80000000u); }
 fn glow_inline_on() -> bool { return cap_mask2 != 0xffffffffu && spec2_on(16u); }
 

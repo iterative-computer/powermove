@@ -333,6 +333,8 @@ pub struct Editor {
     /// The theme and shortcuts of this window's interface while a window
     /// with another interface is in front: both are the whole app's.
     aside_look: Option<(pm_design::ThemeOverride, crate::keymap::Keymap)>,
+    /// The hot patches (`tools/dev-ui`) the tokens were made under.
+    patches: usize,
     /// Derived app-side difference labels, not an additional source of truth.
     pub interface_app_changes: Vec<String>,
     interface_mod_revision: std::cell::Cell<u64>,
@@ -541,6 +543,7 @@ impl Editor {
             interface_page: None,
             open_project: None,
             aside_look: None,
+            patches: gpui::hot_patches(),
             interface_baseline: None,
             interface_app_changes: Vec::new(),
             interface_mod_revision: std::cell::Cell::new(1),
@@ -5276,6 +5279,13 @@ mod control_focus_tests {
 }
 impl Render for Editor {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.patches != gpui::hot_patches() {
+            self.patches = gpui::hot_patches();
+            cx.defer_in(w, |v, _, cx| {
+                v.rebuild_tokens();
+                cx.notify();
+            });
+        }
         // The key window's mod renames the interface's words; the menu bar
         // is built again with them. (One menu bar: a window behind never
         // takes it over, or two windows would rebuild it in turn.)

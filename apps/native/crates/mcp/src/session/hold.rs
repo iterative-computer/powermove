@@ -198,6 +198,7 @@ impl McpSession {
             aero_project: None,
             opened: None,
             aero_revision: None,
+            cut_out_of: None,
             aero_captions: false,
             rolled_back: false,
             script_deadline: None,

@@ -3095,6 +3095,24 @@ impl Builtins {
         pm_kernel::Pending<std::result::Result<pm_kernel::Ack, pm_kernel::KernelFailure>>,
         String,
     > {
+        self.admit_media_as(None, owner, items, into, replace, place, caller)
+    }
+    /// [`Self::admit_media`], the Undo step named `label` (an import's own
+    /// words when `None`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_media_as(
+        &self,
+        label: Option<&str>,
+        owner: &pm_panel_media::Stamp,
+        items: Vec<RetainedAsset>,
+        into: &pm_panel_media::Destination,
+        replace: Option<String>,
+        place: Vec<pm_kernel::Command>,
+        caller: pm_kernel::Caller,
+    ) -> std::result::Result<
+        pm_kernel::Pending<std::result::Result<pm_kernel::Ack, pm_kernel::KernelFailure>>,
+        String,
+    > {
         if self.broker.application || owner.project != self.broker.project {
             return Err("Media completion belongs to a different project".into());
         }
@@ -3144,6 +3162,9 @@ impl Builtins {
                 1 => "Import file".to_owned(),
                 n => format!("Import {n} files"),
             };
+        }
+        if let Some(label) = label {
+            edit.label = label.to_owned();
         }
         Ok(self.broker.kernel.call(
             &owner.project,

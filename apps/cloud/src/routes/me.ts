@@ -7,11 +7,12 @@ import { user } from '../db/auth-schema';
 import type { Data, Db } from '../db/client';
 import { extensions, installs, projectGuests, projects, publishers, userSettings, workspaceMembers, workspaces } from '../db/schema';
 import { apiOf, listingQuery, onlyNewer } from './store';
-import { isReserved } from '../handles';
-import { lineagesFor, toListing } from '../dto';
+import { isReserved, isReservedName } from '../handles';
+import { dropIcon, readIcon, storeIcon } from '../objects/icon';
+import { lineagesFor, toListing, toPublisher } from '../dto';
 import { canViewDetail } from '../lifecycle';
 import { callerOf, notFound } from '../access';
-import { requireSession } from './session';
+import { requirePublisher, requireSession } from './session';
 import { enforce } from '../abuse';
 import { projectGoneEmail } from '../email';
 import { changed } from '../live';
@@ -70,7 +71,7 @@ export const me = new Hono<Env>()
     return c.json(
       {
         user: { id: u.id, name: u.name, email: u.email, image: u.image, avatar: u.avatar },
-        publisher: p ? { id: p.id, handle: p.handle, tombstoned: p.tombstonedAt !== null, verified: p.verifiedAt !== null } : null,
+        publisher: p ? toPublisher(p) : null,
         settings: { rememberInstalls: settings?.rememberInstalls ?? true },
       } satisfies MeDto,
     );
@@ -95,9 +96,9 @@ export const me = new Hono<Env>()
         }
         const [p] = await tx.insert(publishers).values({ handle, userId: s.userId }).returning();
         await tx.update(user).set({ username: handle, displayUsername: handle }).where(eq(user.id, s.userId));
-        return p;
+        return p!;
       });
-      return c.json({ publisher: { id: publisher.id, handle: publisher.handle, tombstoned: false, verified: publisher.verifiedAt !== null } });
+      return c.json({ publisher: toPublisher(publisher) });
     } catch (e) {
       if (e instanceof ApiError) {
         throw e;
@@ -118,6 +119,32 @@ export const me = new Hono<Env>()
       }
       throw e;
     }
+  })
+  .patch('/profile', async (c) => {
+    const owner = await requirePublisher(c);
+    const { avatarPng, ...fields } = Me.Profile.Req.shape.body.parse(await c.req.json().catch(() => null));
+    if (fields.name && isReservedName(fields.name, owner.handle)) {
+      throw new ApiError({ error: 'name_reserved' });
+    }
+    await enforce(c, 'profile_patch_user', owner.userId!);
+    const icon = avatarPng === null ? undefined : await readIcon(avatarPng);
+    const avatarKey = avatarPng === null ? null : icon?.key;
+    const shown = Object.fromEntries(Object.entries({ ...fields, avatarKey }).filter(([, value]) => value !== undefined).map(([key, value]) => [key, value || null]));
+    const data = c.var.data;
+    if (!Object.keys(shown).length) {
+      return c.json({ publisher: toPublisher(owner) });
+    }
+    const save = async (tx: Db) => {
+      // The picture this edit takes the place of, which another edit may have changed since `owner` was read.
+      const [was] = await tx.select({ avatarKey: publishers.avatarKey }).from(publishers).where(eq(publishers.id, owner.id)).for('update');
+      const [publisher] = await tx.update(publishers).set(shown).where(eq(publishers.id, owner.id)).returning();
+      return { was: was!.avatarKey, publisher: publisher! };
+    };
+    const { was, publisher } = await (icon ? storeIcon(data, c.env.ICONS, icon, save) : data.tx(save));
+    if (was !== publisher.avatarKey) {
+      await dropIcon(data, c.env.ICONS, was);
+    }
+    return c.json({ publisher: toPublisher(publisher) });
   })
   .patch(
     '/settings',
@@ -172,6 +199,7 @@ export const me = new Hono<Env>()
     const s = requireSession(c), text = await readLimited(c, 16 * 1024);
     // Shipped apps send none.
     const agreed = Me.Delete.Req.shape.body.safeParse(jsonOf(text)).data?.workspaces ?? [];
+    const [was] = await c.var.data.db.select({ avatarKey: publishers.avatarKey }).from(publishers).where(eq(publishers.userId, s.userId)).limit(1);
     const guests = await c.var.data.tx(async (tx) => {
       // With its workspaces held: no other owner leaves meanwhile, and nobody opens a Checkout.
       await tx.execute(sql`select 1 from "user" where id = ${s.userId} for no key update`);
@@ -188,7 +216,8 @@ export const me = new Hono<Env>()
       // What it alone owned goes with it, and what that was billed; the rest stays the others'.
       for (const id of ids) await forgetBilling(tx, id);
       await tx.update(workspaces).set({ deletedAt: new Date() }).where(inArray(workspaces.id, ids));
-      await tx.update(publishers).set({ userId: null, tombstonedAt: new Date() }).where(
+      // The handle stays taken; what the person said about themselves goes with them.
+      await tx.update(publishers).set({ userId: null, tombstonedAt: new Date(), name: null, bio: null, link: null, avatarKey: null }).where(
         eq(publishers.userId, s.userId),
       );
       const removed = await tx.delete(installs).where(eq(installs.userId, s.userId)).returning({
@@ -212,6 +241,7 @@ export const me = new Hono<Env>()
       for (const card of cards) await orUnavailable(() => release(tx, c.env, card));
       return guests;
     });
+    await dropIcon(c.var.data, c.env.ICONS, was?.avatarKey ?? null);
     for (const { email, project } of guests) await mail(c, email, projectGoneEmail(project));
     return c.body(null, 204);
   })

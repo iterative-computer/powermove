@@ -1154,6 +1154,9 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
             ],
         ));
     }
+    if every(&|l| matches!(l.kind.as_str(), "video" | "image")) {
+        rows.push(plain("Cut Out Subject", "cutOutSubject"));
+    }
     if facts.selected.len() == 2 {
         rows.push(row(
             "Use Bottom Layer as Mask",
@@ -2767,6 +2770,7 @@ pub(crate) fn disabled_indexed(
         selected.iter().any(|l| !l.effectively_locked && l.kind != "group"),
     );
     set("speedDuration", free(&["video", "audio"]));
+    set("cutOutSubject", free(&["video", "image"]));
     for name in ["timeRemapLayers", "freezeFrame", "reverseLayers"] {
         set(name, free(&["video", "precomp"]));
     }
@@ -2854,6 +2858,7 @@ const SELECTION: &[&str] = &[
     "sendToBack",
     "nudgeSelection",
     "centerAnchor",
+    "cutOutSubject",
 ];
 /// Rows that need a document, on top of the selection-based ones.
 const DOCUMENT: &[&str] = &[

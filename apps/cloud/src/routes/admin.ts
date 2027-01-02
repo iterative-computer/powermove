@@ -10,6 +10,8 @@ import { ownersOf, record, tell } from '../people';
 import { decide, waitingForUs } from '../cloud/renders';
 import { aeroOverview } from '../billing/analytics';
 import { user, session, account as authAccount } from '../db/auth-schema';
+import { toPublisher } from '../dto';
+import { dropIcon } from '../objects/icon';
 import { listing } from './repo-management';
 import { outer } from '../db/list';
 import { linksChanged } from '../reviews/files';
@@ -27,11 +29,11 @@ function contains(q: string | undefined): string | null {
 function uniqueViolation(e: unknown): boolean {
   return ((e as { code?: string }).code ?? (e as { cause?: { code?: string } }).cause?.code) === '23505';
 }
-function toPublisher(p: Publisher, account: Account, extensionCount: number): AdminPublisher {
+function toAdminPublisher(p: Publisher, account: Account, extensionCount: number): AdminPublisher {
   return {
-    publisher: { id: p.id, handle: p.handle, tombstoned: p.tombstonedAt !== null, verified: p.verifiedAt !== null },
+    publisher: toPublisher(p),
     user: account, claimedAt: p.claimedAt.toISOString(), verifiedAt: p.verifiedAt?.toISOString() ?? null,
-    tombstonedAt: p.tombstonedAt?.toISOString() ?? null, extensionCount,
+    tombstonedAt: p.tombstonedAt?.toISOString() ?? null, extensionCount, bio: p.bio, link: p.link,
   };
 }
 const extensionCount = sql<number>`(select count(*)::int from repos r where r.owner_id = ${outer(publishers.id)})`;
@@ -41,7 +43,7 @@ async function publisherRows(c: Context<Env>, where: SQL | undefined, limit?: nu
   const query = c.var.data.db.select({ publisher: publishers, user: account, extensionCount }).from(publishers)
     .leftJoin(user, eq(user.id, publishers.userId)).where(where).orderBy(desc(publishers.claimedAt), desc(publishers.id));
   const rows = limit ? await query.limit(limit) : await query;
-  return rows.map((row) => toPublisher(row.publisher, row.user, row.extensionCount));
+  return rows.map((row) => toAdminPublisher(row.publisher, row.user, row.extensionCount));
 }
 async function extensionRows(c: Context<Env>, where: SQL | undefined, limit?: number): Promise<AdminExtension[]> {
   const query = c.var.data.db.select({ repo: repos, extension: extensions, owner: publishers, latestVersion: releases.version })
@@ -50,7 +52,7 @@ async function extensionRows(c: Context<Env>, where: SQL | undefined, limit?: nu
   const rows = limit ? await query.limit(limit) : await query;
   return rows.map(({ repo, extension, owner, latestVersion }) => ({
     repoId: repo.id,
-    owner: { id: owner.id, handle: owner.handle, tombstoned: owner.tombstonedAt !== null, verified: owner.verifiedAt !== null },
+    owner: toPublisher(owner),
     slug: repo.slug, name: extension.name, tagline: extension.tagline, visibility: repo.visibility, moderation: repo.moderation,
     tombstoned: repo.tombstonedAt !== null, latestVersion, installCount: extension.installCount, updatedAt: repo.updatedAt.toISOString(),
   }));
@@ -73,7 +75,7 @@ async function userRows(c: Context<Env>, where?: SQL, limit = 50, offset = 0): P
     .leftJoin(publishers, eq(publishers.userId, user.id)).leftJoin(admins, eq(admins.userId, user.id))
     .where(where).orderBy(desc(user.createdAt), desc(user.id)).limit(limit).offset(offset);
   return rows.map((r) => ({ ...r.user, createdAt: r.user.createdAt.toISOString(), updatedAt: r.user.updatedAt.toISOString(),
-    publisher: r.publisher ? toPublisher(r.publisher, r.user, r.extensionCount).publisher : null,
+    publisher: r.publisher && toPublisher(r.publisher),
     adminGrantedAt: r.adminGrantedAt?.toISOString() ?? null, extensionCount: r.extensionCount,
     installCount: r.installCount, activeSessions: r.activeSessions,
     lastSessionAt: r.lastSessionAt ? new Date(r.lastSessionAt).toISOString() : null,
@@ -164,7 +166,7 @@ export const adminRoutes = new Hono<Env>()
         return p!;
       });
       console.log('admin seeded publisher', { handle: body.handle, userId: body.userId });
-      return c.json({ publisher: { id: publisher.id, handle: publisher.handle, tombstoned: false, verified: publisher.verifiedAt !== null } }, 201);
+      return c.json({ publisher: toPublisher(publisher) }, 201);
     } catch (e) {
       if (e instanceof ApiError) throw e;
       if (uniqueViolation(e)) throw new ApiError({ error: 'handle_taken' });
@@ -192,6 +194,21 @@ export const adminRoutes = new Hono<Env>()
       await tx.update(publishers).set({ verifiedAt: verified ? new Date() : null }).where(eq(publishers.id, publisherId));
       await tx.insert(moderationLog).values({ publisherId, action: verified ? 'verify' : 'unverify', reason: '', actor: s.userId });
     });
+    return c.json(await publisherById(c, publisherId));
+  })
+  .delete('/publishers/:publisherId/profile', async (c) => {
+    const s = requireSession(c);
+    const { publisherId } = Admin.ClearProfile.Req.shape.params.parse(c.req.param());
+    const avatarKey = await c.var.data.tx(async (tx) => {
+      const [p] = await tx.select().from(publishers).where(eq(publishers.id, publisherId)).for('update').limit(1);
+      if (!p) throw new ApiError({ error: 'not_found' });
+      if (p.name ?? p.bio ?? p.link ?? p.avatarKey) {
+        await tx.update(publishers).set({ name: null, bio: null, link: null, avatarKey: null }).where(eq(publishers.id, publisherId));
+        await tx.insert(moderationLog).values({ publisherId, action: 'clear_profile', reason: '', actor: s.userId });
+      }
+      return p.avatarKey;
+    });
+    await dropIcon(c.var.data, c.env.ICONS, avatarKey);
     return c.json(await publisherById(c, publisherId));
   })
   .get('/extensions', async (c) => {

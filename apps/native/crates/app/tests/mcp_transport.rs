@@ -555,6 +555,90 @@ fn export_video_and_render_frames_reach_the_production_engine_job() {
     assert_eq!(&bytes[4..8], b"ftyp", "not an MP4 container");
 }
 
+/// Whatever the format, `replace` keeps the file it replaces in the export
+/// archive, and without it a file already there is left alone.
+#[test]
+fn a_replaced_export_of_any_format_is_archived() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    let exports = profile.join("exports");
+    std::fs::create_dir_all(&exports).unwrap();
+    let tone = root.path().join("tone.wav");
+    std::fs::write(&tone, tone_wav()).unwrap();
+    let compiler = glsl_compiler();
+    let mut client = Client::with_env(&profile, None, &[("POWERMOVE_GLSL_COMPILER", &compiler)]);
+    client.rpc("initialize", json!({}));
+    client.tool(
+        "create_project",
+        json!({"name":"Film","width":160,"height":90,"fps":10,"duration":2}),
+    );
+    client.tool("start_session", json!({"prompt":"Export again"}));
+    // Two tracks of one name: each has a stem of its own.
+    for at in [0, 1] {
+        client.tool("import_media_to_timeline", json!({"path":tone,"at":at}));
+    }
+    // The files of an earlier export, and hidden ones that are not an export's.
+    let earlier = [
+        "Film.wav", "Film.m4a", "Film.jpg", "Film.png", "Film.gif", "Film.mp4",
+        "Film - tone.wav", "Film - tone 2.wav", "Film - tone.m4a", "Film - tone 2.m4a",
+    ];
+    let hidden = [".Film.wav", ".Film.png", ".Film - tone.wav"];
+    for name in earlier.iter().chain(&hidden) {
+        std::fs::write(exports.join(name), format!("earlier {name}")).unwrap();
+    }
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(&exports)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    let formats = [
+        ("wav", "wav"), ("m4a", "m4a"), ("jpeg", "jpg"), ("png", "png"), ("gif", "gif"), ("mp4", "mp4"),
+    ];
+    let mut export = |format: &str, replace: bool| {
+        let mut args = json!({"name":"Film","format":format,"replace":replace});
+        match format {
+            "wav" | "m4a" => args["stems"] = json!(replace),
+            "jpeg" | "png" => args["at"] = json!(0),
+            _ => {}
+        }
+        std::path::PathBuf::from(client.tool("export_video", args)["path"].as_str().unwrap())
+    };
+    for (format, extension) in formats {
+        let fresh = export(format, false);
+        assert_eq!(fresh, exports.join(format!("Film 2.{extension}")));
+        std::fs::remove_file(fresh).unwrap();
+    }
+    assert_eq!(names(), before);
+    for name in earlier {
+        assert_eq!(std::fs::read_to_string(exports.join(name)).unwrap(), format!("earlier {name}"));
+    }
+    for (format, extension) in formats {
+        assert_eq!(export(format, true), exports.join(format!("Film.{extension}")));
+    }
+    let archive = exports.join(".powermove-export-archive");
+    let mut kept: Vec<_> = std::fs::read_dir(&archive)
+        .unwrap()
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    kept.sort();
+    let mut wanted = earlier.map(|name| format!("earlier {name}"));
+    wanted.sort();
+    assert_eq!(kept, wanted);
+    for name in earlier {
+        assert!(!std::fs::read(exports.join(name)).unwrap().starts_with(b"earlier"), "{name}");
+    }
+    for name in hidden {
+        assert_eq!(std::fs::read_to_string(exports.join(name)).unwrap(), format!("earlier {name}"));
+    }
+    std::fs::remove_dir_all(archive).unwrap();
+    assert_eq!(names(), before, "an export left something behind");
+    client.finish();
+}
+
 /// The pixel at the centre of a PNG, as RGB.
 fn centre_of_png(bytes: &[u8]) -> [u8; 3] {
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))

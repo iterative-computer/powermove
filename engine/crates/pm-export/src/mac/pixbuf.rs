@@ -622,7 +622,7 @@ impl PixelBuffer {
         })
     }
 
-    fn attach(&self, key: &CFString, value: &CFType) {
+    pub(super) fn attach(&self, key: &CFString, value: &CFType) {
         unsafe { CVBufferSetAttachment(&self.0, key, value, CVAttachmentMode::ShouldPropagate) };
     }
 

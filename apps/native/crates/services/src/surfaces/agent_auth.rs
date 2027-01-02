@@ -37,6 +37,10 @@ pub struct Account {
     /// The picture the cloud keeps for it (`{"face","colour"}` or `{"photo"}`).
     #[serde(default)]
     pub avatar: Option<serde_json::Value>,
+    /// The picture on their public profile, a Store address (`avatar`
+    /// is shown to the people they work with).
+    #[serde(default)]
+    pub profile_picture: Option<String>,
     pub remember_installs: bool,
 }
 impl Account {
@@ -450,6 +454,7 @@ mod tests {
             name: String::new(),
             handle: None,
             avatar: None,
+            profile_picture: None,
             remember_installs: false,
         };
         assert_eq!(a.identity(), "test");

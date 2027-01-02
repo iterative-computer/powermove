@@ -24,6 +24,8 @@ pub mod atomic;
 #[cfg(feature = "engine")]
 pub mod chroma_policy;
 pub mod convert;
+#[cfg(feature = "engine")]
+pub mod cutout;
 pub mod evidence;
 #[cfg(feature = "engine")]
 pub(crate) mod ff;
@@ -268,6 +270,12 @@ pub enum Error {
     Exists(PathBuf),
     #[error("file error: {0}")]
     Io(String),
+    /// The file met the largest size (in bytes) its volume can hold.
+    #[error(
+        "This drive's format can't hold a file over {} GB. Export to another drive, or make the file smaller.",
+        .0.div_ceil(1 << 30)
+    )]
+    TooLarge(u64),
     #[error("encoder: {0}")]
     Encode(String),
     #[error("The video encoder stopped working. No file was saved.")]

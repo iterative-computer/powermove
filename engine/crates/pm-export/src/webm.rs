@@ -446,10 +446,8 @@ impl WebmSink {
                 (*self.packet).stream_index = stream;
                 let w = ff::av_interleaved_write_frame(self.fmt, self.packet);
                 if w < 0 {
-                    return Err(Error::Mux(format!(
-                        "write a packet: {}",
-                        pm_media::ff::err_str(w)
-                    )));
+                    let error = Error::Mux(format!("write a packet: {}", pm_media::ff::err_str(w)));
+                    return Err(crate::atomic::outgrown(&self.temp_path()).unwrap_or(error));
                 }
             }
         }
@@ -599,7 +597,8 @@ impl Sink for WebmSink {
         self.drain(false, ptr::null_mut())?;
         self.encode_audio_frames(true)?;
         unsafe {
-            check("write the WebM trailer", ff::av_write_trailer(self.fmt))?;
+            check("write the WebM trailer", ff::av_write_trailer(self.fmt))
+                .map_err(|e| crate::atomic::outgrown(&self.temp_path()).unwrap_or(e))?;
         }
         self.trailer_written = true;
         self.close_file();

@@ -16,6 +16,8 @@ pub enum TaskKind {
     Captions,
     /// A video for a client's review link: drawn, then brought there.
     Send,
+    /// Cut Out Subject: seconds of media looked at.
+    Cutout,
 }
 impl TaskKind {
     pub fn label(&self) -> &'static str {
@@ -28,6 +30,7 @@ impl TaskKind {
             Self::Purge => "Freeing Disk Space",
             Self::Captions => "Generating Captions",
             Self::Send => "Sending",
+            Self::Cutout => "Cutting Out Subject",
         }
     }
     pub fn symbol(&self) -> &'static str {
@@ -40,6 +43,7 @@ impl TaskKind {
             Self::Purge => "trash",
             Self::Captions => "captions.bubble",
             Self::Send => "paperplane",
+            Self::Cutout => "person.crop.rectangle",
         }
     }
 }

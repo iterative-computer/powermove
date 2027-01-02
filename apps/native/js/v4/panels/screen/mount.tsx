@@ -11,6 +11,7 @@ type Screen = {
   sort?: string;
   layout?: string;
   detail?: string;
+  profile?: string;
 };
 type Action = (kind: string, value?: string) => void;
 

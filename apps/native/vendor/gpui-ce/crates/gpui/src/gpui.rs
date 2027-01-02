@@ -28,6 +28,8 @@ pub(crate) use platform_scheduler::PlatformScheduler;
 mod geometry;
 mod gestures;
 mod global;
+#[cfg(all(feature = "hot-patching", debug_assertions, target_os = "macos"))]
+mod hot_patch;
 mod input;
 mod inspector;
 mod interactive;
@@ -105,6 +107,15 @@ pub use animated::*;
 pub use anyhow::Result;
 pub use app::*;
 pub(crate) use arena::*;
+/// How many hot patches the running app has taken: 0 in every build that takes
+/// none. A view that keeps what it drew or resolved earlier makes it again with
+/// the new code when this changes.
+pub fn hot_patches() -> usize {
+    #[cfg(all(feature = "hot-patching", debug_assertions, target_os = "macos"))]
+    return hot_patch::taken();
+    #[cfg(not(all(feature = "hot-patching", debug_assertions, target_os = "macos")))]
+    0
+}
 pub use asset_cache::*;
 pub use assets::*;
 pub use color::*;

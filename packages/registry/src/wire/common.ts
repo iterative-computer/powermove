@@ -21,6 +21,16 @@ export const Links = z.array(z.string().refine(isLinkOrigin)).max(MANIFEST_LIMIT
 export const Visibility = z.enum(['public', 'unlisted']);
 export const Moderation = z.enum(['none', 'hidden', 'removed']);
 export const Handle = z.string().regex(/^[a-z0-9][a-z0-9-]{1,38}$/);
+/** One line a person typed: no control or direction-changing characters. */
+const Line = z.string().trim().regex(/^[^\p{Cc}\p{Zl}\p{Zp}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]*$/u);
+export const ProfileName = Line.max(50);
+export const ProfileBio = Line.max(160);
+/** A web page: `https`, a full host name, no sign-in in it. */
+export const ProfileLink = z.string().trim().max(200).refine((value) => {
+  if (!value) return true;
+  const url = URL.canParse(value) ? new URL(value) : null;
+  return url?.protocol === 'https:' && !url.username && !url.password && /^[^.].*\.[^.]+$/.test(url.hostname);
+});
 export const Slug = z.string().regex(EXTENSION_ID);
 export const Version = z.string().regex(EXTENSION_VERSION);
 export const Sha1 = z.string().regex(/^[a-f0-9]{40}$/);

@@ -588,6 +588,7 @@ fn all_menus() -> Vec<(&'static str, Vec<Item>)> {
                 k("Shy Selected Layers", "toggleShy", ""),
                 k("Fit Duration to Composition", "fitToComposition", ""),
                 k("Separate Audio", "separateAudio", ""),
+                k("Cut Out Subject", "cutOutSubject", ""),
                 sep(),
                 k("Edit Keyframe Value…", "keyframeValue", ""),
                 k("Keyframe Velocity…", "keyframeVelocity", ""),

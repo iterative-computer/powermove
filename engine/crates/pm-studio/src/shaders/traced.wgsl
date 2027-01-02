@@ -71,7 +71,9 @@ fn show(@builtin(global_invocation_id) g: vec3u) {
       }
     }
   }
-  let calm = max(clean[i].xyz + back / whole * bright, vec3f(0.));
+  let doubt = bitcast<f32>(Q.dims.w);
+  let trust = doubt * doubt / (doubt * doubt + left / (whole * whole));
+  let calm = max(clean[i].xyz + trust * back / whole * bright, vec3f(0.));
   // Not on a line: there the pixels around are something else.
   line *= LINE_DOUBT;
   let own = line / (line + noise + 1e-6);

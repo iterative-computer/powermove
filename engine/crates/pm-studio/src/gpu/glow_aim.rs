@@ -12,10 +12,21 @@
 //! a few frames, never light. The guess comes from the frame before and not from
 //! the samples it decides about, which would favour the lucky ones.
 use super::{Cadence, Renderer};
+use wgpu::util::DeviceExt;
 
 /// `P.caustic.w` in trace.wgsl: measure, and split the frame.
 const MEASURE: u32 = 2;
 const SPLIT: u32 = 4;
+/// In High: measure, for [`Renderer::still_aim`].
+pub(super) const MEASURE_STILL: u32 = 8;
+/// What aiming really spares, for each unit that note_glow_odds() expects.
+const SPARED: f32 = 0.5;
+/// Aiming makes a sample of a High frame cost two to five times as much. Where it
+/// spares less than this share of the variance left, more samples without it are
+/// cheaper. Well on the safe side: light that few samples find by chance is missing
+/// from the noise they show, and leaves dark blotches. A classroom under large lamps
+/// has 0.2, a corridor of bare tubes 0.5 and glass before small bulbs 0.95.
+const WORTH: f32 = 0.3;
 
 #[derive(Default)]
 pub(super) struct Aim {
@@ -25,6 +36,9 @@ pub(super) struct Aim {
     /// Frames measured since the shot began, and at which size.
     age: u32,
     size: (u32, u32),
+    still: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
+    /// Whether the High frame being traced aims, once it knows.
+    pub(super) still_aims: Option<bool>,
 }
 
 impl Aim {
@@ -104,6 +118,76 @@ impl Renderer {
     }
 }
 
+impl Renderer {
+    /// Room for what the first samples of a High frame tell [`Self::still_aim`].
+    pub(super) fn make_still_notes(&mut self) {
+        let size = u64::from(self.width) * u64::from(self.height) * 16;
+        // They go over the lists a Fast or live frame left there.
+        self.glow.forget = true;
+        if self.glow.memory.size() < size {
+            self.glow.memory = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("still aim notes"), size, mapped_at_creation: false,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+            let Some(rt) = self.rt.as_mut() else { return };
+            rt.group = rt.tlas.as_ref().map(|tlas| super::rt_group(&self.device, &rt.layout, tlas, &self.glow));
+        }
+    }
+
+    /// Whether the rest of a High frame is better off aiming at its glowing meshes.
+    /// Its first samples all did, and noted what that spared them. In a room that
+    /// large lamps light, bounces find them as well at half the cost.
+    pub(super) fn still_aim(&mut self) -> bool {
+        let device = &self.device;
+        let (pipeline, layout) = self.glow_aim.still.get_or_insert_with(|| {
+            let module = super::own_kernel(device, wgpu::ShaderModuleDescriptor {
+                label: Some("glow-still.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/glow-still.wgsl").into()),
+            });
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("still aim"),
+                entries: &[super::uniform(0), super::storage(1, true), super::storage(2, false)],
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("still aim"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("still aim"), layout: Some(&pl), module: &module, entry_point: Some("measure"),
+                compilation_options: Default::default(), cache: None,
+            });
+            (pipeline, layout)
+        });
+        let (w, h) = (self.width, self.height);
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("still aim"), contents: bytemuck::cast_slice(&[w, h, 0, 0]), usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let blocks = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("still aim"), size: u64::from(w.div_ceil(16) * h.div_ceil(16)) * 16, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("still aim"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.glow.memory.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: blocks.as_entire_binding() },
+            ],
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&super::named_pass("studio still aim"));
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(128), h.div_ceil(128), 1);
+        }
+        self.queue.submit([enc.finish()]);
+        let sums = self.read_f32(&blocks, blocks.size()).chunks(4).fold([0f64; 2], |s, b| [s[0] + f64::from(b[0]), s[1] + f64::from(b[1])]);
+        let share = SPARED * (sums[1] / sums[0].max(1e-9)) as f32;
+        share > WORTH
+    }
+}
+
 #[cfg(all(test, feature = "oidn"))]
 mod tests {
     use super::super::glow::tests::{mean_and_noise, street};
@@ -157,6 +241,27 @@ mod tests {
         assert!((ratio - 1.).abs() < 0.01, "energy {ratio} without aiming");
         assert!(calm < wild * 0.5, "aiming calms this street: {wild} -> {calm}");
         assert!(bright > 80 && dim < 48, "aimed in {bright}, then {dim} blocks");
+    }
+
+    /// Small lamps that are most of the light leave blotches without it.
+    #[test]
+    fn a_high_frame_aims_at_small_lamps() {
+        let Ok(mut r) = Renderer::new(192, 128) else { return };
+        if !r.has_hardware_rt() || !r.has_zero_copy_oidn() { return }
+        r.whole_paths = true;
+        let sampling = crate::gpu::AdaptiveConfig {
+            min_samples: 8, max_samples: 8, relative_error: 0., absolute_error: 0., budget_ms: 0, fast_adaptive: false,
+        };
+        for (lamps, day, aims) in [(1., 1., true), (0.05, 4., false)] {
+            let mut scene = street();
+            scene.environment = (Vec3::splat(day), Vec3::splat(day));
+            for lamp in &mut scene.materials[1..] { lamp.emission = lamp.emission * lamps; }
+            r.set_scene(&scene, &scene.prepare());
+            r.glow.forget = true;
+            assert!(r.samples_glow_inline(0));
+            r.trace_adaptive_variable(sampling, 3, 64, false, None).unwrap();
+            assert_eq!(r.still_aim(), aims, "lamps {lamps}");
+        }
     }
 
     /// Bounces still find a lamp that has become too dim to aim at.
