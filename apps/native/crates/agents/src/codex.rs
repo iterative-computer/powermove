@@ -110,7 +110,9 @@ impl Project {
         }
         if !self.computer() {
             config["default_permissions"] = json!(PROJECT_PERMISSIONS);
-            config["permissions"] = json!({ (PROJECT_PERMISSIONS): {"extends":":workspace","network":{"enabled":true}} });
+            let profile = &mut config["permissions"][PROJECT_PERMISSIONS];
+            profile["extends"] = json!(":workspace");
+            profile["network"] = json!({"enabled":true});
         }
         config
     }

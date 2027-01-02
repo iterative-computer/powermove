@@ -23,6 +23,7 @@ fn fixture(dir: &Temp, provider: Provider) -> (Environment, Request) {
     for key in ["CODEX_BINARY", "CLAUDE_BINARY"] {
         env.vars.insert(key.into(), fake.display().to_string());
     }
+    env.vars.insert("PM_AGENT_FAKE_SANDBOX".into(), "1".into());
     let request = Request {
         run: "run-1".into(),
         prompt: "first".into(),

@@ -160,7 +160,7 @@ fn one_provider_socket_uses_distinct_grants_and_sessions_and_cannot_edit_between
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let env = Environment {
         profile: profile.clone(),
-        vars: [("CODEX_BINARY".to_owned(), fake.display().to_string())].into(),
+        vars: [("CODEX_BINARY".to_owned(), fake.display().to_string()), ("PM_AGENT_FAKE_SANDBOX".into(), "1".into())].into(),
         ..Environment::default()
     };
     let workspace = profile.join("workspace");

@@ -6,9 +6,12 @@
 Powermove's `probe` tool, then answers with what the tool said, in the reply
 schema when it was given one. Models that run their tools from JavaScript
 (Codex's code mode) and models that call them one by one both work.
-Run any other way it is Powermove's MCP server (fake_claude_api.py's).
+With `--sandboxed-command` it runs bubblewrap as Powermove does on Linux
+(`reach::enter`). Run any other way it is its MCP server (fake_claude_api.py's).
 """
+import ctypes
 import json
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -125,10 +128,24 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(body.encode(), "text/event-stream")
 
 
+def enter(script, bwrap, *arguments):
+    for number in map(int, os.listdir("/proc/self/fd")):
+        if os.path.exists(f"/proc/self/fd/{number}") and os.path.samefile(f"/proc/self/fd/{number}", script):
+            os.set_inheritable(number, False)
+    libc, size = ctypes.CDLL(None, use_errno=True), 24
+    abstract_sockets = (ctypes.c_uint64 * 3)(0, 0, 1)
+    assert libc.prctl(38, 1, 0, 0, 0) == 0
+    rules = libc.syscall(444, abstract_sockets, size, 0)
+    assert rules >= 0 and libc.syscall(446, rules, 0) == 0
+    os.execv(bwrap, [bwrap, *arguments])
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["serve"]:
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         print(server.server_address[1], flush=True)
         server.serve_forever()
+    elif sys.argv[1:2] == ["--sandboxed-command"]:
+        enter(*sys.argv[2:])
     else:
         mcp()
