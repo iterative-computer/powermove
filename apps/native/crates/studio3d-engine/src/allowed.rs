@@ -20,33 +20,17 @@ pub fn traces(device: &wgpu::Device) -> bool {
         && device.adapter_info().device_type != wgpu::DeviceType::Cpu
 }
 
-/// Before this one, Mesa's driver for AMD's cards wrote the rays of a picture
-/// over each other. The same scene came out right on 26.0.3 and 26.3.3.
-const MESA: [u32; 3] = [26, 0, 3];
 const AMD: u32 = 0x1002;
 
-/// Whose pictures were compared: NVIDIA's cards, and AMD's with the driver of
-/// most Linux systems. Who tries another sets `PM_3D_ANY_CARD=1`.
-fn tried(card: &wgpu::AdapterInfo, any: bool) -> Result<(), String> {
-    if card.vendor == crate::NVIDIA || any {
-        return Ok(());
+/// Whose cards 3D draws on: NVIDIA's. Mesa's driver for AMD's drew the same
+/// pictures from 26.0.3 on, and then a card stopped while it drew 3D. Who
+/// tries another sets `PM_3D_ANY_CARD=1`.
+fn tried(card: &wgpu::AdapterInfo) -> Result<(), String> {
+    match card.vendor {
+        crate::NVIDIA => Ok(()),
+        AMD => Err("3D doesn’t work on AMD graphics cards yet, but everything else does".into()),
+        _ => Err("3D isn’t available on this maker’s graphics cards yet".into()),
     }
-    if card.vendor != AMD {
-        return Err("3D isn’t available on this maker’s graphics cards yet".into());
-    }
-    match (card.driver == "radv").then(|| mesa(&card.driver_info)).flatten() {
-        Some(version) if version >= MESA => Ok(()),
-        Some(_) => Err("3D needs a newer graphics driver. Update Mesa to 26.0.3 or later".into()),
-        None => Err("3D isn’t available with this AMD graphics driver yet. It works with Mesa 26.0.3 or later".into()),
-    }
-}
-
-/// The version in `Mesa 26.0.3-1ubuntu1`, or in `Mesa 26.3.3 - a name`.
-fn mesa(driver: &str) -> Option<[u32; 3]> {
-    let version = driver.strip_prefix("Mesa ")?;
-    let end = version.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(version.len());
-    let mut parts = version[..end].split('.').map(|part| part.parse().ok());
-    Some([parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)])
 }
 
 /// Whether the app draws 3D on this card at all, however much of its memory is
@@ -55,16 +39,18 @@ pub fn card(device: &wgpu::Device) -> Result<(), String> {
     if cfg!(target_os = "macos") {
         return Ok(());
     }
-    if !traces(device) {
+    let (info, any) = (device.adapter_info(), std::env::var_os("PM_3D_ANY_CARD").is_some_and(|v| v == "1"));
+    // An AMD card that traces no rays isn't told to look for one that does.
+    if !traces(device) && (any || info.vendor != AMD) {
         return Err("3D needs a graphics card with hardware ray tracing, and Powermove found none".into());
     }
-    tried(&device.adapter_info(), std::env::var_os("PM_3D_ANY_CARD").is_some_and(|v| v == "1"))
+    if any { Ok(()) } else { tried(&info) }
 }
 
 /// The sentence of [`may_draw`] at the end of a failure that names the layer.
 pub fn refusal(failure: &str) -> Option<&str> {
     let why = failure.rsplit_once(": ").map_or(failure, |(_, why)| why);
-    ["3D needs ", "3D at ", "3D isn’t "].iter().any(|s| why.starts_with(s)).then_some(why)
+    ["3D needs ", "3D at ", "3D isn’t ", "3D doesn’t "].iter().any(|s| why.starts_with(s)).then_some(why)
 }
 
 /// The memory all of this program's renderers were let have. It is given back
@@ -162,10 +148,9 @@ mod tests {
         let may = |side: u32, held: &mut Option<Arc<Room>>| ask(&gpu.device, (side, side), 0, held);
         let mut held = None;
         let answer = may(64, &mut held);
-        if !traces(&gpu.device) {
-            assert!(answer.unwrap_err().contains("hardware ray tracing"));
-        } else if let Err(why) = tried(&gpu.device.adapter_info(), false) {
+        if let Err(why) = card(&gpu.device) {
             assert_eq!(answer.unwrap_err(), why);
+            assert!(traces(&gpu.device) || gpu.info.vendor == AMD || why.contains("hardware ray tracing"));
         } else if cfg!(feature = "oidn") {
             answer.unwrap();
             let given = |held: &Option<Arc<Room>>| held.as_ref().unwrap().given.load(Ordering::Relaxed);
@@ -193,27 +178,21 @@ mod tests {
         }
     }
 
+    /// Whatever the driver: a newer one doesn't help.
     #[test]
-    fn a_card_draws_when_its_makers_driver_was_compared() {
-        let answer = |vendor, driver: &str, version: &str, any| {
+    fn only_nvidias_cards_draw_and_the_others_say_so() {
+        let answer = |vendor, driver: &str, version: &str| {
             let mut card = pm_gpu::Gpu::new("3D tried").unwrap().device.adapter_info();
             (card.vendor, card.driver, card.driver_info) = (vendor, driver.into(), version.into());
-            tried(&card, any)
+            tried(&card).map_err(|why| format!("layer cube in c: {why}"))
         };
-        let intel = 0x8086;
-        assert!(answer(crate::NVIDIA, "NVIDIA", "595.112", false).is_ok());
-        for right in ["Mesa 26.0.3-1ubuntu1", "Mesa 26.3.3 - kisak-mesa PPA", "Mesa 26.1.0", "Mesa 27.0.0-devel (git-1234567)"] {
-            assert!(answer(AMD, "radv", right, false).is_ok(), "{right}");
+        assert!(answer(crate::NVIDIA, "NVIDIA", "595.112").is_ok());
+        for (driver, version) in [("radv", "Mesa 25.2.8-0ubuntu0.24.04.5"), ("radv", "Mesa 26.3.3"), ("AMD proprietary driver", "25.10")] {
+            let why = answer(AMD, driver, version).unwrap_err();
+            assert_eq!(refusal(&why), Some("3D doesn’t work on AMD graphics cards yet, but everything else does"));
         }
-        for old in ["Mesa 25.2.8-0ubuntu0.24.04.5", "Mesa 26.0.2", "Mesa 26.0"] {
-            let why = format!("layer cube in c: {}", answer(AMD, "radv", old, false).unwrap_err());
-            assert_eq!(refusal(&why), Some("3D needs a newer graphics driver. Update Mesa to 26.0.3 or later"));
-        }
-        for (vendor, driver, version) in [(AMD, "AMD proprietary driver", "25.10"), (AMD, "radv", "?"), (intel, "Intel open-source Mesa driver", "Mesa 26.3.3")] {
-            let why = format!("layer cube in c: {}", answer(vendor, driver, version, false).unwrap_err());
-            assert!(refusal(&why).unwrap().starts_with("3D isn’t available"));
-            assert!(answer(vendor, driver, version, true).is_ok());
-        }
+        let why = answer(0x8086, "Intel open-source Mesa driver", "Mesa 26.3.3").unwrap_err();
+        assert_eq!(refusal(&why), Some("3D isn’t available on this maker’s graphics cards yet"));
     }
 
     #[test]

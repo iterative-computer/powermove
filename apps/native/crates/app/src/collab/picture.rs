@@ -64,8 +64,8 @@ impl Controller {
         let send = move |cloud: &pm_cloud_client::Cloud| {
             let (size, duration) = poster::frame_of(&published);
             let png = poster::write(&renderer, Some(published), &dir, &session.project, poster::now_ms(), size, duration);
-            // One without its footage isn't what the others would see.
-            let png = png.filter(|_| !crate::mcp_services::poster_missed_media(&session.project));
+            // One without its footage or its 3D isn't what the others would see.
+            let png = png.filter(|_| crate::mcp_services::poster_is_whole(&session.project));
             match png.as_deref().and_then(sent) {
                 Some(jpeg) => cloud.set_picture(&project, &jpeg),
                 None => Ok(()),
