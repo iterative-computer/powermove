@@ -37,6 +37,11 @@ const COLS: usize = 8;
 const ROWS: usize = 3;
 /// Where every reading is taken: one frame in at 30 fps.
 const AT: i64 = TICKS_PER_SECOND / 30;
+const MAC: bool = cfg!(target_os = "macos");
+/// How far a 10-bit HEVC export's patches may be from what they show. A
+/// graphics card's encoder (measured on AMD: 0.0036) is half a code of chroma
+/// coarser than the Mac's.
+const HEVC: f64 = if MAC { 0.003 } else { 0.004 };
 
 
 struct Row {
@@ -354,6 +359,63 @@ impl Source<'_> {
             .collect();
         (out, expected)
     }
+
+    /// The same where FFmpeg has no H.264 or HEVC encoder: the chart as the
+    /// app exports it, then tagged anew without touching a code. What those
+    /// codes decode to under the new tags is read back by FFmpeg.
+    fn export(&self, dir: &Path) -> (PathBuf, Vec<[f64; 3]>) {
+        let hevc = self.codec[1].starts_with("hevc");
+        // The chart whose limited Rec.709 codes are this source's, where
+        // there is one.
+        let held = Ycc::new(BT709, self.ycc.bits, false);
+        let chart: Vec<[f64; 3]> = self
+            .patches
+            .iter()
+            .map(|p| held.decode(self.ycc.encode(*p).map(f64::from)).map(|v| v.clamp(0., 1.)))
+            .collect();
+        let format = if hevc {
+            ExportFormat::Hevc {
+                ten_bit: self.ycc.bits == 10,
+                container: Container::Mp4,
+            }
+        } else {
+            ExportFormat::H264
+        };
+        let mut settings = settings(format, OutputColor::Rec709Broadcast, AlphaOutput::None);
+        settings.range.end = Ticks::new(AT + TICKS_PER_SECOND / 5).unwrap();
+        let plain = dir.join(format!("{}.plain.mp4", self.name));
+        let doc = document(chart_layers(&chart, 100.), vec![], json!({}), json!({}));
+        export_with(&doc, &MediaCatalog::default(), &plain, settings);
+
+        // H.273's numbers; 2 says nothing.
+        let number = |name: &str| match name {
+            "bt709" => 1,
+            "smpte170m" => 6,
+            _ => unreachable!("{name}"),
+        };
+        let (p, t, m) = self.tags.map_or((2, 2, 2), |(p, t, m)| (number(p), number(t), number(m)));
+        let tag = format!(
+            "{}_metadata=colour_primaries={p}:transfer_characteristics={t}:matrix_coefficients={m}:video_full_range_flag={}",
+            if hevc { "hevc" } else { "h264" },
+            u8::from(self.ycc.full),
+        );
+        let (stream, out) = (dir.join(format!("{}.stream.mp4", self.name)), dir.join(self.name));
+        let copy = ["-c", "copy"];
+        // First the stream's tags, without a box that still says the old
+        // ones; then a box that says what the stream does.
+        for (from, to, more) in [
+            (&plain, &stream, &["-bsf:v", &tag, "-movflags", "-write_colr"][..]),
+            (&stream, &out, &[][..]),
+        ] {
+            let mut args = vec!["-v", "error", "-y", "-i", from.to_str().unwrap()];
+            args.extend(copy);
+            args.extend(more);
+            args.push(to.to_str().unwrap());
+            run("ffmpeg", &args);
+        }
+        let held = patch_means(&decode(&out, 1, self.ycc).0, W, H);
+        (out, held)
+    }
 }
 
 /// One decoded frame of a video or image file, as straight R′G′B′ 0..1 from
@@ -643,6 +705,29 @@ fn settings(format: ExportFormat, color: OutputColor, alpha: AlphaOutput) -> Exp
 }
 
 fn export_with(snapshot: &Snapshot, media: &MediaCatalog, to: &Path, settings: ExportSettings) {
+    let status = try_export(snapshot, media, to, settings);
+    assert_eq!(status.state, JobState::Done, "{status:?}");
+}
+
+/// Away from a Mac ProRes is refused by name, and nothing is written.
+fn refuses_prores(snapshot: &Snapshot, to: &Path, color: OutputColor) {
+    let prores = ExportFormat::ProRes {
+        profile: ProResProfile::Hq,
+    };
+    let settings = settings(prores, color, AlphaOutput::None);
+    let status = try_export(snapshot, &MediaCatalog::default(), to, settings);
+    assert_eq!(status.state, JobState::Failed, "{status:?}");
+    let error = status.error.unwrap().message;
+    assert!(error.contains("ProRes is made on a Mac only"), "{error}");
+    assert!(!to.exists());
+}
+
+fn try_export(
+    snapshot: &Snapshot,
+    media: &MediaCatalog,
+    to: &Path,
+    settings: ExportSettings,
+) -> pm_protocol::priority::JobStatus {
     // Each case reuses its scratch name; the exporter refuses to overwrite.
     let _ = std::fs::remove_file(to);
     let _ = std::fs::remove_dir_all(to);
@@ -658,11 +743,10 @@ fn export_with(snapshot: &Snapshot, media: &MediaCatalog, to: &Path, settings: E
         to.to_owned(),
     )
     .unwrap();
-    let status = ExportHandle::start(Path::new(env!("CARGO_BIN_EXE_pm-engine-service")), request)
+    ExportHandle::start(Path::new(env!("CARGO_BIN_EXE_pm-engine-service")), request)
         .unwrap()
         .wait()
-        .unwrap();
-    assert_eq!(status.state, JobState::Done, "{status:?}");
+        .unwrap()
 }
 
 /// The 16-bit sRGB PNG still of the frame at [`AT`]: what the project holds,
@@ -1127,8 +1211,16 @@ fn sdr_sources_read_the_codes_they_hold() {
     };
     let mut cases = cases;
     cases.push((p3_video, 0.0006));
+    if !MAC {
+        // Nothing here writes ProRes; pm-media's `prores_linux` reads the fixtures'.
+        cases.retain(|(source, _)| !source.codec.contains(&"prores_videotoolbox"));
+    }
     for (source, tol) in &cases {
-        let (path, expected) = source.write(dir.path());
+        let (path, expected) = if !MAC && source.codec[1].ends_with("_videotoolbox") {
+            source.export(dir.path())
+        } else {
+            source.write(dir.path())
+        };
         let info = probe(&path);
         let doc = document(
             vec![clip_layer("clip", vec![])],
@@ -1231,14 +1323,21 @@ fn sdr_sources_read_the_codes_they_hold() {
     for (name, format, tol) in [("p3.png", "png", 0.0015), ("p3.heic", "heic", 0.012)] {
         let plain = dir.path().join("still-8bit.png");
         let out = dir.path().join(name);
-        let status = std::process::Command::new("sips")
-            .args(["-e", profile, "-s", "format", format])
-            .arg(&plain)
-            .arg("--out")
-            .arg(&out)
-            .output()
-            .unwrap();
-        assert!(status.status.success(), "sips wrote {name}");
+        if MAC {
+            let status = std::process::Command::new("sips")
+                .args(["-e", profile, "-s", "format", format])
+                .arg(&plain)
+                .arg("--out")
+                .arg(&out)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "sips wrote {name}");
+        } else if format == "png" {
+            with_p3_profile(&plain, &out);
+        } else {
+            // Nothing here writes HEIC; pm-media reads the fixtures'.
+            continue;
+        }
         let doc = document(
             vec![image_layer("still")],
             vec![],
@@ -1255,6 +1354,31 @@ fn sdr_sources_read_the_codes_they_hold() {
         );
     }
     audit.finish("sources");
+}
+
+/// The 8-bit PNG `plain` again, its codes as they are, with the Display P3
+/// profile a fixture carries.
+fn with_p3_profile(plain: &Path, out: &Path) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/still-avif-icc-p3-alpha.avif");
+    let bytes = std::fs::read(fixture).unwrap();
+    let at = bytes.windows(8).position(|w| w == b"colrprof").unwrap() + 8;
+    let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let mut reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(plain).unwrap()))
+        .read_info()
+        .unwrap();
+    let mut codes = vec![0; reader.output_buffer_size().unwrap()];
+    let read = reader.next_frame(&mut codes).unwrap();
+    let mut info = png::Info::with_size(read.width, read.height);
+    info.color_type = read.color_type;
+    info.bit_depth = read.bit_depth;
+    info.icc_profile = Some(bytes[at..at + len].to_vec().into());
+    png::Encoder::with_info(std::fs::File::create(out).unwrap(), info)
+        .unwrap()
+        .write_header()
+        .unwrap()
+        .write_image_data(&codes[..read.buffer_size()])
+        .unwrap();
 }
 
 /// A camera's name, its Color Space Transform gamut and transfer, its
@@ -2382,7 +2506,11 @@ fn exports_hold_the_frame_and_say_what_it_is() {
             ("", "", "", ""),
         ),
     ];
-    for (name, format, color, tol, tags) in cases {
+    let made = |format: &ExportFormat| MAC || !matches!(format, ExportFormat::ProRes { .. });
+    if !MAC {
+        refuses_prores(&doc, &dir.path().join("refused.mov"), qt);
+    }
+    for (name, format, color, tol, tags) in cases.into_iter().filter(|case| made(&case.1)) {
         let out = dir.path().join(name);
         export_with(
             &doc,
@@ -2406,6 +2534,7 @@ fn exports_hold_the_frame_and_say_what_it_is() {
         let ycc = Ycc::new(BT709, bits_of(&pix), full);
         let (px, _, _) = decode(&file, 0, ycc);
         let got = patch_means(&px, W, H);
+        let tol = if matches!(format, ExportFormat::Hevc { .. }) { HEVC } else { tol };
         audit.patches(&format!("export {name} ({pix})"), &p, &got, tol);
         if !tags.0.is_empty() {
             let said = (
@@ -2475,7 +2604,10 @@ fn exports_hold_the_frame_and_say_what_it_is() {
         ),
         ("ramp ProRes 4444.mov", prores(ProResProfile::P4444), 700),
         ("ramp H.264.mp4", ExportFormat::H264, 200),
-    ] {
+    ]
+    .into_iter()
+    .filter(|case| made(&case.1))
+    {
         let out = dir.path().join(name);
         export_with(&ramp, &none, &out, settings(format, qt, AlphaOutput::None));
         let info = probe(&out);
@@ -2497,13 +2629,14 @@ fn exports_hold_the_frame_and_say_what_it_is() {
         distinct.dedup();
         let steps = distinct.len();
         let biggest = row.windows(2).map(|w| w[1].abs_diff(w[0])).max().unwrap();
+        let largest = if !MAC && bits == 10 { 3 } else { 2 };
         // A lossy codec may step back a code; more is a fault.
         let backwards = row.windows(2).filter(|w| w[1] + 1 < w[0]).count();
         audit.row(
             &format!("{name}: distinct Y′ codes across a 0–1 ramp, {W} px ({pix})"),
-            format!("≥ {at_least}, steps ≤ 2 codes, monotonic"),
+            format!("≥ {at_least}, steps ≤ {largest} codes, monotonic"),
             format!("{steps} codes, largest step {biggest}, {backwards} reversals"),
-            steps >= at_least && biggest <= 2 && backwards == 0,
+            steps >= at_least && biggest <= largest && backwards == 0,
         );
     }
 
@@ -2512,7 +2645,10 @@ fn exports_hold_the_frame_and_say_what_it_is() {
     for (name, profile) in [
         ("alpha 4444.mov", ProResProfile::P4444),
         ("alpha 4444 XQ.mov", ProResProfile::P4444Xq),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| MAC)
+    {
         let out = dir.path().join(name);
         export_with(
             &doc,
@@ -2577,15 +2713,29 @@ fn exports_hold_the_frame_and_say_what_it_is() {
             }
         })
     };
+    // In ProRes, and where that isn't made in HEVC 10-bit.
+    let (format, pq_name, hlg_name) = if MAC {
+        (
+            prores(ProResProfile::Hq),
+            "HDR PQ ProRes 422 HQ.mov",
+            "HDR HLG ProRes 422 HQ.mov",
+        )
+    } else {
+        let hevc = ExportFormat::Hevc {
+            ten_bit: true,
+            container: Container::Mov,
+        };
+        (hevc, "HDR PQ HEVC 10-bit.mov", "HDR HLG HEVC 10-bit.mov")
+    };
     for (name, transfer, color, tags) in [
         (
-            "HDR PQ ProRes 422 HQ.mov",
+            pq_name,
             "pq",
             OutputColor::Rec2100Pq,
             ("bt2020", "smpte2084", "bt2020nc", "tv"),
         ),
         (
-            "HDR HLG ProRes 422 HQ.mov",
+            hlg_name,
             "hlg",
             OutputColor::Rec2100Hlg,
             ("bt2020", "arib-std-b67", "bt2020nc", "tv"),
@@ -2598,12 +2748,10 @@ fn exports_hold_the_frame_and_say_what_it_is() {
             json!({"colorDepth": 32, "color": {"mode": "hdr", "hdrTransfer": transfer}}),
         );
         let out = dir.path().join(name);
-        export_with(
-            &doc,
-            &none,
-            &out,
-            settings(prores(ProResProfile::Hq), color, AlphaOutput::None),
-        );
+        let mut settings = settings(format.clone(), color, AlphaOutput::None);
+        // A Mac's encoder alone writes it.
+        settings.delivery.without_dolby_vision = !MAC;
+        export_with(&doc, &none, &out, settings);
         let info = probe(&out);
         let pix = info["pix_fmt"].clone();
         let (px, _, _) = decode(&out, 0, Ycc::new(BT2020, bits_of(&pix), false));
@@ -2623,7 +2771,7 @@ fn exports_hold_the_frame_and_say_what_it_is() {
             &format!("export {name} ({pix}) vs BT.2100"),
             &expected,
             &got,
-            0.003,
+            HEVC,
         );
         let said = (
             info["color_primaries"].as_str(),

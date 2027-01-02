@@ -1777,6 +1777,18 @@ fn refuses_3d() -> bool {
     let status = child.wait().unwrap();
     assert_eq!(status.state, JobState::Failed, "{status:?}");
     assert_eq!(status.error.unwrap().message, format!("{why}."));
+    // A look at the project shows the rest of it, and names what it left out.
+    let destination = dir.path().join("look");
+    let mut look = cube_request(destination.clone(), 1);
+    look.look = true;
+    look.still_times = Some(vec![0]);
+    let status = ExportHandle::start(Path::new(env!("CARGO_BIN_EXE_pm-engine-service")), look)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(status.state, JobState::Done, "{status:?}");
+    assert!(status.notes.iter().any(|note| note.ends_with(&format!(": {why}"))), "{:?}", status.notes);
+    assert_eq!(std::fs::read_dir(destination).unwrap().count(), 1);
     true
 }
 
