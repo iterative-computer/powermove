@@ -35,7 +35,8 @@ Use an x86-64 Ubuntu 24.04 build environment with Python 3, binutils and
 patchelf. Install libvulkan1, libwayland-client0, libwayland-server0,
 libwayland-egl1, libegl1, libgbm1, libdrm2, libxext6 and xkb-data. Build
 the app, the shader compiler, the Store helper (`pm-store-helper` of
-`pm-runtime-v8`) and the media libraries there. Package from
+`pm-runtime-v8`), the visual reply viewer (`pm-visual-helper` of
+`pm-compat-host`) and the media libraries there. Package from
 that checkout with the Cargo cache, Rust standard library notices, installed
 JavaScript dependencies and Debian copyright files still present. The
 packager reads them offline. About Powermove opens the credits and licences
@@ -46,7 +47,8 @@ thumbnails, filmstrips and skim previews in the Project panel, build
 `ffmpeg` and `ffprobe` under `$PM_FFMPEG_DIR/bin` with the `scale`,
 `thumbnail` and `tile` filters and raw video and PNG output.
 The packager copies both when present. Pass the app, the shader compiler, the
-Store helper and a fresh output directory.
+Store helper and a fresh output directory. The viewer is taken from the
+app's folder.
 
 ```sh
 python3 package.py /path/to/powermove-native /path/to/pm-glsl-compiler /path/to/pm-store-helper out
@@ -150,3 +152,14 @@ access. Aero works with a Powermove account.
 
 For a local test on a newer build system, `--local` produces only a
 `Powermove-local` folder. That folder may require a newer glibc.
+
+## Visual replies
+
+An agent can answer with a small page (`publish_visual_reply`). Its card in the
+conversation opens it in a window of `pm-visual-helper`, a program beside the
+app that starts with the first page and ends with the last window. It looks for
+the system's WebKitGTK (`libwebkitgtk-6.0.so.4`, else `libwebkit2gtk-4.1.so.0`),
+which the package neither holds nor needs. It shows a page only inside
+WebKit's own sandbox, which needs `bubblewrap` and lets nobody turn it off here.
+Where either is missing, the card has the page's text. On Ubuntu 24.04 that
+sandbox needs the AppArmor profile named above too.

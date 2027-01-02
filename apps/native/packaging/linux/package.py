@@ -118,6 +118,14 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
                 raise SystemExit(f"Missing executable: {tool}")
             binaries.append(root / "bin" / tool.name)
             copy(tool, binaries[-1])
+    # It loads the system's WebKitGTK and what that needs, where there is one:
+    # no library of ours may come before those. libgcc_s is there with them.
+    viewer = root / "bin/pm-visual-helper"
+    copy(app.with_name(viewer.name), viewer)
+    for name, _ in dependencies(viewer, dict(os.environ, LD_LIBRARY_PATH="")):
+        if not name.startswith("libgcc_s."):
+            raise SystemExit(f"{viewer.name} may not need {name}")
+    strip(viewer, None if local else debug)
     # OIDN loads the selected device at run time, outside DT_NEEDED.
     devices = list((oidn / "lib").glob("libOpenImageDenoise_device_*.so.*"))
     if not devices or not (ffmpeg / "lib/libavcodec.so").exists():
