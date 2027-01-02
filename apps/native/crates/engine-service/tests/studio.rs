@@ -582,7 +582,7 @@ fn an_object_that_leaves_while_playing_reloads_nothing_and_is_gone() {
 #[test]
 fn metal_native_document_reflection_final_repeat_and_service_export() {
     let gpu = pm_gpu::Gpu::new("studio integration").unwrap();
-    assert_eq!(gpu.info.backend, wgpu::Backend::Metal);
+    assert_eq!(gpu.info.backend, if cfg!(target_os = "macos") { wgpu::Backend::Metal } else { wgpu::Backend::Vulkan });
     let mut renderer = Renderer::new(gpu.device, gpu.queue);
     let dark = draw(&mut renderer, document(false, 100.));
     assert!(
@@ -1010,7 +1010,7 @@ fn metal_imported_multi_object_reflection_preview_final_and_export() {
         "source metallic material"
     );
     let gpu = pm_gpu::Gpu::new("imported studio").unwrap();
-    assert_eq!(gpu.info.backend, wgpu::Backend::Metal);
+    assert_eq!(gpu.info.backend, if cfg!(target_os = "macos") { wgpu::Backend::Metal } else { wgpu::Backend::Vulkan });
     let mut renderer = Renderer::new(gpu.device, gpu.queue);
     let mut outputs = vec![];
     for _ in 0..2 {
@@ -1145,7 +1145,7 @@ fn metal_imported_step_keeps_xde_parts_preview_final_and_child_export() {
     assert!(materials.len() >= 3, "CAD face colors reach the renderer");
     assert!(materials.iter().any(|m| m.base[2] > m.base[0]));
     let gpu = pm_gpu::Gpu::new("native CAD Studio").unwrap();
-    assert_eq!(gpu.info.backend, wgpu::Backend::Metal);
+    assert_eq!(gpu.info.backend, if cfg!(target_os = "macos") { wgpu::Backend::Metal } else { wgpu::Backend::Vulkan });
     let mut renderer = Renderer::new(gpu.device, gpu.queue);
     let mut output = vec![];
     for _ in 0..2 {
@@ -3987,7 +3987,7 @@ fn viewer_export_estimates_measure_the_shot_without_edits() {
     let policy=pm_scene3d::quality::standard();
     assert_eq!(p.min_samples,policy["minSamples"].as_u64().unwrap() as u32);
     assert_eq!(p.max_samples,policy["maxSamples"].as_u64().unwrap() as u32);
-    if studio::OIDN && cfg!(target_os = "macos") {
+    if studio::OIDN {
         // Whole frames are timed, made as the export makes them.
         assert_eq!(p.calibration, Default::default(), "{p:?}");
         assert!(p.trace_ms.min > 0. && estimate.warnings.is_empty(), "{estimate:?}");
