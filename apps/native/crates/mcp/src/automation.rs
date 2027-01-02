@@ -1839,6 +1839,7 @@ mod tests {
                 "used":asset("used", &used, "video"),
                 "unused":asset("unused", &unused, "video"),
                 "triangle":asset("triangle", &triangle, "model"),
+                "mislabelled":asset("mislabelled", &triangle, "video"),
                 "generated":{"id":"generated","name":"Generated","kind":"image"}},
             "assetFolders":{"f":{"id":"f","name":"Footage","parent":null,"link":{"path":footage}}},
             "layers":[{"id":"clip","type":"video","assetId":"used"}]
@@ -1865,10 +1866,11 @@ mod tests {
                 opened.file.media.get(id).unwrap().copy_to(&out).unwrap();
                 std::fs::read(out).unwrap()
             };
-            assert_eq!(opened.file.media.len(), 3);
+            assert_eq!(opened.file.media.len(), 4);
             assert_eq!(bytes("used"), b"first linked original");
             assert_eq!(bytes("unused"), b"second linked original");
             assert!(!bytes("triangle").is_empty());
+            assert_eq!(bytes("mislabelled"), bytes("triangle"), "the file decides");
         }
         // The project itself still reads its files in place.
         let Backend::Owned(kernel) = &host.backend else {
@@ -1884,6 +1886,43 @@ mod tests {
         assert!(error.message.contains("“used.mp4”"), "{error}");
         assert!(!error.message.contains("unused.mp4"), "{error}");
         assert_eq!(written(), before);
+    }
+
+    /// A received project can name any path on this Mac as a clip's original.
+    #[test]
+    fn an_export_never_packs_a_file_that_is_not_media() {
+        let root = tempfile::tempdir().unwrap();
+        let exports = root.path().join("exports");
+        let received = root.path().join("received");
+        std::fs::create_dir(&received).unwrap();
+        for name in ["id_ed25519", ".env", "settings.json"] {
+            std::fs::write(root.path().join(name), b"synthetic secret").unwrap();
+        }
+        let mut host =
+            Automation::new(root.path().join("profile"), exports.clone()).unwrap();
+        let absolute = root.path().join("id_ed25519");
+        // A link beside the project, as an unpacked archive can hold.
+        std::os::unix::fs::symlink(&absolute, received.join("linked.mp4")).unwrap();
+        for (i, path) in [
+            absolute.to_str().unwrap(),
+            "../.env",
+            "../settings.json",
+            "linked.mp4",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("received-{i}");
+            let file = received.join(format!("{id}.pmv"));
+            let project = json!({"name":"Received","id":id,"compId":"root","w":32,"h":32,
+                "dur":1,"fps":30,"layers":[],"assets":{"a":{"id":"a","name":"Holiday.mp4",
+                "kind":"video","mimeType":"video/mp4","sourcePath":path}}});
+            std::fs::write(&file, project.to_string()).unwrap();
+            host.open_file(&id, file).unwrap();
+            let error = host.export_project(&id).unwrap_err();
+            assert!(error.message.contains("isn’t a media file"), "{path}: {error}");
+            assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 0, "{path}");
+        }
     }
 
     #[test]
@@ -2147,6 +2186,10 @@ mod layout_tests;
 /// export would leave them out. `source` is the project's own file, which a
 /// relative path is read from. One that can't be read refuses the export
 /// before anything is written. Resolves as the app's media catalog does.
+///
+/// The paths are the document's word, and it can come from someone else: only
+/// a file Import Media would take is packed, so a project that names a private
+/// key or a settings file can't carry it out in its own export.
 fn embed_linked_originals(
     plan: &mut pm_kernel::SavePlan,
     source: Option<&std::path::Path>,
@@ -2158,6 +2201,7 @@ fn embed_linked_originals(
     use pm_model::NodeKind;
     let mut found = vec![];
     let mut missing = vec![];
+    let mut refused = None;
     if let Some(root) = plan.root()
         && let Some(NodeKind::Object(assets)) = root.get("assets").map(pm_model::Node::kind)
     {
@@ -2184,14 +2228,21 @@ fn embed_linked_originals(
                 Some(folder) => folder.join(path),
                 None => std::path::PathBuf::from(path),
             };
-            let bytes = if text("kind") == Some("model") {
+            // What a link leads to decides, not the link's own name; a file
+            // that is gone keeps its path and is offline below.
+            let file = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let Some((kind, _)) = pm_builtins::media_import::classify(&file) else {
+                refused.get_or_insert((text("name").unwrap_or(&key).to_owned(), file));
+                continue;
+            };
+            let bytes = if kind == "model" {
                 // Its textures and buffers go with it, in one packed file.
                 local_length(&path)
                     .and_then(|_| pm_scene3d::import::path::prepare(&path).ok())
                     .map(|model| MediaSource::Memory(model.bytes.into()))
             } else {
-                local_length(&path).map(|length| MediaSource::File {
-                    path: path.clone(),
+                local_length(&file).map(|length| MediaSource::File {
+                    path: file,
                     length,
                     sha256: None,
                 })
@@ -2209,6 +2260,13 @@ fn embed_linked_originals(
                 None => missing.push(text("name").unwrap_or(&key).to_owned()),
             }
         }
+    }
+    if let Some((name, path)) = refused {
+        return Err(Error::invalid(format!(
+            "No project file was written: “{name}” names {} as its original, which isn’t a media \
+             file. Remove it from the project or relink it, then try again.",
+            path.display()
+        )));
     }
     if !missing.is_empty() {
         const NAMED: usize = 5;
