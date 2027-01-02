@@ -191,8 +191,8 @@ impl Finder {
     }
 
     /// Finding the subject takes no time worth telling.
-    pub fn slow(&self) -> bool {
-        false
+    pub fn slow(&self) -> Option<Duration> {
+        None
     }
 
     pub fn mask(&self, frame: &Frame, _step: &dyn Fn(f64) -> bool) -> Result<Mask, Error> {

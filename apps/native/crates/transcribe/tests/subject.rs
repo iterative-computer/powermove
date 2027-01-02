@@ -26,7 +26,7 @@ fn mattes() {
             false
         });
         let found = found.unwrap().unwrap();
-        println!("{:.3} s, processor: {}, {} steps", since.elapsed().as_secs_f64(), found.slow, steps.borrow().len());
+        println!("{:.3} s, processor: {:?}, {} steps", since.elapsed().as_secs_f64(), found.slow, steps.borrow().len());
         if let Some(path) = std::env::var_os("PM_SUBJECT_STEPS") {
             std::fs::write(path, steps.borrow().iter().map(|(a, b)| format!("{a} {b}\n")).collect::<String>()).unwrap();
         }

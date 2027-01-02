@@ -21,7 +21,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -209,15 +209,21 @@ pub(crate) fn about(time: Duration) -> String {
 struct Shown {
     /// The share done.
     done: f64,
-    /// How long it still takes from a share on, once that is known to be long.
-    left: Option<(Duration, f64)>,
+    /// How long it takes from a share on, by its first picture, and since when it has been at that.
+    left: Option<(Duration, f64, Instant)>,
     /// Whether to go on is to be asked, and where the answer goes.
     ask: Option<mpsc::Sender<bool>>,
 }
 impl Shown {
     fn left(&self) -> Option<Duration> {
-        let (left, from) = self.left?;
-        Some(left.mul_f64(((1. - self.done) / (1. - from).max(1e-3)).clamp(0., 1.)))
+        let (left, from, since) = self.left?;
+        let (gone, rest, took) = (self.done - from, (1. - self.done).max(0.), since.elapsed());
+        // From a minute on by how fast it really is.
+        Some(if gone > 0. && took > Duration::from_secs(60) {
+            took.mul_f64(rest / gone)
+        } else {
+            left.mul_f64((rest / (1. - from).max(1e-3)).min(1.))
+        })
     }
 }
 
@@ -227,7 +233,7 @@ fn goes_on(shown: &Mutex<Shown>, left: Duration, stop: &dyn Fn() -> bool) -> boo
     let (tell, told) = mpsc::channel();
     {
         let mut shown = shown.lock().unwrap();
-        shown.left = Some((left, shown.done));
+        shown.left = Some((left, shown.done, Instant::now()));
         if left <= LONG {
             return true;
         }
@@ -235,7 +241,12 @@ fn goes_on(shown: &Mutex<Shown>, left: Duration, stop: &dyn Fn() -> bool) -> boo
     }
     loop {
         match told.recv_timeout(Duration::from_millis(100)) {
-            Ok(yes) => return yes,
+            Ok(yes) => {
+                if let Some((_, _, since)) = &mut shown.lock().unwrap().left {
+                    *since = Instant::now();
+                }
+                return yes;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             Err(mpsc::RecvTimeoutError::Timeout) if stop() => return false,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -805,10 +816,14 @@ mod tests {
         ]);
         let mut shown = Shown { done: 0.1, ..Default::default() };
         assert_eq!(status("Talk", &shown).detail, "Talk");
-        shown.left = Some((Duration::from_secs(540), 0.1));
+        shown.left = Some((Duration::from_secs(540), 0.1, Instant::now()));
         assert_eq!(status("Talk", &shown).detail, "Talk · about 9 minutes left");
         shown.done = 0.7;
         assert_eq!(status("Talk", &shown).detail, "Talk · about 3 minutes left");
+        // It took ten minutes for what was to take six.
+        let since = Instant::now().checked_sub(Duration::from_secs(600)).unwrap();
+        shown.left = Some((Duration::from_secs(540), 0.1, since));
+        assert_eq!(status("Talk", &shown).detail, "Talk · about 5 minutes left");
     }
 
     #[test]

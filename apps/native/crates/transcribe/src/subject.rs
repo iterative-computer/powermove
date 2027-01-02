@@ -41,8 +41,8 @@ fn done(steps: u32) -> f64 {
 pub struct Found {
     /// How much of each sample is the subject, 0 to 255.
     pub mask: Vec<u8>,
-    /// The processor did it.
-    pub slow: bool,
+    /// How long the processor took for it, when it did it.
+    pub slow: Option<Duration>,
 }
 
 /// Has the rest of the app give back what it holds on the card and doesn't
@@ -179,13 +179,13 @@ impl Subject {
                 };
             }
             let network = self.network.as_ref().expect("loaded above");
-            let slow = network.machine.is_cpu();
+            let (slow, since) = (network.machine.is_cpu(), Instant::now());
             let mask = network.run(picture, &step);
             if step(1.0) {
                 return Ok(None);
             }
             match mask {
-                Some(mask) => return Ok(Some(Found { mask, slow })),
+                Some(mask) => return Ok(Some(Found { mask, slow: slow.then(|| since.elapsed()) })),
                 None if slow => return Err("The subject couldn’t be looked for.".into()),
                 // Something else took the card's memory, or the card itself went.
                 None => {

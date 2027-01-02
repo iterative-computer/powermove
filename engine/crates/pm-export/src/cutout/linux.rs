@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use pm_media::clip::Stamp;
 use pm_media::decode::DecodePurpose;
@@ -27,8 +28,8 @@ pub const SIDE: usize = 1024;
 pub struct Found {
     /// How much of each sample is the subject, [`SIDE`] × [`SIDE`].
     pub mask: Vec<u8>,
-    /// The processor looked for it, which takes long.
-    pub slow: bool,
+    /// How long the processor took to find it, when it had to.
+    pub slow: Option<Duration>,
 }
 
 /// Looks for the subject in an upright picture of [`SIDE`] × [`SIDE`]: all
@@ -179,7 +180,7 @@ impl Reader {
 /// Finds the subject in each frame.
 pub(crate) struct Finder {
     look: RefCell<Look>,
-    slow: Cell<bool>,
+    slow: Cell<Option<Duration>>,
     turned: u32,
 }
 
@@ -187,11 +188,11 @@ impl Finder {
     pub fn new(_: Subject, turned: u32) -> Result<Self, Error> {
         let open = FINDER.get().ok_or_else(|| fail("finding the subject", "nothing here can"))?;
         let look = open().map_err(Error::InvalidSpec)?;
-        Ok(Self { look: RefCell::new(look), slow: Cell::new(false), turned })
+        Ok(Self { look: RefCell::new(look), slow: Cell::new(None), turned })
     }
 
-    /// Whether the processor looked for the last one.
-    pub fn slow(&self) -> bool {
+    /// How long the processor took for the last one, when it looked for it.
+    pub fn slow(&self) -> Option<Duration> {
         self.slow.get()
     }
 

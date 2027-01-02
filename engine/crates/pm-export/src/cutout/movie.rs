@@ -8,7 +8,6 @@
 
 use std::cell::Cell;
 use std::path::Path;
-use std::time::Instant;
 
 use pm_media::interpret::Interpretation;
 
@@ -73,19 +72,20 @@ fn write(
         None => every / (to - from),
     };
     let told = Cell::new(false);
-    // How many pictures the subject is looked for in, and in how many it was.
-    let all = (to - from) * played.rate.unwrap_or(source.rate) / if source.rate > FAST { 2.0 } else { 1.0 };
+    // How many pictures the subject is looked for in, with those that show at
+    // both ends, and in how many it was.
+    let shown = ((to - from) * played.rate.unwrap_or(source.rate)).ceil() + 1.0;
+    let all = shown / if source.rate > FAST { 2.0 } else { 1.0 };
     let looked = Cell::new(0.0);
     let look = |frame: &Frame| -> Result<Mask, Error> {
-        let since = Instant::now();
         let mask = finder.mask(frame, &|share| {
             (watch.progress)((done.get() + share * one).clamp(0.0, 1.0));
             stop()
         })?;
         looked.set(looked.get() + 1.0);
-        if finder.slow() && !told.replace(true) {
+        if let Some(took) = finder.slow() && !told.replace(true) {
             let left = f64::max(all - looked.get(), 0.0);
-            if !(watch.slow)(since.elapsed().mul_f64(left)) {
+            if !(watch.slow)(took.mul_f64(left)) {
                 return Err(Error::Cancelled);
             }
         }

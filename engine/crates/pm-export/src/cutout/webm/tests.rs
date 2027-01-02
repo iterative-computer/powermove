@@ -28,7 +28,7 @@ fn finder() {
                 }
                 let seen = picture.iter().any(|&v| v > 0.2);
                 let mask = (0..SIDE * SIDE).map(|i| if seen && i % SIDE < SIDE / 2 { 255 } else { 0 }).collect();
-                Ok(Some(Found { mask, slow: true }))
+                Ok(Some(Found { mask, slow: Some(std::time::Duration::from_secs(1)) }))
             }))
         });
     });
