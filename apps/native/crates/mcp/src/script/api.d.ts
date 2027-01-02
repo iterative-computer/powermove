@@ -516,8 +516,8 @@ declare namespace pm {
     function list(): Promise<MediaAsset[]>;
     /** Import a file (video, audio, image, SVG, model, LUT) and, unless `place: false`, place it at `at`; placed video and audio are fitted to the composition. Folders (keeping their structure) and de-duplication by hash come with drop-off import (w190 phase 1). */
     function add(path: string, options?: { at?: Seconds; place?: boolean; svg?: "editable" | "image"; sequenceFps?: number }): Promise<ImportResult>;
-    /** Cut the subject out of a video or image clip, on this Mac: the people in a video, or what stands out when there are none; of a picture, what stands out, people included. It comes back as a layer right above the clip, the same picture with everything else transparent; what sits between the two is behind the subject. `behind`: layers to put there (a title behind the speaker), cut out for as long as they show; else `start`/`end` (default the whole clip). Give the subject its own look with effects on `layer` or on the clip under it. About 0.1 s a frame. */
-    function cutout(clip: LayerId, options?: { behind?: LayerId | readonly LayerId[]; start?: Seconds; end?: Seconds; subject?: "person" | "object" }): Promise<Cutout>;
+    /** Cut the subject out of a video or image clip, on this computer: the people in a video, or what stands out when there are none; of a picture, what stands out, people included. It comes back as a layer right above the clip, the same picture with everything else transparent; what sits between the two is behind the subject. `behind`: layers to put there (a title behind the speaker), cut out for as long as they show; else `start`/`end` (default the whole clip). Give the subject its own look with effects on `layer` or on the clip under it. About 0.1 s a frame; seconds a frame where the processor does it: over ten minutes needs `long: true`, after asking the person. */
+    function cutout(clip: LayerId, options?: { behind?: LayerId | readonly LayerId[]; start?: Seconds; end?: Seconds; subject?: "person" | "object"; long?: boolean }): Promise<Cutout>;
     /** Container, bitrate, codecs, size, rate, alpha, audio channels. Runs in parallel with other reads. */
     function probe(source: MediaSource): Promise<MediaProbe>;
     /** Silent ranges, integrated loudness (LUFS), loudness range, peak and clipping. Runs in parallel with other reads. */
@@ -1342,7 +1342,7 @@ interface ResultPage<T = Json> { page: number; pages: number; part?: string; ite
 /** A frame to look at: pm.show(frame) hands it back with the script's result. */
 type FrameHandle = { readonly label: string; readonly time: Seconds | null; readonly __kind: "frame" };
 /** `coverage`: the share of the picture the subject fills (0–1). */
-interface Cutout { layer: LayerId; media: MediaId; subject: "person" | "object"; coverage: number; start: Seconds; end: Seconds }
+interface Cutout { layer: LayerId; media: MediaId; subject: "person" | "object"; coverage: number; start: Seconds; end: Seconds; note?: string }
 interface Take { media: MediaId; in?: Seconds; out?: Seconds }
 type Look = "natural" | "cinematic" | "warm" | "cool" | "punchy" | "muted" | "blackAndWhite";
 interface Title { text: LayerId; subtitle: LayerId | null; bar: LayerId | null; plate?: LayerId; group?: LayerId }

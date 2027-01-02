@@ -10206,7 +10206,7 @@
           const shown = s.type === "image" ? [0] : remapped ? (keys.length ? keys : [content.sourceTime?.v ?? content.sourceTime ?? 0]) : [plain(from), plain(to)];
           read.clear();
           const r = JSON.parse(raw("script.cutout", JSON.stringify({
-            assetId: media, subject: o.subject ?? "auto",
+            assetId: media, subject: o.subject ?? "auto", long: o.long === true,
             start: Math.max(0, Math.min(...shown) - 0.1), end: Math.max(...shown) + 0.1,
           })));
           const [layer] = await pm.timeline.duplicate([clip], { at: s.from });
@@ -10220,7 +10220,7 @@
             if (moved) await pm.transitions.clear(layer, edge);
           }
           if (behind.length) await pm.timeline.restack(behind, clip, "before");
-          return { layer, media: r.assetId, subject: r.subject, coverage: r.coverage, start: from, end: to };
+          return { layer, media: r.assetId, subject: r.subject, coverage: r.coverage, start: from, end: to, ...(r.note ? { note: r.note } : {}) };
         },
         probe: async (s) => probe(await parallel("probe_media", source(s))),
         snapToSentences: (range, ws) => snapSentences(range, ws.map(wordOf)),

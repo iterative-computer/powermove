@@ -201,7 +201,7 @@ fn write(
 }
 
 /// The mastering display (`mdcv`) and light level (`clli`) of a stream.
-unsafe fn describe_light(par: &mut ff::AVCodecParameters, hdr: HdrMetadata) -> Result<(), Error> {
+pub(crate) unsafe fn describe_light(par: &mut ff::AVCodecParameters, hdr: HdrMetadata) -> Result<(), Error> {
     unsafe fn add<T>(
         par: &mut ff::AVCodecParameters,
         kind: ff::AVPacketSideDataType,

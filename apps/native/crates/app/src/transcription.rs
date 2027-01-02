@@ -30,7 +30,14 @@ pub fn install(profile: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let root = profile.join("models").join("transcription");
-        match Store::open(&root, catalog_with_aligner(), Arc::new(pm_builtins::speech::changed)) {
+        #[allow(unused_mut, reason = "the Mac finds subjects itself")]
+        let mut models = catalog_with_aligner();
+        #[cfg(not(target_os = "macos"))]
+        {
+            models.push(pm_transcribe::store::subject());
+            crate::cutout::model::install();
+        }
+        match Store::open(&root, models, Arc::new(pm_builtins::speech::changed)) {
             // Models Handy or Hex already downloaded are offered too.
             Ok(store) => {
                 #[cfg(target_os = "linux")]
@@ -200,6 +207,9 @@ enum Ask {
     Job(Box<Job>),
     /// A caller borrowed the word aligner without a recognition job.
     KeepWarm,
+    /// Something else needs the card's memory: retire the models now.
+    #[cfg(not(target_os = "macos"))]
+    Retire,
     Stop,
 }
 struct Loaded {
@@ -225,6 +235,8 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
                     }
                     match ask {
                         Ask::KeepWarm => {}
+                        #[cfg(not(target_os = "macos"))]
+                        Ask::Retire => {}
                         Ask::Job(mut job) => {
                             *ACTIVE.lock().unwrap() = Some(job.cancel.clone());
                             job.begun.store(true, Ordering::Release);
@@ -247,6 +259,8 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
 fn next_request(rx: &mpsc::Receiver<Ask>, loaded: &mut Option<Loaded>) -> Option<Ask> {
     loop {
         match rx.recv_timeout(MODEL_IDLE) {
+            #[cfg(not(target_os = "macos"))]
+            Ok(Ask::Retire) => {}
             Ok(ask) => return Some(ask),
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -267,6 +281,13 @@ fn next_request(rx: &mpsc::Receiver<Ask>, loaded: &mut Option<Loaded>) -> Option
         drop(retired);
         // No models left. Sleep until the next request.
         return rx.recv().ok();
+    }
+}
+/// Gives back the memory of the models kept warm, once nothing runs on them.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn retire_models() {
+    if let Some(worker) = WORKER.get() {
+        let _ = worker.lock().unwrap_or_else(|e| e.into_inner()).send(Ask::Retire);
     }
 }
 /// Finish before native exit handlers tear down ggml’s shared state.
@@ -301,7 +322,7 @@ fn threads() -> usize {
 }
 /// Backend discovery must finish once before any thread loads a model.
 /// The idle probe and a real request never share a model or session.
-fn runtime() -> Result<&'static Runtime, Failure> {
+pub(crate) fn runtime() -> Result<&'static Runtime, Failure> {
     static INSTANCE: Mutex<Option<&'static Runtime>> = Mutex::new(None);
     let mut runtime = INSTANCE.lock().unwrap();
     if runtime.is_none() {

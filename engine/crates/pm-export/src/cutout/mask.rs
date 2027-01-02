@@ -58,23 +58,28 @@ impl Mask {
 
     /// An upright mask turned to lie like a buffer that is shown with `orientation`.
     pub(crate) fn as_stored(self, orientation: u32) -> Self {
-        let (uw, uh) = (self.w, self.h);
-        let (w, h) = if matches!(orientation, 6 | 8) { (uh, uw) } else { (uw, uh) };
         if orientation == 1 {
             return self;
         }
+        let (w, h) = if matches!(orientation, 6 | 8) { (self.h, self.w) } else { (self.w, self.h) };
         let mut data = Vec::with_capacity(w * h);
         for y in 0..h {
             for x in 0..w {
-                let (ux, uy) = match orientation {
-                    6 => (uw - 1 - y, x),
-                    8 => (y, uh - 1 - x),
-                    _ => (uw - 1 - x, uh - 1 - y),
-                };
-                data.push(self.data[uy * uw + ux]);
+                let (ux, uy) = upright(orientation, (self.w, self.h), (x, y));
+                data.push(self.data[uy * self.w + ux]);
             }
         }
         Self { data, w, h }
+    }
+}
+
+/// Where the sample stored at `x`, `y` shows in an upright picture of `w` × `h`.
+pub(crate) fn upright(orientation: u32, (w, h): (usize, usize), (x, y): (usize, usize)) -> (usize, usize) {
+    match orientation {
+        6 => (w - 1 - y, x),
+        8 => (y, h - 1 - x),
+        3 => (w - 1 - x, h - 1 - y),
+        _ => (x, y),
     }
 }
 

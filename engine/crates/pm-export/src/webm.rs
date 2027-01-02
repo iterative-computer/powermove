@@ -39,9 +39,9 @@ use crate::verify::{self, AudioReport, BlockSample, FrameSignature, PixelCheck, 
 const MS: ff::AVRational = ff::AVRational { num: 1, den: 1000 };
 
 /// An encoder context, freed on drop.
-struct Encoder {
-    ctx: *mut ff::AVCodecContext,
-    stream: c_int,
+pub(crate) struct Encoder {
+    pub ctx: *mut ff::AVCodecContext,
+    pub stream: c_int,
 }
 
 impl Drop for Encoder {
@@ -139,7 +139,7 @@ pub struct WebmSink {
 unsafe impl Send for WebmSink {}
 
 /// Chromium's software-encoder thread tiers (media/base/video_encoder.cc).
-fn threads(width: u32, height: u32) -> i64 {
+pub(crate) fn threads(width: u32, height: u32) -> i64 {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) as i64;
     let area = u64::from(width) * u64::from(height);
     let want = if area >= 3840 * 2160 {

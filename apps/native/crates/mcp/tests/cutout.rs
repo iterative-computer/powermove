@@ -20,18 +20,18 @@ impl EngineHook for Scissors {
     fn cut_out(
         &self,
         request: &MediaRequest,
-        out: &Path,
+        (folder, name): (&Path, &str),
         (from, to): (f64, f64),
         subject: &str,
         progress: &dyn Fn(f64),
         _: &Stop,
     ) -> Result<Cutout> {
         let asset = request.asset.as_ref().unwrap();
-        assert_eq!(out.extension().unwrap(), if asset["kind"] == "image" { "png" } else { "mov" });
-        std::fs::write(out, "movie").unwrap();
+        let path = folder.join(format!("{name}.{}", if asset["kind"] == "image" { "png" } else { "mov" }));
+        std::fs::write(&path, "movie").unwrap();
         progress(1.);
         self.0.lock().unwrap().push((from, to, subject.into()));
-        Ok(Cutout { person: true, coverage: 0.25, frames: 60, source: asset.clone() })
+        Ok(Cutout { path, person: true, coverage: 0.25, frames: 60, source: asset.clone() })
     }
 }
 /// The cutout is in the project already: importing it finds it.

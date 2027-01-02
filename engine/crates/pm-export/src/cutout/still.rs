@@ -4,7 +4,6 @@
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use objc2_core_video::kCVPixelFormatType_32BGRA;
 use pm_media::frame::Layout;
 use pm_media::image::icc::IccClass;
 use pm_media::image::{self, ImageColor, StillImage, imageio};
@@ -12,10 +11,9 @@ use pm_media::interpret::{AlphaChoice, Interpretation};
 use pm_media::pool::FramePool;
 use pm_protocol::color::{AlphaMode, Transfer};
 
-use super::{Cutout, NOTHING, Reading, Subject, fail};
+use super::system::{self, Finder, Frame};
+use super::{Cutout, NOTHING, Reading, Subject, Watch, fail};
 use crate::Error;
-use crate::mac::cutout::Finder;
-use crate::mac::pixbuf::{PixelBuffer, Pool};
 
 /// The file gamma linear light is stored with (`gAMA`).
 const GAMMA: f32 = 0.45455;
@@ -28,8 +26,7 @@ const TO_2020: [[f32; 3]; 3] =
 const BT2020: [f32; 8] = [0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329];
 
 /// Cuts the subject out of the picture at `source` and writes it to `out`, a
-/// `.png` that must not exist yet. [`Subject::Auto`] is what the system's own
-/// Copy Subject takes, people or not. The picture is read as `interp` says,
+/// `.png` that must not exist yet. The picture is read as `interp` says,
 /// its alpha and gain map for good: the cutout has neither choice left. A
 /// failed cutout leaves no file.
 pub fn cut_out_still(
@@ -37,20 +34,18 @@ pub fn cut_out_still(
     out: &Path,
     subject: Subject,
     interp: &Interpretation,
-    stop: &dyn Fn() -> bool,
+    &Watch { progress, stop, .. }: &Watch<'_>,
 ) -> Result<Cutout, Error> {
     let picture = Picture::read(source, interp)?;
     let frame = picture.frame()?;
-    let tried: &[Subject] = match subject {
-        Subject::Auto => &[Subject::Object, Subject::Person],
-        Subject::Person => &[Subject::Person],
-        Subject::Object => &[Subject::Object],
-    };
-    for &subject in tried {
+    for &subject in system::tried(subject) {
         if stop() {
             return Err(Error::Cancelled);
         }
-        let mask = Finder::new(subject, 1)?.mask(&frame)?;
+        let mask = Finder::new(subject, 1)?.mask(&frame, &|share| {
+            progress(share);
+            stop()
+        })?;
         let coverage = mask.coverage();
         if coverage < NOTHING {
             continue;
@@ -202,24 +197,12 @@ impl Picture {
         Ok(Self { rgba, w, h, color })
     }
 
-    /// The picture as Vision looks at it, over black.
-    fn frame(&self) -> Result<PixelBuffer, Error> {
-        let (w, h) = (self.w, self.h);
-        let out = Pool::of(kCVPixelFormatType_32BGRA, w as u32, h as u32)?.buffer()?;
-        out.with_lock(false, |pb| {
-            let (base, stride, _) = PixelBuffer::geometry(pb, false, 0);
-            for y in 0..h {
-                // SAFETY: the buffer is locked and has `h` rows of `stride` bytes.
-                let row = unsafe { std::slice::from_raw_parts_mut(base.add(y * stride), w * 4) };
-                for (x, to) in row.chunks_exact_mut(4).enumerate() {
-                    let px = |c: usize| self.rgba.unit((y * w + x) * 4 + c);
-                    let code = |c: usize| (px(c) * px(3)).clamp(0.0, 1.0).mul_add(255.0, 0.5) as u8;
-                    to.copy_from_slice(&[code(2), code(1), code(0), 255]);
-                }
-            }
-            Ok(())
-        })?;
-        Ok(out)
+    /// The picture as the finder looks at it, over black.
+    fn frame(&self) -> Result<Frame, Error> {
+        system::picture(self.w, self.h, |i| {
+            let px = |c: usize| self.rgba.unit(i * 4 + c);
+            [0, 1, 2].map(|c| (px(c) * px(3)).clamp(0.0, 1.0).mul_add(255.0, 0.5) as u8)
+        })
     }
 
     fn write(&self, path: &Path, mask: &[u8]) -> Result<(), Error> {
@@ -426,7 +409,7 @@ mod reading {
 #[ignore = "needs a picture"]
 fn cuts_out_a_picture() {
     let path = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
-    let made = cut_out_still(&path("PM_CUTOUT_IN"), &path("PM_CUTOUT_OUT"), Subject::Auto, &Interpretation::default(), &|| false);
+    let made = cut_out_still(&path("PM_CUTOUT_IN"), &path("PM_CUTOUT_OUT"), Subject::Auto, &Interpretation::default(), &Watch::NOBODY);
     println!("{made:?}");
     made.unwrap();
 }

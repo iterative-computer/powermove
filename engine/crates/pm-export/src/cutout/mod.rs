@@ -1,28 +1,43 @@
 //! Cutting the subject out of a video or a picture: what is asked for and what
 //! comes of it. The Mac's own subject detection finds it (`mac::cutout`);
-//! elsewhere nothing does yet.
+//! elsewhere the app's model does ([`set_finder`]).
 
+#[cfg(not(target_os = "macos"))]
+mod linux;
 mod mask;
-#[cfg(target_os = "macos")]
+mod movie;
+mod played;
 mod still;
 mod times;
+#[cfg(not(target_os = "macos"))]
+mod webm;
 
 use std::path::PathBuf;
+use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+use crate::mac::cutout as system;
+#[cfg(not(target_os = "macos"))]
+use linux as system;
 
 use crate::Error;
+#[cfg(not(target_os = "macos"))]
+pub use linux::{Found, Look, SIDE, set_finder};
 pub(crate) use mask::Mask;
-pub(crate) use times::{empties, within};
-
-#[cfg(target_os = "macos")]
-pub use crate::mac::cutout::cut_out;
-#[cfg(target_os = "macos")]
+pub use movie::cut_out;
+pub(crate) use played::Played;
 pub use still::cut_out_still;
 
 /// Why no subject can be cut out on this system.
 pub const ABSENT: Option<&str> =
     if cfg!(target_os = "macos") { None } else { Some("Cut Out Subject isn’t on Linux yet.") };
 
-/// What to keep.
+/// What a cut-out video is: HEVC with alpha or ProRes 4444 in a QuickTime
+/// movie, or VP9 with alpha in a WebM.
+pub const KIND: &str = if cfg!(target_os = "macos") { "mov" } else { "webm" };
+
+/// What to keep. The model off the Mac finds what stands out, people or not,
+/// and can't tell which it was: there every choice is [`Subject::Object`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subject {
     /// People if there are any, else whatever stands out.
@@ -33,7 +48,7 @@ pub enum Subject {
 
 #[derive(Debug, Clone)]
 pub struct Cutout {
-    /// A QuickTime movie with alpha.
+    /// A movie with alpha ([`KIND`]), or a PNG.
     pub path: PathBuf,
     /// Frames cut out.
     pub frames: u64,
@@ -51,6 +66,22 @@ pub struct Reading {
     pub dropped: &'static [&'static str],
     /// The `fieldOrder` the source's file states, which the cutout's doesn't.
     pub field_order: Option<&'static str>,
+}
+
+/// Who waits for a cutout.
+pub struct Watch<'a> {
+    /// Hears how far it is, 0 to 1.
+    pub progress: &'a dyn Fn(f64),
+    /// Whether to stop, with [`Error::Cancelled`].
+    pub stop: &'a dyn Fn() -> bool,
+    /// Told once how long the rest of a video will take, when the processor
+    /// has to find the subject in it and each picture takes long. Whether to
+    /// go on.
+    pub slow: &'a dyn Fn(Duration) -> bool,
+}
+
+impl Watch<'static> {
+    pub const NOBODY: Self = Self { progress: &|_| {}, stop: &|| false, slow: &|_| true };
 }
 
 /// Why a cutout failed, as a sentence for the person who asked for it.
@@ -78,42 +109,6 @@ pub(crate) fn fail(what: &str, detail: impl std::fmt::Display) -> Error {
 pub(crate) fn nothing_found(what: &str) -> Error {
     Error::InvalidSpec(format!("nothing in the {what} stands out enough to cut out"))
 }
-
-#[cfg(not(target_os = "macos"))]
-mod absent {
-    use super::{ABSENT, Cutout, Subject};
-    use crate::Error;
-    use pm_media::interpret::Interpretation;
-    use std::path::Path;
-
-    fn absent() -> Result<Cutout, Error> {
-        Err(Error::InvalidSpec(ABSENT.unwrap_or_default().into()))
-    }
-
-    pub fn cut_out(
-        _source: &Path,
-        _out: &Path,
-        _range: (f64, f64),
-        _subject: Subject,
-        _interp: &Interpretation,
-        _progress: &dyn Fn(f64),
-        _stop: &dyn Fn() -> bool,
-    ) -> Result<Cutout, Error> {
-        absent()
-    }
-
-    pub fn cut_out_still(
-        _source: &Path,
-        _out: &Path,
-        _subject: Subject,
-        _interp: &Interpretation,
-        _stop: &dyn Fn() -> bool,
-    ) -> Result<Cutout, Error> {
-        absent()
-    }
-}
-#[cfg(not(target_os = "macos"))]
-pub use absent::{cut_out, cut_out_still};
 
 #[cfg(test)]
 mod tests {

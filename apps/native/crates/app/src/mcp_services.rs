@@ -3723,13 +3723,13 @@ impl EngineHook for EngineJobs {
     fn cut_out(
         &self,
         request: &MediaRequest,
-        out: &Path,
+        (folder, name): (&Path, &str),
         range: (f64, f64),
         subject: &str,
         progress: &dyn Fn(f64),
         stop: &pm_mcp::media_tools::Stop,
     ) -> Result<pm_mcp::services::Cutout> {
-        use pm_export::cutout::{ABSENT, Subject, cut_out, cut_out_still, reason};
+        use pm_export::cutout::{ABSENT, KIND, Subject, Watch, cut_out, cut_out_still, reason};
         if let Some(why) = ABSENT {
             return Err(Error::invalid(why));
         }
@@ -3743,16 +3743,31 @@ impl EngineHook for EngineJobs {
                 "This media's original isn't on this Mac, only its proxy. Cutting out needs the original.",
             ));
         };
-        let stop = || stop.now();
         let record = request.asset.clone().unwrap_or_default();
         let interp = crate::cutout::interpretation(&record);
+        // One that takes long is the person's to decide.
+        let long = std::cell::Cell::new(None);
+        let slow = |left| {
+            let go = left <= crate::cutout::LONG || request.arguments["long"] == true;
+            long.set((!go).then_some(left));
+            go
+        };
+        let watch = Watch { progress, stop: &|| stop.now(), slow: &slow };
+        let out = |kind: &str| folder.join(format!("{name}.{kind}"));
         let made = if record["kind"] == "image" {
-            cut_out_still(&source, out, subject, &interp, &stop)
+            cut_out_still(&source, &out("png"), subject, &interp, &watch)
         } else {
-            cut_out(&source, out, range, subject, &interp, progress, &stop)
+            cut_out(&source, &out(KIND), range, subject, &interp, &watch)
         }
-        .map_err(|e| Error::invalid(format!("Couldn’t cut out the subject. {}", reason(&e))))?;
+        .map_err(|e| Error::invalid(match long.get() {
+            Some(left) => format!(
+                "The processor has to find the subject here, which takes {}. Ask the person first, then pass long: true with a timeoutSeconds that is enough, cut out less (start, end), or leave it to them (Cut Out Subject in the clip’s menu).",
+                crate::cutout::about(left)
+            ),
+            None => format!("Couldn’t cut out the subject. {}", reason(&e)),
+        }))?;
         Ok(pm_mcp::services::Cutout {
+            path: made.path,
             person: made.subject == Subject::Person,
             coverage: made.coverage,
             frames: made.frames,

@@ -11,11 +11,11 @@
 mod encoder;
 
 pub use encoder::{openh264_mbps, prepare_openh264};
-mod mux;
+pub(crate) mod mux;
 mod reader;
 pub mod recording;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::path::Path;
 use std::sync::Arc;

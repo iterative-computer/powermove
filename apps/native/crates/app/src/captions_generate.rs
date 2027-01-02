@@ -408,6 +408,17 @@ pub fn from_edit(
     })
 }
 
+/// What [`Controller::download_sheet`] offers.
+pub(crate) struct Download<'a> {
+    pub title: &'a str,
+    /// Why one is needed.
+    pub reason: &'a str,
+    pub label: &'a str,
+    /// What is to be known about any of them.
+    pub about: String,
+    /// Each model's id and what the list says of it.
+    pub offered: Vec<(String, String)>,
+}
 impl Controller {
     /// Generate Captions on `ids` (the selection when `None`).
     pub fn generate_captions(&mut self, ids: Option<Vec<String>>, cx: &mut Context<Self>) {
@@ -529,8 +540,7 @@ impl Controller {
     /// recommended first; Download keeps the sheet with its progress, and the
     /// generation continues once the model is ready.
     fn model_sheet(&mut self, reason: &str, ids: Vec<String>, cx: &mut Context<Self>) {
-        use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
-        use pm_services::surfaces::transcription::{ModelState, Status};
+        use pm_services::surfaces::transcription::Status;
         let Some(store) = transcription::store() else {
             return;
         };
@@ -559,14 +569,34 @@ impl Controller {
                 })
                 .unwrap_or_else(|| id.to_owned())
         };
-        let mut field = Field::new(
-            "model",
-            "Speech Model",
-            NativePiece::PopUpButton,
-            offered.iter().map(|m| facts(&m.id)).collect(),
-        );
         let computer = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
-        field.description = Some(format!("Runs on this {computer}. Your audio is never uploaded."));
+        self.download_sheet(
+            Download {
+                title: "Download a Speech Model",
+                reason,
+                label: "Speech Model",
+                about: format!("Runs on this {computer}. Your audio is never uploaded."),
+                offered: offered.iter().map(|m| (m.id.clone(), facts(&m.id))).collect(),
+            },
+            move |v, cx| v.generate_captions(Some(ids), cx),
+            cx,
+        );
+    }
+    /// Offers models of the store to download, keeps the sheet up with the
+    /// progress and goes on with `then` once the chosen one is ready.
+    pub(crate) fn download_sheet(
+        &mut self,
+        what: Download<'_>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::dialogs::{Button, DialogId, Field, NativePiece, Surface, WindowId};
+        let Some(store) = transcription::store() else {
+            return;
+        };
+        let (offered, facts): (Vec<String>, Vec<String>) = what.offered.into_iter().unzip();
+        let mut field = Field::new("model", what.label, NativePiece::PopUpButton, facts);
+        field.description = Some(what.about);
         let project = self
             .session
             .as_ref()
@@ -575,11 +605,11 @@ impl Controller {
         let mut surface = Surface::sheet(
             DialogId(format!("speech-model:{project}")),
             WindowId(project),
-            "Download a Speech Model",
+            what.title,
             vec![field],
             "Download",
         );
-        surface.line = Some(reason.into());
+        surface.line = Some(what.reason.into());
         surface.buttons = vec![Button::cancel(false), Button::action("Download")];
         let tokens = self.host.borrow().tokens.clone();
         let open = std::rc::Rc::new(crate::sheets::OpenSheet::present(
@@ -588,7 +618,6 @@ impl Controller {
             None,
         ));
         let actions = open.actions.clone();
-        let ids_after = ids.clone();
         cx.spawn(async move |this, cx| {
             let mut chosen: Option<String> = None;
             loop {
@@ -603,8 +632,7 @@ impl Controller {
                     match model["state"].as_str() {
                         Some("ready") => {
                             open.close();
-                            let ids = ids_after.clone();
-                            let _ = this.update(cx, |v, cx| v.generate_captions(Some(ids), cx));
+                            let _ = this.update(cx, |v, cx| then(v, cx));
                             return;
                         }
                         Some("error") => {
@@ -649,12 +677,10 @@ impl Controller {
                         return open.close();
                     }
                     "apply" if chosen.is_none() => {
-                        let Some(model) = open.popup("model").and_then(|i| offered.get(i)) else {
+                        let Some(id) = open.popup("model").and_then(|i| offered.get(i)).cloned() else {
                             continue;
                         };
-                        let id = model.id.clone();
-                        let ready = model.state == ModelState::Ready;
-                        if !ready && let Err(e) = store.download(&id) {
+                        if let Err(e) = store.download(&id) {
                             open.describe("model", &e, tokens.colors.danger);
                             continue;
                         }

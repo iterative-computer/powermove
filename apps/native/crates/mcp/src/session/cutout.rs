@@ -46,9 +46,7 @@ impl McpSession {
         let name = request.asset.as_ref().and_then(|a| a["name"].as_str()).unwrap_or("Video");
         let stem = std::path::Path::new(name).file_stem().map_or(name.into(), |s| s.to_string_lossy());
         let folder = tempfile::tempdir().map_err(|e| Error::invalid(format!("pm.media.cutout: {e}")))?;
-        let still = request.asset.as_ref().is_some_and(|a| a["kind"] == "image");
-        let kind = if still { "png" } else { "mov" };
-        let file = folder.path().join(format!("{} cutout.{kind}", stem.replace(['/', ':'], "-")));
+        let name = format!("{} cutout", stem.replace(['/', ':'], "-"));
         let stop = self.watch_stop();
         let made = {
             let sink = RefCell::new((self.progress_sink.as_mut(), -1i64));
@@ -63,19 +61,23 @@ impl McpSession {
                 }
             };
             let subject = args["subject"].as_str().unwrap_or("auto");
-            engine.cut_out(&request, &file, (start, end), subject, &progress, &stop)?
+            engine.cut_out(&request, (folder.path(), &name), (start, end), subject, &progress, &stop)?
         };
         // Work the person did meanwhile is where the project is now.
         self.dispatch("get_timeline", &json!({"limit":1}))?;
         self.cut_out_of = Some(made.source);
-        let added = self.dispatch("import_media", &json!({"path":file}));
+        let added = self.dispatch("import_media", &json!({"path":made.path}));
         self.cut_out_of = None;
         let added = added?;
-        Ok(json!({
+        let mut out = json!({
             "assetId": added["assetId"],
             "subject": if made.person { "person" } else { "object" },
             "coverage": (made.coverage * 1000.0).round() / 1000.0,
             "frames": made.frames,
-        }))
+        });
+        if cfg!(not(target_os = "macos")) {
+            out["note"] = json!("On Linux subject makes no difference: \"person\", \"object\" and none all keep what stands out, people or not.");
+        }
+        Ok(out)
     }
 }

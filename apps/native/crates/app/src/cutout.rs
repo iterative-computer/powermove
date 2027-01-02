@@ -1,7 +1,7 @@
 //! Cut Out Subject: the people in the selected video and image clips, or what
 //! stands out in them, each on a layer of its own right above its clip, with
 //! everything else transparent. The clip stays as it is, so what goes between
-//! the two is behind the subject. Found on this Mac (`pm_export::cutout`)
+//! the two is behind the subject. Found on this computer (`pm_export::cutout`)
 //! off main, as a Background Tasks row with Cancel; the agent's
 //! `pm.media.cutout` cuts with the same engine.
 use crate::{
@@ -10,22 +10,29 @@ use crate::{
 };
 use gpui::Context;
 use pm_builtins::media_import::{CutoutOf, ImportRequest};
-use pm_export::cutout::{ABSENT, Reading, Subject, cut_out, cut_out_still, reason};
+use pm_export::cutout::{ABSENT, KIND, Reading, Subject, Watch, cut_out, cut_out_still, reason};
 use pm_kernel::Published;
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::Duration,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) mod model;
 
 /// Media seconds cut out on either side of what the clip shows, as the agent's.
 const MARGIN: f64 = 0.1;
 /// How long a still's turn counts for beside a video's seconds.
 const STILL: f64 = 1.;
+/// A cutout that takes longer than this is asked about first.
+pub(crate) const LONG: Duration = Duration::from_secs(600);
 
 /// The cutout being made; dropped with its window, it stops.
 pub struct Running(Arc<AtomicBool>);
@@ -182,6 +189,70 @@ fn seconds(clip: &Clip) -> f64 {
     if span.is_finite() { span.max(0.1) } else { STILL }
 }
 
+/// A time to wait, as one says it.
+pub(crate) fn about(time: Duration) -> String {
+    let count = |n: u64, unit: &str| if n == 1 { format!("1 {unit}") } else { format!("{n} {unit}s") };
+    match (time.as_secs() + 30) / 60 {
+        0 | 1 => "about a minute".into(),
+        // To the nearest five from a quarter of an hour on: it is a guess.
+        minutes @ ..15 => format!("about {minutes} minutes"),
+        minutes => match ((minutes + 2) / 5 * 5 / 60, (minutes + 2) / 5 * 5 % 60) {
+            (0, minutes) => format!("about {minutes} minutes"),
+            (hours, 0) => format!("about {}", count(hours, "hour")),
+            (hours, minutes) => format!("about {} {minutes} minutes", count(hours, "hour")),
+        },
+    }
+}
+
+/// What the person sees of a cutout as it runs.
+#[derive(Default)]
+struct Shown {
+    /// The share done.
+    done: f64,
+    /// How long it still takes from a share on, once that is known to be long.
+    left: Option<(Duration, f64)>,
+    /// Whether to go on is to be asked, and where the answer goes.
+    ask: Option<mpsc::Sender<bool>>,
+}
+impl Shown {
+    fn left(&self) -> Option<Duration> {
+        let (left, from) = self.left?;
+        Some(left.mul_f64(((1. - self.done) / (1. - from).max(1e-3)).clamp(0., 1.)))
+    }
+}
+
+/// Whether a cutout that still takes so long is to go on, asking the person
+/// when that is [`LONG`]. They may have it stop meanwhile.
+fn goes_on(shown: &Mutex<Shown>, left: Duration, stop: &dyn Fn() -> bool) -> bool {
+    let (tell, told) = mpsc::channel();
+    {
+        let mut shown = shown.lock().unwrap();
+        shown.left = Some((left, shown.done));
+        if left <= LONG {
+            return true;
+        }
+        shown.ask = Some(tell);
+    }
+    loop {
+        match told.recv_timeout(Duration::from_millis(100)) {
+            Ok(yes) => return yes,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) if stop() => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// The question before a long one. True: go on.
+fn long_alert(left: Duration) -> crate::alert::Alert<bool> {
+    use crate::alert::{Alert, Button};
+    Alert::new(
+        format!("Cutting this out takes {}. Go on?", about(left)),
+        "The graphics card can’t do it here or is too full, so the processor does. You can go on working meanwhile, and cancel at any time.",
+        vec![Button::new("Cut Out", true).default(), Button::new("Cancel", false).cancel()],
+    )
+}
+
 enum Failure {
     Cancelled,
     Said(String),
@@ -193,22 +264,27 @@ struct Made {
     source: Value,
 }
 
-/// Cuts every clip out into `folder`, `progress` hearing the share done. One
+/// Cuts every clip out into `folder`, `progress` hearing the share done and
+/// `slow` how long the rest takes, when that is long ([`Watch::slow`]). One
 /// that can't be cut out doesn't cost the others.
 fn cut(
     clips: &[Clip],
     files: &std::collections::BTreeMap<String, PathBuf>,
     folder: &Path,
-    progress: &dyn Fn(f64),
-    stop: &dyn Fn() -> bool,
+    &Watch { progress, stop, slow }: &Watch<'_>,
 ) -> Result<Vec<Result<Made, String>>, Failure> {
+    let long = Cell::new(false);
     let total: f64 = clips.iter().map(seconds).sum();
     let mut done = 0.;
     let mut made = vec![];
     for (n, clip) in clips.iter().enumerate() {
         let share = seconds(clip);
         let progress_in = |p: f64| progress((done + share * p) / total);
-        made.push(match cut_one(clip, files, &folder.join(n.to_string()), &progress_in, stop) {
+        // The videos after this one take as long for each second.
+        let after: f64 = clips[n + 1..].iter().filter(|c| c.shown.is_some()).map(seconds).sum();
+        let slow_in = |left: Duration| long.replace(true) || slow(left.mul_f64(1. + after / share));
+        let watch = Watch { progress: &progress_in, stop, slow: &slow_in };
+        made.push(match cut_one(clip, files, &folder.join(n.to_string()), &watch) {
             Err(Failure::Cancelled) => return Err(Failure::Cancelled),
             Err(Failure::Said(why)) => Err(format!("Couldn’t cut out “{}”. {why}", clip.name)),
             Ok(made) => Ok(made),
@@ -224,8 +300,7 @@ fn cut_one(
     clip: &Clip,
     files: &std::collections::BTreeMap<String, PathBuf>,
     folder: &Path,
-    progress: &dyn Fn(f64),
-    stop: &dyn Fn() -> bool,
+    watch: &Watch<'_>,
 ) -> Result<Made, Failure> {
     if clip.record["imageSequence"].is_object() {
         return Err(Failure::Said("Image sequences can’t be cut out yet.".into()));
@@ -244,9 +319,9 @@ fn cut_one(
     let made = match clip.shown {
         Some((from, to)) => {
             let range = ((from - MARGIN).max(0.), to + MARGIN);
-            cut_out(source, &out("mov"), range, Subject::Auto, &interp, progress, stop)
+            cut_out(source, &out(KIND), range, Subject::Auto, &interp, watch)
         }
-        None => cut_out_still(source, &out("png"), Subject::Auto, &interp, stop),
+        None => cut_out_still(source, &out("png"), Subject::Auto, &interp, watch),
     }
     .map_err(|e| match e {
         pm_export::Error::Cancelled => Failure::Cancelled,
@@ -288,11 +363,14 @@ fn summary(done: &[&str], failed: &[String]) -> String {
     if failed.is_empty() { did } else { format!("{did}. {}", failed.join(" ")) }
 }
 
-fn status(name: &str, done: f64) -> pm_shell::TaskStatus {
+fn status(name: &str, shown: &Shown) -> pm_shell::TaskStatus {
     pm_shell::TaskStatus {
         title: "Cutting Out Subject".into(),
-        detail: name.into(),
-        progress: Some(done as f32),
+        detail: match shown.left() {
+            Some(left) => format!("{name} · {} left", about(left)),
+            None => name.into(),
+        },
+        progress: Some(shown.done as f32),
         finished: false,
         cancel: Some(("Cancel Cut Out".into(), "cancelCutout".into())),
     }
@@ -315,6 +393,10 @@ impl Controller {
         let mut clips = clips(&published, comp.as_deref(), &ids);
         if clips.is_empty() {
             return self.note("Select an unlocked video or image clip to cut its subject out.".into(), cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if crate::transcription::store().is_some_and(|store| store.subject_file().is_none()) {
+            return self.subject_model_sheet(ids, comp, cx);
         }
         let folder = match tempfile::Builder::new().prefix("powermove-cutout-").tempdir() {
             Ok(folder) => folder,
@@ -340,9 +422,8 @@ impl Controller {
         };
         let cancel = task.cancel.clone();
         self.cutting = Some(Running(cancel.clone()));
-        // The share done, in thousandths.
-        let share = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        self.show_cutout(title, share.clone(), cancel.clone(), cx);
+        let shown = Arc::new(Mutex::new(Shown::default()));
+        self.show_cutout(title, shown.clone(), cancel.clone(), cx);
         let (profile, doc) = (self.profile.clone(), published.snapshot.doc_id);
         let (row, at) = (task.clone(), folder.path().to_owned());
         let stop = cancel.clone();
@@ -358,10 +439,12 @@ impl Controller {
             .map(|found| found.catalog.originals.into_iter().collect())
             .unwrap_or_default();
             let progress = |p: f64| {
-                share.store((p * 1000.) as u32, Ordering::Release);
+                shown.lock().unwrap().done = p;
                 row.progress((p * total as f64) as u64, total);
             };
-            let made = cut(&clips, &files, &at, &progress, &|| stop.load(Ordering::Acquire));
+            let stop = || stop.load(Ordering::Acquire);
+            let slow = |left| goes_on(&shown, left, &stop);
+            let made = cut(&clips, &files, &at, &Watch { progress: &progress, stop: &stop, slow: &slow });
             (clips, made)
         });
         cx.spawn(async move |this, cx| {
@@ -479,17 +562,24 @@ impl Controller {
     fn show_cutout(
         &mut self,
         name: String,
-        share: Arc<std::sync::atomic::AtomicU32>,
+        shown: Arc<Mutex<Shown>>,
         cancel: Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
             while this
-                .update(cx, |v, _| {
+                .update(cx, |v, cx| {
                     let running = v.cutting.as_ref().is_some_and(|r| Arc::ptr_eq(&r.0, &cancel));
+                    let mut shown = shown.lock().unwrap();
                     if running && v.importing.is_none() {
-                        let done = f64::from(share.load(Ordering::Acquire)) / 1000.;
-                        v.host.borrow_mut().set_task(Some(status(&name, done)));
+                        v.host.borrow_mut().set_task(Some(status(&name, &shown)));
+                    }
+                    if running && let (Some(tell), Some(left)) = (shown.ask.take(), shown.left()) {
+                        let answer = long_alert(left).background_sheet(&v.host.borrow().window, cx);
+                        cx.spawn(async move |_, _| {
+                            let _ = tell.send(answer.recv().await == Ok(Some(true)));
+                        })
+                        .detach();
                     }
                     running
                 })
@@ -641,7 +731,7 @@ mod tests {
         assert!(in_open(&desk.published(), &ids(&["locked", "sound"])).is_empty());
         // One that can't be cut out doesn't cost the others.
         let found = in_open(&desk.published(), &ids(&["frames", "photo"]));
-        let Ok(made) = cut(&found, &Default::default(), Path::new("/"), &|_| {}, &|| false) else { panic!() };
+        let Ok(made) = cut(&found, &Default::default(), Path::new("/"), &Watch::NOBODY) else { panic!() };
         let why: Vec<_> = made.into_iter().map(|m| m.err().unwrap()).collect();
         assert!(why[0].contains("“photo”. Its media is offline"), "{why:?}");
         assert!(why[1].contains("“frames”. Image sequences"), "{why:?}");
@@ -704,6 +794,43 @@ mod tests {
         let now = read(started.as_deref());
         assert!(covered(&cut[0], &now[0]));
         assert_eq!(cut[0].shown, now[0].shown);
+    }
+
+    #[test]
+    fn a_wait_is_said_roughly_and_counts_down() {
+        let said = |minutes: u64| about(Duration::from_secs(minutes * 60));
+        assert_eq!([0, 1, 2, 14, 15, 23, 59, 61, 83, 118, 121].map(said), [
+            "about a minute", "about a minute", "about 2 minutes", "about 14 minutes", "about 15 minutes",
+            "about 25 minutes", "about 1 hour", "about 1 hour", "about 1 hour 25 minutes", "about 2 hours", "about 2 hours",
+        ]);
+        let mut shown = Shown { done: 0.1, ..Default::default() };
+        assert_eq!(status("Talk", &shown).detail, "Talk");
+        shown.left = Some((Duration::from_secs(540), 0.1));
+        assert_eq!(status("Talk", &shown).detail, "Talk · about 9 minutes left");
+        shown.done = 0.7;
+        assert_eq!(status("Talk", &shown).detail, "Talk · about 3 minutes left");
+    }
+
+    #[test]
+    fn only_a_long_one_is_asked_about() {
+        let shown = Mutex::new(Shown::default());
+        assert!(goes_on(&shown, LONG, &|| panic!("nothing to wait for")));
+        assert!(shown.lock().unwrap().ask.is_none() && shown.lock().unwrap().left.is_some());
+        for yes in [true, false] {
+            std::thread::scope(|scope| {
+                let asked = scope.spawn(|| goes_on(&shown, LONG * 2, &|| false));
+                let tell = loop {
+                    if let Some(tell) = shown.lock().unwrap().ask.take() {
+                        break tell;
+                    }
+                    std::thread::yield_now();
+                };
+                tell.send(yes).unwrap();
+                assert_eq!(asked.join().unwrap(), yes);
+            });
+        }
+        assert!(!goes_on(&shown, LONG * 2, &|| true), "cancelled while it asks");
+        assert_eq!(long_alert(LONG * 3).message, "Cutting this out takes about 30 minutes. Go on?");
     }
 
     #[test]
