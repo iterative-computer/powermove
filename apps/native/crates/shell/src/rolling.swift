@@ -67,7 +67,8 @@ private struct Words: View {
         }
         .foregroundStyle(Color(nsColor: said.ink))
         .opacity(said.dims && !front ? 0.4 : 1)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        // Words wider than their line start with it too: without the 0 they stand in its middle, cut at both ends.
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .accessibilityHidden(true)
     }
 }
