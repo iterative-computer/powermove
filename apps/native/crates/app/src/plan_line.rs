@@ -16,34 +16,118 @@ const TRIES: usize = 5;
 /// How long a timeline that is stuck may hold the line.
 const TIMELINE: Duration = Duration::from_secs(2);
 
-
-type Next = Box<dyn FnOnce(&mut Controller, &mut Context<Controller>)>;
+type Next<T> = Box<dyn FnOnce(&mut T, &mut Context<T>)>;
 type ForTimeline = Box<dyn FnOnce(&mut TimelineSurface, &mut Context<TimelineSurface>)>;
 type Answer = Pending<Result<Ack, KernelFailure>>;
 type Planner = Arc<dyn Fn(&Published) -> Option<Plan> + Send + Sync>;
 
-#[derive(Default)]
-pub(super) struct Line {
-    waiting: VecDeque<Turn>,
+/// Whose keys stand in the line: the Controller, or in the tests something
+/// that needs no window of the system's.
+pub(crate) trait Keyed: Sized + 'static {
+    /// What is kept of a plan until the kernel has answered.
+    type Sent: 'static;
+    fn line(&self) -> &Line<Self>;
+    fn line_mut(&mut self) -> &mut Line<Self>;
+    fn kernel(&self) -> &KernelHandle;
+    fn project(&self) -> Option<&str>;
+    /// The project as the window shows it.
+    fn shown(&self) -> Option<Arc<Published>>;
+    fn timeline(&self) -> Option<&Entity<TimelineSurface>>;
+    /// The time a key pressed now is meant for.
+    fn pressed_at(&self) -> f64;
+    fn ask(&mut self, call: Call, cx: &mut Context<Self>);
+    /// `on`: what the plan was made from. `None` once a plan that only selects
+    /// is with the kernel.
+    fn hand_in(&mut self, plan: Plan, on: &Published, cx: &mut Context<Self>) -> Option<(Self::Sent, Answer)>;
+    fn handed_in(&mut self, sent: Self::Sent, answer: Option<Result<Ack, KernelFailure>>, cx: &mut Context<Self>);
+    fn say(&mut self, message: &str, cx: &mut Context<Self>);
+    /// Whether a plan exists is known only when its turn has come, after the
+    /// key is spent, so an empty one says so.
+    fn plan_in_line(&mut self, name: &str, args: &[serde_json::Value], cx: &mut Context<Self>) -> bool {
+        let work = Work::Named { name: name.to_owned(), args: args.to_vec(), time: self.pressed_at() };
+        if work.nudge().is_some() {
+            self.extend_nudge_run(cx);
+        } else {
+            self.end_nudge_run(cx);
+        }
+        self.press(work, cx)
+    }
+    /// `made` is asked again when the project is a step further by its turn.
+    fn made_in_line(
+        &mut self,
+        made: impl Fn(&Published) -> Option<Plan> + Send + Sync + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.end_nudge_run(cx);
+        self.press(Work::Made(Arc::new(made)), cx)
+    }
+    /// Undo and Redo go behind what was pressed before them. The kernel may
+    /// keep one waiting for an agent's edit; the line goes on then.
+    fn history_in_line(&mut self, call: HistoryCall, cx: &mut Context<Self>) {
+        self.end_nudge_run(cx);
+        if self.line().busy || !self.timeline_rests(cx) {
+            self.line_up(What::History(call), cx);
+        } else {
+            self.line_up(What::Sent, cx);
+            self.ask(Call::History(call), cx);
+        }
+    }
+    /// `next` belongs behind what was pressed before it: Save takes that too.
+    fn in_line(&mut self, next: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        self.end_nudge_run(cx);
+        if self.line().busy || !self.timeline_rests(cx) {
+            self.line_up(What::Do(Box::new(next)), cx);
+        } else {
+            next(self, cx);
+        }
+    }
+    fn timeline_in_line(
+        &mut self,
+        timeline: Entity<TimelineSurface>,
+        ask: impl FnOnce(&mut TimelineSurface, &mut Context<TimelineSurface>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.end_nudge_run(cx);
+        if self.line().busy {
+            self.line_up(What::Timeline(timeline, Box::new(ask)), cx);
+        } else {
+            self.line_up(What::Sent, cx);
+            timeline.update(cx, ask);
+        }
+    }
+    /// Nothing pressed is left to run, here or in the timeline.
+    #[cfg(test)]
+    fn line_rests(&self, cx: &App) -> bool {
+        !self.line().busy && self.line().resting.is_none() && self.timeline_rests(cx)
+    }
+}
+
+pub(crate) struct Line<T> {
+    waiting: VecDeque<Turn<T>>,
     busy: bool,
     /// Arrow-key nudges less than [`NUDGE_IDLE`] apart are one undo step: the
     /// history mark taken before the first, and the timer that ends the run.
     mark: Option<ActorHistoryMark>,
     resting: Option<gpui::Task<()>>,
 }
-struct Turn {
+impl<T> Default for Line<T> {
+    fn default() -> Self {
+        Self { waiting: VecDeque::new(), busy: false, mark: None, resting: None }
+    }
+}
+struct Turn<T> {
     project: String,
     /// What was selected at the press, once the kernel has answered: a click
     /// just before it may still be on its way. A turn that selects something
     /// else hands that on to those pressed with the same selection.
     selection: Option<Selection>,
     asked: Option<Answer>,
-    what: What,
+    what: What<T>,
 }
-enum What {
+enum What<T> {
     Plan(Press),
     History(HistoryCall),
-    Do(Next),
+    Do(Next<T>),
     /// For the timeline, which has a queue of its own.
     Timeline(Entity<TimelineSurface>, ForTimeline),
     /// Already with the kernel, or the timeline.
@@ -107,76 +191,61 @@ fn own_since(seen: &Published, newest: &Published) -> bool {
     at == newest.revision()
 }
 
-impl Controller {
-    /// Whether a plan exists is known only when its turn has come, after the
-    /// key is spent, so an empty one says so.
-    pub(super) fn plan_in_line(&mut self, name: &str, args: &[serde_json::Value], cx: &mut Context<Self>) -> bool {
-        let work = Work::Named { name: name.to_owned(), args: args.to_vec(), time: self.sought() };
-        if work.nudge().is_some() {
-            self.extend_nudge_run(cx);
-        } else {
-            self.end_nudge_run(cx);
-        }
-        self.press(work, cx)
+impl Keyed for Controller {
+    type Sent = SentPlan;
+    fn line(&self) -> &Line<Self> {
+        &self.line
     }
-    /// `made` is asked again when the project is a step further by its turn.
-    pub(super) fn made_in_line(
-        &mut self,
-        made: impl Fn(&Published) -> Option<Plan> + Send + Sync + 'static,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.end_nudge_run(cx);
-        self.press(Work::Made(Arc::new(made)), cx)
+    fn line_mut(&mut self) -> &mut Line<Self> {
+        &mut self.line
     }
+    fn kernel(&self) -> &KernelHandle {
+        &self.kernel
+    }
+    fn project(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| &*s.project)
+    }
+    fn shown(&self) -> Option<Arc<Published>> {
+        self.published.clone()
+    }
+    fn timeline(&self) -> Option<&Entity<TimelineSurface>> {
+        self.builtins.timeline.as_ref()
+    }
+    fn pressed_at(&self) -> f64 {
+        self.sought()
+    }
+    fn ask(&mut self, call: Call, cx: &mut Context<Self>) {
+        self.call(call, cx);
+    }
+    fn hand_in(&mut self, plan: Plan, on: &Published, cx: &mut Context<Self>) -> Option<(SentPlan, Answer)> {
+        self.send_plan(plan, Some(on.revision()), on, cx)
+    }
+    fn handed_in(&mut self, sent: SentPlan, answer: Option<Result<Ack, KernelFailure>>, cx: &mut Context<Self>) {
+        self.plan_ended(sent, answer, cx);
+    }
+    fn say(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.message = message.into();
+        cx.notify();
+    }
+}
+
+/// The line itself.
+trait Running: Keyed {
     fn press(&mut self, work: Work, cx: &mut Context<Self>) -> bool {
-        let Some(seen) = self.published.clone() else { return false };
+        let Some(seen) = self.shown() else { return false };
         self.line_up(What::Plan(Press { work, seen }), cx);
         true
     }
-    /// Undo and Redo go behind what was pressed before them. The kernel may
-    /// keep one waiting for an agent's edit; the line goes on then.
-    pub(super) fn history_in_line(&mut self, call: HistoryCall, cx: &mut Context<Self>) {
-        self.end_nudge_run(cx);
-        if self.line.busy || !self.timeline_rests(cx) {
-            self.line_up(What::History(call), cx);
-        } else {
-            self.line_up(What::Sent, cx);
-            self.call(Call::History(call), cx);
-        }
-    }
-    /// `next` belongs behind what was pressed before it: Save takes that too.
-    pub(super) fn in_line(&mut self, next: impl FnOnce(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
-        self.end_nudge_run(cx);
-        if self.line.busy || !self.timeline_rests(cx) {
-            self.line_up(What::Do(Box::new(next)), cx);
-        } else {
-            next(self, cx);
-        }
-    }
     fn timeline_rests(&self, cx: &App) -> bool {
-        self.builtins.timeline.as_ref().is_none_or(|t| t.read(cx).rests())
-    }
-    pub(super) fn timeline_in_line(
-        &mut self,
-        timeline: Entity<TimelineSurface>,
-        ask: impl FnOnce(&mut TimelineSurface, &mut Context<TimelineSurface>) + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        self.end_nudge_run(cx);
-        if self.line.busy {
-            self.line_up(What::Timeline(timeline, Box::new(ask)), cx);
-        } else {
-            self.line_up(What::Sent, cx);
-            timeline.update(cx, ask);
-        }
+        self.timeline().is_none_or(|t| t.read(cx).rests())
     }
     /// The first nudge of a run marks history before its own write; every
     /// nudge restarts the rest timer.
     fn extend_nudge_run(&mut self, cx: &mut Context<Self>) {
-        if self.line.resting.is_none() {
+        if self.line().resting.is_none() {
             self.line_up(What::Mark, cx);
         }
-        self.line.resting = Some(cx.spawn(async move |this, cx| {
+        self.line_mut().resting = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NUDGE_IDLE).await;
             let _ = this.update(cx, |v, cx| v.end_nudge_run(cx));
         }));
@@ -184,20 +253,15 @@ impl Controller {
     /// Squashes the run into one "Nudge Selection" step. The kernel refuses
     /// when anything else wrote since the mark; the nudges then stay separate.
     fn end_nudge_run(&mut self, cx: &mut Context<Self>) {
-        if self.line.resting.take().is_some() {
+        if self.line_mut().resting.take().is_some() {
             self.line_up(What::Squash, cx);
         }
     }
-    /// Nothing pressed is left to run, here or in the timeline.
-    #[cfg(all(test, not(target_os = "macos")))]
-    pub(crate) fn line_rests(&self, cx: &App) -> bool {
-        !self.line.busy && self.line.resting.is_none() && self.timeline_rests(cx)
-    }
-    fn line_up(&mut self, what: What, cx: &mut Context<Self>) {
-        let Some(project) = self.session.as_ref().map(|s| s.project.clone()) else { return };
-        let asked = Some(selected(&self.kernel, &project));
-        self.line.waiting.push_back(Turn { project, selection: None, asked, what });
-        if std::mem::replace(&mut self.line.busy, true) {
+    fn line_up(&mut self, what: What<Self>, cx: &mut Context<Self>) {
+        let Some(project) = self.project().map(str::to_owned) else { return };
+        let asked = Some(selected(self.kernel(), &project));
+        self.line_mut().waiting.push_back(Turn { project, selection: None, asked, what });
+        if std::mem::replace(&mut self.line_mut().busy, true) {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -209,19 +273,19 @@ impl Controller {
         })
         .detach();
     }
-    fn next_turn(&mut self) -> Option<Turn> {
-        let project = self.session.as_ref().map(|s| &s.project);
+    fn next_turn(&mut self) -> Option<Turn<Self>> {
+        let project = self.project().map(str::to_owned);
         // What was pressed in a project that has gone goes with it.
-        self.line.waiting.retain(|t| Some(&t.project) == project);
-        let turn = self.line.waiting.pop_front();
-        self.line.busy = turn.is_some();
+        self.line_mut().waiting.retain(|t| Some(&t.project) == project.as_ref());
+        let turn = self.line_mut().waiting.pop_front();
+        self.line_mut().busy = turn.is_some();
         turn
     }
     /// Presses of a held arrow key that already wait are one step together:
     /// one by one, a layer would go on moving after the key is let go.
-    fn join_nudges(&mut self, turn: &Turn, press: &mut Press, own: bool, newest: &Published) {
+    fn join_nudges(&mut self, turn: &Turn<Self>, press: &mut Press, own: bool, newest: &Published) {
         let Some((mut by, time)) = press.work.nudge() else { return };
-        while let Some(next) = self.line.waiting.front()
+        while let Some(next) = self.line().waiting.front()
             && let What::Plan(other) = &next.what
             && let Some((step, at)) = other.work.nudge()
             && at == time
@@ -230,19 +294,20 @@ impl Controller {
             && own_since(&other.seen, newest) == own
         {
             by = [by[0] + step[0], by[1] + step[1]];
-            self.line.waiting.pop_front();
+            self.line_mut().waiting.pop_front();
         }
         if let Work::Named { args, .. } = &mut press.work {
             *args = by.iter().map(|d| serde_json::json!(d)).collect();
         }
     }
     /// What `turn` selected is what the keys pressed after it act on.
-    fn hand_on_selection(&mut self, turn: &Turn, now: Selection) {
-        for next in self.line.waiting.iter_mut().filter(|t| t.selection == turn.selection) {
+    fn hand_on_selection(&mut self, turn: &Turn<Self>, now: Selection) {
+        for next in self.line_mut().waiting.iter_mut().filter(|t| t.selection == turn.selection) {
             next.selection = Some(now.clone());
         }
     }
 }
+impl<T: Keyed> Running for T {}
 
 /// The kernel answers in order: what is selected then, and the sign that an
 /// Undo sent before is done, or waits for an agent's edit.
@@ -251,15 +316,15 @@ fn selected(kernel: &KernelHandle, project: &str) -> Answer {
 }
 /// Fills in what was selected at each press that waits. Only the line itself
 /// takes turns out, so a turn keeps its place meanwhile.
-async fn answered(this: &WeakEntity<Controller>, cx: &mut AsyncApp) {
+async fn answered<T: Keyed>(this: &WeakEntity<T>, cx: &mut AsyncApp) {
     for at in 0.. {
-        let Ok(Some(asked)) = this.update(cx, |v, _| v.line.waiting.get_mut(at).map(|t| t.asked.take())) else {
+        let Ok(Some(asked)) = this.update(cx, |v, _| v.line_mut().waiting.get_mut(at).map(|t| t.asked.take())) else {
             return;
         };
         let Some(asked) = asked else { continue };
         let answer = asked.await;
         let _ = this.update(cx, |v, _| {
-            if let Some(turn) = v.line.waiting.get_mut(at)
+            if let Some(turn) = v.line_mut().waiting.get_mut(at)
                 && let Some(Ok(Ack { reply: Reply::Selection(selection), .. })) = answer
             {
                 turn.selection = Some(selection);
@@ -268,8 +333,8 @@ async fn answered(this: &WeakEntity<Controller>, cx: &mut AsyncApp) {
     }
 }
 
-async fn run(this: &WeakEntity<Controller>, mut turn: Turn, cx: &mut AsyncApp) {
-    let Ok(kernel) = this.update(cx, |v, _| v.kernel.clone()) else { return };
+async fn run<T: Keyed>(this: &WeakEntity<T>, mut turn: Turn<T>, cx: &mut AsyncApp) {
+    let Ok(kernel) = this.update(cx, |v, _| v.kernel().clone()) else { return };
     let ask = |call: HistoryCall| kernel.call(&turn.project, Request::new(Caller::native(), call));
     match std::mem::replace(&mut turn.what, What::Sent) {
         What::Mark => {
@@ -277,10 +342,10 @@ async fn run(this: &WeakEntity<Controller>, mut turn: Turn, cx: &mut AsyncApp) {
                 Some(Ok(Ack { reply: Reply::Mark(mark), .. })) => Some(mark),
                 _ => None,
             };
-            let _ = this.update(cx, |v, _| v.line.mark = mark);
+            let _ = this.update(cx, |v, _| v.line_mut().mark = mark);
         }
         What::Squash => {
-            let mark = this.update(cx, |v, _| v.line.mark.take());
+            let mark = this.update(cx, |v, _| v.line_mut().mark.take());
             if let (Ok(Some(mark)), Some(published)) = (mark, kernel.published(&turn.project)) {
                 let expected_revision = published.revision();
                 ask(HistoryCall::Squash { mark, label: "Nudge Selection".into(), expected_revision }).await;
@@ -289,12 +354,12 @@ async fn run(this: &WeakEntity<Controller>, mut turn: Turn, cx: &mut AsyncApp) {
         What::History(call) => {
             timeline_rests(this, cx).await;
             let _ = this.update(cx, |v, cx| {
-                v.call(Call::History(call), cx);
+                v.ask(Call::History(call), cx);
                 // Undo pressed again and again goes as fast as the kernel does.
-                while let Some(Turn { what: What::History(_), .. }) = v.line.waiting.front()
-                    && let Some(Turn { what: What::History(call), .. }) = v.line.waiting.pop_front()
+                while let Some(Turn { what: What::History(_), .. }) = v.line().waiting.front()
+                    && let Some(Turn { what: What::History(call), .. }) = v.line_mut().waiting.pop_front()
                 {
-                    v.call(Call::History(call), cx);
+                    v.ask(Call::History(call), cx);
                 }
             });
             settle(this, &turn, selected(&kernel, &turn.project), cx).await;
@@ -316,9 +381,9 @@ async fn run(this: &WeakEntity<Controller>, mut turn: Turn, cx: &mut AsyncApp) {
     }
 }
 /// Waits until the timeline has done what it was asked.
-async fn timeline_rests(this: &WeakEntity<Controller>, cx: &mut AsyncApp) {
+async fn timeline_rests<T: Keyed>(this: &WeakEntity<T>, cx: &mut AsyncApp) {
     let reached = this.update(cx, |v, cx| {
-        v.builtins.timeline.clone().and_then(|t| t.update(cx, |t, _| t.reached()))
+        v.timeline().cloned().and_then(|t| t.update(cx, |t, _| t.reached()))
     });
     if let Ok(Some(reached)) = reached {
         let stuck = cx.background_executor().timer(TIMELINE);
@@ -330,17 +395,17 @@ async fn timeline_rests(this: &WeakEntity<Controller>, cx: &mut AsyncApp) {
 }
 /// Waits for what was sent before `now` was asked, and hands on what it left
 /// selected.
-async fn settle(this: &WeakEntity<Controller>, turn: &Turn, now: Answer, cx: &mut AsyncApp) {
+async fn settle<T: Keyed>(this: &WeakEntity<T>, turn: &Turn<T>, now: Answer, cx: &mut AsyncApp) {
     let now = now.await;
     answered(this, cx).await;
     if let Some(Ok(Ack { reply: Reply::Selection(now), .. })) = now {
         let _ = this.update(cx, |v, _| v.hand_on_selection(turn, now));
     }
 }
-async fn run_press(
-    this: &WeakEntity<Controller>,
+async fn run_press<T: Keyed>(
+    this: &WeakEntity<T>,
     kernel: &KernelHandle,
-    turn: &Turn,
+    turn: &Turn<T>,
     mut press: Press,
     cx: &mut AsyncApp,
 ) {
@@ -364,15 +429,12 @@ async fn run_press(
         let plan = match plan {
             Ok(plan) => plan,
             Err(reason) => {
-                let _ = this.update(cx, |v, cx| {
-                    v.message = reason.into();
-                    cx.notify();
-                });
+                let _ = this.update(cx, |v, cx| v.say(reason, cx));
                 return;
             }
         };
         let Ok((sent, now)) = this.update(cx, |v, cx| {
-            let sent = v.send_plan(plan, Some(on.revision()), &on, cx);
+            let sent = v.hand_in(plan, &on, cx);
             (sent, selected(kernel, &turn.project))
         }) else {
             return;
@@ -386,7 +448,11 @@ async fn run_press(
         if stale && own && attempt < TRIES {
             continue;
         }
-        let _ = this.update(cx, |v, cx| v.plan_ended(sent, result, cx));
+        let _ = this.update(cx, |v, cx| v.handed_in(sent, result, cx));
         return settle(this, turn, now, cx).await;
     }
 }
+
+#[cfg(test)]
+#[path = "plan_line_tests.rs"]
+pub(crate) mod tests;

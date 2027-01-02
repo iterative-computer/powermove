@@ -20,9 +20,12 @@ use std::{
 };
 #[path = "plan_line.rs"]
 mod plan_line;
+pub(crate) use plan_line::Keyed;
+#[cfg(test)]
+pub(crate) use plan_line::tests as line_tests;
 
 /// A layer plan that is with the kernel, and what to say once it is done.
-struct SentPlan {
+pub(crate) struct SentPlan {
     project: String,
     document: u64,
     transitions: Vec<(String, f64)>,
@@ -552,7 +555,7 @@ pub struct Controller {
     pub(crate) keymap_revision: Option<u64>,
     pub(crate) keymap_seen: Option<pm_model::Value>,
     pub(crate) shortcuts_page: serde_json::Value,
-    line: plan_line::Line,
+    line: plan_line::Line<Controller>,
 }
 /// How many tenths of a second a restored window waits for the front one's
 /// first frame (a Recover question there can hold it) before it opens its
