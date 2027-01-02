@@ -159,6 +159,7 @@ pub fn open(at: At, cx: &mut App) {
 mod tests {
     use super::*;
     use pm_cloud_client::PHOTO_SIDE;
+    use std::path::Path;
 
     #[test]
     fn a_photo_goes_square_small_and_without_what_else_the_file_says() {
@@ -171,5 +172,24 @@ mod tests {
         assert!(read.pixels().all(|p| p.0[0] > 150), "only the middle of it");
         std::fs::write(&path, "no picture").unwrap();
         assert!(photo(&path).is_err());
+    }
+    /// As an iPhone writes one: lying on its side, to be turned when shown.
+    #[test]
+    fn a_phones_photo_stands_upright() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../engine/fixtures/still-tiles.heic");
+        let png = photo(&file).unwrap();
+        let read = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(read.dimensions(), (PHOTO_SIDE, PHOTO_SIDE));
+        // Red over green; stored, they lie side by side.
+        let (above, below) = (read.get_pixel(139, 40).0, read.get_pixel(139, 238).0);
+        assert!(above[0] > 150 && above[1] < 90, "{above:?}");
+        assert!(below[1] > 120 && below[0] < 90, "{below:?}");
+    }
+    /// The cloud there is for looking keeps it and gives it back.
+    #[test]
+    fn a_photo_comes_back_from_the_cloud_as_it_was_sent() {
+        let cloud = pm_cloud_client::Cloud::new(std::sync::Arc::new(super::super::fake::Fake::studio()));
+        let Ok(pm_cloud_client::wire::avatar::Avatar::Photo { photo }) = cloud.set_avatar(NewAvatar::Photo(b"a picture".to_vec())) else { panic!() };
+        assert_eq!(cloud.photo(&photo).unwrap(), b"a picture");
     }
 }
