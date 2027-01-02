@@ -2657,6 +2657,10 @@ impl Renderer {
     /// the scene's shadows; without one the coverage says where it goes.
     fn film_holds_backdrop(&self) -> bool { self.base.backdrop[3] >= 0.5 }
 
+    /// Whether the picture stands on the plain studio floor. In High only its rays
+    /// clean that, for the denoiser leaves it out: one take with few is not enough.
+    pub fn on_studio_floor(&self) -> bool { self.film_holds_backdrop() }
+
     /// Bring a floor the tracer left as its plain shade near the light it is to
     /// have: see `floor_h`.
     fn dim_floor(&self) {

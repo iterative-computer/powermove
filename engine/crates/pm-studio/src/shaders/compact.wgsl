@@ -67,8 +67,9 @@ const LINE_DOUBT = .04;
 const DETAIL_DOUBT = .1;
 const GRAIN_LEFT = .08;
 // Frames that show what their rays found: rays go where they help the most, by
-// how far they are apart. Ask everything around a pixel. Its own rays alone
-// would let it stop just when they happen to agree, which leaves it too dark.
+// how far they are apart. Ask everything around a pixel, but not itself: its own
+// rays would let it stop just when they happened to agree, or to find a lamp,
+// which leaves the whole picture too dark or too bright.
 fn has_its_share(idx: u32) -> bool {
   let n = accum[idx].w;
   if (n < P.iris.y) { return true; }
@@ -81,22 +82,23 @@ fn has_its_share(idx: u32) -> bool {
   var light = 0.;
   var squares = 0.;
   for (var i = 0; i < 25; i++) {
+    if (i == 12) { continue; }
     let q = clamp(at + vec2i(i % 5, i / 5) - 2, vec2i(0), vec2i(P.dims.xy) - 1);
     let j = u32(q.y) * P.dims.x + u32(q.x);
     let there = ray_variance(j);
     sum += there;
     if (max(abs(i % 5 - 2), abs(i / 5 - 2)) < 2) {
-      close += there / 9.;
+      close += there / 8.;
       let mean = mean_light(j);
       least = min(least, mean);
       most = max(most, mean);
-      light += mean / 9.;
-      squares += mean * mean / 9.;
+      light += mean / 8.;
+      squares += mean * mean / 8.;
     }
   }
   // An outline is thinner than all of that.
-  let variance = max(sum / 25., close);
-  let slope = shown_slope(mean_light(idx));
+  let variance = max(sum / 24., close);
+  let slope = shown_slope(light);
   // The frames beside this one add their rays to its own, but not on lines
   // (settles() in window.wgsl). Those have to do with what they get here.
   let line = LINE_DOUBT * min((most - least) * slope, 1.);

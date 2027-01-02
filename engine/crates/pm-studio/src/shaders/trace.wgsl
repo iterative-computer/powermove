@@ -5899,6 +5899,7 @@ const GLOW_VEILED: u32 = 0x40000000u;
 const GLOW_CHANCE: u32 = 0x80000000u;
 const GLOW_MARKS: u32 = 0xc0000000u;
 fn glow_on() -> bool { return false; }
+fn still_note(pixel: u32, note: vec4f) {}
 fn glow_inline_on() -> bool { return false; }
 fn glow_inline_from(r: GlowReceiver, m: Material, w: Lobes) -> vec3f { return vec3f(0.); }
 fn glow_inline_mis(h: Hit, prev_r: GlowReceiver, last_pdf: f32) -> f32 { return 1.; }
@@ -7504,7 +7505,8 @@ fn exposure() -> Exposure {
   return Exposure(v & 31u, (v >> 5u) & 31u, (v & 1024u) != 0u, (v & 2048u) != 0u, v >> 12u);
 }
 
-// Set for a video's frames. 1: caustic_watch.rs, 2 and 4: glow_aim.rs.
+// 1: caustic_watch.rs, 2 and 4: glow_aim.rs, for a video's frames. 8: the same
+// for a High frame.
 fn watch_flags() -> u32 { return u32(max(P.caustic.w, 0.)); }
 // Two kernels share the frame, and only one of them aims at glowing meshes.
 // Which one traces this pixel was decided by glow-aim.wgsl.
@@ -7948,6 +7950,13 @@ fn trace_pixel(gid: vec2u, skip_convergence_check: bool) {
     ebuf[w*h+idx]=vec4f(previous.xyz+rgb2,f32(flags));
   }
   let n = f32(i);
+  // See Renderer::still_aim() in glow_aim.rs.
+  if (mode() == 0u && glow_inline_on() && (watch_flags() & 8u) != 0u) {
+    let gain = P.env_zenith.w / n;
+    let mean = dot(rad + em + bg, vec3f(0.2126, 0.7152, 0.0722)) / n;
+    let noise = max(l2 / n - mean * mean, 0.) / max(n - 1., 1.) * P.env_zenith.w * P.env_zenith.w;
+    still_note(idx, vec4f(mean * P.env_zenith.w, noise, luck_sum * gain * gain, 0.));
+  }
   if (mode() == 3u) {
     let inv_n = 1.0 / max(n, 1.0);
     let coverage = clamp((n - nbg) * inv_n, 0.0, 1.0);

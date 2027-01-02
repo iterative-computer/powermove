@@ -559,6 +559,31 @@ const SPEC2_LOOKS: u32 = 1 << 12;
 /// Something glows brighter than white: count what of a pixel lies on it. See
 /// count_rim() in trace.wgsl.
 const SPEC2_GLOW_RIMS: u32 = 1 << 13;
+/// All that a kernel needs to aim at glowing meshes.
+const SPEC2_GLOW_ANY: u32 = SPEC2_GLOW_INLINE | SPEC2_GLOW_CROWD | SPEC2_GLOW_HAZE | SPEC2_GLOW_RIMS;
+
+/// Rays a pixel a frame takes beyond the `done` it has had, on average, if each
+/// gets this `share` of its wish. `more`: see [`Renderer::ask_for_rays`].
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn extra_rays(more: &[f64], done: u32, most: u32, share: f64) -> f64 {
+    more.iter().enumerate().map(|(k, n)| {
+        let wish = f64::from(done) * 2f64.powi(k as i32) * std::f64::consts::SQRT_2;
+        (n - more.get(k + 1).unwrap_or(&0.)) * ((wish * share).min(f64::from(most)) - f64::from(done)).max(0.)
+    }).sum()
+}
+
+/// The share of its wish each pixel can have for the frame to take no more than
+/// `left` rays a pixel. They then still go where they help the most.
+#[cfg(all(feature = "oidn", target_os = "macos"))]
+fn fit_rays(more: &[f64], done: u32, most: u32, left: f64) -> f32 {
+    if extra_rays(more, done, most, 1.) <= left { return 1.; }
+    let (mut low, mut high) = (0f64, 1f64);
+    for _ in 0..20 {
+        let middle = (low + high) / 2.;
+        if extra_rays(more, done, most, middle) > left { high = middle; } else { low = middle; }
+    }
+    low.max(1e-4) as f32
+}
 
 fn final_shadow_mask(mask: u32, caps2: u32, mode: u32, mapped: bool) -> u32 {
     if mode == 0 && mapped && mask & CAP_TEXTURE_COLOR_ALPHA == 0
@@ -655,6 +680,11 @@ const LEAN_PATHS: u32 = 1 << 15;
 const PATH_GUIDING: u32 = 1 << 16;
 #[cfg_attr(not(all(feature = "oidn", target_os = "macos")), allow(dead_code))]
 pub(super) const FAST_ADAPTIVE: u32 = 1 << 17;
+/// See [`Renderer::rays_mean`]. For a High still of a room that asks for too much.
+pub const HIGH_MEAN: f32 = 768.;
+/// See [`Renderer::rays_free`]. By its first 32, a living room under lamps asks for 1270
+/// and a classroom for 2060, for which it took longer than ten minutes.
+pub const HIGH_FREE: f32 = 1600.;
 /// Each frame looks at places of its own within a pixel. See frame_shift().
 const OWN_PLACES: u32 = 1 << 18;
 /// A finished still: light goes as deep into glass as in a video's frames.
@@ -2735,6 +2765,18 @@ pub struct Renderer {
     /// Then a pixel gets as many rays as one of them moves it, in levels of the
     /// finished picture, times this.
     pub rays_per_level: f32,
+    /// The most rays a pixel of such a frame gets on average, or 0 for as many as
+    /// it asks for. In a room that bounced light fills, every pixel would ask for
+    /// all there are. The takes of a still share them. Not on the studio floor.
+    pub rays_mean: f32,
+    /// A frame that asks for no more than this on average gets it all the same.
+    pub rays_free: f32,
+    /// Whether a still that `rays_mean` holds back is better off with one take.
+    pub one_if_held: bool,
+    /// How much of the last frame its first rays left noisy. See frame_doubt.rs.
+    noisy_part: f32,
+    /// The part of those that fits this frame's budget. See `fit_rays`.
+    rays_share: f32,
     /// How many pictures of this same instant are averaged. They share the extra
     /// rays that one would get by itself.
     pub takes: u32,
@@ -3167,6 +3209,11 @@ impl Renderer {
             centred: false,
             whole_paths: false,
             rays_per_level: 25.,
+            rays_share: 1.,
+            rays_mean: 0.,
+            rays_free: 0.,
+            one_if_held: false,
+            noisy_part: 0.,
             takes: 1,
             #[cfg(all(feature = "oidn", target_os = "macos"))]
             film_guide: None,
@@ -6909,7 +6956,7 @@ impl Renderer {
         if use_rt && photons {
             self.ensure_rt_photons(None);
         }
-        let caps2 = self.effective_scene_caps2(0);
+        let mut caps2 = self.effective_scene_caps2(0);
         // Compile a single RT pipeline (`main_compact`) for BOTH base and
         // compacted adaptive passes, cutting cold Metal shader compile time in half.
         while interrupt.is_some() && !self.compact_pipeline_comes(specialize_mask, caps2, opaque_native) {
@@ -6982,7 +7029,7 @@ impl Renderer {
             return Err(crate::SUPERSEDED.into());
         }
 
-        let fast_flag = if fast_adaptive { FAST_ADAPTIVE } else { 0 };
+        let fast_flag = if fast_adaptive || self.whole_paths && !self.on_studio_floor() { FAST_ADAPTIVE } else { 0 };
         let make_params = |this: &Self, frame: u32, n: u32, reset_flag: u32| {
             let mut p = this.base;
             p.dims = [w, h, frame, n];
@@ -7009,6 +7056,9 @@ impl Renderer {
             p
         };
 
+        let glows = self.whole_paths && !mapped && caps2 & SPEC2_GLOW_INLINE != 0;
+        // Nothing of what the frame before had to share.
+        self.rays_share = 1.;
         if let Some((moment, moments)) = self.moment {
             let round = self.whole_round;
             // A frame number of its own, in the same block of 4099: the points
@@ -7024,12 +7074,21 @@ impl Renderer {
             } else if first {
                 self.whole_active = total_pixels as u32;
             }
+            let weighs = glows && first && n > 1;
+            if first { self.glow_aim.still_aims = None; }
+            if weighs { self.make_still_notes(); }
+            if self.glow_aim.still_aims == Some(false) {
+                caps2 &= !SPEC2_GLOW_ANY;
+                self.ensure_compact_pipeline(specialize_mask, caps2, opaque_native);
+            }
             if self.whole_active > 0 {
-                let p = make_params(self, self.frame, n, u32::from(first));
+                let mut p = make_params(self, self.frame, n, u32::from(first));
+                if weighs { p.caustic[3] = glow_aim::MEASURE_STILL as f32; }
                 self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
                 let group = self.trace_group().clone();
                 self.trace_list(&group, (specialize_mask, caps2, opaque_native), first, self.whole_active, n, glow_add.as_ref(), parts.as_mut(), &cancelled);
                 self.wait();
+                if weighs { self.glow_aim.still_aims = Some(self.still_aim()); }
             }
             restore(self);
             self.last_trace_mode = 0;
@@ -7055,7 +7114,12 @@ impl Renderer {
             let n = (min_samples - samples_done).min(if self.whole_paths && samples_done > 0 { 16 } else { 4 });
             let is_first = samples_done == 0;
             self.frame = self.frame.wrapping_add(1);
-            let p = make_params(self, self.frame, n, u32::from(is_first));
+            let mut p = make_params(self, self.frame, n, u32::from(is_first));
+            let weighs = glows && is_first && n > 1;
+            if weighs {
+                self.make_still_notes();
+                p.caustic[3] = glow_aim::MEASURE_STILL as f32;
+            }
             self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
             let group = self.trace_group().clone();
             // First step populates the full-frame active list (counts.z == 1
@@ -7067,6 +7131,13 @@ impl Renderer {
             }
             if is_first && !self.whole_paths {
                 self.classify_edges();
+            }
+            if weighs {
+                self.wait();
+                if !self.still_aim() {
+                    caps2 &= !SPEC2_GLOW_ANY;
+                    self.ensure_compact_pipeline(specialize_mask, caps2, opaque_native);
+                }
             }
             samples_done += n;
             cumulative_pixel_samples += total_pixels * u64::from(n);
@@ -7080,6 +7151,7 @@ impl Renderer {
         //    warp divergence and keeping render time within `trace_budget_ms`.
         let mut last_active = total_pixels as u32;
         let ic_timings = std::env::var_os("STUDIO_IC_TIMINGS").is_some();
+        let mut held = self.rays_mean > 0. && !self.on_studio_floor();
         while samples_done < max_samples {
             if cancelled() {
                 restore(self);
@@ -7101,6 +7173,24 @@ impl Renderer {
                 last_active
             } else if whole {
                 let p = make_params(self, self.frame, 4, 0);
+                if held && (samples_done == min_samples || samples_done.is_power_of_two()) {
+                    let had = cumulative_pixel_samples as f64 / total_pixels as f64;
+                    let more = match self.ask_for_rays(p, samples_done, min_samples) {
+                        Ok(more) => more,
+                        Err(e) => {
+                            restore(self);
+                            return Err(e);
+                        }
+                    };
+                    if samples_done == min_samples {
+                        held = had + extra_rays(&more, samples_done, max_samples, 1.) > f64::from(self.rays_free);
+                        if held && self.one_if_held { self.takes = 1; }
+                    }
+                    if held {
+                        let left = f64::from(self.rays_mean) / f64::from(self.takes.max(1)) - had;
+                        self.rays_share = fit_rays(&more, samples_done, max_samples, left.max(0.));
+                    }
+                }
                 match self.list_whole_paths(p, samples_done, min_samples) {
                     Ok(n) => n,
                     Err(e) => {
@@ -7188,14 +7278,33 @@ impl Renderer {
         Ok((elapsed, samples_done, mean_spp, last_active))
     }
 
+    /// Which part of the pixels want more rays than the `done` that those still
+    /// asking have had, more than twice that, four times that...
+    #[cfg(all(feature = "oidn", target_os = "macos"))]
+    fn ask_for_rays(&mut self, p: Params, done: u32, least: u32) -> Result<Vec<f64>, String> {
+        let pixels = f64::from((self.width * self.height).max(1));
+        let share = self.rays_share;
+        let mut more = vec![];
+        for k in 0..13 {
+            self.rays_share = 0.5f32.powi(k);
+            let n = self.list_whole_paths(p, done, least);
+            self.rays_share = share;
+            more.push(f64::from(n?) / pixels);
+            if more[more.len() - 1] == 0. { break; }
+        }
+        Ok(more)
+    }
+
     /// List the pixels that have not had the rays their noise asks for, and count
     /// them. All still listed have had `done`, and none less than `least`.
     #[cfg(all(feature = "oidn", target_os = "macos"))]
     fn list_whole_paths(&mut self, mut p: Params, done: u32, least: u32) -> Result<u32, String> {
         p.opts[1] |= WHOLE_PATHS;
-        // The takes of a still are too few to count on each other as much.
+        // The takes of a still are too few to count on each other as much. A single
+        // one has none, but is as well off with fewer rays on its lines: they take
+        // them from all the rest of the picture.
         let helped = self.centred && self.takes <= 1;
-        p.iris = [self.rays_per_level, done as f32, least as f32, f32::from(helped)];
+        p.iris = [self.rays_per_level * self.rays_share, done as f32, least as f32, f32::from(helped)];
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.encode_compact_prepare(&mut enc, true);

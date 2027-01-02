@@ -152,12 +152,16 @@ impl Renderer {
     /// Put what the rays found where the denoiser leaves its picture, but for the
     /// grain. The guide of the frame says how much of that there is.
     pub(super) fn show_traced(&mut self, picture: &wgpu::Buffer) {
+        // How far the denoiser is likely off what the pixels around one share, in
+        // levels of the picture. On the studio floor, which it leaves alone, nothing
+        // but the rays tells.
+        let doubt: f32 = if self.on_studio_floor() { 1e6 } else { 0.5 };
         let window = self.window.get_or_insert_with(|| Window::new(&self.device));
         let Some(guide) = &mut self.film_guide else { return };
         guide.shown = true;
         let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("traced params"),
-            contents: bytemuck::cast_slice(&[guide.size.0, guide.size.1, 0, 0]),
+            contents: bytemuck::cast_slice(&[guide.size.0, guide.size.1, 0, doubt.to_bits()]),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let clean = self.device.create_buffer(&wgpu::BufferDescriptor {
