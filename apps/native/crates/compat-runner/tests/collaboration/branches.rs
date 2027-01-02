@@ -2,7 +2,7 @@
 //! and between two people.
 use super::{
     from_here::{linked, stored},
-    interrupted::{STEPS, What, copy_is_its_own, disk_for, layers_of, run},
+    interrupted::{STEPS, What, copy_is_its_own, disk_for, layers_of, on_a_full_disk, run},
     *,
 };
 use pm_cloud_client::shared::{Mac as _, Presence};
@@ -136,7 +136,7 @@ fn a_network_lost_at_any_step_of_a_switch_changes_nothing_of_it() {
 }
 #[test]
 fn a_disk_full_at_any_step_of_a_switch_loses_nothing() {
-    switches(What::Full);
+    on_a_full_disk("branches::a_disk_full_at_any_step_of_a_switch_loses_nothing", switches);
 }
 
 /// At any step of a switch, an edit makes the branch that is open look more
@@ -450,7 +450,7 @@ fn a_quit_at_any_step_of_a_merge_loses_nothing() {
 }
 #[test]
 fn a_disk_full_at_any_step_of_a_merge_loses_nothing() {
-    merges(What::Full);
+    on_a_full_disk("branches::a_disk_full_at_any_step_of_a_merge_loses_nothing", merges);
 }
 
 #[test]
