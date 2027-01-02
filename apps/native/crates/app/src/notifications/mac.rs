@@ -105,7 +105,7 @@ define_class!(
             completion.call(());
         }
         /// The policy already left out the frontmost-and-visible case; a
-        /// notice that got here shows as a banner (the agent is hidden).
+        /// notice that got here shows as a banner (its conversation isn't on screen).
         #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
         fn will_present(
             &self,

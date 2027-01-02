@@ -52,7 +52,7 @@ fn notification_permission_asks_on_first_sent_run_and_provisional_is_allowed() {
             NotificationContext {
                 enabled: true,
                 frontmost: true,
-                agent_visible: false,
+                shown_thread: None,
                 stopped_by_user: false
             }
         )
@@ -60,6 +60,28 @@ fn notification_permission_asks_on_first_sent_run_and_provisional_is_allowed() {
         Delivery::Sent
     );
     assert_eq!(notice.identifier(), "t");
+}
+#[test]
+fn in_front_only_the_conversation_on_screen_gives_no_notice() {
+    let mut os = Os {
+        status: Authorization::Authorized,
+        prompts: 0,
+        sends: 0,
+    };
+    let done = CompletionNotice::finished("done".into(), "r".into(), "t".into(), "w".into());
+    let mut said = |frontmost, shown_thread| {
+        let context = NotificationContext {
+            enabled: true,
+            frontmost,
+            shown_thread,
+            stopped_by_user: false,
+        };
+        Notifications::default().complete(&mut os, &done, context).unwrap()
+    };
+    assert_eq!(said(true, Some("t")), Delivery::Foreground);
+    assert_eq!(said(true, Some("another")), Delivery::Sent);
+    assert_eq!(said(true, None), Delivery::Sent, "the Agent is hidden");
+    assert_eq!(said(false, Some("t")), Delivery::Sent, "another app is in front");
 }
 #[test]
 fn question_and_completion_in_same_run_are_distinct_thread_replacements() {
@@ -80,7 +102,7 @@ fn question_and_completion_in_same_run_are_distinct_thread_replacements() {
     let context = NotificationContext {
         enabled: true,
         frontmost: false,
-        agent_visible: false,
+        shown_thread: None,
         stopped_by_user: false,
     };
     assert_eq!(question.body, "Which option?");

@@ -4127,8 +4127,17 @@ impl Controller {
     pub(crate) fn sync_agent_button(&self, cx: &App) {
         self.host.borrow().set_agent_button_context(
             self.session.is_some(),
-            self.builtins.agent_shown || self.agent_open(cx),
+            self.agent_on_screen(cx),
         );
+    }
+    /// Docked where it shows, or open as a popover.
+    fn agent_on_screen(&self, cx: &App) -> bool {
+        self.builtins.agent_shown || self.agent_open(cx)
+    }
+    /// The conversation the person sees in the Agent, when that is on screen.
+    pub(crate) fn shown_conversation(&self, cx: &App) -> Option<String> {
+        let runtime = self.builtins.runtime.as_ref().filter(|_| self.agent_on_screen(cx))?;
+        Some(runtime.agent_launcher_tasks().2)
     }
 
     fn sync_agent_launcher(&self, cx: &App) -> (Option<String>, usize) {

@@ -306,11 +306,11 @@ fn disabled_foreground_notifications_never_call_os_delivery() {
     assert!(n.activate(&mut h, &notice()).is_err());
 }
 
-fn notification_context(enabled: bool, visible: bool) -> NotificationContext {
+fn notification_context(enabled: bool, visible: bool) -> NotificationContext<'static> {
     NotificationContext {
         enabled,
         frontmost: visible,
-        agent_visible: visible,
+        shown_thread: visible.then_some("t"),
         stopped_by_user: false,
     }
 }

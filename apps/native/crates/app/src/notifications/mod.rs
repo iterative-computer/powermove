@@ -148,10 +148,11 @@ fn handle(window: u64, notice: Notice, cx: &mut App) {
             false,
         ),
     };
+    let shown_thread = controller(window, cx).and_then(|c| c.read(cx).shown_conversation(cx));
     let context = NotificationContext {
         enabled: true,
         frontmost: frontmost(cx),
-        agent_visible: agent_visible(window, cx),
+        shown_thread: shown_thread.as_deref(),
         stopped_by_user: stopped,
     };
     let state = cx.global_mut::<State>();
@@ -167,9 +168,6 @@ fn handle(window: u64, notice: Notice, cx: &mut App) {
 
 fn controller(window: u64, cx: &App) -> Option<Entity<Controller>> {
     crate::entry::editor(window, cx)
-}
-fn agent_visible(window: u64, cx: &App) -> bool {
-    controller(window, cx).is_some_and(|c| c.read(cx).builtins.windows.contains_key("agent"))
 }
 
 /// A click brings the thread's window forward with that conversation open.

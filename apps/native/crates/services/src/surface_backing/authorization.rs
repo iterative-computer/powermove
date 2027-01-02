@@ -87,10 +87,11 @@ impl CompletionNotice {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NotificationContext {
+pub struct NotificationContext<'a> {
     pub enabled: bool,
     pub frontmost: bool,
-    pub agent_visible: bool,
+    /// The conversation the Agent shows, docked or in its popover.
+    pub shown_thread: Option<&'a str>,
     pub stopped_by_user: bool,
 }
 pub trait NotificationHost: AuthorizationHost {
@@ -129,7 +130,7 @@ impl Notifications {
         &mut self,
         host: &mut impl NotificationHost,
         notice: &CompletionNotice,
-        context: NotificationContext,
+        context: NotificationContext<'_>,
     ) -> Result<Delivery> {
         if !context.enabled {
             return Ok(Delivery::Disabled);
@@ -137,7 +138,7 @@ impl Notifications {
         if context.stopped_by_user {
             return Ok(Delivery::Stopped);
         }
-        if context.frontmost && context.agent_visible {
+        if context.frontmost && context.shown_thread == Some(notice.thread_id.as_str()) {
             return Ok(Delivery::Foreground);
         }
         let key = (
