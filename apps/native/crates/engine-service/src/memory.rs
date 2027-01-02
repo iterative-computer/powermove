@@ -67,6 +67,8 @@ pub fn phys_footprint() -> Option<u64> {
     None
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use pm_memory::return_large_blocks;
 pub use pm_memory::{
     Busy, Pressure, Registration, budget, busy, bytes, playback_allowance, pressure, pressure_relief, set_allocator_relief,
     simulate_pressure, usage,

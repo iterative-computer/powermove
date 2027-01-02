@@ -252,6 +252,20 @@ pub fn set_allocator_relief(collect: fn()) {
     let _ = ALLOCATOR_RELIEF.set(collect);
 }
 
+/// Has every large block go back to the system as it is freed: to be called
+/// before there is a second thread. Left alone glibc goes up to the largest
+/// block it ever freed, and keeps those as large as a frame for its threads,
+/// up to 64 MiB each, where [`pressure_relief`] doesn't reach.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn return_large_blocks() {
+    const LARGE: i32 = 1 << 20;
+    // SAFETY: two numbers of the allocator's own. Setting one stops it moving.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, LARGE);
+    }
+}
+
 pub fn pressure_relief() {
     if let Some(collect) = ALLOCATOR_RELIEF.get() {
         collect();
@@ -362,6 +376,19 @@ fn start_pressure_source() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn a_block_of_a_frame_goes_back_however_many_were_freed() {
+        return_large_blocks();
+        // SAFETY: only reads the allocator's own counts.
+        let large = || unsafe { libc::mallinfo2() }.hblkhd;
+        for _ in 0..3 {
+            let before = large();
+            let frame = std::hint::black_box(vec![1u8; 16 << 20]);
+            assert!(large() >= before + (16 << 20), "it was taken from a thread's own");
+            drop(frame);
+        }
+    }
     #[test]
     fn leases_share_one_budget_and_pressure_has_a_floor() {
         let mut g = Governor::new(160 * MIB, 0);
