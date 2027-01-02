@@ -4481,9 +4481,10 @@ fn build_native_component_view(
             );
             popup.setControlSize(NSControlSize::Regular);
             let selected_val = spec.value.as_ref().and_then(|v| v.as_str());
-            for (idx, opt) in spec.options.iter().enumerate() {
+            for opt in &spec.options {
+                // Takes the place of one with the same title.
                 popup.addItemWithTitle(&NSString::from_str(&opt.label));
-                if let Some(item) = popup.itemAtIndex(idx as isize) {
+                if let Some(item) = popup.lastItem() {
                     let cmd = opt.command.as_deref().or(spec.command.as_deref()).unwrap_or("");
                     if !cmd.is_empty() && is_protected_command(cmd).is_none() {
                         unsafe {
@@ -4493,7 +4494,7 @@ fn build_native_component_view(
                         }
                     }
                     if opt.active == Some(true) || selected_val == Some(opt.id.as_str()) {
-                        popup.selectItemAtIndex(idx as isize);
+                        popup.selectItem(Some(&item));
                     }
                 }
             }

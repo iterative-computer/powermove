@@ -1482,12 +1482,12 @@ impl Control {
                     .find(|o| row_value(o) == value)
                     .map(row_title)
                     .unwrap_or_else(|| NSString::from_str(value.as_str().unwrap_or("")));
-                if let Some(item) = v.itemAtIndex(0) {
+                if let Some(item) = row_at(v, 0) {
                     item.setTitle(&title);
                 }
                 // The value's row is ticked (a pull-down selects none).
                 for (i, option) in options.iter().enumerate() {
-                    if let Some(item) = v.itemAtIndex(i as isize + 1) {
+                    if let Some(item) = row_at(v, i as isize + 1) {
                         item.setState(if row_value(option) == value {
                             NSControlStateValueOn
                         } else {
@@ -1498,7 +1498,9 @@ impl Control {
             }
             Self::Popup(v) => {
                 if let Some(index) = options.iter().position(|o| row_value(o) == value) {
-                    v.selectItemAtIndex(index as isize);
+                    if let Some(item) = row_at(v, index as isize) {
+                        v.selectItem(Some(&item));
+                    }
                 } else if options.iter().any(|o| o.get("checked").is_some()) {
                     // A settings pull-down has no single value: no row is
                     // "selected", only the checked ones are marked.
@@ -3530,6 +3532,11 @@ fn subtitle(item: &NSMenuItem, option: &Value) {
     let detail = option.get("detail").and_then(Value::as_str).map(NSString::from_str);
     let _: () = unsafe { msg_send![item, setSubtitle: detail.as_deref()] };
 }
+/// The menu's row at `index`, if it has one: AppKit ends the app when asked
+/// for more. While a menu is open it keeps its old rows, and new ones wait.
+fn row_at(popup: &NSPopUpButton, index: isize) -> Option<Retained<NSMenuItem>> {
+    (0..popup.numberOfItems()).contains(&index).then(|| popup.itemAtIndex(index))?
+}
 /// Rows marked `checked` show a checkmark: a pull-down that reports several
 /// settings at once (the viewer's collapsed 3D menu).
 fn checks(popup: &NSPopUpButton, options: &[Value]) {
@@ -3538,7 +3545,7 @@ fn checks(popup: &NSPopUpButton, options: &[Value]) {
     }
     let first = isize::from(popup.pullsDown());
     for (i, option) in options.iter().enumerate() {
-        if let Some(item) = popup.itemAtIndex(i as isize + first) {
+        if let Some(item) = row_at(popup, i as isize + first) {
             item.setState(if option.get("checked") == Some(&Value::Bool(true)) {
                 NSControlStateValueOn
             } else {
@@ -3570,7 +3577,7 @@ fn set_rows(target: &Target, popup: &NSPopUpButton, next: &[Value], value: &Valu
             let first = isize::from(popup.pullsDown());
             for (index, option) in next.iter().enumerate().filter(|(_, o)| !is_line(o)) {
                 let title = row_title(option);
-                if let Some(item) = popup.itemAtIndex(index as isize + first) {
+                if let Some(item) = row_at(popup, index as isize + first) {
                     if item.title() != title {
                         item.setTitle(&title);
                     }
