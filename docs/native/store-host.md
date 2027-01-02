@@ -330,7 +330,7 @@ permission membership alone does not certify those operation implementations.
 `renderer_csp` derives policy from the installed manifest and persisted grants.
 A host CSPRNG supplies a fresh hex nonce (32–128 chars); only that bundled
 applier executes. Network consent permits passive HTTPS style/font/image/media
-resources. V8 owns fetch/WebSocket/wasm; page connect-src is only its bound
+resources. V8 owns fetch/wasm; page connect-src is only its bound
 `pm-store://<full-key>` bridge. Workers/iframes/objects/base/form submission are
 denied. Navigation, popups, upload/download, browser media permissions and JS
 modal dialogs must be denied by the platform delegate as well. The adapter must
