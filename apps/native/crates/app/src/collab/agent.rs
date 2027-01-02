@@ -493,7 +493,7 @@ impl Request<'_> {
                 let (on, workspace) = (self.request["on"].as_bool(), self.workspace()?);
                 let whose = super::whose(&workspace.name);
                 let asks = match on {
-                    Some(true) => format!("Keep your extensions in {} the same on all your Macs", workspace.name),
+                    Some(true) => format!("Keep your extensions in {} the same on all your computers", workspace.name),
                     Some(false) => format!("Stop syncing {whose} extensions"),
                     None => format!("Answer what {whose} Library waits for"),
                 };
@@ -844,7 +844,7 @@ mod tests {
             (&team, json!({"do": "credits"}), "Buy more credits for Studio?"),
             (&team, json!({"do": "storage", "gb": 250}), "Let Studio store up to 250 GB past its plan"),
             (&team, json!({"do": "show"}), "Show Studio"),
-            (&own, json!({"do": "library", "on": true}), "Keep your extensions in Robin’s Workspace the same on all your Macs"),
+            (&own, json!({"do": "library", "on": true}), "Keep your extensions in Robin’s Workspace the same on all your computers"),
             (&team, json!({"do": "library", "on": false}), "Stop syncing Studio’s extensions"),
             (&own, json!({"do": "takeExtension", "extension": "soft-glow", "workspace": "Studio"}), "Use Studio’s “Soft Glow” on this Mac"),
             (&own, json!({"do": "addToWorkspace", "extension": "soft-glow", "workspace": "Studio"}), "Add “Soft Glow” to Studio"),

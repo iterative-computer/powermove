@@ -106,7 +106,7 @@ impl Backend {
         {
             remember["binding"] = fields["account.remember"].clone();
         }
-        // Approved Macs stand before the page's last card, Delete Account.
+        // Approved Computers stand before the page's last card, Delete Account.
         let (you, macs): (Vec<_>, Vec<_>) = self.workspace_rows("account").into_iter().partition(|r| r["id"] == "workspaces.you");
         // The person's name is under who they are signed in as.
         let first = usize::from(!rows.is_empty());
@@ -1019,7 +1019,7 @@ impl Backend {
                 ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
-            // A workspace's page and Approved Macs: the app asks, signs and
+            // A workspace's page and Approved Computers: the app asks, signs and
             // calls the cloud. What a row's button is for is what the page
             // showed, never what the panel says.
             Some("row")

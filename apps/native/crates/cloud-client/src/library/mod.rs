@@ -356,7 +356,7 @@ impl Syncing<'_> {
         for _ in 0..TRIES {
             let library = self.get()?;
             if !library.included {
-                return Err(Error::Here("Keeping extensions on all your Macs needs a paid plan.".into()));
+                return Err(Error::Here("Keeping extensions on all your computers needs a paid plan.".into()));
             }
             if library.on {
                 return Ok(Turned::On);
@@ -375,7 +375,7 @@ impl Syncing<'_> {
             }
             let readers = reaches.shown();
             let action = Action::SyncLibrary { workspace: self.workspace.clone(), readers: readers.clone() };
-            let yes = signs.then(|| self.signed(&action, "keep your extensions the same on all your Macs"));
+            let yes = signs.then(|| self.signed(&action, "keep your extensions the same on all your computers"));
             match self.cloud.start_library(self.workspace, &readers, yes.transpose()?) {
                 Ok(_) => return Ok(Turned::On),
                 // Others read it by now: asked again, naming them. Or a first
@@ -393,7 +393,7 @@ impl Syncing<'_> {
         if library.on {
             let action = Action::StopLibrarySync { workspace: self.workspace.clone() };
             let signs = !library.macs.is_empty();
-            let yes = signs.then(|| self.signed(&action, "stop keeping your extensions the same on your Macs"));
+            let yes = signs.then(|| self.signed(&action, "stop keeping your extensions the same on your computers"));
             self.cloud.stop_library(self.workspace, yes.transpose()?)?;
         }
         self.mac.keep(&Known::default())

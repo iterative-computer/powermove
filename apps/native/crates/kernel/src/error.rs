@@ -220,18 +220,12 @@ pub const HERE: &str = if cfg!(target_os = "macos") {
 
 /// A sentence or a title written for the Mac, as another system has it.
 pub fn local(words: &str) -> std::borrow::Cow<'_, str> {
-    const WORDS: [(&str, &str); 18] = [
+    const WORDS: [(&str, &str); 11] = [
         ("Touch ID or this Mac’s password", "your password"),
         ("this Mac", "this computer"),
         ("This Mac", "This Computer"),
-        ("Your Other Mac", "Your Other Computer"),
-        ("No Other Mac", "No Other Computer"),
-        ("Approved Macs", "Approved Computers"),
-        ("all your Macs", "all your computers"),
-        ("all the Macs", "all the computers"),
-        // Never "a Mac" alone: that may be what another computer is.
-        ("a Mac you already use", "a computer you already use"),
-        ("Another Mac", "Another Computer"),
+        // Never "a Mac" alone: that may be what another computer is. What means
+        // all of a person's computers says so itself, on a Mac too.
         ("Your Mac", "Your Computer"),
         ("your Mac", "your computer"),
         // What somebody else has may be either.
@@ -367,9 +361,6 @@ mod local_tests {
             ("Kept on this Mac", "Kept on this computer"),
             ("Saved in your Keychain.", "Saved in your keyring."),
             ("Share Files from Your Mac?", "Share Files from Your Computer?"),
-            ("Another of your Macs", "Another of your computers"),
-            ("Sync Extensions on Your Macs", "Sync Extensions on Your Computers"),
-            ("Changes from Another Mac", "Changes from Another Computer"),
             ("Copies on people’s Macs stay.", "Copies on people’s computers stay."),
             ("Safari on a Mac", "Safari on a Mac"),
             ("Ana’s MacBook", "Ana’s MacBook"),

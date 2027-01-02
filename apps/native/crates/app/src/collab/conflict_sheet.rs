@@ -168,7 +168,7 @@ impl Between {
     /// The person's own two Macs.
     pub fn macs() -> Self {
         Self {
-            text: "These changed on this Mac and on another one. Choose what to keep. Everything else is merged.".into(),
+            text: "These changed on this Mac and on another computer. Choose what to keep. Everything else is merged.".into(),
             keep: ["Keep This Mac’s", "Keep the Other"].map(Into::into),
             sides: ["This Mac".into(), "The other".into()],
             called: [["You".into(), "you".into()], ["They".into(), "they".into()]],
