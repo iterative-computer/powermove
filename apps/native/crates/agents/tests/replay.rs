@@ -87,8 +87,11 @@ fn build_mcp_binary() -> PathBuf {
         "powermove-mcp",
         "--message-format=json",
     ]);
-    let output = execute(build, vec![], Duration::from_secs(180));
+    // No time limit: with nothing built yet this compiles most of the app.
+    let output = build.stderr(Stdio::inherit()).output().unwrap();
+    assert!(output.status.success(), "powermove-mcp doesn't build");
     output
+        .stdout
         .split(|b| *b == b'\n')
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .find_map(|v| {

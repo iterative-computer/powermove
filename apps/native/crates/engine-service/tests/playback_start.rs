@@ -167,8 +167,10 @@ fn static_text_matches_across_stop(broker: pm_text::host::FontBroker) {
                 .zip(&paused)
                 .flat_map(|(a, b)| (0..3).map(move |c| (a[c] - b[c]).abs()))
                 .fold(0., f64::max);
+            // A Vulkan card may round either way: one half float's step.
+            let rounding = if cfg!(target_os = "macos") { 0. } else { 1. / 2048. };
             assert!(
-                error <= 1e-6,
+                error <= 1e-6 + rounding,
                 "{width}x{height}: Stop changed text, exact={exact}, settled={settled}, max RGB error={error}"
             );
         }

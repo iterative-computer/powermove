@@ -9,7 +9,7 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::mpsc::TryRecvError,
+    sync::mpsc::{RecvTimeoutError, TryRecvError, TrySendError},
     thread,
     time::{Duration, Instant},
 };
@@ -232,15 +232,18 @@ fn checked_delivery_distinguishes_mailbox_admission_from_held_question_acceptanc
     };
     let accepted = handle.send_checked(answer).ok().unwrap();
     assert!(accepted.recv_timeout(Duration::from_secs(2)).unwrap());
-    let repeated = handle
-        .send_checked(Action::Answer {
-            run: "oracle-run".into(),
-            item: "ask-1".into(),
-            answers: BTreeMap::new(),
-        })
-        .ok()
-        .unwrap();
-    assert!(!repeated.recv_timeout(Duration::from_secs(2)).unwrap());
+    // The run goes on with the answer, and may have ended by now.
+    match handle.send_checked(Action::Answer {
+        run: "oracle-run".into(),
+        item: "ask-1".into(),
+        answers: BTreeMap::new(),
+    }) {
+        Ok(repeated) => match repeated.recv_timeout(Duration::from_secs(2)) {
+            Ok(accepted) => assert!(!accepted),
+            Err(error) => assert_eq!(error, RecvTimeoutError::Disconnected),
+        },
+        Err(error) => assert!(matches!(error, TrySendError::Disconnected(_))),
+    }
 }
 
 #[test]

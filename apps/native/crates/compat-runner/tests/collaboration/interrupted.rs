@@ -5,7 +5,9 @@ use super::*;
 use pm_cloud_client::{shared::Mac as _, wire::Sha1};
 use pm_kernel::{Call, Caller, KernelHandle, Request, WriteBody, project_io};
 use pm_model::{ops::Op, patch::{Patch, PathPart}};
-use std::{os::fd::AsRawFd as _, sync::atomic::AtomicBool};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd as _;
+use std::sync::atomic::AtomicBool;
 
 /// The most steps any of the three has.
 pub const STEPS: usize = 400;
@@ -28,8 +30,10 @@ pub enum What {
 pub struct Disk {
     at: tempfile::TempDir,
     /// Locked for as long as this process lives.
+    #[cfg(target_os = "macos")]
     _used: fs::File,
 }
+#[cfg(target_os = "macos")]
 impl Disk {
     const IMAGE: &str = "disk.sparseimage";
     const USED: &str = "used";
@@ -58,6 +62,18 @@ impl Disk {
             }
         }
     }
+}
+#[cfg(target_os = "linux")]
+impl Disk {
+    /// In memory, and only this process sees it ([`on_a_full_disk`]).
+    fn new() -> Self {
+        let disk = Self { at: tempfile::tempdir().unwrap() };
+        fs::create_dir(disk.path()).unwrap();
+        mount(&disk.path(), 0, SIZE).unwrap();
+        disk
+    }
+}
+impl Disk {
     fn path(&self) -> PathBuf {
         self.at.path().join("disk")
     }
@@ -79,15 +95,18 @@ impl Drop for Disk {
         detach(&self.path());
     }
 }
+#[cfg(target_os = "macos")]
 fn detach(disk: &Path) {
     let _ = Command::new("hdiutil").args(["detach", "-force", "-quiet"]).arg(disk).status();
 }
+#[cfg(target_os = "macos")]
 fn hdiutil(args: &[&str], image: &Path) {
     let done = Command::new("hdiutil").args(args).arg(image).stdout(Stdio::null()).status().unwrap();
     assert!(done.success(), "hdiutil {args:?}");
 }
 /// Takes all there is without writing it: a length would be written as zeros,
 /// gigabytes on the disk the image is on.
+#[cfg(target_os = "macos")]
 fn fill(ballast: &Path) {
     let file = fs::File::create(ballast).unwrap();
     for size in [256 << 20, 16 << 20, 1 << 20, 4 << 10] {
@@ -106,13 +125,73 @@ fn fill(ballast: &Path) {
         }
     }
 }
+#[cfg(target_os = "macos")]
+fn give_back(ballast: &Path) {
+    let _ = fs::remove_file(ballast);
+}
+
+/// A download leaves a gigabyte free.
+#[cfg(target_os = "linux")]
+const SIZE: u64 = 3 << 30;
+#[cfg(target_os = "linux")]
+fn mount(disk: &Path, flags: libc::c_ulong, size: u64) -> std::io::Result<()> {
+    let path = std::ffi::CString::new(disk.to_str().unwrap()).unwrap();
+    let size = std::ffi::CString::new(format!("size={size}")).unwrap();
+    let kind = c"tmpfs".as_ptr();
+    // SAFETY: all strings live through the call.
+    match unsafe { libc::mount(kind, path.as_ptr(), kind, flags, size.as_ptr().cast()) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+#[cfg(target_os = "linux")]
+fn detach(disk: &Path) {
+    let path = std::ffi::CString::new(disk.to_str().unwrap()).unwrap();
+    // SAFETY: the string lives through the call.
+    unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) };
+}
+/// Nothing is written: the disk becomes as small as what is on it, which
+/// may grow until then.
+#[cfg(target_os = "linux")]
+fn fill(ballast: &Path) {
+    let disk = ballast.parent().unwrap();
+    while mount(disk, libc::MS_REMOUNT, (SIZE - free(disk)).max(4096)).is_err() {}
+    assert_eq!(free(disk), 0);
+}
+#[cfg(target_os = "linux")]
+fn give_back(ballast: &Path) {
+    mount(ballast.parent().unwrap(), libc::MS_REMOUNT, SIZE).unwrap();
+}
 
 fn free(disk: &Path) -> u64 {
     let path = std::ffi::CString::new(disk.to_str().unwrap()).unwrap();
     // SAFETY: a plain struct of numbers, filled in by the call.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::statfs(path.as_ptr(), &mut stat) }, 0);
-    stat.f_bavail * u64::from(stat.f_bsize)
+    stat.f_bavail as u64 * stat.f_bsize as u64
+}
+
+/// `test` on a disk that is full at each step. Linux lets a process have a
+/// [`Disk`] in a namespace of its own: there the test called `name` starts
+/// itself in one.
+pub fn on_a_full_disk(name: &str, test: impl FnOnce(What)) {
+    const INSIDE: &str = "PM_TEST_HAS_ITS_OWN_MOUNTS";
+    if cfg!(target_os = "macos") || std::env::var_os(INSIDE).is_some() {
+        return test(What::Full);
+    }
+    let done = Command::new("unshare")
+        .args(["--user", "--map-current-user", "--keep-caps", "--mount"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(INSIDE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        done.status.success() && said.contains("1 passed"),
+        "{said}{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
 }
 
 /// What someone does in the project's window, from any thread.
@@ -263,7 +342,7 @@ pub fn run<T: Send>(
     desk.steps.offline.store(false, Ordering::Relaxed);
     desk.here.transfer = Transfer::default();
     if let Some(ballast) = ballast {
-        let _ = fs::remove_file(&ballast);
+        give_back(&ballast);
         // The disk gives the room back a moment later.
         let disk = ballast.parent().unwrap();
         for wait in 0.. {
@@ -436,7 +515,7 @@ fn a_network_lost_at_any_step_of_a_pull_loses_nothing() {
 }
 #[test]
 fn a_disk_full_at_any_step_of_a_pull_loses_nothing() {
-    pulls(What::Full);
+    on_a_full_disk("interrupted::a_disk_full_at_any_step_of_a_pull_loses_nothing", pulls);
 }
 
 /// Ada pushes a layer, a change of a guest's extension and a file.
@@ -522,7 +601,7 @@ fn a_network_lost_at_any_step_of_a_push_loses_nothing() {
 }
 #[test]
 fn a_disk_full_at_any_step_of_a_push_loses_nothing() {
-    pushes(What::Full);
+    on_a_full_disk("interrupted::a_disk_full_at_any_step_of_a_push_loses_nothing", pushes);
 }
 
 /// Ada's Mac hasn't the project: each time it is a new one.
@@ -616,7 +695,7 @@ fn a_network_lost_at_any_step_of_a_receive_loses_nothing() {
 }
 #[test]
 fn a_disk_full_at_any_step_of_a_receive_loses_nothing() {
-    receives(What::Full);
+    on_a_full_disk("interrupted::a_disk_full_at_any_step_of_a_receive_loses_nothing", receives);
 }
 
 /// Changed before the first look at the empty place, too.

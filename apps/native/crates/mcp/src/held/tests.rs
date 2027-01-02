@@ -280,10 +280,11 @@ fn the_token_is_what_holds() {
 fn no_pm_function_reaches_past_the_project() {
     let run = run();
     // What the calls below hand over ends in a layer too, which keeps what it
-    // doesn't know: this project has one like that from the start, so the
-    // kernel's check for a field of ours that isn't in `shared_tree` stays on.
+    // doesn't know, and a text that is a path: this project has one like that
+    // from the start, so the kernel's check for a field of ours that isn't in
+    // `shared_tree` stays on.
     let project = json!({"id":"held","name":"The client's","w":320,"h":180,"fps":30,"dur":4,"layers":[
-        {"id":"kept","name":"Kept","type":"text","from":0,"dur":1,"p":{},"d":{"text":"Kept","path":"","url":""}}]});
+        {"id":"kept","name":"Kept","type":"text","from":0,"dur":1,"p":{},"d":{"text":"/tmp/kept","path":"","url":""}}]});
     let file = run.root.path().join("held.pmv");
     std::fs::write(&file, project.to_string()).unwrap();
     {

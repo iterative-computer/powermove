@@ -2,7 +2,6 @@
 //! project with embedded media render to verified files; projects the engine
 //! cannot render exit 3 without writing anything; existing files are kept
 //! unless `--force`.
-#![cfg(target_os = "macos")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -123,6 +122,17 @@ fn cli(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+const MAC: bool = cfg!(target_os = "macos");
+
+/// Elsewhere ProRes is refused by name, and nothing is written.
+fn refuses_prores(args: &[&str]) {
+    let out = cli(args);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{error}");
+    assert!(error.contains("ProRes is made on a Mac only"), "{error}");
+    assert!(!Path::new(args[2]).exists());
+}
+
 fn summary(out: &std::process::Output) -> Value {
     assert!(
         out.status.success(),
@@ -169,16 +179,23 @@ fn json_projects_with_linked_media_render_to_verified_files() {
     let project_file = dir.join("p.json");
     std::fs::write(&project_file, project(true, false).to_string()).unwrap();
     let out_file = dir.join("master.mov");
-    let s = summary(&cli(&[
+    let master = [
         project_file.to_str().unwrap(),
         "-o",
         out_file.to_str().unwrap(),
-    ]));
-    assert_eq!(s["codec"], "apch", "{s}");
+    ];
+    let s = if MAC {
+        summary(&cli(&master))
+    } else {
+        refuses_prores(&master);
+        summary(&cli(&[&master[..], &["--format", "hevc10", "--audio", "pcm24"]].concat()))
+    };
+    assert_eq!(s["codec"], if MAC { "apch" } else { "hvc1" }, "{s}");
     assert_eq!(s["frames"], 25);
     assert_eq!(s["audioSamples"], 48_000);
     assert_eq!(s["colr"], json!([1, 13, 1]));
-    // The work area at 50 fps, half size, as H.264 with the broadcast tags.
+    // The work area at 50 fps, smaller, as H.264 with the broadcast tags. A
+    // graphics card on Linux takes no side under 128.
     let web = dir.join("web.mp4");
     let s = summary(&cli(&[
         project_file.to_str().unwrap(),
@@ -191,13 +208,13 @@ fn json_projects_with_linked_media_render_to_verified_files() {
         "--fps",
         "50",
         "--scale",
-        "0.5",
+        "0.8",
         "--color",
         "broadcast",
     ]));
     assert_eq!(s["codec"], "avc1");
     assert_eq!(s["frames"], 20, "0.4 s at 50 fps");
-    assert_eq!(s["size"], json!([160, 90]));
+    assert_eq!(s["size"], json!([256, 144]));
     assert_eq!(s["colr"], json!([1, 1, 1]));
     // An existing file is kept without --force, replaced with it.
     let before = std::fs::read(&web).unwrap();
@@ -268,16 +285,34 @@ fn pmv_projects_render_from_embedded_media() {
     );
     std::fs::write(&file, bytes).unwrap();
     let out_file = dir.join("alpha.mov");
-    let s = summary(&cli(&[
+    let master = [
         file.to_str().unwrap(),
         "-o",
         out_file.to_str().unwrap(),
         "--preset",
         "master-alpha",
-    ]));
-    assert_eq!(s["codec"], "ap4h");
-    assert_eq!(s["pixelFormat"], "4:4:4:4");
-    assert_eq!(s["audioSamples"], 48_000);
+    ];
+    if MAC {
+        let s = summary(&cli(&master));
+        assert_eq!(s["codec"], "ap4h");
+        assert_eq!(s["pixelFormat"], "4:4:4:4");
+        assert_eq!(s["audioSamples"], 48_000);
+    } else {
+        refuses_prores(&master);
+        let web = dir.join("alpha.webm");
+        let s = summary(&cli(&[
+            file.to_str().unwrap(),
+            "-o",
+            web.to_str().unwrap(),
+            "--format",
+            "vp9",
+            "--alpha",
+            "straight",
+        ]));
+        assert_eq!(s["codec"], "vp09", "{s}");
+        // As in `every_preset_and_the_phase_3b_formats_render_from_the_cli`.
+        assert_eq!(s["audioSamples"], 48_648, "{s}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
