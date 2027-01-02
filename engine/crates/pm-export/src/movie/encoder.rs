@@ -47,8 +47,15 @@ pub fn prepare_openh264(
 /// Where encoded packets go: the packet and the unit of its times.
 pub type Out<'a> = dyn FnMut(*mut ff::AVPacket, ff::AVRational) -> Result<(), Error> + 'a;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Preset {
+    P5,
+    P6,
+}
+
 pub struct Encoder {
     backend: Backend,
+    preset: Preset,
     uploaded: *mut ff::AVFrame,
     ctx: *mut ff::AVCodecContext,
     siting: Option<Siting>,
@@ -95,6 +102,11 @@ impl Encoder {
         let mut choices = Encoders::new(matches!(spec.codec, Codec::Hevc { .. }));
         if memory.is_err() {
             choices.skip_hardware();
+        } else if prefer_p5(spec)
+            && Self::check_speed(spec, Backend::Nvenc, Preset::P5).is_ok()
+            && let Ok(encoder) = Self::with_preset(spec, Backend::Nvenc, Preset::P5)
+        {
+            return Ok(encoder);
         }
         if let Some(encoder) = Self::select(spec, choices, prepare)? {
             return Ok(encoder);
@@ -108,10 +120,14 @@ impl Encoder {
             return Ok(false);
         }
         let previous = self.backend;
+        let preset = self.preset;
         // Release the driver's pinned frames before opening the next encoder.
         *self = Self::empty(previous);
         let mut choices = Encoders::new(matches!(spec.codec, Codec::Hevc { .. }));
-        choices.find(|&backend| backend == previous);
+        // If P5 failed on the first real picture, try P6 before Vulkan.
+        if preset != Preset::P5 {
+            choices.find(|&backend| backend == previous);
+        }
         match Self::select(spec, choices, prepare)? {
             Some(next) => {
                 *self = next;
@@ -148,7 +164,7 @@ impl Encoder {
                 choices.skip_hardware();
                 continue;
             }
-            match Self::check_speed(spec, backend) {
+            match Self::check_speed(spec, backend, Preset::P6) {
                 Ok(()) => return Some(backend),
                 Err(Error::Card(CardLacks::Encoder)) => choices.skip_hardware(),
                 Err(_) => continue,
@@ -161,7 +177,11 @@ impl Encoder {
     // every completed picture. Time output packets, not queued inputs:
     // some encoders keep the pictures until finish. Never mix the trial
     // stream, its timestamps or rate-control history into the movie.
-    pub(super) fn check_speed(spec: &ExportSpec, backend: Backend) -> Result<(), Error> {
+    pub(super) fn check_speed(
+        spec: &ExportSpec,
+        backend: Backend,
+        preset: Preset,
+    ) -> Result<(), Error> {
         // The same stalled device would hold up every change in the sheet,
         // the smaller diagnostic encodes and each queued proxy in turn.
         // Give it another chance after a short pause.
@@ -173,9 +193,11 @@ impl Encoder {
                 return Err(Error::VideoStopped);
             }
         }
-        let mut encoder = Self::open(spec, backend)?;
+        let mut encoder = Self::with_preset(spec, backend, preset)?;
         if !encoder.trial(spec)? {
-            STALLED.lock().unwrap().push((backend, Instant::now()));
+            if preset != Preset::P5 {
+                STALLED.lock().unwrap().push((backend, Instant::now()));
+            }
             return Err(Error::VideoStopped);
         }
         Ok(())
@@ -237,6 +259,7 @@ impl Encoder {
     fn empty(backend: Backend) -> Self {
         Self {
             backend,
+            preset: Preset::P6,
             uploaded: ptr::null_mut(),
             ctx: ptr::null_mut(),
             siting: None,
@@ -246,13 +269,18 @@ impl Encoder {
     }
 
     pub(super) fn open(spec: &ExportSpec, backend: Backend) -> Result<Self, Error> {
+        Self::with_preset(spec, backend, Preset::P6)
+    }
+
+    fn with_preset(spec: &ExportSpec, backend: Backend, preset: Preset) -> Result<Self, Error> {
         if backend == Backend::OpenH264 {
             openh264_size(spec)?;
         }
         let mut this = Self::empty(backend);
         // Drop the guard before `this` on an error: its Drop takes it too.
         let _setup = vulkan_setup(backend);
-        let (name, format, options) = choice(spec, backend);
+        this.preset = preset;
+        let (name, format, options) = choice(spec, backend, preset);
         unsafe {
             let codec = ff::avcodec_find_encoder_by_name(cstr(name).as_ptr());
             if codec.is_null() {
@@ -416,12 +444,44 @@ fn trial_allows_a_slow_picture_but_not_a_stalled_driver() {
     }
 }
 
+// In 4K Main 10 exports P5 kept both full-resolution passes and
+// cleared the bottleneck even with just one NVENC doing the work.
+fn prefer_p5(spec: &ExportSpec) -> bool {
+    matches!(spec.codec, Codec::Hevc { ten_bit: true, .. })
+        && spec.width.min(spec.height) >= 2160
+        && spec.width.max(spec.height) >= 3840
+}
+
+#[test]
+fn only_uhd_main10_tries_p5_first() {
+    let bitrate_bps = 16_000_000;
+    let mut spec = super::recording::spec(
+        std::path::Path::new(""),
+        (3840, 2160),
+        pm_time::Rate::FPS_30,
+        bitrate_bps,
+    );
+    assert!(!prefer_p5(&spec));
+    spec.codec = Codec::Hevc { bitrate_bps, ten_bit: false };
+    assert!(!prefer_p5(&spec));
+    spec.codec = Codec::Hevc { bitrate_bps, ten_bit: true };
+    assert!(prefer_p5(&spec));
+    (spec.width, spec.height) = (2160, 3840);
+    assert!(prefer_p5(&spec));
+    (spec.width, spec.height) = (1920, 1080);
+    assert!(!prefer_p5(&spec));
+}
+
 fn for_a_page(spec: &ExportSpec) -> bool {
     matches!(spec.codec, Codec::H264 { web: true, .. })
 }
 
 /// The encoder for `spec`, the frames it takes, and its options.
-fn choice(spec: &ExportSpec, backend: Backend) -> (&'static str, c_int, Vec<(&'static str, String)>) {
+fn choice(
+    spec: &ExportSpec,
+    backend: Backend,
+    preset: Preset,
+) -> (&'static str, c_int, Vec<(&'static str, String)>) {
     let ten = spec.codec.depth() == 10;
     let name = backend.name(matches!(spec.codec, Codec::Hevc { .. }));
     if backend == Backend::OpenH264 {
@@ -450,7 +510,7 @@ fn choice(spec: &ExportSpec, backend: Backend) -> (&'static str, c_int, Vec<(&'s
     }
     let options = [
         ("profile", profile),
-        ("preset", "p6"),
+        ("preset", if preset == Preset::P5 { "p5" } else { "p6" }),
         ("tune", "hq"),
         ("rc", "vbr"),
         ("multipass", "fullres"),
