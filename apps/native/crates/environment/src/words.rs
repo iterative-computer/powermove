@@ -14,9 +14,14 @@ pub const KEYRING: &str = if MAC { "Keychain" } else { "password keyring" };
 
 const MAC: bool = cfg!(target_os = "macos");
 
-/// A longer one stands before what it begins with. Never "a Mac" alone: that
+/// A longer one stands before what it begins with, and one that begins earlier
+/// in a sentence has what it cuts through with it. Never "a Mac" alone: that
 /// may be what another computer is, or what something needs.
-const WORDS: [(&str, &str); 34] = [
+const WORDS: [(&str, &str); 40] = [
+    ("with Touch ID or this Mac’s password", "with your password"),
+    ("with Touch ID or your Mac’s password", "with your password"),
+    ("with Touch ID or their Mac’s password", "with their password"),
+    ("with Touch ID or its password", "with their password"),
     ("Touch ID or this Mac’s password", "your password"),
     ("Touch ID or your Mac’s password", "your password"),
     ("Touch ID or their Mac’s password", "their password"),
@@ -39,6 +44,8 @@ const WORDS: [(&str, &str); 34] = [
     ("the Mac of", "the computer of"),
     ("whose Mac", "whose computer"),
     ("Whose Mac", "Whose computer"),
+    ("in Keychain Access", "in Keyring Access"),
+    ("in Keychain access", "in keyring access"),
     ("Keychain Access", "Keyring Access"),
     ("Keychain access", "Keyring access"),
     ("in Keychain", "in your password keyring"),
@@ -207,6 +214,8 @@ mod tests {
             "Keep This Mac’s" => "Keep This Computer’s",
             "It stays on this Mac" => "It stays on this computer",
             "This needs Touch ID or your Mac’s password." => "This needs your password.",
+            "Approve it with Touch ID or its password." => "Approve it with their password.",
+            "Do it with Touch ID or their Mac’s password." => "Do it with their password.",
             "Their Mac couldn’t. Robin’s Mac could." => "Their computer couldn’t. Robin’s Mac could.",
             "Saved in your Keychain. Keychain access" => "Saved in your password keyring. Keyring access",
             "Show in Finder" => "Show in Folder",
@@ -217,5 +226,20 @@ mod tests {
             "" => "",
         }
         assert_eq!(format!("on {HERE}, their {COMPUTER}, {KEYRING}"), local("on this Mac, their Mac, Keychain"));
+    }
+    /// "with Touch ID" would leave "or its password" of "Touch ID or its
+    /// password" standing.
+    #[test]
+    fn no_words_cut_through_longer_ones() {
+        let whole = |text: &str, at: usize| !text[at..].starts_with(|c: char| c.is_alphanumeric());
+        for (n, (early, _)) in WORDS.iter().enumerate() {
+            for (at, _) in early.match_indices(' ') {
+                let cut = &early[at + 1..];
+                for (long, _) in WORDS.iter().filter(|(long, _)| long.len() > cut.len() && long.starts_with(cut) && whole(long, cut.len())) {
+                    let both = format!("{} {long}", &early[..at]);
+                    assert!(WORDS[..n].iter().any(|(words, _)| *words == both), "{both:?} has to stand before {early:?}");
+                }
+            }
+        }
     }
 }
