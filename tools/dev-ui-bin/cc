@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""The Dioxus CLI's linker in tools/dev-ui: a patch uses the app's own statics.
+
+A hot patch is a dylib of every crate it recompiled, each with a second copy of
+its statics. A copied `Mutex<Vec<_>>` owns the same memory as the app's: when one
+of them grows or drops it, the other is left pointing at freed memory. So where
+the running app has a static of the same name, the objects are linked as if it
+were defined elsewhere, at the address it has in the app, the way the CLI itself
+resolves what a patch takes from crates it did not recompile (its stub.o).
+
+Anything but the link of a patch goes to the system's cc as it came. So does a
+patch this can't be done for, and a static whose type grew or that is reached in
+a way only its own file can reach it: gpui's hot_patch copies what is left.
+
+What a crate does as it is loaded (`#[ctor]`, `inventory::submit!`) the app did
+already, to those same statics, so a patch doesn't do it again.
+"""
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from array import array
+from pathlib import Path
+
+CC = "/usr/bin/cc"
+WRITABLE = {(b"__DATA", b"__data"), (b"__DATA", b"__bss"), (b"__DATA", b"__common")}
+INITIALIZERS = 9  # S_MOD_INIT_FUNC_POINTERS
+N_STAB, N_TYPE, N_SECT, N_ABS, N_EXT = 0xE0, 0x0E, 0x0E, 0x02, 0x01
+ARM64 = 0x0100000C
+# arm64 relocations (mach-o/arm64/reloc.h).
+UNSIGNED, SUBTRACTOR, _, PAGE21, PAGEOFF12, GOT_PAGE21, GOT_PAGEOFF12, TO_GOT, _, _, ADDEND = range(11)
+
+
+class MachO:
+    """A little-endian 64-bit Mach-O file, `at` bytes into `data`."""
+
+    def __init__(self, data, at=0):
+        self.data, self.at = data, at
+        magic, self.cpu, _, _, commands = struct.unpack_from("<5I", data, at)
+        self.valid = magic == 0xFEEDFACF
+        self.sections, self.symbols, self.names = [], (0, 0), (0, 0)
+        where = at + 32
+        for _ in range(commands if self.valid else 0):
+            kind, size = struct.unpack_from("<2I", data, where)
+            if kind == 0x19:  # LC_SEGMENT_64
+                for n in range(struct.unpack_from("<I", data, where + 64)[0]):
+                    name, segment, start, length, offset, _, reloff, nreloc, flags = struct.unpack_from(
+                        "<16s16s2Q5I", data, where + 72 + 80 * n)
+                    name, segment = name.rstrip(b"\0"), segment.rstrip(b"\0")
+                    self.sections.append(((segment, name), start, length, offset, reloff, nreloc, flags & 0xFF))
+            elif kind == 2:  # LC_SYMTAB
+                symoff, count, stroff, strsize = struct.unpack_from("<4I", data, where + 8)
+                self.symbols, self.names = (symoff, count), (stroff, strsize)
+            where += size
+
+    def nlists(self):
+        offset, count = self.symbols
+        table = memoryview(self.data)[self.at + offset:self.at + offset + 16 * count]
+        return enumerate(struct.iter_unpack("<IBBHQ", table))
+
+    def name(self, strx):
+        start = self.at + self.names[0] + strx
+        return bytes(self.data[start:self.data.index(b"\0", start)])
+
+    def statics(self):
+        """Every named writable static: index, name, address, and the room up to
+        the next symbol (padding may be counted in)."""
+        wanted = {n + 1 for n, section in enumerate(self.sections) if section[0] in WRITABLE}
+        found = [(value, sect, index, strx) for index, (strx, kind, sect, _, value) in self.nlists()
+                 if sect in wanted and not kind & N_STAB and kind & N_TYPE == N_SECT]
+        found.sort(reverse=True)
+        following, room = None, 0
+        for value, sect, index, strx in found:
+            if following is None or following[1] != sect:
+                _, start, length, *_ = self.sections[sect - 1]
+                room = start + length - value
+            elif following[0] != value:
+                room = following[0] - value
+            following = (value, sect)
+            yield index, self.name(strx), value, room
+
+
+def objects(path, data):
+    """The object files in `data`: itself, or an rlib's members."""
+    if data[:8] != b"!<arch>\n":
+        return [MachO(data)]
+    found, at = [], 8
+    while at + 60 <= len(data):
+        name, size = bytes(data[at:at + 16]), int(data[at + 48:at + 58])
+        start = at + 60 + (int(name[3:]) if name.startswith(b"#1/") else 0)
+        if data[start:start + 4] == b"\xcf\xfa\xed\xfe":
+            found.append(MachO(data, start))
+        at += 60 + size + size % 2
+    return found
+
+
+def relocations(macho, indices):
+    """Each relocation naming one of the symbols `indices`: where its entry is,
+    what it changes, its symbol and kind, and the kind of the one before it."""
+    for (segment, _), _, _, offset, reloff, count, _ in macho.sections:
+        if segment == b"__DWARF" or not count:
+            continue
+        table = macho.at + reloff
+        words = array("I", bytes(macho.data[table:table + 8 * count]))[1::2]
+        for n, word in enumerate(words):
+            # An external one: its low bits are a symbol's index.
+            if word & 0xFFFFFF in indices and word >> 27 & 1:
+                address, = struct.unpack_from("<I", macho.data, table + 8 * n)
+                before = words[n - 1] >> 28 if n else None
+                yield table + 8 * n, macho.at + offset + address, word & 0xFFFFFF, word >> 28, before
+
+
+def initializers(macho):
+    """The symbol each initializer in the file calls."""
+    for _, _, _, _, reloff, count, kind in macho.sections:
+        if kind == INITIALIZERS:
+            for n in range(count):
+                word, = struct.unpack_from("<I", macho.data, macho.at + reloff + 8 * n + 4)
+                if word >> 27 & 1:
+                    yield word & 0xFFFFFF
+
+
+def undefine(macho, index):
+    """Leaves the symbol to another file of the link."""
+    struct.pack_into("<BBHQ", macho.data, macho.at + macho.symbols[0] + 16 * index + 4, N_EXT, 0, 0, 0)
+
+
+def reachable(macho, where, kind, before):
+    """Whether this use still works when its static is in another image."""
+    if kind in (GOT_PAGE21, GOT_PAGEOFF12, TO_GOT):
+        return True
+    if kind == UNSIGNED:
+        return before != SUBTRACTOR
+    if before == ADDEND:
+        return False
+    if kind == PAGEOFF12:
+        # add xN, xM, #0: the address itself, not a load folded into it.
+        return struct.unpack_from("<I", macho.data, where)[0] & 0xFFFFFC00 == 0x91000000
+    return kind == PAGE21
+
+
+def through_got(macho, entry, where, kind):
+    """adrp + add of an address becomes adrp + ldr of the slot that holds it."""
+    if kind not in (PAGE21, PAGEOFF12):
+        return
+    if kind == PAGEOFF12:
+        add, = struct.unpack_from("<I", macho.data, where)
+        struct.pack_into("<I", macho.data, where, 0xF9400000 | add & 0x3FF)
+    word, = struct.unpack_from("<I", macho.data, entry + 4)
+    kind = GOT_PAGE21 if kind == PAGE21 else GOT_PAGEOFF12
+    struct.pack_into("<I", macho.data, entry + 4, word & 0x0FFFFFFF | kind << 28)
+
+
+def share(app_path, stub_path, paths, folder):
+    """Copies of `paths` in `folder` without the statics the app has, and an
+    object that says where those are; None when it can't be done."""
+    app, stub = MachO(app_path.read_bytes()), MachO(stub_path.read_bytes())
+    if not (app.valid and stub.valid) or app.cpu != ARM64:
+        return None
+    # The app's addresses as it runs, by what the CLI says of them.
+    expected = {stub.name(strx): value for _, (strx, kind, _, _, value) in stub.nlists()
+                if not kind & N_STAB and kind & N_TYPE == N_ABS}
+    slides = set()
+    for _, (strx, kind, sect, _, value) in app.nlists() if expected else ():
+        if sect and not kind & N_STAB and app.sections[sect - 1][0][0] != b"__TEXT":
+            name = app.name(strx)
+            if name in expected:
+                slides.add(expected[name] - value)
+    if len(slides) != 1:
+        return None
+    slide = slides.pop()
+    live, twice = {}, set()
+    for _, name, address, room in app.statics():
+        # rustc numbers the nameless ones, and an edit can renumber them.
+        if name in live or b"anon." in name:
+            twice.add(name)
+        live[name] = (address + slide, room)
+
+    files = [(path, bytearray(path.read_bytes())) for path in paths]
+    machos = [macho for path, data in files for macho in objects(path, data) if macho.valid]
+    defined = [[s for s in macho.statics() if s[1] in live] for macho in machos]
+    shared = {name for statics in defined for _, name, _, _ in statics} - twice
+    for statics in defined:
+        shared -= {name for _, name, _, room in statics if room > live[name][1]}
+    uses = []
+    for macho in machos:
+        named = {}
+        for index, (strx, kind, *_) in macho.nlists():
+            if not kind & N_STAB:
+                name = macho.name(strx)
+                if name in shared:
+                    named[index] = name
+        uses.append([(use, named[use[2]]) for use in relocations(macho, named)] if named else [])
+    for macho, found in zip(machos, uses):
+        for (_, where, _, kind, before), name in found:
+            if not reachable(macho, where, kind, before):
+                shared.discard(name)
+    for macho, statics, found in zip(machos, defined, uses):
+        for (entry, where, _, kind, _), name in found:
+            if name in shared:
+                through_got(macho, entry, where, kind)
+        for index, name, _, _ in statics:
+            if name in shared:
+                undefine(macho, index)
+
+    ran = {app.name(strx) for _, (strx, kind, sect, *_) in app.nlists() if sect and not kind & N_STAB}
+    idle = set()
+    for macho in machos:
+        called = set(initializers(macho))
+        for index, (strx, *_) in macho.nlists() if called else ():
+            if index in called and macho.name(strx) in ran:
+                idle.add(macho.name(strx))
+                undefine(macho, index)
+
+    links = []
+    for n, (path, data) in enumerate(files):
+        copy = folder / f"{n}-{path.name}"
+        copy.write_bytes(data)
+        links.append(copy)
+    source, addresses = folder / "statics.s", folder / "statics.o"
+    source.write_text("".join(
+        f'.globl "{name}"\n.private_extern "{name}"\n"{name}" = {live[name.encode()][0]:#x}\n'
+        for name in sorted(n.decode() for n in shared)) + ".text\n.p2align 2\n" + "".join(
+        f'.globl "{name}"\n.private_extern "{name}"\n"{name}":\n' for name in sorted(n.decode() for n in idle)) + "ret\n")
+    subprocess.run([CC, "-arch", "arm64", "-c", source, "-o", addresses], check=True)
+    return [*links, addresses]
+
+
+def main(args):
+    out = Path(args[args.index("-o") + 1]) if "-o" in args[:-1] else Path()
+    patch = re.fullmatch(r"lib(.+)-patch-\d+\.dylib", out.name)
+    stubs = [arg for arg in args if arg.endswith("/stub.o")]
+    if patch and len(stubs) == 1:
+        # Until the link is over.
+        with tempfile.TemporaryDirectory(prefix="dev-ui-") as folder:
+            inputs = [arg for arg in args if arg.endswith((".o", ".rlib")) and arg not in stubs]
+            try:
+                links = share(out.with_name(patch[1]), Path(stubs[0]), [Path(i) for i in inputs], Path(folder))
+            except (OSError, ValueError, IndexError, struct.error, subprocess.CalledProcessError) as error:
+                print(f"dev-ui: statics are copied, not shared: {error!r}", file=sys.stderr)
+                links = None
+            if links:
+                copies = dict(zip(inputs, map(str, links)))
+                args = [copies.get(arg, arg) for arg in args] + [str(links[-1])]
+            return subprocess.run([CC, *args]).returncode
+    os.execv(CC, [CC, *args])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

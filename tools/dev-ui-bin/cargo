@@ -1,0 +1,12 @@
+#!/bin/bash
+# The Dioxus CLI's cargo in tools/dev-ui: its full builds, the first one and
+# each `r`, take the lock every heavy build on this Mac shares.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+while read -r cargo; do
+  [ "$cargo" -ef "$here/cargo" ] && continue
+  case ${1:-} in build | rustc) exec "$here/../heavy-build" "$cargo" "$@" ;; esac
+  exec "$cargo" "$@"
+done < <(type -ap cargo)
+echo "dev-ui: no cargo on PATH." >&2
+exit 127

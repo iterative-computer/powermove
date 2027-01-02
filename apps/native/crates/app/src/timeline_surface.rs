@@ -792,6 +792,8 @@ pub struct TimelineSurface {
     /// Clears the skimmer when the window stops being active (Cmd-Tab, key
     /// loss, hide): the pointer may never move out of the timeline.
     activation: Option<Subscription>,
+    /// The hot patches (`tools/dev-ui`) the scene was built under.
+    patches: usize,
     split_modifiers: Option<Subscription>,
     /// A click dismisses the cut preview until actual pointer motion.
     split_preview_hidden: bool,
@@ -1015,6 +1017,7 @@ impl TimelineSurface {
             last_pointer_activity: std::time::Instant::now(),
             pointer_timeout: None,
             activation: None,
+            patches: gpui::hot_patches(),
             split_modifiers: None,
             split_preview_hidden: false,
             tool: Rc::new(std::cell::Cell::new(EditTool::Selection)),
@@ -8013,6 +8016,10 @@ fn build_graph(model: &TimelineModel, published: &Published, tokens: &Tokens) ->
 type Shown = Rc<RefCell<Option<(Point<Pixels>, Arc<Frame>)>>>;
 impl Render for TimelineSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.patches != gpui::hot_patches() {
+            self.patches = gpui::hot_patches();
+            cx.defer_in(window, |s, _, cx| s.rebuild_presentation(cx));
+        }
         if self.activation.is_none() {
             self.activation = Some(cx.observe_window_activation(window, |s, window, cx| {
                 if !window.is_window_active() {

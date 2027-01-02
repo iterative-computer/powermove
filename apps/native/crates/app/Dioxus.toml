@@ -1,0 +1,4 @@
+# Read only by the Dioxus CLI under tools/dev-ui, which runs in apps/native.
+[application]
+# Powermove's own name and accent colour in the development app.
+macos_info_plist = "bundle/Info.plist"
