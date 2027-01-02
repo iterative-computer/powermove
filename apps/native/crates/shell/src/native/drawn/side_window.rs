@@ -210,7 +210,8 @@ impl Render for Frame {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::frame;
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, div};
 
     struct Page;
     impl Render for Page {
@@ -222,7 +223,7 @@ mod tests {
     fn quit_is_heard_in_a_window_beside_the_editors(cx: &mut TestAppContext) {
         let quits = std::rc::Rc::new(std::cell::Cell::new(0));
         let seen = quits.clone();
-        super::super::set_quit_hook(move || seen.set(seen.get() + 1));
+        crate::set_quit_hook(move || seen.set(seen.get() + 1));
         cx.update(|cx| cx.set_window_frame(frame("test")));
         let window = cx.add_window(|_, _| Page);
         cx.run_until_parked();

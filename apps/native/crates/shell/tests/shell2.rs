@@ -239,6 +239,18 @@ fn win(id: u64, tab: Option<u64>) -> WindowState {
     }
 }
 
+#[test]
+fn a_maximised_window_is_restored_so_and_an_older_session_still_opens() {
+    let mut s = Session::default();
+    s.upsert(win(1, None));
+    let plain = serde_json::to_value(&s).unwrap();
+    assert!(plain["windows"][0].get("maximized").is_none());
+    assert!(!serde_json::from_value::<Session>(plain).unwrap().windows[0].maximized);
+    s.upsert(WindowState { maximized: true, ..win(1, None) });
+    let back: Session = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    assert!(back.restore_plan(true)[0].maximized);
+}
+
 /// Tabs mode: a session comes back with its tab groups as they were, each
 /// group's leader before its members (it must be open for them to join).
 #[test]
