@@ -151,7 +151,7 @@ const OPEN = ['GET /health', 'GET /v1/version', 'GET /v1/updates/:file', 'POST /
   'GET /v1/auth/desktop', 'GET /v1/auth/desktop/done', 'POST /v1/auth/desktop/exchange', 'GET /v1/auth/web', 'GET /v1/auth/web/done', 'POST /v1/auth/web/exchange', 'POST /v1/auth/web/email',
   'POST /v1/auth/email/send', 'POST /v1/auth/email/verify', 'POST /v1/auth/sign-out', 'GET /v1/auth/oauth2/callback/google', 'GET /v1/auth/error',
   'GET /v1/store/*', 'GET /v1/store/browse', 'GET /v1/store/extensions', 'GET /v1/store/x/:handle/:slug', 'GET /v1/store/x/:handle/:slug/r/:version', 'GET /v1/store/x/:handle/:slug/r/:version/tree', 'GET /v1/store/x/:handle/:slug/r/:version/tar', 'GET /v1/store/x/:handle/:slug/r/:version/file/:path',
-  'GET /v1/store/releases/:releaseId', 'GET /v1/store/releases/:releaseId/tree', 'GET /v1/store/releases/:releaseId/tar', 'GET /v1/store/releases/:releaseId/objects', 'GET /v1/store/compare', 'POST /v1/store/versions', 'GET /v1/store/icons/:key',
+  'GET /v1/store/releases/:releaseId', 'GET /v1/store/releases/:releaseId/tree', 'GET /v1/store/releases/:releaseId/tar', 'GET /v1/store/releases/:releaseId/objects', 'GET /v1/store/compare', 'POST /v1/store/versions', 'GET /v1/store/icons/:key', 'GET /v1/store/publishers/:handle',
   'POST /v2/stripe/webhook', 'GET /v2/billing/return', 'GET /v2/invites/open', 'GET /v2/media/:link', 'GET /v2/reviews/file/:link',
   'POST /v2/machine/exchange', 'GET /v2/machine/files', 'GET /v2/machine/files/:sha256', 'POST /v2/machine/alive', 'POST /v2/machine/uploads', 'PUT /v2/machine/uploads/:uploadId/parts/:part', 'POST /v2/machine/uploads/:uploadId/finish', 'POST /v2/machine/finish', 'POST /v2/machine/stop'];
 test('without a session everything is closed but this', () => withData(async (data) => {
