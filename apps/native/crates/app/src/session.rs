@@ -2217,8 +2217,13 @@ impl Controller {
             // Tabs mode: the project shown stays as it is and the other
             // opens as a new tab of this window.
             crate::lifecycle::OpenPlan::AfterClose if pm_shell::tabs_mode() => {
-                let leader = self.shell_window_id(cx);
-                crate::entry::open_in_new_tab(next, leader, cx);
+                // The shell may be running the command that opens it, so it
+                // says its window after that.
+                let this = cx.entity();
+                cx.defer(move |cx| {
+                    let leader = this.read(cx).shell_window_id(cx);
+                    crate::entry::open_in_new_tab(next, leader, cx);
+                });
                 return;
             }
             crate::lifecycle::OpenPlan::AfterClose => {}
