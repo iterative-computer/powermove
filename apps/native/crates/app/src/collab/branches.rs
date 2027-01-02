@@ -25,6 +25,7 @@ use crate::{
 };
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::shared::{Answers, Presence, Removed};
+use pm_compat_runner::shared_mac::{By, Here};
 use pm_design::Tokens;
 use pm_kernel::project_changes::Change;
 use pm_project_history::{Branch, BranchId, ObjectId, ProjectHistory};
@@ -985,12 +986,13 @@ impl Controller {
         let spec = spec(&open.known, &self.sync.people, &self.host.borrow().tokens);
         self.host.borrow_mut().show_versions(spec);
     }
-    /// Asks the cloud which can be brought back. They are known before the list
-    /// opens, so nothing moves in it.
+    /// Asks the cloud which can be brought back, and signed out this Mac alone.
+    /// They are known before the list opens, so nothing moves in it.
     pub(super) fn read_removed(&mut self, cx: &mut Context<Self>) {
-        let Some(here) = self.sharing(cx) else { return };
+        let here = self.sharing(cx).map(|here| (here, By::Person));
+        let Some((here, by)) = here.or_else(|| Some((Here::alone(self.open_project()?), By::Agent))) else { return };
         let name = self.sharing_name();
-        let work = cx.background_spawn(async move { here.shared(pm_compat_runner::shared_mac::By::Person, |shared| shared.removed_branches()) });
+        let work = cx.background_spawn(async move { here.shared(by, |shared| shared.removed_branches()) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             // Without the cloud the others are all there is to show.
             let Ok(removed) = work.await else { return };
@@ -1016,7 +1018,7 @@ impl Controller {
         self.know(known, cx);
         let Some(here) = self.sharing(cx) else { return };
         let work = cx.background_spawn(async move {
-            here.shared(pm_compat_runner::shared_mac::By::Person, |shared| {
+            here.shared(By::Person, |shared| {
                 let Some(link) = shared.link()? else { return Ok(vec![]) };
                 Ok(shared.cloud.who_has(&link.project)?.into_iter().map(|one| avatars::person(&one.user)).collect())
             })
