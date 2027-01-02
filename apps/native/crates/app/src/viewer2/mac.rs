@@ -852,7 +852,7 @@ impl Controller {
         Some((bare, parent, scale))
     }
     /// The output transform, which the layer is labelled with too.
-    pub(super) fn master(&self, viewer: &pm_engine_service::Viewer) -> anyhow::Result<()> {
+    pub(crate) fn master(&self, viewer: &pm_engine_service::Viewer) -> anyhow::Result<()> {
         viewer.mastering(MainThreadMarker::new().unwrap(), self.output_mode.mastering())
     }
     /// The options have reached the viewers: the menu follows.
