@@ -118,6 +118,7 @@ pub(crate) struct Models {
     /// The checks' worker reports here: the stamp last asked for, and the
     /// last finished check with its stamp.
     pub export_probe: std::sync::Arc<std::sync::Mutex<Probe>>,
+    export_checks: Checks,
     /// The Export sheet is open (PM-376): only then does its subscription
     /// plan the export and check the encoders, which opened audio decoders
     /// and held the panels' thread half a second on every edit and undo.
@@ -241,6 +242,7 @@ impl Models {
             originals: Default::default(),
             export_probe_stamp: String::new(),
             export_probe: Default::default(),
+            export_checks: Checks::default(),
             export_open: false,
         })
     }
@@ -2673,21 +2675,21 @@ impl Backend {
                 self.time(),
                 self.native.originals.clone(),
             );
-            std::thread::Builder::new()
-                .name("pm-export-checks".into())
-                .spawn(move || {
-                    let found =
-                        crate::delivery::capabilities(&snapshot, &checked, time, &originals);
-                    let mut probe = probe.lock().unwrap();
-                    // A newer check was asked meanwhile: it reports instead.
-                    if probe.asked == key {
-                        probe.done = Some((key, found));
-                        probe.unpublished = true;
-                        drop(probe);
-                        crate::wakers::wake_all();
-                    }
-                })
-                .map_err(|e| e.to_string())?;
+            self.native.export_checks.start(move |stopped| {
+                let Some(found) =
+                    crate::delivery::capabilities(&snapshot, &checked, time, &originals, stopped)
+                else {
+                    return;
+                };
+                let mut probe = probe.lock().unwrap();
+                // A newer check was asked meanwhile: it reports instead.
+                if probe.asked == key {
+                    probe.done = Some((key, found));
+                    probe.unpublished = true;
+                    drop(probe);
+                    crate::wakers::wake_all();
+                }
+            })?;
         }
         let probe = self.native.export_probe.lock().unwrap();
         if let Some((key, found)) = &probe.done
@@ -4265,6 +4267,38 @@ pub struct Probe {
     /// That check is not on the sheet yet: the host publishes the sheet
     /// again (`Builtins::publish_finished_checks`).
     pub unpublished: bool,
+}
+
+/// The worker of the encoder checks. It has the card's driver open, which a
+/// process can't end under: it goes with its panel, which waits for the one
+/// encoder it is at. A newer check ends the one before.
+#[derive(Default)]
+struct Checks {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+impl Checks {
+    fn start(&mut self, check: impl FnOnce(&dyn Fn() -> bool) + Send + 'static) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::Release);
+        self.stop = Default::default();
+        self.threads.retain(|thread| !thread.is_finished());
+        let stop = self.stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("pm-export-checks".into())
+            .spawn(move || check(&|| stop.load(Ordering::Acquire)))
+            .map_err(|e| e.to_string())?;
+        self.threads.push(thread);
+        Ok(())
+    }
+}
+impl Drop for Checks {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The transitions the registry offers, in its order, for Properties.
