@@ -476,6 +476,17 @@ fn run_app() -> Result<()> {
     #[cfg(feature = "staging")]
     staging::own_temporary_folder();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // The update that took this version's place didn't start.
+    #[cfg(target_os = "linux")]
+    let args = match args.split_first() {
+        Some((first, rest)) if first == pm_updater::folder::PUT_BACK => {
+            if let Err(error) = pm_updater::folder::put_back(rest.iter().cloned()) {
+                eprintln!("powermove: the version before this one couldn't take its place back: {error}");
+            }
+            rest.to_vec()
+        }
+        _ => args,
+    };
     let mcp_mode = args.iter().any(|a| a == "--powermove-mcp");
     let eval_host = args.iter().any(|a| a == "--listen");
     let drawing = args.first().is_some_and(|a| a == render_request::FLAG);
@@ -996,6 +1007,7 @@ fn run_app() -> Result<()> {
     // exit handlers, under threads that still draw: none of them runs.
     #[cfg(target_os = "linux")]
     if result.is_ok() {
+        updates::at_quit();
         quit_limit::stop_jobs_and_exit(0);
     }
     result

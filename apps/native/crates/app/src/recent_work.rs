@@ -85,7 +85,7 @@ pub fn relaunch_if_requested() {
     if RELAUNCH.lock().unwrap().take().is_none() {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = pm_agents::launch::program() else {
         return;
     };
     use std::os::unix::process::CommandExt;
