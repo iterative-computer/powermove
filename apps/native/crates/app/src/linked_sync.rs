@@ -3,7 +3,7 @@ use pm_builtins::linked_folders::{self as linked, Tree};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -17,6 +17,11 @@ pub struct Sync {
     seen: u64,
     folders: Option<pm_model::Node>,
     document: u64,
+    /// The runtime the worker writes through. Opening a project replaces the
+    /// window's runtime after its document is published, and a worker left on
+    /// the old one, which belongs to another project, can write nothing.
+    /// Weak: it keeps the address from being reused, not the runtime alive.
+    runtime: Weak<pm_builtins::Builtins>,
 }
 impl Drop for Sync {
     fn drop(&mut self) {
@@ -42,7 +47,8 @@ impl Sync {
             (None, None) => true,
             _ => false,
         };
-        if same && self.document == p.snapshot.doc_id {
+        let same_runtime = std::ptr::eq(self.runtime.as_ptr(), Arc::as_ptr(&runtime));
+        if same && same_runtime && self.document == p.snapshot.doc_id {
             let now = self.changed.load(Ordering::Acquire);
             let changed = now != self.seen;
             self.seen = now;
@@ -50,10 +56,11 @@ impl Sync {
         }
         self.folders = folders.cloned();
         self.document = p.snapshot.doc_id;
+        self.runtime = Arc::downgrade(&runtime);
         let project = serde_json::json!({"assetFolders": folders.map(|n| serde_json::from_str::<serde_json::Value>(&pm_model::json::to_canonical_string(&n.to_value())).unwrap_or_default())});
         let roots = linked::roots(&project);
         let key = (p.snapshot.doc_id, roots.clone());
-        if self.key.as_ref() != Some(&key) {
+        if !same_runtime || self.key.as_ref() != Some(&key) {
             if let Some(c) = self.cancel.take() {
                 c.store(true, Ordering::Release);
             }
@@ -292,6 +299,72 @@ mod worker_tests {
         let value = desk.published().snapshot.document.to_value().unwrap();
         assert_eq!(value.get("assets").unwrap().as_object().unwrap().len(), 1);
         drop(sync);
+        runtime.close();
+    }
+
+    /// Opening a project publishes its document while the window still has the
+    /// runtime of what was open before (Home's, or another project's).
+    #[test]
+    fn a_reopened_project_follows_its_folder_through_the_windows_new_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("Finder");
+        std::fs::create_dir(&root).unwrap();
+        let (before, after) = (root.join("before.png"), root.join("after.png"));
+        std::fs::write(
+            &before,
+            crate::mcp_services::png(&[12, 34, 56, 255], 1, 1).unwrap(),
+        )
+        .unwrap();
+        let tree = Tree::scan(&root).unwrap();
+        let s = tree.dirs[&root];
+        let desk = crate::parity_tests::Desk::new(
+            serde_json::json!({"id":"p","compId":"c","w":64,"h":64,"fps":30,"dur":1,"layers":[],"assets":{},"assetFolders":{"f_root":{"id":"f_root","name":"Finder","parent":null,"link":{"path":root.to_string_lossy(),"ino":s.ino,"dev":s.dev}}}}),
+        );
+        let home = crate::parity_tests::Desk::new(
+            serde_json::json!({"id":"home","compId":"c","w":64,"h":64,"fps":30,"dur":1,"layers":[],"assets":{}}),
+        );
+        let runtime = Arc::new(
+            pm_builtins::Builtins::new(desk.kernel(), &desk.session.project, || {}).unwrap(),
+        );
+        let old = Arc::new(
+            pm_builtins::Builtins::new(home.kernel(), &home.session.project, || {}).unwrap(),
+        );
+        runtime
+            .sync_linked(
+                desk.published().snapshot.doc_id,
+                "f_root",
+                &tree,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        // Renamed while the project was closed.
+        std::fs::rename(&before, &after).unwrap();
+        let mut sync = Sync::default();
+        sync.update(&desk.published(), old.clone());
+        sync.update(&desk.published(), runtime.clone());
+        let read = || {
+            let value = desk.published().snapshot.document.to_value().unwrap();
+            let assets = value.get("assets").unwrap().as_object().unwrap();
+            assets
+                .iter()
+                .map(|(_, a)| a.get("sourcePath").unwrap().as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while read() != [after.to_string_lossy()] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the rename was not followed: {:?}",
+                read()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The same runtime again keeps its worker.
+        let cancel = sync.cancel.clone().unwrap();
+        sync.update(&desk.published(), runtime.clone());
+        assert!(!cancel.load(Ordering::Acquire));
+        drop(sync);
+        old.close();
         runtime.close();
     }
 }

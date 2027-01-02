@@ -1390,7 +1390,16 @@ impl pm_exports::Projects for Host {
             .ok_or_else(stopped)?
             .map_err(Error::kernel)?;
         let scope = self.project_extensions(plan.doc_id);
-        crate::automation::write_project_file(plan, project, path, &self.kernel.state(), &self.profile, &scope)
+        let source = self.kernel.published(project).and_then(|p| p.path.clone());
+        crate::automation::write_project_file(
+            plan,
+            project,
+            path,
+            source.as_deref(),
+            &self.kernel.state(),
+            &self.profile,
+            &scope,
+        )
     }
     fn check(&self, options: &Value) -> Result<()> {
         crate::catalog::validate("export_video", options)

@@ -604,6 +604,19 @@ impl SavePlan {
         self.document.root()
     }
 
+    /// Whether the file this writes will hold `id`'s bytes.
+    pub fn embeds(&self, id: &str) -> bool {
+        self.media.iter().any(|m| m.id == *id)
+    }
+
+    /// Embeds the original of an asset the project only names by path (a
+    /// linked folder's file), which the store holds no media entry for.
+    pub fn embed_original(&mut self, entry: MediaEntry) {
+        debug_assert!(self.options.portable);
+        self.media.retain(|m| m.id != entry.id);
+        self.media.push(entry);
+    }
+
     pub fn destination(&self) -> &Path {
         &self.destination
     }
