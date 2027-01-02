@@ -258,8 +258,279 @@ fn crash_recover_edit_crash_again_recovers_in_place() {
     assert!(copies(&root).is_empty(), "no copies: {:?}", copies(&root));
 }
 
+/// Whether Home leaves project `id` out as a new one never saved: its row's
+/// mark in the library as the next launch reads it.
+fn hidden(root: &TempDir, id: &str) -> bool {
+    let store = LibraryStore::open(&root.0);
+    let marked = |v: &Value| v.get("unsavedNew").and_then(Value::as_bool) == Some(true);
+    let rows = store.read("projects").unwrap().unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+        .unwrap_or_else(|| panic!("no row for {id}"));
+    let meta = store.read(&format!("projectMeta.{id}")).unwrap().unwrap();
+    assert_eq!(marked(row), marked(&meta), "the row and its project agree");
+    marked(row)
+}
+/// Opens library project "p", answering `choice` if asked. The session, and
+/// whether it asked.
+fn open_p(k: &mut Kernel, root: &TempDir, choice: RecoveryDecision) -> (SessionHandle, bool) {
+    let source = SessionSource::Library { profile: root.0.clone(), project: "p".into() };
+    match k.shell(ShellCall::PrepareOpen { id: "p".into(), source, electron_profile: None }).unwrap() {
+        ShellReply::Opened { session, .. } => (session, false),
+        ShellReply::RecoveryRequired { ticket, .. } => {
+            match k.shell(ShellCall::DecideRecovery { ticket, decision: choice }).unwrap() {
+                ShellReply::Opened { session, .. } => (session, true),
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+}
+/// A new project "p", saved or not, then edited; the app is killed.
+fn new_edited_and_killed(root: &TempDir, saved: bool) {
+    let mut k = kernel(&root.0);
+    let source = SessionSource::New(value());
+    let ShellReply::Opened { session, .. } =
+        k.shell(ShellCall::Open { id: "p".into(), source, electron_profile: None }).unwrap()
+    else {
+        panic!("not opened")
+    };
+    if saved {
+        k.shell(ShellCall::Save(session)).unwrap();
+    }
+    assert_eq!(hidden(root, "p"), !saved);
+    widen(&mut k, "p", 640.);
+    k.durability_barrier().unwrap();
+}
+
+/// A new project nobody saved, its work recovered after a crash, then closed
+/// without a question: Home shows it, and it opens as it was. It kept the
+/// mark of a project never used, so nothing showed it again.
+#[test]
+fn recovered_work_never_saved_before_shows_on_home() {
+    for saved in [false, true] {
+        let root = TempDir::new("recovery-shown");
+        new_edited_and_killed(&root, saved);
+        let mut k = kernel(&root.0);
+        let (session, asked) = open_p(&mut k, &root, RecoveryDecision::Recover);
+        assert!(asked);
+        assert_eq!(width(&k, "p"), 640.);
+        assert!(!hidden(&root, "p"), "shown as soon as it is recovered");
+        k.shell(ShellCall::Close(session)).unwrap();
+        k.shell(ShellCall::PrepareQuit).unwrap();
+        drop(k);
+
+        assert!(!hidden(&root, "p"), "saved before: {saved}");
+        let mut k = kernel(&root.0);
+        let (_, asked) = open_p(&mut k, &root, RecoveryDecision::Recover);
+        assert!(!asked);
+        assert_eq!(width(&k, "p"), 640.);
+        assert!(!hidden(&root, "p"));
+    }
+}
+
+/// The app dies again right after Recover, before or after another edit.
+#[test]
+fn recovered_work_shows_on_home_after_a_second_crash() {
+    for edited in [false, true] {
+        let root = TempDir::new("recovery-shown-twice");
+        new_edited_and_killed(&root, false);
+        let mut k = kernel(&root.0);
+        open_p(&mut k, &root, RecoveryDecision::Recover);
+        if edited {
+            widen(&mut k, "p", 800.);
+            k.durability_barrier().unwrap();
+        }
+        drop(k); // killed
+
+        assert!(!hidden(&root, "p"));
+        let mut k = kernel(&root.0);
+        let (_, asked) = open_p(&mut k, &root, RecoveryDecision::Recover);
+        assert_eq!(asked, edited);
+        assert_eq!(width(&k, "p"), if edited { 800. } else { 640. });
+        assert!(!hidden(&root, "p"));
+    }
+}
+
+/// The other answers leave the new project as it was: Discard opens it blank
+/// and still out of Home, Open as Copy shows the copy that holds the work.
+#[test]
+fn only_recover_shows_a_project_never_saved() {
+    for choice in [RecoveryDecision::Discard, RecoveryDecision::OpenAsCopy] {
+        let root = TempDir::new("recovery-not-shown");
+        new_edited_and_killed(&root, false);
+        let mut k = kernel(&root.0);
+        let (session, asked) = open_p(&mut k, &root, choice);
+        assert!(asked);
+        let id = session.project.clone();
+        let copy = choice == RecoveryDecision::OpenAsCopy;
+        assert_eq!(width(&k, &id), if copy { 640. } else { 320. });
+        k.shell(ShellCall::Close(session)).unwrap();
+        drop(k);
+        assert!(hidden(&root, "p"), "{choice:?}");
+        let rows = LibraryStore::open(&root.0).read("projects").unwrap().unwrap();
+        let shown: Vec<&str> = (rows.as_array().unwrap().iter())
+            .filter(|row| row.get("unsavedNew").is_none())
+            .map(|row| row.get("id").and_then(Value::as_str).unwrap())
+            .collect();
+        assert_eq!(shown.len(), copy as usize, "{choice:?}: {shown:?}");
+    }
+}
+
 /// The app dies while a card shows the project as it was before an agent's
 /// turn: the work comes back, not what the card showed.
+/// Library project "p", closed, its row marked as never used and its date
+/// long ago: what a build that kept the mark through Recover left.
+fn left_hidden(root: &TempDir, project: Value, edit: impl FnOnce(&mut Kernel)) {
+    let mut k = kernel(&root.0);
+    let source = SessionSource::New(project);
+    let ShellReply::Opened { session, .. } =
+        k.shell(ShellCall::Open { id: "p".into(), source, electron_profile: None }).unwrap()
+    else {
+        panic!("not opened")
+    };
+    edit(&mut k);
+    k.shell(ShellCall::Save(session.clone())).unwrap();
+    k.shell(ShellCall::Close(session)).unwrap();
+    k.shell(ShellCall::PrepareQuit).unwrap();
+    drop(k);
+    for key in ["projects", "projectMeta.p"] {
+        let path = root.0.join(format!("store/{key}.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let marked = if key == "projects" { &mut value[0] } else { &mut value };
+        assert!(marked.is_object(), "{key}: {marked}");
+        marked["unsavedNew"] = true.into();
+        if key == "projects" {
+            marked["at"] = 1000.into();
+        }
+        std::fs::write(&path, value.to_string()).unwrap();
+    }
+    assert!(hidden(root, "p"));
+}
+fn at(root: &TempDir) -> f64 {
+    LibraryStore::open(&root.0).projects().unwrap()[0].at.unwrap()
+}
+/// The app starts, `before` happens in it, then it looks at what Home leaves
+/// out. Whether Home has something new.
+fn start(root: &TempDir, before: impl FnOnce(&KernelHandle)) -> bool {
+    let actor = KernelActor::spawn(config(&root.0));
+    let k = actor.handle();
+    let profile = root.0.clone();
+    k.shell(ShellCall::AttachLibrary { profile, format: DiskFormat::V1_2, electron_profile: None })
+        .wait()
+        .unwrap()
+        .unwrap();
+    before(&k);
+    let shown = k.show_hidden_work(&root.0).unwrap();
+    assert!(!k.show_hidden_work(&root.0).unwrap(), "nothing is left to show");
+    actor.shutdown();
+    shown
+}
+fn with(key: &str, item: &str) -> Value {
+    let mut project = value();
+    let Value::Object(map) = &mut project else { unreachable!() };
+    map.insert(key, pm_model::json::parse(item).unwrap());
+    project
+}
+
+/// Work an earlier build hid shows on Home at the next start, where its edit
+/// date puts it. A project nobody touched stays out.
+#[test]
+fn work_hidden_earlier_shows_on_home_at_the_next_start() {
+    let layer = r##"[{"id":"l","name":"Box","type":"rect","start":0,"dur":1}]"##;
+    let asset = r#"{"a":{"id":"a","name":"a.png","kind":"image"}}"#;
+    for (what, project, edited, shows) in [
+        ("blank", value(), false, false),
+        ("a layer", with("layers", layer), false, true),
+        ("only an asset", with("assets", asset), false, true),
+        ("only a changed setting", value(), true, true),
+    ] {
+        let root = TempDir::new("hidden-work");
+        left_hidden(&root, project, |k| {
+            if edited {
+                widen(k, "p", 640.);
+            }
+        });
+        let body = std::fs::read(root.0.join("store/project.p.json")).unwrap();
+        assert_eq!(start(&root, |_| {}), shows, "{what}");
+        assert_eq!(hidden(&root, "p"), !shows, "{what}");
+        assert_eq!(at(&root), 1000., "{what}");
+        assert_eq!(std::fs::read(root.0.join("store/project.p.json")).unwrap(), body, "{what}");
+        assert!(!start(&root, |_| {}), "{what}: once");
+    }
+}
+
+/// A project a window has open, or with work its next open offers to
+/// recover, keeps its mark: those ways say themselves when it shows.
+#[test]
+fn hidden_work_that_is_open_or_unrecovered_is_left_alone() {
+    let root = TempDir::new("hidden-open");
+    left_hidden(&root, value(), |k| widen(k, "p", 640.));
+    let opened = start(&root, |k| {
+        let source = SessionSource::Library { profile: root.0.clone(), project: "p".into() };
+        let reply = k
+            .shell(ShellCall::PrepareOpen { id: "p".into(), source, electron_profile: None })
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, ShellReply::Opened { .. }), "{reply:?}");
+    });
+    assert!(!opened);
+    assert!(hidden(&root, "p"));
+
+    let root = TempDir::new("hidden-journal");
+    new_edited_and_killed(&root, false);
+    assert!(!start(&root, |_| {}));
+    assert!(hidden(&root, "p"));
+    let mut k = kernel(&root.0);
+    let (_, asked) = open_p(&mut k, &root, RecoveryDecision::Recover);
+    assert!(asked, "the work is still offered");
+    assert!(!hidden(&root, "p"));
+}
+
+/// Put Back from the Trash shows the project on Home, also one nobody saved
+/// (Don't Save puts it there with its mark). So does opening it there and
+/// working on it. What was never marked comes back as it was.
+#[test]
+fn a_project_out_of_the_trash_shows_on_home() {
+    let layer = r##"[{"id":"l","name":"Box","type":"rect","start":0,"dur":1}]"##;
+    for (what, project) in [("blank", value()), ("a layer", with("layers", layer))] {
+        for (marked, opened) in [(true, false), (false, false), (true, true)] {
+            let root = TempDir::new("put-back");
+            left_hidden(&root, project.clone(), |_| {});
+            let mut k = kernel(&root.0);
+            if !marked {
+                k.shell(ShellCall::ShowHidden(vec!["p".into()])).unwrap();
+            }
+            let store = LibraryStore::open(&root.0);
+            let meta = || store.read("projectMeta.p").unwrap();
+            let before = (store.projects().unwrap()[0].raw.clone(), meta());
+            let moved = k.shell(ShellCall::Trash("p".into())).unwrap();
+            assert!(matches!(moved, ShellReply::Changed(true)));
+            if opened {
+                let (session, _) = open_p(&mut k, &root, RecoveryDecision::Recover);
+                widen(&mut k, "p", 640.);
+                k.shell(ShellCall::Close(session)).unwrap();
+            } else {
+                let back = k.shell(ShellCall::Restore("p".into())).unwrap();
+                assert!(matches!(back, ShellReply::Changed(true)));
+            }
+            assert!(store.trash().unwrap().is_empty());
+            assert!(!hidden(&root, "p"), "{what}, marked {marked}, opened {opened}");
+            if !marked {
+                assert_eq!((store.projects().unwrap()[0].raw.clone(), meta()), before, "{what}");
+            }
+            if !opened {
+                assert_eq!(at(&root), 1000., "{what}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_crash_during_a_preview_brings_back_the_work_and_not_the_preview() {
     for ended in [false, true] {

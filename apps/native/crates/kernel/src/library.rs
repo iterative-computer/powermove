@@ -441,6 +441,23 @@ impl LibraryStore {
         }))
     }
 
+    /// Whether anybody worked on this project: an edit it still has, or
+    /// something in it. What + New Project makes has neither.
+    pub fn holds_work(&self, id: &str) -> Result<bool, LibraryError> {
+        let Some(saved) = self.load(id)? else {
+            return Ok(false);
+        };
+        let history = saved.history.as_ref();
+        let edits = history.map(|h| h.get("history").unwrap_or(h));
+        let edited = edits.and_then(|h| h.get("index")?.as_f64()).is_some_and(|last| last >= 0.);
+        let filled = |key| match saved.project.get(key) {
+            Some(Value::Array(items)) => !items.is_empty(),
+            Some(Value::Object(items)) => !items.is_empty(),
+            _ => false,
+        };
+        Ok(edited || ["layers", "assets", "comps", "params"].into_iter().any(filled))
+    }
+
     /// The workspace `id` was last saved with, as its open takes it: its
     /// `projectWorkspace`, else its session's (`projectMeta`, then the
     /// older `projectState`). A window lays it out while the project opens.

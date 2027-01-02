@@ -355,6 +355,31 @@ impl LibraryWriter {
         }
         Ok(false)
     }
+    /// Home shows these projects it left out (`unsavedNew`): their rows keep
+    /// their place and their date.
+    pub fn show_entries(&self, ids: &[String]) -> Result<(), LibraryError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut rows = self.rows("projects")?;
+        let mut writes = vec![];
+        for id in ids {
+            writes.extend(self.take_mark_off(id, &mut rows));
+        }
+        writes.push(("projects".into(), Some(Value::Array(rows))));
+        self.batch(writes)
+    }
+    /// Takes `unsavedNew` off `id`'s row; the write that takes it off its
+    /// metadata, where that can be read and has it.
+    fn take_mark_off(&self, id: &str, rows: &mut [Value]) -> Option<(String, Option<Value>)> {
+        sync_unsaved_new_flag(id, false, rows);
+        let key = format!("projectMeta.{id}");
+        let Ok(Some(Value::Object(mut meta))) = self.store.read(&key) else {
+            return None;
+        };
+        meta.remove("unsavedNew")?;
+        Some((key, Some(Value::Object(meta))))
+    }
     /// The entry of a project whose body is its `.pmv` file: the row and the
     /// metadata that names the file, never a second copy of the project.
     /// `summary` holds the row's `name`, `w` and `h`.
@@ -528,6 +553,8 @@ impl LibraryWriter {
         ])?;
         Ok(gone.len())
     }
+    /// Put Back: the person asked for it, so Home shows it even when nobody
+    /// had saved it (`unsavedNew`).
     pub fn restore(&self, id: &str) -> Result<bool, LibraryError> {
         let mut trash = self.rows("projectTrash")?;
         let Some(index) = trash
@@ -547,10 +574,10 @@ impl LibraryWriter {
         {
             rows.insert(0, row);
         }
-        self.batch(vec![
-            ("projects".into(), Some(Value::Array(rows))),
-            ("projectTrash".into(), Some(Value::Array(trash))),
-        ])?;
+        let mut writes = Vec::from_iter(self.take_mark_off(id, &mut rows));
+        writes.push(("projects".into(), Some(Value::Array(rows))));
+        writes.push(("projectTrash".into(), Some(Value::Array(trash))));
+        self.batch(writes)?;
         Ok(true)
     }
 }

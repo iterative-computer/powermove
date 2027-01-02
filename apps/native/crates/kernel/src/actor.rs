@@ -820,6 +820,27 @@ impl KernelHandle {
         });
         p
     }
+    /// Home shows the projects it left out as never used although somebody
+    /// worked on them (recovered by a build that kept the mark). True when
+    /// there was one. Reads their bodies: run it off the main thread.
+    pub fn show_hidden_work(&self, profile: &std::path::Path) -> Result<bool, KernelFailure> {
+        use crate::session::{ShellCall, ShellReply};
+        let Some(Ok(ShellReply::Recent(rows))) = self.shell(ShellCall::HiddenRows).wait() else {
+            return Ok(false);
+        };
+        let store = crate::library::LibraryStore::open(profile);
+        let worked = rows.iter().filter_map(|row| row.get("id")?.as_str());
+        // One that can't be read stays as it is.
+        let worked = worked.filter(|id| store.holds_work(id).unwrap_or(false));
+        let ids: Vec<String> = worked.map(str::to_owned).collect();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        match self.shell(ShellCall::ShowHidden(ids)).wait() {
+            Some(result) => Ok(matches!(result?, ShellReply::Changed(true))),
+            None => Ok(false),
+        }
+    }
     pub fn profile(
         &self,
         call: crate::profile::ProfileCall,
