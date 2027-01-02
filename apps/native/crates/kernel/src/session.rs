@@ -133,6 +133,12 @@ pub enum ShellCall {
     /// Archives Trash rows deleted before this Unix-ms time (Home's
     /// two-week Trash). Replies `Changed(true)` when any row moved.
     ExpireTrash(f64),
+    /// The rows Home leaves out (`unsavedNew`) of projects no session has
+    /// open and whose journals hold no work. Replies `Recent`.
+    HiddenRows,
+    /// Home shows these of the `HiddenRows` from now on, each in its place
+    /// with its date. Replies `Changed(true)` when any was still one.
+    ShowHidden(Vec<String>),
     Duplicate {
         project: String,
         id: String,
@@ -1340,6 +1346,16 @@ impl Kernel {
                     .map_err(failure)?
                     > 0,
             )),
+            ShellCall::HiddenRows => Ok(ShellReply::Recent(self.hidden_rows()?)),
+            ShellCall::ShowHidden(mut ids) => {
+                let hidden = self.hidden_rows()?;
+                ids.retain(|id| {
+                    hidden.iter().any(|r| r.get("id").and_then(Value::as_str) == Some(id))
+                });
+                let w = self.library.as_ref().ok_or_else(|| failure("No library"))?;
+                w.show_entries(&ids).map_err(failure)?;
+                Ok(ShellReply::Changed(!ids.is_empty()))
+            }
             ShellCall::Restore(id) => Ok(ShellReply::Changed(
                 self.library
                     .as_ref()
@@ -1661,6 +1677,50 @@ impl Kernel {
             displaced,
         })
     }
+    /// Whether a session of this library project, which has `meta`, ended
+    /// without saving. A copy of another project keeps its journal under that
+    /// project's id (PM-360). An older build's journal counts when it is newer
+    /// than the slot, which only a load tells.
+    fn left_unsaved(&self, project: &str, meta: Option<&Value>) -> Result<bool, KernelFailure> {
+        let w = self.library.as_ref().ok_or_else(|| failure("No library"))?;
+        let store = w.store();
+        let journals = [
+            Some(project.to_owned()),
+            meta.and_then(|m| m.get("copyOf")?.get("entry")?.as_str())
+                .map(str::to_owned),
+        ];
+        Ok(journals.iter().flatten().any(|id| {
+            self.project_dir(id)
+                .is_some_and(|dir| !crate::journal::sessions(&dir).is_empty())
+        }) || (store
+            .read(&format!("projectJournal.{project}"))
+            .map_err(failure)?
+            .is_some()
+            && store
+                .load(project)
+                .map_err(failure)?
+                .is_some_and(|p| p.journal_applied > 0)))
+    }
+    fn hidden_rows(&self) -> Result<Vec<Value>, KernelFailure> {
+        let w = self.library.as_ref().ok_or_else(|| failure("No library"))?;
+        let mut hidden = vec![];
+        for row in w.rows("projects").map_err(failure)? {
+            if row.get("unsavedNew").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
+            let open = self.sessions.values().any(|s| {
+                s.handle.project == id
+                    || matches!(&s.destination, Destination::Library(slot) if slot == id)
+            });
+            // One that can't be read stays as it is, and holds up no other.
+            let meta = w.store().read(&format!("projectMeta.{id}"));
+            if !open && meta.is_ok_and(|m| matches!(self.left_unsaved(id, m.as_ref()), Ok(false))) {
+                hidden.push(row);
+            }
+        }
+        Ok(hidden)
+    }
     /// [`ShellCall::Rename`].
     fn rename_closed(&mut self, project: &str, name: &str) -> Result<ShellReply, KernelFailure> {
         let name = name.trim();
@@ -1686,27 +1746,8 @@ impl Kernel {
         }
         // Work a session left without saving is replayed onto what the slot
         // holds; a rename would change that base, and the next open could
-        // not offer the work. A copy of another project keeps its journal
-        // under that project's id (PM-360). An older build's journal counts
-        // when it is newer than the slot, which only a load tells.
-        let journals = [
-            Some(project.to_owned()),
-            meta.as_ref()
-                .and_then(|m| m.get("copyOf")?.get("entry")?.as_str())
-                .map(str::to_owned),
-        ];
-        let unsaved = journals.iter().flatten().any(|id| {
-            self.project_dir(id)
-                .is_some_and(|dir| !crate::journal::sessions(&dir).is_empty())
-        }) || (store
-            .read(&format!("projectJournal.{project}"))
-            .map_err(failure)?
-            .is_some()
-            && store
-                .load(project)
-                .map_err(failure)?
-                .is_some_and(|p| p.journal_applied > 0));
-        if unsaved {
+        // not offer the work.
+        if self.left_unsaved(project, meta.as_ref())? {
             return Ok(ShellReply::HasUnsavedWork);
         }
         // Only the name in Home's row, kept in its place with its date: the
