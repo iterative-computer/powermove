@@ -241,14 +241,17 @@ impl Rate {
             return;
         }
         let size = f32::from(room.size);
-        let font = timecode_font(size, room.style.font_weight.0);
+        // The window's text is smoothed, which makes it a little heavier; a
+        // layer's isn't, so it takes the next weight to look the same beside it.
+        let font = timecode_font(size, room.style.font_weight.0 + 100.);
         let tall = font.ascender() - font.descender();
         // Another text may be a little wider than the one the room is for.
         let wide = f64::from(room.bounds.size.width) * 1.5;
         let frame = NSRect::new(
             NSPoint::new(
                 f64::from(room.bounds.right()) - wide,
-                height - f64::from(room.bounds.center().y) - tall / 2.,
+                // On a whole pixel, as the window's text is.
+                ((height - f64::from(room.bounds.center().y) - tall / 2.) * scale).ceil() / scale,
             ),
             NSSize::new(wide, tall),
         );
