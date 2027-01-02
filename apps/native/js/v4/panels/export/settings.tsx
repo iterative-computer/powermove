@@ -361,8 +361,8 @@ export function Settings({ model, watch }: { model: ExportModel; watch: Watch })
   const more = [
     cpu ? null : openH264,
     shows(o, "colorTag") && !hdr ? select("colorTag", colorTags) : null,
-    // HLG HEVC carries the metadata.
-    hdr && o.format === "mp4" && o.dynamicRange === "hlg"
+    // HLG HEVC carries the metadata, which only a Mac writes.
+    !s.system && hdr && o.format === "mp4" && o.dynamicRange === "hlg"
       ? toggle("dolbyVision")
       : null,
     shows(o, "timecode") ? (
