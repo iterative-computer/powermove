@@ -1,7 +1,9 @@
 //! A hardware decode session the system invalidates (a GPU reset, sleep
 //! and wake) does not take the clip down with it: the next frame decodes,
 //! through a new session, and a stream with a software decoder falls back
-//! to it when hardware stays unavailable.
+//! to it when hardware stays unavailable. Without VideoToolbox every session
+//! decodes on the processor: there is nothing to take away, and a clip goes on
+//! as if nothing had happened.
 
 mod common;
 
@@ -9,6 +11,10 @@ use common::*;
 use pm_media::decode::Backend;
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::decode::DecodePurpose;
+
+const MAC: bool = cfg!(target_os = "macos");
+/// Who decodes H.264, HEVC and ProRes here.
+const FIRST: Backend = if MAC { Backend::VideoToolbox } else { Backend::Ffmpeg };
 
 #[test]
 fn an_invalidated_hardware_session_is_replaced() {
@@ -29,9 +35,9 @@ fn an_invalidated_hardware_session_is_replaced() {
                     .to_vec()
             };
             let mut session = service.session(&source, 2, purpose).unwrap();
-            assert_eq!(session.info().backend, Backend::VideoToolbox, "{file}");
+            assert_eq!(session.info().backend, FIRST, "{file}");
             session.frame(0).unwrap();
-            assert!(session.invalidate_hardware());
+            assert_eq!(session.invalidate_hardware(), MAC);
             // The very next frame, and the session after it goes back to
             // the pool and comes out again.
             assert_eq!(
@@ -69,15 +75,17 @@ fn a_replacement_takes_the_failed_sessions_hardware() {
         std::sync::Arc::new(pm_media::decode::arbiter::LocalArbiter::new(1, &[])),
     );
     let mut session = service.session(&source, 1, DecodePurpose::Display).unwrap();
-    assert_eq!(session.info().backend, Backend::VideoToolbox);
+    assert_eq!(session.info().backend, FIRST);
     session.frame(0).unwrap();
-    assert!(session.invalidate_hardware());
+    assert_eq!(session.invalidate_hardware(), MAC);
     session.frame(frames / 2).unwrap();
-    assert_eq!(session.info().backend, Backend::VideoToolbox);
+    assert_eq!((session.info().backend, session.info().hardware), (FIRST, MAC));
 }
 
 /// A recovery that cannot open any decoder is not tried again on every
 /// later request: the failed session stays, marked, and its errors stand.
+/// A session on the processor never fails this way: it reads on from the file
+/// it holds, and no recovery is tried.
 #[test]
 fn a_failed_recovery_is_not_repeated() {
     let dir = tempfile::tempdir().unwrap();
@@ -94,12 +102,12 @@ fn a_failed_recovery_is_not_repeated() {
     session.frame(0).unwrap();
     // No decoder can open the file any more.
     std::fs::remove_file(&path).unwrap();
-    assert!(session.invalidate_hardware());
-    assert!(session.frame(frames / 2).is_err());
+    assert_eq!(session.invalidate_hardware(), MAC);
+    assert_eq!(session.frame(frames / 2).is_err(), MAC);
     let tried = service.recovery_opens();
-    assert!(tried > 0);
+    assert_eq!(tried > 0, MAC);
     for n in [frames / 2 + 1, frames - 1, 1] {
-        assert!(session.frame(n).is_err());
+        assert_eq!(session.frame(n).is_err(), MAC);
     }
     assert_eq!(service.recovery_opens(), tried);
 }

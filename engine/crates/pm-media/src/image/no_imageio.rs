@@ -248,10 +248,21 @@ fn pack<T: Copy>(frame: &DecodedFrame, opaque: T, read: impl Fn(&[u8]) -> T) -> 
 }
 
 pub fn has_gain_map(path: &Path) -> Result<bool> {
-    // A JPEG with MPF is not necessarily a gain map. The parser below
-    // only handles the item table in HEIF containers.
     let mut header = [0; 12];
     let n = File::open(path)?.read(&mut header)?;
+    if header.starts_with(&[0xff, 0xd8]) {
+        // Not every second picture of a JPEG is a gain map: one names itself
+        // as ISO 21496-1, Adobe and Google, or Apple do.
+        let file = std::fs::read(path)?;
+        let names: [&[u8]; 3] = [
+            b"urn:iso:std:iso:ts:21496:-1",
+            b"http://ns.adobe.com/hdr-gain-map/",
+            b"urn:com:apple:photo:2020:aux:hdrgainmap",
+        ];
+        return Ok(names
+            .iter()
+            .any(|name| file.windows(name.len()).any(|w| w == *name)));
+    }
     if header[..n].get(4..8) != Some(b"ftyp") {
         return Ok(false);
     }

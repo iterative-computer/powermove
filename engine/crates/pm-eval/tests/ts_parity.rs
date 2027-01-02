@@ -530,6 +530,18 @@ fn run_comp(doc: &Document, case_list: &[Value], stats: &mut Stats, form: &str) 
                 };
                 let got = if op == "ev" {
                     ev.ev(&cx, Some(layer), &key, t)
+                } else if key.as_bytes() == b"m.color" {
+                    // The reference held a material's color from key to key.
+                    // It mixes now, as `c.color` always has.
+                    let mut under = |key: &str| {
+                        let key = JsString::from(key);
+                        ev.ev_p(&cx, Some(layer), read, t, &key)
+                    };
+                    let (got, mixed) = (under("m.color"), under("c.color"));
+                    if format!("{got:?}") != format!("{mixed:?}") {
+                        stats.fail(what(&format!("m.color at {t}: got {got:?}, want {mixed:?}")));
+                    }
+                    under("m.held")
                 } else {
                     ev.ev_p(&cx, Some(layer), read, t, &key)
                 };
