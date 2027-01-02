@@ -182,6 +182,8 @@ export interface SpeechModel {
   error?: string;
   /** The model transcription runs on now. */
   inUse?: boolean;
+  /** It does something else, so Cloud | Local is nothing to it. */
+  always?: boolean;
   recommended?: boolean;
   /** Another app on this Mac has it (Handy, Hex): Download clones that copy. */
   foundIn?: string;

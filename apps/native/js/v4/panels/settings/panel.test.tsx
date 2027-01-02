@@ -940,6 +940,20 @@ test.each<[SpeechModel["state"], Partial<SpeechModel>, string[]]>([
   });
   expect(lines).toEqual(page("Transcription", 'Group "Models"', ...row));
 });
+test("under Cloud only the models that transcribe are out of use", async () => {
+  const one = { size: "Fixture size", state: "available" as const };
+  const { lines } = await show("transcription", {
+    speechLocal: false,
+    speech: [
+      { ...one, id: "m", name: "Fixture speech" },
+      { ...one, id: "s", name: "Fixture subjects", always: true },
+    ],
+  });
+  expect(lines.filter((line) => line.startsWith('Button "Download"'))).toEqual([
+    'Button "Download" disabled',
+    'Button "Download"',
+  ]);
+});
 const speech = (state: SpeechModel["state"]): Partial<Publication> => ({
   speech: [{ id: "m", name: "Speech", size: "1 GB", state }],
 });

@@ -64,6 +64,11 @@ impl Model {
     pub fn is_aligner(&self) -> bool {
         self.family == "aligner"
     }
+    /// The others only share the store's downloads: the aligner, and what
+    /// finds the subject of a picture.
+    pub fn transcribes(&self) -> bool {
+        !matches!(self.family.as_str(), "aligner" | "subject")
+    }
 }
 /// Main's catalog (`catalog.ts`), extracted by running it: pinned Hugging Face
 /// revisions and their SHA-256.
@@ -86,6 +91,18 @@ pub fn aligner() -> Model {
     serde_json::from_str::<Catalog>(include_str!("../catalog-main.json"))
         .expect("pinned catalog")
         .aligner
+}
+/// What finds the subject of a picture ([`crate::subject`]): its author's own
+/// file at a pinned revision, downloaded like a speech model.
+#[cfg(not(target_os = "macos"))]
+pub fn subject() -> Model {
+    #[derive(Deserialize)]
+    struct Catalog {
+        subject: Model,
+    }
+    serde_json::from_str::<Catalog>(include_str!("../catalog-main.json"))
+        .expect("pinned catalog")
+        .subject
 }
 /// Every speech model and then the aligner: what the app's store holds.
 pub fn catalog_with_aligner() -> Vec<Model> {
@@ -309,7 +326,7 @@ impl Store {
         if state
             .active
             .as_ref()
-            .is_some_and(|id| store.model(id).is_ok_and(Model::is_aligner))
+            .is_some_and(|id| store.model(id).is_ok_and(|m| !m.transcribes()))
         {
             state.active = None;
         }
@@ -318,7 +335,7 @@ impl Store {
             state.active = store
                 .models
                 .iter()
-                .find(|m| !m.is_aligner() && state.ready.contains(&m.id))
+                .find(|m| m.transcribes() && state.ready.contains(&m.id))
                 .map(|m| m.id.clone());
         }
         state.migration = match &settings["modelMigration"] {
@@ -543,8 +560,8 @@ impl Store {
                     "languages":m.languages,"languageCodes":m.language_codes,"speed":m.speed,
                     "accuracy":m.accuracy,"recommended":m.recommended,"wordTimestamps":m.word_timestamps,
                     "timing":m.timing,"detectsLanguage":m.detects_language,"featured":m.featured,"state":"absent"});
-                if m.is_aligner() {
-                    info["role"] = json!("aligner");
+                if !m.transcribes() {
+                    info["role"] = json!(m.family);
                 }
                 if state.ready.contains(&m.id) {
                     storage += size;
@@ -607,7 +624,7 @@ impl Store {
         let model = self
             .models
             .iter()
-            .filter(|m| !m.is_aligner() && state.ready.contains(&m.id))
+            .filter(|m| m.transcribes() && state.ready.contains(&m.id))
             .find(|m| m.word_timestamps && (!words || m.timing == "word"))?
             .clone();
         let dir = self.model_dir(&model.id);
@@ -615,7 +632,15 @@ impl Store {
     }
     /// The aligner's weights, once downloaded and checked.
     pub fn aligner_file(&self) -> Option<PathBuf> {
-        let model = self.models.iter().find(|m| m.is_aligner())?;
+        self.helper_file("aligner")
+    }
+    /// The weights that find the subject of a picture, likewise.
+    #[cfg(not(target_os = "macos"))]
+    pub fn subject_file(&self) -> Option<PathBuf> {
+        self.helper_file("subject")
+    }
+    fn helper_file(&self, family: &str) -> Option<PathBuf> {
+        let model = self.models.iter().find(|m| m.family == family)?;
         self.state.lock().unwrap().ready.contains(&model.id).then(|| {
             self.model_dir(&model.id).join(&model.files[0].name)
         })
@@ -711,14 +736,14 @@ impl Store {
         state.active = self
             .models
             .iter()
-            .find(|m| !m.is_aligner() && state.ready.contains(&m.id))
+            .find(|m| m.transcribes() && state.ready.contains(&m.id))
             .map(|m| m.id.clone());
         state.chosen = false;
         state.settings_error = self.persist(state, |_| {}).err();
     }
     pub fn set_active(&self, id: &str) -> Result<(), String> {
-        if self.model(id)?.is_aligner() {
-            return Err("The aligner times words; choose a speech model to use.".into());
+        if !self.model(id)?.transcribes() {
+            return Err("This model doesn’t transcribe; choose a speech model to use.".into());
         }
         let mut state = self.state.lock().unwrap();
         if !state.ready.contains(id) {
@@ -800,7 +825,7 @@ impl Store {
             .spawn(move || {
                 let outcome = store.fetch(&model, &received, &cancel);
                 #[cfg(target_os = "linux")]
-                let installed = outcome.is_ok();
+                let installed = outcome.is_ok() && model.family != "subject";
                 let mut state = store.state.lock().unwrap();
                 state.downloads.remove(&model.id);
                 let mut next = None;
@@ -814,7 +839,7 @@ impl Store {
                         store.reselect(&mut state);
                         // Registered under the same lock, so a queue waiting
                         // on this model sees the aligner arriving too.
-                        if !model.is_aligner()
+                        if model.transcribes()
                             && let Some(aligner) = store.aligner_wanted(&state)
                         {
                             let (received, cancel) = Self::begin(&mut state, &aligner.id);
@@ -1322,6 +1347,35 @@ mod tests {
         assert!(models.iter().all(|m| !m.is_aligner()));
         assert!(aligner().is_aligner());
         assert_eq!(aligner().files[0].size, 377_607_901);
+    }
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn what_finds_a_subject_is_never_taken_for_a_speech_model() {
+        let file = &subject().files[0];
+        assert!(file.url.contains("/resolve/") && !file.url.contains("/resolve/main/"));
+        assert_eq!(file.sha256.len(), 64);
+        let root = scratch("subject");
+        let mut subject = fixture(&root, &[5u8; 20_000]);
+        subject.id = self::subject().id;
+        subject.family = "subject".into();
+        let store = Store::open(
+            &root.join("models"),
+            vec![subject.clone(), Model { files: vec![], ..aligner() }],
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        assert_eq!(store.subject_file(), None);
+        store.download(&subject.id).unwrap();
+        wait(&store, &subject.id);
+        let status = store.status();
+        assert_eq!((&status["models"][0]["state"], &status["models"][0]["role"]), (&json!("ready"), &json!("subject")));
+        assert!(store.subject_file().is_some_and(|f| f.is_file()));
+        assert!(store.active().is_none() && store.model_for(false).is_none());
+        assert!(store.set_active(&subject.id).is_err());
+        assert!(!store.aligner_arriving(), "it brings no aligner");
+        store.remove(&subject.id).unwrap();
+        assert_eq!(store.subject_file(), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
     /// The catalogue model `id`, fetched from a local file of `bytes`.
     fn local(dir: &Path, id: &str, bytes: &[u8]) -> Model {

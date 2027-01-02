@@ -495,10 +495,9 @@ function SpeechRow({
     void model.perform({ type: "speech", id: item.id, action });
   };
   // The models serve only while Local is chosen: greyed out under Cloud.
+  const muted = model.publication.speechLocal === false && !item.always;
   const disabled =
-    !model.services ||
-    model.pending.has(item.id) ||
-    model.publication.speechLocal === false;
+    !model.services || model.pending.has(item.id) || muted;
   // The drawn form gives extra children of a row its full width. An
   // installation hint beside Retry would squeeze the model name away.
   const error = item.state === "error" && (
@@ -522,7 +521,7 @@ function SpeechRow({
             : item.name
         }
         detail={item.size}
-        muted={model.publication.speechLocal === false}
+        muted={muted}
       />
       <div metadata={{ settingsLayout: "line" }}>
         {item.state === "available" && (

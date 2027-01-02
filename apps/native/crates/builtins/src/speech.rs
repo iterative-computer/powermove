@@ -301,16 +301,19 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
                 );
             }
             let aligner = m["role"] == "aligner";
-            if aligner && state != "downloading" {
-                detail = format!(
-                    "{} · Times every model’s words to the sound",
-                    format_bytes(m["size"].as_u64().unwrap_or(0))
-                );
+            let subject = m["role"] == "subject";
+            if (aligner || subject) && state != "downloading" {
+                let does = if aligner { "Times every model’s words to the sound" } else { "Finds what Cut Out Subject keeps" };
+                detail = format!("{} · {does}", format_bytes(m["size"].as_u64().unwrap_or(0)));
             }
-            // The aligner works for every model once it is here: nothing to choose.
+            // Neither is chosen: the aligner works for every model once it is here.
             let mut row = json!({"id":m["id"],"name":m["name"],"size":detail,"state":state,
-                "inUse": (active.is_some() && m["id"].as_str() == active) || (aligner && state == "installed"),
+                "inUse": (active.is_some() && m["id"].as_str() == active) || ((aligner || subject) && state == "installed"),
                 "recommended": m["recommended"] == true || aligner});
+            if subject {
+                // Wherever transcription runs.
+                row["always"] = json!(true);
+            }
             if let Some(p) = m["progress"].as_f64() {
                 row["progress"] = json!(p);
             }
@@ -574,9 +577,13 @@ mod tests {
     fn the_aligner_row_has_nothing_to_choose_and_the_cloud_is_off_and_labelled() {
         let status = json!({"activeModelId":"a","language":"auto","storageBytes":1u64,"cloud":false,"models":[
             {"id":"a","name":"A","size":731_000_000u64,"languages":"en","languageCodes":["en"],"wordTimestamps":true,"state":"ready"},
-            {"id":"w","name":"Word Timing Aligner","size":377_607_901u64,"languages":"en","wordTimestamps":true,"state":"ready","role":"aligner"}
+            {"id":"w","name":"Word Timing Aligner","size":377_607_901u64,"languages":"en","wordTimestamps":true,"state":"ready","role":"aligner"},
+            {"id":"s","name":"Subject Finder","size":444_473_596u64,"languages":"multi","wordTimestamps":false,"state":"ready","role":"subject"}
         ]});
         let rows = models(&status);
+        let subject = rows.iter().find(|r| r["id"] == "s").unwrap();
+        assert_eq!((&subject["inUse"], &subject["always"]), (&json!(true), &json!(true)));
+        assert_eq!(subject["size"], "444 MB · Finds what Cut Out Subject keeps");
         let aligner = rows.iter().find(|r| r["id"] == "w").unwrap();
         assert_eq!(aligner["inUse"], true, "no Use button: it serves every model");
         assert_eq!(aligner["size"], "378 MB · Times every model’s words to the sound");
