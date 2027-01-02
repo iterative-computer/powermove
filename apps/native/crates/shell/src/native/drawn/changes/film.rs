@@ -166,8 +166,13 @@ impl Bar {
             window.paint_quad(PaintQuad::new(body).background(ramp).corner_radii(round(0.)).border_widths(px(0.5)).border_color(kit::ink(material.ring.0, material.ring.1 * there)));
         }
         let head = (f64::from(self.at.get()) * LONG).clamp(HEAD / 2., LONG - HEAD / 2.);
-        // The timeline's own.
-        window.paint_quad(PaintQuad::new(place([head - HEAD / 2., head + HEAD / 2.], HIGH)).background(rgb(t.colors.accent)).corner_radii(px(HEAD as f32 / 2.)));
+        // The timeline's own, on whole pixels: it would change its width from picture to picture otherwise.
+        let scale = window.scale_factor();
+        let whole = |n: f32| (n * scale).round() / scale;
+        let mut stands = place([head - HEAD / 2., head + HEAD / 2.], HIGH);
+        stands.origin.x = px(whole(f32::from(stands.origin.x)));
+        stands.size.width = px(whole(HEAD as f32));
+        window.paint_quad(PaintQuad::new(stands).background(rgb(t.colors.accent)).corner_radii(stands.size.width / 2.));
     }
 }
 
