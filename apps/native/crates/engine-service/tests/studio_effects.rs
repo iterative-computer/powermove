@@ -270,7 +270,7 @@ fn a_neutral_effect_leaves_the_viewers_soft_edges_alone() {
     let ball = json!({"primitive":"sphere","parameters":{"radius":0.45,"segments":48}});
     let smoke = json!({"code":"volume(p=>2,{box:[[-.5,-.5,-.3],[.5,.5,.3]],n:8,color:#fff})"});
     let mut worst = Vec::new();
-    for case in ["shadow", "glass", "smoke", "three"] {
+    for case in ["floor", "catcher", "glass", "smoke", "three"] {
         let mut root = scene();
         match case {
             "glass" => layers(&mut root).push(object("front", ball.clone(), json!({"color":"#FFFFFF","roughness":0.02,"transmission":1}), [0.3, 0.2, 0.9])),
@@ -278,6 +278,12 @@ fn a_neutral_effect_leaves_the_viewers_soft_edges_alone() {
             "three" => {
                 layers(&mut root).push(object("left", cube.clone(), json!({"color":"#D02020"}), [-0.5, 0.3, 0.9]));
                 layers(&mut root).push(object("right", cube.clone(), json!({"color":"#2040D0"}), [0.4, 0.5, 0.7]));
+            }
+            // The shadow falls on the background.
+            "catcher" => {
+                layers(&mut root).retain(|l| l["name"] != "Floor");
+                let camera = layers(&mut root).iter_mut().find(|l| l["name"] == "Camera").unwrap();
+                camera["d"]["data"]["environment"]["shadowCatcher"] = json!(true);
             }
             _ => {}
         }
