@@ -399,16 +399,15 @@ impl Source<'_> {
             if hevc { "hevc" } else { "h264" },
             u8::from(self.ycc.full),
         );
-        let (stream, out) = (dir.join(format!("{}.stream.mp4", self.name)), dir.join(self.name));
-        let copy = ["-c", "copy"];
-        // First the stream's tags, without a box that still says the old
-        // ones; then a box that says what the stream does.
+        let (stream, out) = (dir.join(format!("{}.stream.ts", self.name)), dir.join(self.name));
+        // First the stream's tags, in a file without a colour box, which
+        // would still say the old ones; then a box that says what the
+        // stream does.
         for (from, to, more) in [
-            (&plain, &stream, &["-bsf:v", &tag, "-movflags", "-write_colr"][..]),
+            (&plain, &stream, &["-bsf:v", &tag][..]),
             (&stream, &out, &[][..]),
         ] {
-            let mut args = vec!["-v", "error", "-y", "-i", from.to_str().unwrap()];
-            args.extend(copy);
+            let mut args = vec!["-v", "error", "-y", "-i", from.to_str().unwrap(), "-c", "copy"];
             args.extend(more);
             args.push(to.to_str().unwrap());
             run("ffmpeg", &args);
