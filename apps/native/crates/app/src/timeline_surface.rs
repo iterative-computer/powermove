@@ -9636,6 +9636,30 @@ mod review_tests {
         }
         s.surface.read_with(&s.vcx, |t, _| assert_eq!(last(t), room.bottom()));
     }
+    /// Too wide for the tracks of a narrow timeline, it stands over the names
+    /// and not past the edge.
+    #[gpui::test]
+    fn the_change_bar_stays_in_a_narrow_timeline(cx: &mut TestAppContext) {
+        use pm_panel_timeline::changes::{Mark, Review, Treatment};
+        for (room, column) in [(554., 380.), (465., 380.), (900., 190.)] {
+            let mut s = crate::timeline_tests::stage(cx, 2);
+            s.vcx.simulate_resize(gpui::size(gpui::px(room), gpui::px(400.)));
+            s.idle(cx);
+            let marks = vec![Mark { layer: "l1".into(), treatment: Treatment::Changed, lines: vec![], by: None }];
+            s.surface.update(&mut s.vcx, |t, cx| {
+                t.view.layer_column = column;
+                t.set_review(Arc::new(Review { marks, ..Default::default() }), [("l1".to_string(), 0.)].into(), cx)
+            });
+            s.idle(cx);
+            s.surface.read_with(&s.vcx, |t, _| {
+                let (bar, _) = t.covers().expect("the bar is drawn");
+                let (left, right) = (t.bounds.left(), t.bounds.right());
+                assert!(bar.left() >= left && bar.right() <= right, "{bar:?} in {left:?}..{right:?}");
+                let names = left + gpui::px(t.view.layer_column as f32);
+                assert!(room < 900. || bar.left() >= names, "{bar:?} over the names, {names:?}");
+            });
+        }
+    }
     #[gpui::test]
     fn layer_marks_expire_independently_without_dismissing_cuts(cx: &mut TestAppContext) {
         use pm_panel_timeline::changes::{Ghost, Mark, Review, Treatment};
@@ -9704,6 +9728,8 @@ mod review_tests {
 /// What the change bar's last button says of a pull that is pushed.
 const UNDO_SENT: &str = "Undo on This Mac";
 
+/// Tracks narrower than this can't hold the change bar and what it says.
+const BAR_ROOM: f64 = 400.;
 /// What the change bar's place depends on.
 #[derive(PartialEq)]
 struct BarRoom {
@@ -10354,7 +10380,8 @@ impl TimelineSurface {
         // Rows that came since may need no room, or none that helps.
         self.lift = None;
         let edge = self.tokens.space.md as f64;
-        let middle = (w - column - width) / 2.;
+        // Too wide for the tracks it ends with them, and begins over the names.
+        let middle = ((w - column - width) / 2.).min(w - column - edge - width);
         self.ensure_frame(cx);
         let Some(frame) = self.frame.clone() else { return middle };
         let across = [column + edge, w - edge];
@@ -10477,7 +10504,9 @@ impl TimelineSurface {
             }
             let bar = self.glass_bar.as_ref()?.0.clone();
             let (ground, quiet) = (self.tokens.colors.panel, self.tokens.colors.secondary);
-            let within = f32::from(self.bounds.size.width) as f64 - self.view.layer_column - 2. * self.tokens.space.md as f64;
+            let room = f32::from(self.bounds.size.width) as f64 - 2. * self.tokens.space.md as f64;
+            // Where the tracks are narrower it has all of the timeline's width.
+            let within = if room - self.view.layer_column < BAR_ROOM { room } else { room - self.view.layer_column };
             bar.update(cx, |b, _| {
                 b.set_ground(ground);
                 if !going {
@@ -10515,6 +10544,8 @@ impl TimelineSurface {
                     .absolute()
                     .left(px((self.view.layer_column + left) as f32 - margin))
                     .bottom(px(bottom - rise))
+                    // Over the names, they don't feel the pointer through it.
+                    .when(left < 0., |d| d.occlude())
                     .child(div().relative().child(bar).children((!going).then(|| self.drawn_at(&self.change_bar_at))))
                     .into_any_element(),
             );
