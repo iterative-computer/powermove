@@ -19,6 +19,10 @@ kind=mime/packages/$app.xml
 # What the system asks the person before Powermove shares or spends for them.
 # It reads such questions only from its own folder.
 questions=polkit-1/actions/$app.policy
+# Ubuntu's own AppArmor profile for bubblewrap, which keeps what Codex's commands
+# write in the project and a visual reply's page in its window. Ubuntu 24.04
+# stops bubblewrap without it and doesn't load it by itself; later ones do.
+guard=bwrap-userns-restrict
 
 # The desktop's own lists of programs and kinds of files. One that hasn't
 # got the program for a list doesn't read that list either.
@@ -58,12 +62,34 @@ remove() {
     [ ! -d "$profile" ] || printf 'Your projects and settings are still in %s\n' "$profile"
 }
 
+# One command for all that takes the computer's password, which is asked for once.
+once=
+also() { once="$once${once:+ && }sudo $1"; }
+# Whether an agent's commands can be kept to the project here.
+stands() { bwrap --unshare-user --unshare-net --ro-bind / / true 2>/dev/null; }
 # What the app takes from the system (control) and this one hasn't got.
 missing() {
     if ! cmp -s "$root/share/$questions" "/usr/share/$questions"; then
-        echo "To share projects, let the system ask for your password when Powermove needs your approval:" >&2
-        printf "  sudo install -Dm644 '%s' /usr/share/%s\n" "$(printf '%s' "$root/share/$questions" | sed "s/'/'\\\\''/g")" "$questions" >&2
+        echo "To share projects, the system has to know what Powermove asks your password for." >&2
+        also "install -Dm644 '$(printf '%s' "$root/share/$questions" | sed "s/'/'\\\\''/g")' /usr/share/$questions"
     fi
+    if stands; then
+        :
+    elif [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+        echo "To let Codex run commands in your project, and to show an agent's visual replies, the system has to load its own AppArmor profile for bubblewrap." >&2
+        extra=/usr/share/apparmor/extra-profiles/$guard packages=
+        command -v bwrap >/dev/null || packages="$packages bubblewrap"
+        command -v socat >/dev/null || packages="$packages socat"
+        [ -e "/etc/apparmor.d/$guard" ] || [ -e "$extra" ] || packages="$packages apparmor-profiles"
+        [ -z "$packages" ] || also "apt-get install$packages"
+        [ -e "/etc/apparmor.d/$guard" ] || also "install -m644 $extra /etc/apparmor.d/"
+        also "apparmor_parser -r /etc/apparmor.d/$guard"
+    elif ! command -v bwrap >/dev/null; then
+        echo "Install bubblewrap and socat: Codex and Claude Code need them to run commands in your project." >&2
+    else
+        echo "This system doesn't let bubblewrap make a sandbox, so Codex and Claude Code can't run commands in your project." >&2
+    fi
+    [ -z "$once" ] || printf 'Run this once:\n  %s\n' "$once" >&2
     [ -x /usr/bin/curl ] || echo "Install curl: Powermove gets agents and speech models with it." >&2
     for list in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
         /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem; do

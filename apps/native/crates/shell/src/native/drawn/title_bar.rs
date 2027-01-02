@@ -160,6 +160,31 @@ struct Stop {
     menu: Vec<MenuEntry>,
 }
 
+/// Where the toolbar's controls stand. The host has it too: it is asked while
+/// the app is in use, when nobody may read the bar itself.
+#[derive(Clone, Default)]
+pub(super) struct Standing {
+    places: Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>,
+    /// The toolbar's items and the controls each is made of.
+    shown: Rc<RefCell<Vec<(String, Vec<String>)>>>,
+}
+
+impl Standing {
+    /// The items by their own names.
+    pub fn items(&self) -> Vec<(String, Bounds<Pixels>)> {
+        let places = self.places.borrow();
+        self.shown
+            .borrow()
+            .iter()
+            .filter_map(|(id, controls)| {
+                let mut all = controls.iter().filter_map(|control| places.get(control.as_str()));
+                let first = *all.next()?;
+                Some((id.clone(), all.fold(first, |whole, one| whole.union(one))))
+            })
+            .collect()
+    }
+}
+
 pub(super) struct Chrome {
     pub host: Weak<RefCell<Host>>,
     pub motion: Motion<u64>,
@@ -169,11 +194,9 @@ pub(super) struct Chrome {
     last: Option<SharedString>,
     /// The control whose menu is open.
     open: Option<SharedString>,
-    places: Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>,
-    /// The same of the frame before, for who asks while this one is laid out.
+    standing: Standing,
+    /// The places of the frame before, for who asks while this one is laid out.
     were: HashMap<SharedString, Bounds<Pixels>>,
-    /// The toolbar's items and the controls each is made of.
-    shown: Vec<(String, Vec<String>)>,
     /// The left button is down on the bar itself: moving, it takes the window.
     held: bool,
     /// Turns the rings whose share is unknown.
@@ -190,7 +213,7 @@ pub(super) struct Chrome {
 }
 
 impl Chrome {
-    pub fn new(host: Weak<RefCell<Host>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(host: Weak<RefCell<Host>>, standing: Standing, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
         Self {
             host,
@@ -199,9 +222,8 @@ impl Chrome {
             handles: HashMap::new(),
             last: None,
             open: None,
-            places: Rc::default(),
+            standing,
             were: HashMap::new(),
-            shown: vec![],
             held: false,
             turning: None,
             turns: false,
@@ -320,25 +342,13 @@ impl Chrome {
 
     /// Where a control was last drawn.
     pub fn place(&self, id: &str) -> Option<Bounds<Pixels>> {
-        let places = self.places.borrow();
+        let places = self.standing.places.borrow();
         if places.is_empty() { &self.were } else { &*places }.get(id).copied()
-    }
-    /// Where the toolbar's items stand, by their own names.
-    pub fn items(&self) -> Vec<(String, Bounds<Pixels>)> {
-        let places = self.places.borrow();
-        self.shown
-            .iter()
-            .filter_map(|(id, controls)| {
-                let mut all = controls.iter().filter_map(|control| places.get(control.as_str()));
-                let first = *all.next()?;
-                Some((id.clone(), all.fold(first, |whole, one| whole.union(one))))
-            })
-            .collect()
     }
     /// Remembers where `d` is drawn, for the menu under it and for whoever
     /// asks what stands where.
     pub fn placed(&self, d: Stateful<Div>, id: &SharedString) -> Stateful<Div> {
-        let (places, id) = (self.places.clone(), id.clone());
+        let (places, id) = (self.standing.places.clone(), id.clone());
         d.child(
             canvas(move |bounds, _, _| { places.borrow_mut().insert(id, bounds); }, |_, _, _, _| {})
                 .absolute()
@@ -809,7 +819,7 @@ impl Render for Chrome {
             .with_controls(&host.controls);
         self.stops.clear();
         self.turns = false;
-        let places = self.places.take();
+        let places = self.standing.places.take();
         if !places.is_empty() {
             self.were = places;
         }
@@ -861,7 +871,7 @@ impl Render for Chrome {
             bar.zones(&Around { aside: host.aside(), menu: state.as_ref(), now: super::now() })
         };
         let (zones, away) = self.fold(zones, to - x - TITLE_MIN - 2. * CLEAR, &t, window);
-        self.shown = [&zones.leading, &zones.center, &zones.trailing]
+        let shown = [&zones.leading, &zones.center, &zones.trailing]
             .into_iter()
             .flatten()
             .filter_map(|item| match item {
@@ -875,6 +885,7 @@ impl Render for Chrome {
                 format!("shell.toolbar.tab.{}", host.number()),
             ])])
             .collect();
+        self.standing.shown.replace(shown);
         let split = zones.leading.iter().position(|item| *item == Item::Title).unwrap_or(0);
         let mut after: Vec<Item> = zones.leading;
         let before: Vec<Item> = after.drain(..split).collect();

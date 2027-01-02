@@ -9,6 +9,11 @@
 mod curl;
 pub use curl::{MissingCurl, curl};
 
+#[cfg(target_os = "linux")]
+mod landlock;
+#[cfg(target_os = "linux")]
+pub use landlock::Landlock;
+
 mod folders;
 pub mod words;
 pub use folders::{Folders, folders, folders_in};

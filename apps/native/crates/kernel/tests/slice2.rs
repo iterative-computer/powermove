@@ -6128,9 +6128,10 @@ fn a_file_restored_from_a_backup_is_offered_its_unsaved_work() {
     saved_file(&native, &file);
     let backup = fs::read(&file).unwrap();
     crash_with_edit(&native, "A", &file, 20.0);
-    fs::remove_file(&file).unwrap();
+    // Written before the other goes: Linux gives a freed file's number to the next.
     let restored = dir.path("cut restored.pmv");
     fs::write(&restored, &backup).unwrap();
+    fs::remove_file(&file).unwrap();
     let journal = native.join("journals/A");
     let left = tree(&journal);
     let mut k = kernel(&native);

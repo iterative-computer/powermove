@@ -32,10 +32,11 @@ const TRIAL: &str = ".trial";
 pub const PUT_BACK: &str = "--put-back";
 const LAUNCHER: &str = "bin/powermove-native";
 /// What the app's program is started with when it isn't the app: an agent's
-/// tools, a request's drawing, tools over a socket, and a job (an export, or
-/// the one kept ready for the next look) of an app or one of these. The
-/// launcher has the same list.
-const HELPERS: [&str; 4] = ["--powermove-mcp", "--draw-request", "--listen", "--engine-job"];
+/// tools, a request's drawing, tools over a socket, a job (an export, or the
+/// one kept ready for the next look) of an app or one of these, and the sandbox
+/// of an agent's command. The launcher has the same list.
+const HELPERS: [&str; 5] =
+    ["--powermove-mcp", "--draw-request", "--listen", "--engine-job", "--sandboxed-command"];
 
 /// Why this folder can't be replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

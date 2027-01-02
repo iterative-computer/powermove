@@ -263,11 +263,13 @@ pub fn program() -> std::io::Result<PathBuf> {
         program
     })
 }
+#[cfg(target_os = "linux")]
+pub(crate) const LAUNCHERS: [&str; 3] = ["LD_LIBRARY_PATH", "FONTCONFIG_FILE", "XKB_CONFIG_ROOT"];
 /// Takes out what the Linux package's launcher (in `bin`) set for the app
 /// alone: an agent, and every program it runs, has this system's libraries.
 #[cfg(target_os = "linux")]
-fn without_launchers(vars: &mut BTreeMap<String, String>, bin: &Path) {
-    for name in ["LD_LIBRARY_PATH", "FONTCONFIG_FILE", "XKB_CONFIG_ROOT"] {
+pub(crate) fn without_launchers(vars: &mut BTreeMap<String, String>, bin: &Path) {
+    for name in LAUNCHERS {
         let Some(value) = vars.get_mut(name) else {
             continue;
         };
@@ -787,6 +789,7 @@ pub fn launch_prepared(
     let prompt = prepare(&request.prompt);
     request.prompt = prompt;
     let authority = Authority::new(request.access, request.approval, request.computer_consent)?;
+    sandbox_stands(environment, &request)?;
     if !keep_process
         || request.access.confined()
         || !matches!(request.provider, Provider::Chatgpt | Provider::Claude)
@@ -1257,14 +1260,62 @@ fn codex_spec(env: &Environment, request: &Request) -> Result<ProcessSpec, Strin
     let executable = env
         .binary(Runtime::Codex)
         .ok_or_else(|| missing("ChatGPT"))?;
-    Ok(ProcessSpec {
+    let spec = ProcessSpec {
         executable,
         args: vec!["app-server".into()],
         cwd: request.workspace.clone(),
         env: env.codex_vars()?,
-    })
+    };
+    #[cfg(target_os = "linux")]
+    if makes_sandbox(env, request) {
+        let mut spec = spec;
+        crate::reach::bubblewrap(&mut spec.env, &env.executable)?;
+        return Ok(spec);
+    }
+    Ok(spec)
+}
+/// Whether the agent keeps this run's commands to the project with a sandbox
+/// of its own. A test's stand-in makes none, and runs where the system lets no one.
+#[cfg(target_os = "linux")]
+fn makes_sandbox(env: &Environment, request: &Request) -> bool {
+    request.access == Access::Project
+        && matches!(request.provider, Provider::Chatgpt | Provider::Claude)
+        && !(cfg!(debug_assertions) && env.vars.contains_key("PM_AGENT_FAKE_SANDBOX"))
 }
 
+/// The refusal of a Project run whose agent can't keep its commands to the
+/// project on this system. It never gets as far as a command that fails.
+fn sandbox_stands(env: &Environment, request: &Request) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if makes_sandbox(env, request) {
+        return crate::reach::ready(request.provider, &env.vars, &env.executable);
+    }
+    let _ = (env, request);
+    Ok(())
+}
+/// What Codex's configuration closes for a Project run besides (`reach`).
+pub(crate) fn closed(request: &Request, spec: &ProcessSpec) -> serde_json::Map<String, Value> {
+    #[cfg(target_os = "linux")]
+    if request.access == Access::Project
+        && let Value::Object(closed) = crate::reach::codex(&spec.env)
+    {
+        return closed;
+    }
+    let _ = (request, spec);
+    Default::default()
+}
+/// [`closed`] as the `--config` pairs of Codex's command line.
+fn closed_pairs(closed: &serde_json::Map<String, Value>) -> Vec<String> {
+    let Some(paths) = closed.get("permissions").map(|all| &all["powermove"]["filesystem"]) else {
+        return vec![];
+    };
+    let paths: Vec<_> =
+        paths.as_object().unwrap().iter().map(|(path, rule)| format!("{}={rule}", json!(path))).collect();
+    vec![
+        "--config".into(),
+        format!("permissions.powermove.filesystem={{{}}}", paths.join(",")),
+    ]
+}
 fn native_server(env: &Environment, token: &str) -> Value {
     let (command, args) = env.mcp(token);
     json!({
@@ -1280,6 +1331,7 @@ fn project_run(
     user_mcp: &crate::user_mcp::Loaded,
     resume: Option<Resume>,
     automated: bool,
+    closed: serde_json::Map<String, Value>,
 ) -> codex::Run {
     let mut servers = serde_json::Map::new();
     servers.insert("powermove".into(), powermove);
@@ -1292,6 +1344,8 @@ fn project_run(
         format!("{instructions}\n\nUSER REQUEST\n{}", request.prompt),
         resume,
     );
+    let mut config = json!({"mcp_servers":Value::Object(servers),"tool_output_token_limit":MCP_OUTPUT_TOKENS});
+    config.as_object_mut().unwrap().extend(closed);
     codex::Run {
         id: request.run.clone(),
         cwd: request.workspace.to_string_lossy().into_owned(),
@@ -1300,7 +1354,7 @@ fn project_run(
         reasoning_effort: request.effort.clone(),
         schema: Some(reply_schema()),
         image_paths: request.images.clone(),
-        config: json!({"mcp_servers":Value::Object(servers),"tool_output_token_limit":MCP_OUTPUT_TOKENS}),
+        config,
         resume_thread,
         fresh_prompt,
         project: Some(codex::Project {
@@ -1334,6 +1388,7 @@ pub fn prewarm(
     {
         return Ok(());
     }
+    sandbox_stands(env, &request)?;
     fs::create_dir_all(&request.workspace).map_err(|e| e.to_string())?;
     let mut spec = if request.provider == Provider::Claude {
         claude_spec(env, request.workspace.clone())?
@@ -1366,6 +1421,7 @@ pub fn prewarm(
             &servers,
             resume,
             false,
+            closed(&request, &spec),
         ))
     };
     warm.prepare(spec, run, ticket).map_err(|e| e.to_string())
@@ -1384,6 +1440,7 @@ fn codex_project(
     keep: bool,
 ) -> Result<Handle, String> {
     let spec = codex_spec(env, &request)?;
+    let closed = closed(&request, &spec);
     let warm = keep
         .then(|| {
             transport::Warm::new(
@@ -1417,6 +1474,7 @@ fn codex_project(
         user_mcp,
         resume,
         automated,
+        closed.clone(),
     );
     let mcp_config = native_server(env, token)
         .as_object()
@@ -1428,6 +1486,7 @@ fn codex_project(
                 format!("mcp_servers.powermove.{key}={value}"),
             ]
         })
+        .chain(closed_pairs(&closed))
         .collect::<Vec<_>>();
     let user_servers = user_mcp.codex_table();
     let exec_spec = spec.clone();
@@ -1885,7 +1944,7 @@ mod exec_reply_tests {
             resources: Some(resources),
             app_version: "test".into(),
             executable: "/bin/false".into(),
-            vars: BTreeMap::new(),
+            vars: [("PM_AGENT_FAKE_SANDBOX".into(), "1".into())].into(),
             tools: vec![],
             composition_tools: vec![],
             compatible: None,

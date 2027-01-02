@@ -53,6 +53,7 @@ fn environment(profile: &Path, mode: &str) -> Environment {
         vars: BTreeMap::from([
             ("PATH".into(), std::env::var("PATH").unwrap()),
             ("PM_FAKE_PROVIDER".into(), mode.into()),
+            ("PM_AGENT_FAKE_SANDBOX".into(), "1".into()),
             ("CLAUDE_BINARY".into(), fake.to_string_lossy().into_owned()),
         ]),
         tools: vec!["get_project_state".into()],

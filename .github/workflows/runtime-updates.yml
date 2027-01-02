@@ -135,6 +135,8 @@ jobs:
         working-directory: apps/native
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
+          # Not /tmp, where an agent's commands may write.
+          TMPDIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
           candidate="PM_$(tr a-z A-Z <<< "$RUNTIME")_CANDIDATE"

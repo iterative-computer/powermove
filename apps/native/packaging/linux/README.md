@@ -165,12 +165,30 @@ folder itself can be deleted.
 The Agent panel downloads Claude Code and Codex from npm the first time each is
 used, checked against the size and SHA-512 pinned in the build, or in a newer
 approval (`docs/native/runtime-updates.md`), and keeps both programs, and the sign-ins made in them, in Powermove's profile. A login that
-Claude Code or Codex already has on the computer is never looked for. Claude
-Code keeps its commands to the project with `bubblewrap` and `socat`, which the
-system has to have and `control` recommends; Codex brings its own copy of `bubblewrap`. Ubuntu 24.04
-also stops both from using it until AppArmor has a profile for it. Without that
-Codex runs no command in Project access, and Claude Code starts only with Full
-access. Aero works with a Powermove account.
+Claude Code or Codex already has on the computer is never looked for. Aero works
+with a Powermove account.
+
+In Project access a command of Codex or Claude Code writes in the project and
+the temporary folders and nowhere else, as on a Mac; it can read everything and
+use the network. Their own sandboxes see to that with `bubblewrap`, and Claude
+Code's with `socat` too. `control` recommends both. Before such a run the app
+tries whether the system lets a program make that sandbox, and refuses the run
+where it doesn't (`crates/agents/src/reach.rs`). Nor can a command have another
+program write for it: the session's and the system's services, containers,
+terminals and the screen are closed to it. Closing the sockets that have no
+path, as X11 has one, takes Linux 6.12 or later with Landlock on; before that
+they stay open to Codex's commands. What the person allows outside the project,
+and their own MCP servers, run as freely as they do. Claude Code's commands
+reach a server on this computer only through the proxy its sandbox sets.
+
+Ubuntu stops `bubblewrap` until AppArmor has a profile for it. Its own,
+`bwrap-userns-restrict`, does for Codex and for visual replies; 25.04 and later
+load it, and for 24.04 `install-desktop` says the command. To undo that:
+`sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict`, then delete that
+file. Under this profile Claude Code can't run commands
+(https://github.com/anthropics/claude-code/issues/43454), so there it works with
+Full access, or where an administrator gave it a `bubblewrap` of its own
+(`sandbox.bwrapPath` in `/etc/claude-code/managed-settings.json`).
 
 For a local test on a newer build system, `--local` produces only a
 `Powermove-local` folder. That folder may require a newer glibc.
@@ -179,9 +197,9 @@ For a local test on a newer build system, `--local` produces only a
 
 An agent can answer with a small page (`publish_visual_reply`). Its card in the
 conversation opens it in a window of `pm-visual-helper`, a program beside the
-app that starts with the first page and ends with the last window. It looks for
-the system's WebKitGTK (`libwebkitgtk-6.0.so.4`, else `libwebkit2gtk-4.1.so.0`),
+app that runs once for every open window and ends with it. It looks for the
+system's WebKitGTK (`libwebkitgtk-6.0.so.4`, else `libwebkit2gtk-4.1.so.0`),
 which the package neither holds nor needs. It shows a page only inside
 WebKit's own sandbox, which needs `bubblewrap` and lets nobody turn it off here.
-Where either is missing, the card has the page's text. On Ubuntu 24.04 that
-sandbox needs the AppArmor profile named above too.
+Where either is missing, the card has the page's text. On Ubuntu that sandbox
+needs the AppArmor profile named above too.

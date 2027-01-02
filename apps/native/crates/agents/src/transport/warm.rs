@@ -169,6 +169,8 @@ impl Warm {
                 &request.project,
                 &request.role,
                 servers,
+                // A program that listens since has to be closed too.
+                crate::launch::closed(request, spec),
             ))
             .map_err(|e| e.to_string())?,
         )

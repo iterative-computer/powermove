@@ -81,6 +81,7 @@ for line in sys.stdin:
         ("CLAUDE_BINARY".into(), fake.display().to_string()),
         ("CODEX_BINARY".into(), fake.display().to_string()),
         ("CAPTURE".into(), capture.display().to_string()),
+        ("PM_AGENT_FAKE_SANDBOX".into(), "1".into()),
     ]);
     if let Some(name) = failing {
         vars.insert("FAILING".into(), name.into());

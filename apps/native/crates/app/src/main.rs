@@ -480,6 +480,13 @@ fn run_app() -> Result<()> {
     #[cfg(feature = "staging")]
     staging::own_temporary_folder();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // Instead of bubblewrap, for a command of Codex's.
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == pm_agents::reach::ENTER) {
+        let error = pm_agents::reach::enter(args.into_iter().skip(1));
+        eprintln!("powermove: the command's sandbox couldn't be made: {error}");
+        std::process::exit(1);
+    }
     // The update that took this version's place didn't start.
     #[cfg(target_os = "linux")]
     let args = match args.split_first() {

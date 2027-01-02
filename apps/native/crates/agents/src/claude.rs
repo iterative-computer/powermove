@@ -756,6 +756,9 @@ fn respond(id: &str, response: Value, e: &mut Effects) {
     e.outgoing.push(json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}));
 }
 
+/// Why no command of Claude Code's can run in Project access on a system that
+/// stops its sandbox. No profile the system brings changes that.
+pub(crate) const REFUSED: &str = "This system doesn’t let Claude Code keep its changes to your project, so use Codex here or give Claude Code Full access.";
 /// What a failed result says went wrong: its text, or its list of errors
 /// (a run that never started).
 fn why_failed(result: &Value) -> String {
@@ -768,7 +771,7 @@ fn why_failed(result: &Value) -> String {
         return why;
     }
     if why.contains("AppArmor") {
-        "This system doesn’t let Claude Code keep its commands to your project. Add bubblewrap’s AppArmor profile, then send your request again."
+        REFUSED
     } else {
         "Claude Code needs bubblewrap and socat to keep its commands to your project. Install both with your system’s package manager, then send your request again."
     }
@@ -957,6 +960,6 @@ mod tests {
         let missing = "Sandbox required but unavailable: socat not installed";
         assert!(why(serde_json::json!({"errors": [missing]})).contains("Install both"));
         let refused = "Sandbox required but unavailable: Ubuntu's AppArmor restriction stops bubblewrap";
-        assert!(why(serde_json::json!({"errors": [refused]})).contains("AppArmor profile"));
+        assert!(why(serde_json::json!({"errors": [refused]})).contains("Full access"));
     }
 }
