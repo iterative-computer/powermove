@@ -415,8 +415,10 @@ impl Catalog {
                 Value::from(item.original_version.as_str()),
             );
             if replace.is_none() {
-                // An item read from a folder on disk names the folder made for it.
-                let own = text(&item.metadata, "folder").filter(|id| made.contains(id));
+                // An item read from a folder on disk names the folder made for
+                // it, and one made of another item that item's.
+                let own = text(&item.metadata, "folder")
+                    .filter(|id| made.contains(id) || self.folders.contains_key(*id));
                 set_folder(&mut meta, "folder", own.or(folder.as_deref()))?;
             }
             // Replacing an asset keeps its id: layer timing/trim/transforms and

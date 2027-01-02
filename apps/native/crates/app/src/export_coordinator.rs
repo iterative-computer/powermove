@@ -171,6 +171,17 @@ pub(crate) fn asked_by_tool(id: pm_promedia::tasks::TaskId) -> bool {
 pub struct AgentExport {
     ticket: pm_promedia::tasks::Ticket,
     pub cancel: Arc<AtomicBool>,
+    settled: bool,
+}
+/// A row whose work went away unfinished (its window closed) is cancelled: one
+/// left running would hold the media it reads, and quitting, for good.
+impl Drop for AgentExport {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.cancel.store(true, Ordering::Release);
+            self.settle(Err("cancelled".into()));
+        }
+    }
 }
 impl AgentExport {
     #[cfg(test)]
@@ -216,7 +227,7 @@ impl AgentExport {
             .lock()
             .unwrap()
             .insert(id.0, Canceller::Flag(cancel.clone()));
-        Ok(Self { ticket, cancel })
+        Ok(Self { ticket, cancel, settled: false })
     }
     pub fn progress(&self, frames: u64, total: u64) {
         let tasks = tasks();
@@ -233,7 +244,11 @@ impl AgentExport {
         self.ticket.id
     }
     /// Settles the row: completed, failed with its reason, or cancelled.
-    pub fn finish(self, result: Result<(), String>) {
+    pub fn finish(mut self, result: Result<(), String>) {
+        self.settle(result);
+    }
+    fn settle(&mut self, result: Result<(), String>) {
+        self.settled = true;
         cancellers().lock().unwrap().remove(&self.ticket.id.0);
         let tasks = tasks();
         let mut tasks = tasks.lock().unwrap();
@@ -1599,6 +1614,15 @@ mod agent_tests {
         );
         assert!(Failure::from(worded).offline.is_empty());
     }
+    #[test]
+    fn a_row_whose_work_went_away_is_cancelled() {
+        let export = AgentExport::start("Gone", "agent-test-gone", 10).unwrap();
+        let (id, cancel) = (export.id(), export.cancel.clone());
+        drop(export);
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(tasks().lock().unwrap().get(id).unwrap().state, pm_promedia::tasks::TaskState::Cancelled);
+    }
+
     #[test]
     fn an_agent_export_settles_as_done_or_failed() {
         let export = AgentExport::start("Done", "agent-test-done", 10).unwrap();

@@ -2588,7 +2588,12 @@ impl MediaImporter for EngineJobs {
         };
         if request.replace.is_none()
             && let Some(entry) = published.media.iter().find(|entry| {
-                same_bytes(entry) && project["assets"][entry.id.to_string()].is_object()
+                let asset = &project["assets"][entry.id.to_string()];
+                same_bytes(entry)
+                    && asset.is_object()
+                    && request.cut_out_of.as_ref().is_none_or(|source| {
+                        pm_builtins::media_import::reads_as_source(asset, source)
+                    })
             })
         {
             let asset = entry.id.to_string();
@@ -2692,6 +2697,9 @@ impl MediaImporter for EngineJobs {
                 &mut metadata,
                 video.and_then(|v| pm_media::interpret::camera_log_record(&v.color)),
             );
+        }
+        if let Some(source) = &request.cut_out_of {
+            pm_builtins::media_import::read_as_source(&mut metadata, source);
         }
         let (layer, place, report) = placement(&id)?
             .map_or((None, vec![], None), |(layer, command, report)| {
@@ -3573,18 +3581,27 @@ impl EngineHook for EngineJobs {
         progress: &dyn Fn(f64),
         stop: &pm_mcp::media_tools::Stop,
     ) -> Result<pm_mcp::services::Cutout> {
-        use pm_export::mac::cutout::{Subject, cut_out};
+        use pm_export::mac::cutout::{Subject, cut_out, cut_out_still, reason};
         let subject = match subject {
             "person" => Subject::Person,
             "object" => Subject::Object,
             _ => Subject::Auto,
         };
-        let made = cut_out(&self.original(request)?, out, range, subject, progress, &|| stop.now())
-            .map_err(|e| Error::invalid(format!("Cutting out the subject: {e}")))?;
+        let source = self.original(request)?;
+        let stop = || stop.now();
+        let record = request.asset.clone().unwrap_or_default();
+        let interp = crate::cutout::interpretation(&record);
+        let made = if record["kind"] == "image" {
+            cut_out_still(&source, out, subject, &interp, &stop)
+        } else {
+            cut_out(&source, out, range, subject, &interp, progress, &stop)
+        }
+        .map_err(|e| Error::invalid(format!("Couldn’t cut out the subject. {}", reason(&e))))?;
         Ok(pm_mcp::services::Cutout {
             person: made.subject == Subject::Person,
             coverage: made.coverage,
             frames: made.frames,
+            source: crate::cutout::source_record(&record, &made.reading),
         })
     }
     fn probe(&self, request: &MediaRequest, _: &MediaSource) -> Result<Probe> {
@@ -5682,6 +5699,7 @@ mod relink_tests {
                 expected_fingerprint: None,
                 writer: 1,
                 sequence: None,
+                cut_out_of: None,
                 svg: None,
             })
         };
@@ -5783,6 +5801,7 @@ mod relink_tests {
                 expected_fingerprint: None,
                 writer: 1,
                 sequence: None,
+                cut_out_of: None,
                 svg: None,
             })
             .unwrap()

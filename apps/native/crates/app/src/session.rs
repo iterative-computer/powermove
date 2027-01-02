@@ -350,6 +350,8 @@ pub struct Controller {
     pub captions: crate::captions_panel::State,
     /// A cut heard Before, while it plays (Review Cuts).
     pub cut_preview: crate::cut_review::Preview,
+    /// Cut Out Subject, while it runs.
+    pub cutting: Option<crate::cutout::Running>,
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
     pub agent_changes: crate::agent_changes::State,
@@ -505,6 +507,8 @@ pub struct Controller {
     /// call): since when, and the document it is for.
     pub(crate) import_wait: Option<(std::time::Instant, u64)>,
     pub(crate) importing: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The running import adds a cutout: Escape doesn't throw that away.
+    pub(crate) importing_cutout: bool,
     /// Extension imports done, each answered with its asset once the media
     /// catalog holds it (`answer_cataloged_imports`).
     pub(crate) import_answers: Vec<(u64, String)>,
@@ -1949,6 +1953,7 @@ impl Controller {
             shell: None,
             cloud: Default::default(),
             captions: Default::default(),
+            cutting: None,
             cut_preview: Default::default(),
             review: Default::default(),
             agent_changes: Default::default(),
@@ -2038,6 +2043,7 @@ impl Controller {
             imports: Default::default(),
             import_wait: None,
             importing: None,
+            importing_cutout: false,
             import_answers: Vec::new(),
             shortcut_recording: None,
             shortcut_asked: None,
@@ -6267,9 +6273,17 @@ impl Controller {
                     cx.notify();
                 }
             },
-            "cancelImport" | "cancel" | "deselect" if self.importing.is_some() => {
+            "cancelImport" | "cancel" | "deselect"
+                if self.importing.is_some() && (cmd.name == "cancelImport" || !self.importing_cutout) =>
+            {
                 if let Some(cancel) = &self.importing {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            "cutOutSubject" => self.cut_out_subject(cx),
+            "cancelCutout" => {
+                if let Some(running) = &self.cutting {
+                    running.cancel();
                 }
             }
             // A Properties row's Show in Graph Editor: the Timeline comes

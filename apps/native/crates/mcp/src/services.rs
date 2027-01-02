@@ -27,12 +27,14 @@ impl MediaOperation {
     }
 }
 /// What [`crate::automation::EngineHook::cut_out`] kept.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Cutout {
     pub person: bool,
     /// The share of the picture the subject fills.
     pub coverage: f64,
     pub frames: u64,
+    /// The source's record, less what its cutout can't take over.
+    pub source: Value,
 }
 #[derive(Clone, Debug)]
 pub struct MediaRequest {
@@ -106,6 +108,8 @@ pub struct MediaImport {
     /// frame rate, as File ▸ Import Image Sequence imports it.
     pub sequence: Option<f64>,
     pub svg: Option<SvgPlacement>,
+    /// A cutout is read as the media it was cut out of ([`Cutout::source`]).
+    pub cut_out_of: Option<Value>,
 }
 #[derive(Clone, Debug)]
 pub struct ImportedMedia {

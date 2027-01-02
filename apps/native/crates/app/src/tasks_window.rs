@@ -49,6 +49,7 @@ pub fn detail(task: &Task) -> String {
             pm_promedia::tasks::TaskKind::Render => "Rendered".into(),
             pm_promedia::tasks::TaskKind::Import => "Imported".into(),
             pm_promedia::tasks::TaskKind::Captions => "Added".into(),
+            pm_promedia::tasks::TaskKind::Cutout => "Cut out".into(),
             _ => "Created".into(),
         },
         TaskState::Failed => p.error_message.unwrap_or("").into(),
@@ -92,7 +93,9 @@ impl TasksWindow {
                     let _ = tasks.cancel(id);
                 }
                 Some(
-                    pm_promedia::tasks::TaskKind::Export | pm_promedia::tasks::TaskKind::Captions,
+                    pm_promedia::tasks::TaskKind::Export
+                    | pm_promedia::tasks::TaskKind::Captions
+                    | pm_promedia::tasks::TaskKind::Cutout,
                 ) => {
                     drop(tasks);
                     crate::export_coordinator::cancel_export(id);
