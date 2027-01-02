@@ -1,5 +1,5 @@
 //! Fonts for the pm-wasm runs: registry answers from the native registry
-//! (CoreText), as main serves them to the renderer (`engine-fonts:answer`),
+//! (CoreText on macOS), as main serves them to the renderer (`engine-fonts:answer`),
 //! and face bytes, either whole faces (outlines, so ink is answered) or the
 //! metrics-and-shaping subsets the app serves (`engine-fonts:subset`).
 
@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pm_text::answers::{Answers, Query};
-use pm_text::registry::CoreTextRegistry;
+use pm_text::registry::NativeRegistry;
 
 /// One face of a font file as a standalone font: the face's own table
 /// directory with its tables copied. A plain sfnt is returned as is (face 0).
@@ -88,7 +88,7 @@ pub fn extract_face(data: &[u8], index: u32) -> Result<Vec<u8>, String> {
 /// The registry (created on first use: projects without text never touch
 /// CoreText) and the face bytes served so far.
 pub struct FontService {
-    registry: Option<CoreTextRegistry>,
+    registry: Option<NativeRegistry>,
     pub subsets: bool,
     /// Bytes per (blob, face index), as pm-wasm receives them.
     cache: BTreeMap<(String, u32), Arc<Vec<u8>>>,
@@ -103,8 +103,8 @@ impl FontService {
         }
     }
 
-    fn registry(&mut self) -> &mut CoreTextRegistry {
-        self.registry.get_or_insert_with(CoreTextRegistry::new)
+    fn registry(&mut self) -> &mut NativeRegistry {
+        self.registry.get_or_insert_with(NativeRegistry::new)
     }
 
     pub fn answer(&mut self, queries: &[Query]) -> Result<Answers, String> {
@@ -116,17 +116,17 @@ impl FontService {
         if let Some(b) = self.cache.get(&key) {
             return Ok(b.clone());
         }
-        let bytes = if self.subsets {
-            self.registry()
-                .subset(blob, index)
-                .map_err(|e| e.to_string())?
+        let data = self
+            .registry()
+            .blob(blob)
+            .ok_or_else(|| format!("unknown font blob {blob}"))?;
+        let bytes = Arc::new(if self.subsets {
+            pm_text::subset::metrics_subset(data.as_slice(), index)
+                .map_err(|e| format!("face {index} of {blob}: {e}"))?
+                .0
         } else {
-            let data = self
-                .registry()
-                .blob(blob)
-                .ok_or_else(|| format!("unknown font blob {blob}"))?;
-            Arc::new(extract_face(data.as_slice(), index)?)
-        };
+            extract_face(data.as_slice(), index)?
+        });
         self.cache.insert(key, bytes.clone());
         Ok(bytes)
     }

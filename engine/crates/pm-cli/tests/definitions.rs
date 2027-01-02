@@ -6,7 +6,6 @@
 //! skipped as in the app. User programs draw natively; one the engine
 //! cannot translate needs the production ANGLE helper and otherwise fails
 //! by name.
-#![cfg(target_os = "macos")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

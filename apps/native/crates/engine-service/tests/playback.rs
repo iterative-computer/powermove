@@ -777,9 +777,6 @@ fn a_frame_waiting_for_an_effect_draws_the_moment_it_registers() {
         )
     ));
     let service = service("effect-lands");
-    let v = service
-        .viewer(config(tinted, MediaCatalog::default(), output(320, 180)))
-        .unwrap();
     let snapshot = |generation, definitions| {
         Arc::new(pm_engine_service::resources::ResourceSnapshot {
             generation,
@@ -789,10 +786,6 @@ fn a_frame_waiting_for_an_effect_draws_the_moment_it_registers() {
             ..Default::default()
         })
     };
-    v.resources(snapshot(1, vec![])).unwrap();
-    // The wait line appears on a refusal some seconds in: its retries are a
-    // second apart by now, and one has just been made.
-    wait(&v, "the wait named", |s| s.error.is_some());
     let mut invert = pm_render::all_builtin_definitions()
         .definitions
         .into_iter()
@@ -800,15 +793,32 @@ fn a_frame_waiting_for_an_effect_draws_the_moment_it_registers() {
         .unwrap();
     invert.id = "ext.invert".into();
     invert.origin = pm_protocol::definitions::DefinitionOrigin::Local;
+    // Drawn once before, so that making its program isn't what is timed.
+    let before = service
+        .viewer(config(tinted.clone(), MediaCatalog::default(), output(320, 180)))
+        .unwrap();
+    before.resources(snapshot(1, vec![invert.clone()])).unwrap();
+    wait(&before, "the effect's program", |s| {
+        s.frame.as_ref().is_some_and(|f| f.gpu_ok)
+    });
+    let v = service
+        .viewer(config(tinted, MediaCatalog::default(), output(320, 180)))
+        .unwrap();
+    v.resources(snapshot(2, vec![])).unwrap();
+    // The wait line appears on a refusal some seconds in: its retries are a
+    // second apart by now, and one has just been made.
+    wait(&v, "the wait named", |s| s.error.is_some());
+    assert!(v.status().frame.is_none(), "drawn without its effect");
     let registered = Instant::now();
-    v.resources(snapshot(2, vec![invert])).unwrap();
+    v.resources(snapshot(3, vec![invert])).unwrap();
     wait(&v, "the effect registered", |s| {
         s.frame.as_ref().is_some_and(|f| f.gpu_ok)
     });
+    let waited = registered.elapsed();
+    eprintln!("drawn {waited:?} after the effect registered");
     assert!(
-        registered.elapsed() < Duration::from_millis(400),
-        "drawn {:?} after the effect registered",
-        registered.elapsed()
+        waited < Duration::from_millis(400),
+        "drawn {waited:?} after the effect registered"
     );
 }
 
