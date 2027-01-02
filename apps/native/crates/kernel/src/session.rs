@@ -2750,10 +2750,12 @@ impl Kernel {
             (Destination::Library(slot), _) => slot.clone(),
             _ => id.clone(),
         };
-        let unsaved_new = meta
-            .get("unsavedNew")
-            .and_then(Value::as_bool)
-            .unwrap_or(matches!(source, OpenSource::Untitled(_)));
+        // Recovered work is somebody's: Home shows its project, saved before or not.
+        let unsaved_new = !matches!(recovery, RecoveryResult::Recovered { .. })
+            && meta
+                .get("unsavedNew")
+                .and_then(Value::as_bool)
+                .unwrap_or(matches!(source, OpenSource::Untitled(_)));
         let durable_id = (journal_id != id).then(|| journal_id.clone());
         let mut info = self.open_known(&id, source, known, durable_id.as_deref())?;
         // Save warmup runs on demand during save rather than eagerly inflating

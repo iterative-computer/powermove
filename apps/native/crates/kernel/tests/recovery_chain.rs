@@ -258,6 +258,128 @@ fn crash_recover_edit_crash_again_recovers_in_place() {
     assert!(copies(&root).is_empty(), "no copies: {:?}", copies(&root));
 }
 
+/// Whether Home leaves project `id` out as a new one never saved: its row's
+/// mark in the library as the next launch reads it.
+fn hidden(root: &TempDir, id: &str) -> bool {
+    let store = LibraryStore::open(&root.0);
+    let marked = |v: &Value| v.get("unsavedNew").and_then(Value::as_bool) == Some(true);
+    let rows = store.read("projects").unwrap().unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+        .unwrap_or_else(|| panic!("no row for {id}"));
+    let meta = store.read(&format!("projectMeta.{id}")).unwrap().unwrap();
+    assert_eq!(marked(row), marked(&meta), "the row and its project agree");
+    marked(row)
+}
+/// Opens library project "p", answering `choice` if asked. The session, and
+/// whether it asked.
+fn open_p(k: &mut Kernel, root: &TempDir, choice: RecoveryDecision) -> (SessionHandle, bool) {
+    let source = SessionSource::Library { profile: root.0.clone(), project: "p".into() };
+    match k.shell(ShellCall::PrepareOpen { id: "p".into(), source, electron_profile: None }).unwrap() {
+        ShellReply::Opened { session, .. } => (session, false),
+        ShellReply::RecoveryRequired { ticket, .. } => {
+            match k.shell(ShellCall::DecideRecovery { ticket, decision: choice }).unwrap() {
+                ShellReply::Opened { session, .. } => (session, true),
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+}
+/// A new project "p", saved or not, then edited; the app is killed.
+fn new_edited_and_killed(root: &TempDir, saved: bool) {
+    let mut k = kernel(&root.0);
+    let source = SessionSource::New(value());
+    let ShellReply::Opened { session, .. } =
+        k.shell(ShellCall::Open { id: "p".into(), source, electron_profile: None }).unwrap()
+    else {
+        panic!("not opened")
+    };
+    if saved {
+        k.shell(ShellCall::Save(session)).unwrap();
+    }
+    assert_eq!(hidden(root, "p"), !saved);
+    widen(&mut k, "p", 640.);
+    k.durability_barrier().unwrap();
+}
+
+/// A new project nobody saved, its work recovered after a crash, then closed
+/// without a question: Home shows it, and it opens as it was. It kept the
+/// mark of a project never used, so nothing showed it again.
+#[test]
+fn recovered_work_never_saved_before_shows_on_home() {
+    for saved in [false, true] {
+        let root = TempDir::new("recovery-shown");
+        new_edited_and_killed(&root, saved);
+        let mut k = kernel(&root.0);
+        let (session, asked) = open_p(&mut k, &root, RecoveryDecision::Recover);
+        assert!(asked);
+        assert_eq!(width(&k, "p"), 640.);
+        assert!(!hidden(&root, "p"), "shown as soon as it is recovered");
+        k.shell(ShellCall::Close(session)).unwrap();
+        k.shell(ShellCall::PrepareQuit).unwrap();
+        drop(k);
+
+        assert!(!hidden(&root, "p"), "saved before: {saved}");
+        let mut k = kernel(&root.0);
+        let (_, asked) = open_p(&mut k, &root, RecoveryDecision::Recover);
+        assert!(!asked);
+        assert_eq!(width(&k, "p"), 640.);
+        assert!(!hidden(&root, "p"));
+    }
+}
+
+/// The app dies again right after Recover, before or after another edit.
+#[test]
+fn recovered_work_shows_on_home_after_a_second_crash() {
+    for edited in [false, true] {
+        let root = TempDir::new("recovery-shown-twice");
+        new_edited_and_killed(&root, false);
+        let mut k = kernel(&root.0);
+        open_p(&mut k, &root, RecoveryDecision::Recover);
+        if edited {
+            widen(&mut k, "p", 800.);
+            k.durability_barrier().unwrap();
+        }
+        drop(k); // killed
+
+        assert!(!hidden(&root, "p"));
+        let mut k = kernel(&root.0);
+        let (_, asked) = open_p(&mut k, &root, RecoveryDecision::Recover);
+        assert_eq!(asked, edited);
+        assert_eq!(width(&k, "p"), if edited { 800. } else { 640. });
+        assert!(!hidden(&root, "p"));
+    }
+}
+
+/// The other answers leave the new project as it was: Discard opens it blank
+/// and still out of Home, Open as Copy shows the copy that holds the work.
+#[test]
+fn only_recover_shows_a_project_never_saved() {
+    for choice in [RecoveryDecision::Discard, RecoveryDecision::OpenAsCopy] {
+        let root = TempDir::new("recovery-not-shown");
+        new_edited_and_killed(&root, false);
+        let mut k = kernel(&root.0);
+        let (session, asked) = open_p(&mut k, &root, choice);
+        assert!(asked);
+        let id = session.project.clone();
+        let copy = choice == RecoveryDecision::OpenAsCopy;
+        assert_eq!(width(&k, &id), if copy { 640. } else { 320. });
+        k.shell(ShellCall::Close(session)).unwrap();
+        drop(k);
+        assert!(hidden(&root, "p"), "{choice:?}");
+        let rows = LibraryStore::open(&root.0).read("projects").unwrap().unwrap();
+        let shown: Vec<&str> = (rows.as_array().unwrap().iter())
+            .filter(|row| row.get("unsavedNew").is_none())
+            .map(|row| row.get("id").and_then(Value::as_str).unwrap())
+            .collect();
+        assert_eq!(shown.len(), copy as usize, "{choice:?}: {shown:?}");
+    }
+}
+
 /// The app dies while a card shows the project as it was before an agent's
 /// turn: the work comes back, not what the card showed.
 #[test]
