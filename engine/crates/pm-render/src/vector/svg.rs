@@ -238,6 +238,8 @@ mod tests {
 
     #[test]
     fn text_is_planned_like_any_content() {
+        #[cfg(target_os = "linux")]
+        crate::text::host::install_svg_fonts();
         let t = write(
             "text.svg",
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text x="1" y="8" font-size="8">a</text></svg>"##,
