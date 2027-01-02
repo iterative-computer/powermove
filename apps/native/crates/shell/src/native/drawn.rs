@@ -1144,7 +1144,8 @@ pub fn opens_in_place(command: &str) -> bool {
 pub fn set_quit_hook(hook: impl Fn() + 'static) {
     QUIT_HOOK.set(Some(Rc::new(hook)));
 }
-fn quit(app: &AsyncApp) {
+/// Quit was chosen: the menu bar's, Ctrl+Q, or Ctrl+Q over a sheet.
+pub fn quit(app: &AsyncApp) {
     match QUIT_HOOK.with_borrow(Clone::clone) {
         Some(hook) => hook(),
         None => app.spawn(async move |cx| cx.update(|cx| cx.quit())).detach(),

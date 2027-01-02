@@ -219,6 +219,12 @@ impl Layer {
     }
     fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(card) = self.cards.last() else { return false };
+        // Quit is the app's, not the window's: the coordinator says what
+        // holds it.
+        if key.key == "q" && key.modifiers == Modifiers::secondary_key() {
+            pm_shell::quit(&cx.to_async());
+            return true;
+        }
         // The topmost has the keyboard, except from a menu open over it. It may
         // be elsewhere: with a card below, whose first field asks for it as it
         // is drawn, or with a control that is no longer drawn.
@@ -332,6 +338,23 @@ mod tests {
         }
         card.read_with(cx, |card, _| assert_eq!(card.heard, ["escape", "escape", "x"]));
         cx.update(|window, _| assert!(!gone.is_focused(window)));
+    }
+    /// Ctrl+Q over a sheet did nothing and said nothing.
+    #[gpui::test]
+    fn quit_is_heard_over_a_sheet(cx: &mut TestAppContext) {
+        let (layer, cx) = cx.add_window_view(|window, cx| Layer::new(window.window_handle(), cx));
+        let card = layer.update_in(cx, |layer, window, cx| {
+            let card = cx.new(|cx| Asks { tokens: pm_shell::scale().clone(), focus: cx.focus_handle(), heard: vec![] });
+            layer.push(1, card.clone(), window, cx);
+            card
+        });
+        let quits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = quits.clone();
+        pm_shell::set_quit_hook(move || seen.set(seen.get() + 1));
+        let key = Keystroke { key: "q".into(), modifiers: gpui::Modifiers::secondary_key(), key_char: None };
+        assert!(layer.update_in(cx, |layer, window, cx| layer.key(&key, window, cx)));
+        assert_eq!(quits.get(), 1);
+        card.read_with(cx, |card, _| assert!(card.heard.is_empty()));
     }
     /// The pictures had no keyboard when they were given it before the sheet
     /// stood: the arrows did nothing until somebody pressed Tab.
