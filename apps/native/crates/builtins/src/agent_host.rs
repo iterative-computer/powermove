@@ -61,6 +61,8 @@ pub(crate) struct AgentLink {
     wake: Mutex<Option<Arc<crate::wakers::Wake>>>,
     /// The threads of the person's other projects, for the thread picker.
     elsewhere: Mutex<Arc<Vec<Value>>>,
+    /// Visual replies can't be shown on this system: each is its text.
+    pub visuals_as_text: AtomicBool,
 }
 pub type NoticeSink = dyn Fn(pm_panel_agentpanel::runtime::Notice) + Send + Sync;
 impl Default for AgentLink {
@@ -81,6 +83,7 @@ impl Default for AgentLink {
             account_revision: AtomicU64::new(0),
             wake: Mutex::default(),
             elsewhere: Mutex::default(),
+            visuals_as_text: AtomicBool::new(false),
         }
     }
 }

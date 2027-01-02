@@ -1,9 +1,10 @@
 //! Optional external, headless comparison captures; never writes into the repository.
 mod support;
-use pm_protocol::{color::Precision, common::Size};
-use pm_render::{MapResolver, RenderRequest, Renderer};
-use serde_json::Value;
+#[cfg(target_os = "macos")]
 fn main() {
+    use pm_protocol::{color::Precision, common::Size};
+    use pm_render::{MapResolver, RenderRequest, Renderer};
+    use serde_json::Value;
     let Ok(root) = std::env::var("PM_GLOW_AUDIT") else {
         return;
     };
@@ -76,4 +77,11 @@ fn main() {
         serde_json::to_vec_pretty(&rows).unwrap(),
     )
     .unwrap();
+}
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    assert!(
+        std::env::var_os("PM_GLOW_AUDIT").is_none(),
+        "The captures require the macOS CoreText registry"
+    );
 }

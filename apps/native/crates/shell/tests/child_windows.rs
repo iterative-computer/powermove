@@ -356,7 +356,7 @@ fn main() {
         ),
         (
             "agent visual reply viewer",
-            include_str!("../../compat-host/src/visual.rs"),
+            include_str!("../../compat-host/src/visual/mac.rs"),
         ),
     ] {
         for banned in [

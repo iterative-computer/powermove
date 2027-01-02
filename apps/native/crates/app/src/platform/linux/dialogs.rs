@@ -98,6 +98,7 @@ fn options(folders: bool, multiple: bool, extensions: &[&str], label: &str) -> P
             .iter()
             .map(|s| SharedString::from(s.to_string()))
             .collect(),
+        title: None,
         start: None,
     }
 }
@@ -128,7 +129,14 @@ pub fn typed_file(
     message: &str,
     types: &[&str],
 ) -> Receiver<Option<PathBuf>> {
-    open(window, options(false, false, types, message), first)
+    open(window, asks_for(message, types), first)
+}
+/// What it is for stands over the window; on its button there is room for a
+/// word.
+fn asks_for(message: &str, types: &[&str]) -> PathPromptOptions {
+    let mut options = options(false, false, types, "Choose");
+    options.title = Some(message.trim_end_matches('.').to_owned().into());
+    options
 }
 pub fn paths_named_in(
     window: &OsWindowRef,
