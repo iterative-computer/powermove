@@ -56,6 +56,16 @@ const row = {
  * middle. */
 const POPUPS = 128;
 const CHANNELS = 64;
+/** What else stands in the bar: its ends and gaps, Camera | Viewport in words
+ * and as symbols, the least of a name worth showing, the transport with its
+ * time, and the switch to a review link. Of the pop-ups the zoom has this much. */
+const ENDS = 32;
+const SWITCH = 160;
+const SYMBOLS = 90;
+const NAME = 48;
+const ZOOM = 76;
+const TRANSPORT = 250;
+const REVIEW = 150;
 const pathRow = {
   ...row,
   minWidth: 0,
@@ -268,8 +278,8 @@ function RenderStatus({
  */
 /** Keep open compositions stable as the active composition changes.
  * Names and focused group ancestry always come from the viewer snapshot. */
-function OpenCompositions({ model, actions }: {
-  model: NonNullable<ViewerSnapshot["model"]>; actions: ViewerActions;
+function OpenCompositions({ model, actions, shown }: {
+  model: NonNullable<ViewerSnapshot["model"]>; actions: ViewerActions; shown: boolean;
 }) {
   const active = model.composition ?? "root";
   const [opened, setOpened] = useState([active]);
@@ -318,7 +328,8 @@ function OpenCompositions({ model, actions }: {
       setOpened(remaining);
     }
   };
-  return <CompositionTabs tabs={tabs} send={send} />;
+  // What is open stays so while there is no room to show it.
+  return shown ? <CompositionTabs tabs={tabs} send={send} /> : null;
 }
 
 export function ViewerPanel({
@@ -382,6 +393,14 @@ export function ViewerPanel({
   const channels = state.host.channels ?? "viewer.showRGB";
   const showChannels = !showTabs || channels !== "viewer.showRGB";
   const beside = showChannels ? POPUPS + CHANNELS : POPUPS;
+  // In a narrow viewer the switch shows symbols, then the composition's name
+  // goes, then the zoom, which the View menu has too.
+  const room = source ? undefined : m.studio?.width;
+  const gives = state.host.review || room !== undefined;
+  const least = ENDS + SYMBOLS + beside + (transport ? TRANSPORT : 0) + (state.host.review ? REVIEW : 0);
+  const symbols = room !== undefined && room < least - SYMBOLS + SWITCH + NAME;
+  const named = room === undefined || room >= least + NAME;
+  const zooms = room === undefined || room >= least;
   const popups = (
     <>
       {showChannels && <PopUpButton
@@ -400,7 +419,7 @@ export function ViewerPanel({
       >
         {channelViews.find((c) => c.v === channels)?.label ?? "RGB"}
       </PopUpButton>}
-      {free ? (
+      {!zooms ? null : free ? (
         <text
           id="viewer.zoom"
           label="Editor View"
@@ -480,11 +499,13 @@ export function ViewerPanel({
         {
           id: "2d",
           label: "Camera",
+          ...(symbols ? { symbol: "camera" } : {}),
           help: "The composition, as its camera sees it.",
         },
         {
           id: "3d",
           label: "Viewport",
+          ...(symbols ? { symbol: "cube" } : {}),
           ...(m.studio
             ? {
                 help: "The 3D scene: look around and frame it without moving the camera.",
@@ -602,13 +623,13 @@ export function ViewerPanel({
               minWidth: token("metrics.hit"),
               ...(hasPath ? { overflow: "hidden" } : {}),
               // Beside the switch and the pop-ups it is this that gives way.
-              ...(state.host.review ? { flexShrink: 1, flexBasis: beside, minWidth: 0, overflow: "hidden" } : {}),
+              ...(gives ? { flexShrink: 1, flexBasis: beside, minWidth: 0, overflow: "hidden" } : {}),
               gap: token("metrics.gap"),
             }}
           >
             {dimension}
-            {showTabs && <OpenCompositions key={m.project} model={m} actions={actions} />}
-            {showTabs && m.selectedName ? (
+            {showTabs && <OpenCompositions key={m.project} model={m} actions={actions} shown={named} />}
+            {showTabs && named && m.selectedName ? (
               <div id="viewer.selected" role="presentation" style={{ ...row, minWidth: 0, gap: token("metrics.gap"), overflow: "hidden" }}>
                 <text style={{ color: token("colors.secondary"), fontSize: token("typography.body"), flexShrink: 0 }}>›</text>
                 <text title={m.selectedName} style={{ color: token("colors.secondary"), fontSize: token("typography.body"),
@@ -766,7 +787,7 @@ export function ViewerPanel({
             style={{
               ...row,
               flexGrow: 1,
-              ...(state.host.review ? { flexBasis: beside, flexShrink: 0 } : { flexBasis: token("metrics.value_column"), minWidth: token("metrics.hit") }),
+              ...(gives ? { flexBasis: zooms ? beside : beside - ZOOM, flexShrink: 0 } : { flexBasis: token("metrics.value_column"), minWidth: token("metrics.hit") }),
               justifyContent: "end",
               gap: token("metrics.gap"),
             }}

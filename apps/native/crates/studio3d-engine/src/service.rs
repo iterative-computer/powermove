@@ -2669,8 +2669,8 @@ impl StudioService {
             let texture = r.device().create_texture(&wgpu::TextureDescriptor {
                 label: Some("studio compositor layer"),
                 size: wgpu::Extent3d {
-                    width,
-                    height,
+                    width: request.width,
+                    height: request.height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,

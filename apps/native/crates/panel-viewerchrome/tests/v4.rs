@@ -220,6 +220,22 @@ fn selection_change_and_reopened_document_invalidate_ticket() {
     );
 }
 
+/// A viewer that may be too narrow for its bar's words is told how wide it is,
+/// with every pane of it counted; a wider one isn't.
+#[test]
+fn a_narrow_viewer_knows_its_width() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let layers = r#""layers":[{"id":"t","type":"text","name":"T","threeD":true,"from":0,"dur":10,"d":{},"p":{}}]"#;
+    let project = parse(&FIXTURE.replace(r#""layers":[]"#, layers)).unwrap();
+    actor.handle().open("p", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+    let model = Controller::new(actor.handle(), "p").read().unwrap();
+    let width = |width: f64| {
+        let viewport = model.viewport(Size { width, height: 400. }, 8.).unwrap();
+        let said = Session::default().publish(&model, viewport).unwrap();
+        said.get("studio").and_then(|studio| studio.get("width")).and_then(Value::as_f64)
+    };
+    assert_eq!([width(259.4), width(639.), width(640.), width(800.)], [Some(259.), Some(639.), None, None]);
+}
 #[test]
 fn viewport_changes_need_a_new_publication() {
     let (_actor, controller, viewport) = fixture();

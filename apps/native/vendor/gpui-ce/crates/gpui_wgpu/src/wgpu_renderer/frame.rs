@@ -437,6 +437,7 @@ impl<'a> FrameEncoder<'a> {
                             self.targets.current(),
                             FilterCompositeParameters {
                                 bounds: filter.bounds,
+                                blurred: filter.blurred_bounds(),
                                 content_mask: filter.content_mask.bounds,
                                 corner_radii: filter.corner_radii,
                                 corner_smoothing: filter.corner_smoothing,
@@ -500,6 +501,7 @@ impl<'a> FrameEncoder<'a> {
                         parent,
                         FilterCompositeParameters {
                             bounds: boundary.bounds,
+                            blurred: boundary.bounds,
                             content_mask: boundary.content_mask.bounds,
                             corner_radii: boundary.corner_radii,
                             corner_smoothing: boundary.corner_smoothing,
