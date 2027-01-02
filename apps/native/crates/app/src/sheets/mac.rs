@@ -239,6 +239,8 @@ impl OpenSheet {
     pub fn enable(&self, id: &str, enabled: bool) {
         if let Some(button) = self.sheet.buttons.get(id) {
             button.setEnabled(enabled);
+        } else if let Some(control) = self.sheet.controls.get(id) {
+            control.setEnabled(enabled);
         }
     }
     /// The well's colour as `#RRGGBB`, only once the person has changed it: an

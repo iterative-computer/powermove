@@ -158,6 +158,9 @@ pub struct Surface {
     pub result_error: bool,
     /// A sheet-wide problem (a failed sign-in, a publish check) under the fields.
     pub warning: Option<String>,
+    /// A line under the fields that [`crate::sheets::OpenSheet::describe`]
+    /// rewrites as `"below"`, and the longest it is known to say.
+    pub below: Option<(String, String)>,
 }
 impl Surface {
     pub fn sheet(
@@ -186,6 +189,7 @@ impl Surface {
             result_line: None,
             result_error: false,
             warning: None,
+            below: None,
         }
     }
     pub fn valid(&mut self) {

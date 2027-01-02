@@ -17,6 +17,7 @@ use pm_captions::{
     },
 };
 use pm_kernel::Published;
+use pm_transcribe::store::{Model, format_bytes};
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -408,6 +409,54 @@ pub fn from_edit(
     })
 }
 
+/// What a download loads, and how much that is.
+fn loads(brings: &[Model]) -> String {
+    let names: Vec<&str> = brings.iter().map(|model| model.name.as_str()).collect();
+    let size = format_bytes(brings.iter().map(Model::size).sum());
+    match &names[..] {
+        [] => String::new(),
+        [name] => format!("Downloads {name}, {size}."),
+        names => format!("Downloads {}, {size} in all.", names.join(" and the ")),
+    }
+}
+/// How far what a download loads has come.
+#[derive(Debug, PartialEq)]
+enum Arriving {
+    Here,
+    Coming(String),
+    Failed(String),
+    /// Cancelled from elsewhere (Settings).
+    Stopped,
+}
+/// `brings` in the store's `status`: one after another, counted as one.
+fn arriving(status: &Value, brings: &[Model]) -> Arriving {
+    let (mut done, mut next) = (0, None);
+    for model in brings {
+        let models = status["models"].as_array().into_iter().flatten();
+        let shown = models.clone().find(|m| m["id"] == model.id.as_str()).unwrap_or(&Value::Null);
+        if shown["state"] == "ready" {
+            done += model.size();
+        } else {
+            done += shown["downloadedBytes"].as_u64().unwrap_or(0);
+            next = next.or(Some((&model.name, shown)));
+        }
+    }
+    let Some((name, shown)) = next else {
+        return Arriving::Here;
+    };
+    match shown["state"].as_str() {
+        Some("downloading") => {
+            let size = brings.iter().map(Model::size).sum();
+            Arriving::Coming(format!("Downloading {name} — {} of {}", format_bytes(done), format_bytes(size)))
+        }
+        Some("error") => {
+            let why = shown["error"].as_str().unwrap_or("The download failed. Try again.");
+            Arriving::Failed(format!("{name}: {why}"))
+        }
+        _ => Arriving::Stopped,
+    }
+}
+
 /// What [`Controller::download_sheet`] offers.
 pub(crate) struct Download<'a> {
     pub title: &'a str,
@@ -537,8 +586,7 @@ impl Controller {
         .detach();
     }
     /// S091 Download a Speech Model: the models that would let captions run,
-    /// recommended first; Download keeps the sheet with its progress, and the
-    /// generation continues once the model is ready.
+    /// recommended first; the generation continues once one is ready.
     fn model_sheet(&mut self, reason: &str, ids: Vec<String>, cx: &mut Context<Self>) {
         use pm_services::surfaces::transcription::Status;
         let Some(store) = transcription::store() else {
@@ -583,7 +631,8 @@ impl Controller {
         );
     }
     /// Offers models of the store to download, keeps the sheet up with the
-    /// progress and goes on with `then` once the chosen one is ready.
+    /// progress and goes on with `then` once the chosen one is ready and all
+    /// that comes with it. Cancel stops what is loading.
     pub(crate) fn download_sheet(
         &mut self,
         what: Download<'_>,
@@ -595,9 +644,12 @@ impl Controller {
             return;
         };
         let (offered, facts): (Vec<String>, Vec<String>) = what.offered.into_iter().unzip();
+        let about = what.about;
+        // What is loaded besides the model is said before it is.
+        let says = move |brings: &[Model]| format!("{} {about}", loads(brings));
+        let lines: Vec<String> = offered.iter().map(|id| says(&store.brings(id))).collect();
         let piece = if facts.len() == 1 && cfg!(not(target_os = "macos")) { NativePiece::Fact } else { NativePiece::PopUpButton };
-        let mut field = Field::new("model", what.label, piece, facts);
-        field.description = Some(what.about);
+        let field = Field::new("model", what.label, piece, facts);
         let project = self
             .session
             .as_ref()
@@ -612,6 +664,8 @@ impl Controller {
         );
         surface.line = Some(what.reason.into());
         surface.buttons = vec![Button::cancel(false), Button::action("Download")];
+        let longest = lines.iter().max_by_key(|line| line.chars().count()).cloned();
+        surface.below = lines.into_iter().next().zip(longest);
         let tokens = self.host.borrow().tokens.clone();
         let open = std::rc::Rc::new(crate::sheets::OpenSheet::present(
             crate::sheets::from_surface(&surface, &tokens),
@@ -620,47 +674,35 @@ impl Controller {
         ));
         let actions = open.actions.clone();
         cx.spawn(async move |this, cx| {
-            let mut chosen: Option<String> = None;
+            let colours = tokens.colors;
+            let chosen = || offered.get(open.popup("model").unwrap_or(0)).cloned().unwrap_or_default();
+            // What is being loaded.
+            let mut loading: Option<Vec<Model>> = None;
             loop {
-                // A download in progress: show it, and go on once it lands.
-                if let Some(id) = &chosen {
-                    let status = store.status();
-                    let model = status["models"]
-                        .as_array()
-                        .and_then(|m| m.iter().find(|m| m["id"] == id.as_str()))
-                        .cloned()
-                        .unwrap_or_default();
-                    match model["state"].as_str() {
-                        Some("ready") => {
+                if let Some(brings) = &loading {
+                    let stopped = match arriving(&store.status(), brings) {
+                        Arriving::Here => {
                             open.close();
                             let _ = this.update(cx, |v, cx| then(v, cx));
                             return;
                         }
-                        Some("error") => {
-                            open.describe(
-                                "model",
-                                model["error"]
-                                    .as_str()
-                                    .unwrap_or("The download failed. Try again."),
-                                tokens.colors.danger,
-                            );
-                            open.enable("apply", true);
-                            chosen = None;
+                        Arriving::Coming(line) => {
+                            open.describe("below", &line, colours.secondary);
+                            false
                         }
-                        _ => {
-                            let done = model["downloadedBytes"].as_u64().unwrap_or(0);
-                            let size = model["size"].as_u64().unwrap_or(0);
-                            open.describe(
-                                "model",
-                                &format!(
-                                    "Downloading {} — {} of {}",
-                                    model["name"].as_str().unwrap_or(""),
-                                    pm_transcribe::store::format_bytes(done),
-                                    pm_transcribe::store::format_bytes(size)
-                                ),
-                                tokens.colors.secondary,
-                            );
+                        Arriving::Failed(why) => {
+                            open.describe("below", &why, colours.danger);
+                            true
                         }
+                        Arriving::Stopped => {
+                            open.describe("below", &says(&store.brings(&chosen())), colours.secondary);
+                            true
+                        }
+                    };
+                    if stopped {
+                        open.enable("apply", true);
+                        open.enable("model", true);
+                        loading = None;
                     }
                 }
                 cx.background_executor()
@@ -674,19 +716,28 @@ impl Controller {
                 };
                 match action.as_str() {
                     "cancel" => {
-                        // The download keeps going; Settings › Transcription shows it.
-                        return open.close();
+                        open.close();
+                        // What has arrived stays for the next time.
+                        if let Some(brings) = loading {
+                            brings.iter().for_each(|model| store.cancel(&model.id));
+                            let _ = this.update(cx, |v, cx| v.note("The download was cancelled.".into(), cx));
+                        }
+                        return;
                     }
-                    "apply" if chosen.is_none() => {
-                        let Some(id) = offered.get(open.popup("model").unwrap_or(0)).cloned() else {
-                            continue;
-                        };
-                        if let Err(e) = store.download(&id) {
-                            open.describe("model", &e, tokens.colors.danger);
+                    "model" if loading.is_none() => {
+                        open.describe("below", &says(&store.brings(&chosen())), colours.secondary);
+                    }
+                    "apply" if loading.is_none() => {
+                        let brings = store.brings(&chosen());
+                        // The first brings the others. None is left where
+                        // they came another way meanwhile.
+                        if let Some(Err(e)) = brings.first().map(|model| store.download(&model.id)) {
+                            open.describe("below", &e, colours.danger);
                             continue;
                         }
                         open.enable("apply", false);
-                        chosen = Some(id);
+                        open.enable("model", false);
+                        loading = Some(brings);
                     }
                     _ => {}
                 }
@@ -750,6 +801,32 @@ impl Controller {
 mod tests {
     use super::*;
     use pm_captions::generate::segment_words;
+    #[test]
+    fn a_download_says_all_it_loads_and_how_far_that_is() {
+        let speech = pm_transcribe::store::catalog().remove(0);
+        let brings = [speech.clone(), pm_transcribe::store::aligner()];
+        let all = format_bytes(brings.iter().map(Model::size).sum());
+        assert_eq!(loads(&brings), format!("Downloads {} and the Word Timing Aligner, {all} in all.", speech.name));
+        assert_eq!(loads(&brings[..1]), format!("Downloads {}, {}.", speech.name, format_bytes(speech.size())));
+        let at = |first: Value, second: Value| {
+            let id = |i: usize, mut shown: Value| {
+                shown["id"] = json!(brings[i].id);
+                shown
+            };
+            arriving(&json!({"models":[id(1, second), id(0, first)]}), &brings)
+        };
+        let (here, absent) = (json!({"state":"ready"}), json!({"state":"absent"}));
+        let coming = json!({"state":"downloading","downloadedBytes":13_000_000});
+        let first = Arriving::Coming(format!("Downloading {} — 13 MB of {all}", speech.name));
+        assert_eq!(at(coming.clone(), absent.clone()), first);
+        let done = format_bytes(speech.size() + 13_000_000);
+        let second = Arriving::Coming(format!("Downloading Word Timing Aligner — {done} of {all}"));
+        assert_eq!(at(here.clone(), coming), second);
+        let failed = json!({"state":"error","error":"No network."});
+        assert_eq!(at(here.clone(), failed), Arriving::Failed("Word Timing Aligner: No network.".into()));
+        assert_eq!(at(absent.clone(), absent), Arriving::Stopped);
+        assert_eq!(at(here.clone(), here), Arriving::Here);
+    }
     #[test]
     fn only_selected_clips_with_media_are_captionable() {
         let comp = json!({"layers":[

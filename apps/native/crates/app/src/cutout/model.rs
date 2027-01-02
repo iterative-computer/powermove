@@ -49,7 +49,7 @@ impl Controller {
                 reason: "Cut Out Subject needs a model that finds what stands out in a picture.",
                 label: "Model",
                 about: "Runs on this computer. Your pictures are never uploaded.".into(),
-                offered: vec![(model.id.clone(), format!("{} — {}", model.name, store::format_bytes(model.size())))],
+                offered: vec![(model.id, model.name)],
             },
             move |v, cx| {
                 let same = v.published.as_ref().is_some_and(|p| {

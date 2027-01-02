@@ -132,6 +132,10 @@ pub fn from_surface(surface: &Surface, tokens: &pm_design::Tokens) -> SheetParts
             tokens.colors.warning,
         );
     }
+    if let Some((text, longest)) = &surface.below {
+        let (size, rgb) = (tokens.typography.label.into(), tokens.colors.secondary);
+        descriptions.insert("below".into(), sheet.line_reserving(text, longest, size, rgb));
+    }
     let mut order = Vec::new();
     for button in &surface.buttons {
         sheet.button(

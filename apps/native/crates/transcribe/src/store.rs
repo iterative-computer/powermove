@@ -790,6 +790,14 @@ impl Store {
         (self.changed)();
         self.spawn_fetch(model, received, cancel)
     }
+    /// What a download of `id` loads, in turn: it and, with a speech model,
+    /// the aligner, each unless it is here.
+    pub fn brings(&self, id: &str) -> Vec<Model> {
+        let state = self.state.lock().unwrap();
+        let wanted = self.models.iter().find(|m| m.id == id);
+        let aligner = self.models.iter().find(|m| m.is_aligner() && wanted.is_some_and(Model::transcribes));
+        wanted.into_iter().chain(aligner).filter(|m| !state.ready.contains(&m.id)).cloned().collect()
+    }
     /// Registers a download in `state`, so it shows (and is awaited) at once.
     fn begin(state: &mut State, id: &str) -> (Arc<AtomicU64>, Arc<AtomicBool>) {
         let received = Arc::new(AtomicU64::new(state.partial.get(id).copied().unwrap_or(0)));
@@ -840,6 +848,7 @@ impl Store {
                         // Registered under the same lock, so a queue waiting
                         // on this model sees the aligner arriving too.
                         if model.transcribes()
+                            && !cancel.load(Ordering::Relaxed)
                             && let Some(aligner) = store.aligner_wanted(&state)
                         {
                             let (received, cancel) = Self::begin(&mut state, &aligner.id);
@@ -1421,6 +1430,10 @@ mod tests {
             Arc::new(|| {}),
         )
         .unwrap();
+        let brings = |id: &str| store.brings(id).into_iter().map(|m| m.id).collect::<Vec<_>>();
+        let aligner = store.models.iter().find(|m| m.is_aligner()).unwrap().id.clone();
+        assert_eq!(brings("cohere-transcribe-2.0-nano"), ["cohere-transcribe-2.0-nano", &aligner]);
+        assert_eq!(brings(&aligner), [aligner.as_str()]);
         #[cfg(target_os = "linux")]
         static INSTALLED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
         #[cfg(target_os = "linux")]
@@ -1448,6 +1461,7 @@ mod tests {
             let expected = [dir.join(&model.files[0].name), store.aligner_file().unwrap()];
             assert_eq!(*INSTALLED.lock().unwrap(), expected);
         }
+        assert!(store.brings("cohere-transcribe-2.0-nano").is_empty());
         // The aligner's own landing brings nothing more.
         assert!(store.state.lock().unwrap().downloads.is_empty());
         std::fs::remove_dir_all(root).unwrap();
