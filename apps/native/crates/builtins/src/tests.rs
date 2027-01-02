@@ -1335,6 +1335,51 @@ fn render_presets_use_the_legacy_actor_key_and_archive_same_name_records() {
 }
 
 #[test]
+fn a_card_that_refuses_3d_leaves_the_export_sheet_with_just_the_flat_estimate() {
+    let actor = actor();
+    let kernel = actor.handle();
+    let identity = pm_surface::host_api::Identity {
+        realm: "export".into(),
+        generation: 1,
+        project: "synthetic".into(),
+    };
+    let mut backend = data::Backend::new(kernel.clone(), identity, "export", false).unwrap();
+    let flat = backend.export_snapshot().unwrap()["project"].clone();
+    let published = kernel.published("synthetic").unwrap();
+    let (_, cmds, _) = pm_panel_studio3d::view::add_layer(&published, 0., "box", "cube-3d").unwrap();
+    kernel
+        .call(
+            "synthetic",
+            Request::new(
+                Caller::native(),
+                pm_kernel::EditCall::Apply {
+                    body: pm_kernel::WriteBody::Commands(cmds),
+                    base_revision: None,
+                    label: Some("Add Cube".into()),
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    backend.native.facts = json!({"studioRefused":true}).into();
+    let refused = backend.export_snapshot().unwrap()["project"].clone();
+    assert!(refused.get("studio").is_none());
+    assert_eq!(refused["summary"], flat["summary"]);
+    assert!(!backend.native.platform.iter().any(|(name, _)| name == "export.estimate"));
+
+    backend.native.facts = json!({}).into();
+    let draws = backend.export_snapshot().unwrap()["project"].clone();
+    assert!(draws["studio"]["estimate"].is_string());
+    assert!(draws["summary"].as_str().unwrap().contains(crate::delivery::ESTIMATE));
+    assert!(backend.native.platform.iter().any(|(name, _)| name == "export.estimate"));
+
+    // An estimate the previous card was working on must disappear too.
+    backend.native.facts = json!({"studioRefused":true,"studioExportEstimate":{"status":"measuring"}}).into();
+    assert_eq!(backend.export_snapshot().unwrap()["project"], refused);
+}
+
+#[test]
 fn the_export_sheet_opens_on_the_projects_output() {
     let actor = actor();
     let kernel = actor.handle();

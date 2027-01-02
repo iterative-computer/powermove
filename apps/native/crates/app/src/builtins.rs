@@ -1400,6 +1400,10 @@ impl Controller {
             .map(|gizmo| gizmo.read(cx).vector_facts(editing_points))
             .unwrap_or_default();
         let mut facts = facts;
+        #[cfg(target_os = "linux")]
+        if self.engine.refuses_3d() {
+            facts["studioRefused"] = json!(true);
+        }
         // The active page's own Agent suggestions (pm.workspace.update
         // with agentStarters).
         // Read from the interface fact synced from the shell, never the shell

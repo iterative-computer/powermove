@@ -60,14 +60,8 @@ pub fn agent_options(asked: &serde_json::Map<String, Value>) -> Result<Options, 
 }
 /// How the summary introduces the time 3D takes.
 pub const ESTIMATE: &str = "3D render: ";
-/// "3D render: about 6 min" for an export of `frames` at `width`×`height`.
-pub fn studio_estimate(
-    comp: &pm_model::Node,
-    options: &Options,
-    frames: u64,
-    width: f64,
-    height: f64,
-) -> Option<String> {
+/// The saved policy for both the sheet's controls and its estimate.
+fn studio_quality(comp: &pm_model::Node) -> Option<Value> {
     // Only the 3D layers' roles and the saved quality are read: the whole
     // composition as JSON (a real project's media included) took seconds of
     // every export's start.
@@ -98,17 +92,22 @@ pub fn studio_estimate(
     if let Some(quality) = comp.get("studioQuality") {
         summary["studioQuality"] = crate::data::wire(&quality.to_value());
     }
-    let comp = summary;
-    let mut policy = pm_panel_studio3d::properties::export_quality(&comp)?;
-    if high(options) {
-        policy = pm_scene3d::quality::high();
+    pm_panel_studio3d::properties::export_quality(&summary)
+}
+fn studio_estimate(policy: &Value, options: &Options, frames: u64, width: f64, height: f64) -> String {
+    let override_quality = high(options).then(pm_scene3d::quality::high);
+    let policy = override_quality.as_ref().unwrap_or(policy);
+    let scale = studio_scale(options);
+    let per = pm_panel_studio3d::properties::estimate_seconds_per_frame(policy, width * scale, height * scale);
+    format!("{ESTIMATE}{}", pm_panel_studio3d::properties::about(per * frames as f64))
+}
+/// The size the estimate and the viewer measure the scene at.
+pub(crate) fn studio_scale(options: &Options) -> f64 {
+    if options.opaque.get("studioReducedSize").and_then(Value::as_bool) == Some(true) {
+        0.75
+    } else {
+        1.
     }
-    let scale=if options.opaque.get("studioReducedSize").and_then(Value::as_bool)==Some(true){0.75}else{1.};
-    let per = pm_panel_studio3d::properties::estimate_seconds_per_frame(&policy, width*scale, height*scale);
-    Some(format!(
-        "{ESTIMATE}{}",
-        pm_panel_studio3d::properties::about(per * frames as f64)
-    ))
 }
 /// Whether these options ask for High 3D quality.
 pub(crate) fn high(options: &pm_promedia::export_panel::Options) -> bool {
@@ -176,6 +175,7 @@ pub struct Plan {
     pub note: String,
     pub captions: usize,
     pub has_audio: bool,
+    pub(crate) studio: Option<Value>,
 }
 fn video_size(mbps: f64, seconds: f64, codec: &str) -> String {
     let mb = (mbps * seconds / 8. * 10.).round() / 10.;
@@ -241,6 +241,14 @@ fn number(node: &pm_model::Node, key: &str) -> Result<f64, String> {
 /// Uses the engine's exact half-up frame-count rule on rational ticks. A work
 /// range that is absent/malformed never silently becomes the whole composition.
 pub fn plan(snapshot: &Snapshot, options: &Options, time: f64) -> Result<Plan, String> {
+    plan_for_sheet(snapshot, options, time, true)
+}
+pub(crate) fn plan_for_sheet(
+    snapshot: &Snapshot,
+    options: &Options,
+    time: f64,
+    draws_3d: bool,
+) -> Result<Plan, String> {
     options.validate()?;
     let root = snapshot.root().ok_or("Project closed")?;
     let comp = pm_kernel::model::comp_node(root, snapshot.open_comp().as_deref())
@@ -251,6 +259,7 @@ pub fn plan(snapshot: &Snapshot, options: &Options, time: f64) -> Result<Plan, S
     let has_audio = layers
         .iter()
         .any(|l| matches!(l.kind.as_str(), "audio" | "video" | "precomp"));
+    let studio = if draws_3d { studio_quality(comp) } else { None };
     if options.format == Format::Json {
         let name = root
             .get("name")
@@ -264,6 +273,7 @@ pub fn plan(snapshot: &Snapshot, options: &Options, time: f64) -> Result<Plan, S
             note: "Packs the composition and its media into one .pmv file".into(),
             captions,
             has_audio,
+            studio,
         });
     }
     let fps = if options.format == Format::Still {
@@ -391,10 +401,11 @@ pub fn plan(snapshot: &Snapshot, options: &Options, time: f64) -> Result<Plan, S
     };
     // 3D layers render with the composition's saved quality unless the sheet
     // overrides it for this export: say which, and roughly how long.
-    let summary = match studio_estimate(comp, &options, frames.max(1), width as f64, height as f64)
-    {
-        Some(note) => format!("{summary} · {note}"),
-        None => summary,
+    let summary = if let Some(policy) = &studio {
+        let note = studio_estimate(policy, &options, frames.max(1), width as f64, height as f64);
+        format!("{summary} · {note}")
+    } else {
+        summary
     };
     let note = note(&options, pm_time::seconds_from_ticks(end - start), frames);
     Ok(Plan {
@@ -404,6 +415,7 @@ pub fn plan(snapshot: &Snapshot, options: &Options, time: f64) -> Result<Plan, S
         note,
         captions,
         has_audio,
+        studio,
     })
 }
 /// Retain all authored presets, including malformed legacy entries and unknown
@@ -1516,7 +1528,7 @@ mod estimate_tests {
             );
             let node = document.root().unwrap();
             assert_eq!(
-                super::studio_estimate(node, &options, 90, 640., 360.),
+                super::studio_quality(node).map(|q| super::studio_estimate(&q, &options, 90, 640., 360.)),
                 whole(&stored),
                 "{comp}"
             );

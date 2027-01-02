@@ -2511,53 +2511,15 @@ impl Backend {
             self.native.export["presets"] = self.export_presets();
             return Ok(self.native.export.clone());
         }
-        let plan = crate::delivery::plan(&p.snapshot, &options, self.time())?;
+        let draws_3d = self.native.facts["studioRefused"] != true;
+        let plan = crate::delivery::plan_for_sheet(&p.snapshot, &options, self.time(), draws_3d)?;
         // The work area's span names what "Work area" exports: a composition's
         // work area starts as its whole length.
         let work_area = comp
             .get("work")
             .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
         self.native.export["project"] = json!({"id":p.project,"name":name,"width":width,"height":height,"hasAudio":plan.has_audio,"captionLayers":plan.captions,"hasWorkArea":comp.get("work").is_some(),"workArea":work_area.map(|(a, b)| [a, b]),"duration":n("dur", 0.),"hdr":pm_kernel::model::project_output(root).hdr(),"frames":plan.frames,"summary":plan.summary,"note":plan.note});
-        // A composition with 3D layers offers a per-export 3D quality; the sheet
-        // names the composition's own preset as the default choice. Inspect the
-        // revisioned tree directly instead of materializing and caching a full
-        // serde_json::Value copy of a multi-thousand-layer composition (~250 MB).
-        let has_3d = comp
-            .get("layers")
-            .and_then(|n| match n.kind() {
-                pm_model::NodeKind::Array(layers) => Some(layers),
-                _ => None,
-            })
-            .is_some_and(|layers| {
-                layers.iter().any(|l| {
-                    l.get("d")
-                        .and_then(|d| d.get("definition"))
-                        .and_then(|v| match v.kind() {
-                            pm_model::NodeKind::String(s) => s.as_str(),
-                            _ => None,
-                        })
-                        .is_some_and(|def| {
-                            matches!(
-                                def,
-                                "powermove.3d.object"
-                                    | "powermove.3d.light"
-                                    | "powermove.3d.camera"
-                            )
-                        })
-                })
-            });
-        let comp_stub = has_3d.then(|| {
-            let mut stub = serde_json::Map::new();
-            stub.insert(
-                "layers".into(),
-                json!([{ "d": { "definition": "powermove.3d.object" } }]),
-            );
-            if let Some(q) = comp.get("studioQuality") {
-                stub.insert("studioQuality".into(), wire(&q.to_value()));
-            }
-            Value::Object(stub)
-        });
-        let policy = comp_stub.as_ref().and_then(pm_panel_studio3d::properties::export_quality);
+        let policy = plan.studio;
         if policy.is_some() {
             self.native.export["project"]["studio"] = json!({});
             // Which filter cleans the frames: a build without Open Image
@@ -2575,16 +2537,7 @@ impl Backend {
                 settings.size.height,
                 plan.frames.max(1),
             );
-            let render_scale = if options
-                .opaque
-                .get("studioReducedSize")
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                0.75
-            } else {
-                1.
-            };
+            let render_scale = crate::delivery::studio_scale(&options);
             let high = crate::delivery::high(&options);
             let key = format!("{w}x{h}x{frames}@{}:{render_scale}:{high}", p.revision());
             let status = self.native.facts["studioExportEstimate"]["status"]

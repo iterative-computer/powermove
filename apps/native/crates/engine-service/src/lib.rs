@@ -1160,6 +1160,9 @@ struct Shared {
     /// The card of the windows, which the worker's engine follows.
     #[cfg(target_os = "linux")]
     window: window_card::WindowCard,
+    /// The card's answer even when the current frame has no 3D layers.
+    #[cfg(target_os = "linux")]
+    refuses_3d: std::sync::atomic::AtomicBool,
     /// The worker engine's current Metal device; a GPU loss replaces it.
     #[cfg(target_os = "macos")]
     device: Mutex<metal::Device>,
@@ -1229,7 +1232,13 @@ impl Shared {
         *self.device.lock().unwrap() = engine.display.metal.clone();
     }
     #[cfg(not(target_os = "macos"))]
-    fn follow(&self, _: &render::Engine) {}
+    fn follow(&self, _engine: &render::Engine) {
+        #[cfg(target_os = "linux")]
+        self.refuses_3d.store(
+            pm_studio3d_engine::allowed::card(_engine.device()).is_err(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     #[cfg(target_os = "linux")]
     fn window_on(&self, device: &wgpu::Device) {
         if self.window.say(device) {
@@ -2295,6 +2304,8 @@ impl EngineService {
             device: Mutex::new(engine.display.metal.clone()),
             #[cfg(target_os = "linux")]
             window: engine.window.clone(),
+            #[cfg(target_os = "linux")]
+            refuses_3d: pm_studio3d_engine::allowed::card(engine.device()).is_err().into(),
             disk: render_cache::DiskFrames::default(),
             traffic: Arc::default(),
             #[cfg(test)]
@@ -2419,6 +2430,11 @@ impl EngineService {
     #[cfg(target_os = "linux")]
     pub fn window_on(&self, device: &wgpu::Device) {
         self.shared.window_on(device);
+    }
+    /// Whether the engine's current card refuses 3D for every frame.
+    #[cfg(target_os = "linux")]
+    pub fn refuses_3d(&self) -> bool {
+        self.shared.refuses_3d.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Call after the main-thread font broker's generation changes.
     pub fn fonts_changed(&self) {
