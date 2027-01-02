@@ -1,13 +1,17 @@
 //! Powermove Preview's copy from the main app and its write guard, on a
-//! fixture main profile, project folder and media folder.
-use pm_first_launch::preview::{self, Guard};
+//! fixture main profile, project folder and media folder. The guard is macOS's
+//! own (Seatbelt), as is Preview.
+use pm_first_launch::preview;
+#[cfg(target_os = "macos")]
+use pm_first_launch::preview::Guard;
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::{
     collections::BTreeMap,
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 struct Fixture {
@@ -176,6 +180,7 @@ fn the_copy_brings_the_library_and_never_sign_ins_or_the_session_in_flight() {
 }
 
 /// Runs in a child process: applies the guard, then tries each write.
+#[cfg(target_os = "macos")]
 #[test]
 fn guard_child() {
     let Ok(spec) = std::env::var("PM_PREVIEW_GUARD_SPEC") else {
@@ -217,6 +222,7 @@ fn guard_child() {
         .collect();
     println!("OUTCOME {}", serde_json::to_string(&outcome).unwrap());
 }
+#[cfg(target_os = "macos")]
 fn guarded_writes(guard: bool, f: &Fixture, writes: &[PathBuf]) -> Vec<bool> {
     let spec =
         json!({"guard": guard, "profiles": [f.main], "preview": [f.preview], "writes": writes});
@@ -233,6 +239,7 @@ fn guarded_writes(guard: bool, f: &Fixture, writes: &[PathBuf]) -> Vec<bool> {
     serde_json::from_str(line).unwrap()
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn the_guard_refuses_every_write_to_the_main_app_and_allows_preview_its_own() {
     let f = fixture();
@@ -279,6 +286,7 @@ fn the_guard_refuses_every_write_to_the_main_app_and_allows_preview_its_own() {
 /// What Claude Code's and Codex's shells do first: start their own sandbox.
 /// Prints its exit code (71 is `sandbox_apply: Operation not permitted`,
 /// what every Bash call in Preview got inside its guard).
+#[cfg(target_os = "macos")]
 #[test]
 fn nested_sandbox_probe() {
     if std::env::var_os("PM_NESTED_SANDBOX_PROBE").is_none() {
@@ -292,6 +300,7 @@ fn nested_sandbox_probe() {
 }
 /// Under the guard with the agent CLI roots, runs each probe (a copy of this
 /// test binary) as Preview would start an agent CLI.
+#[cfg(target_os = "macos")]
 #[test]
 fn agent_guard_child() {
     let Ok(spec) = std::env::var("PM_AGENT_GUARD_SPEC") else {
@@ -338,6 +347,7 @@ fn agent_guard_child() {
     println!("CODES {}", serde_json::to_string(&codes).unwrap());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn agent_clis_start_outside_the_guard_so_their_own_sandboxed_shells_run() {
     let f = fixture();

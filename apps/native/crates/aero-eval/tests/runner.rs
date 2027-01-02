@@ -90,6 +90,7 @@ fn artifacts(d: &Path) -> Value {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn replayed_cuts_through_every_harness_succeed_and_consume_the_recording() {
     let (_t, mut cfg) = setup();
     let (suite, t) = task(&cfg, "", None);
@@ -132,6 +133,7 @@ fn replayed_cuts_through_every_harness_succeed_and_consume_the_recording() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_harness_that_ignores_the_replay_fails_and_keeps_its_evidence() {
     // Review scenario: the fake completed the cut with none of the recorded
     // exchanges consumed, and the run said success.
@@ -157,6 +159,7 @@ fn a_harness_that_ignores_the_replay_fails_and_keeps_its_evidence() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_failed_exit_or_an_unfinished_aero_turn_is_not_a_success() {
     // Review scenarios: exit 17 after a correct cut; Aero `completed:false`.
     let (_t, mut cfg) = setup();
@@ -198,6 +201,7 @@ fn a_recording_for_another_slot_is_refused_before_anything_starts() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn the_cli_fails_a_failed_replay_and_no_component_inherits_the_environment() {
     let (t, cfg) = setup();
     let canary = "AERO_EVAL_CANARY";
@@ -306,6 +310,7 @@ fn probe(confine: Option<&Confinement>, args: &[&str]) -> Value {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn the_os_sandbox_refuses_outside_reads_and_non_loopback_connections() {
     let t = tempfile::tempdir().unwrap();
     let (root, owner) = (t.path().join("run"), t.path().join("owner"));
@@ -358,6 +363,7 @@ fn the_os_sandbox_refuses_outside_reads_and_non_loopback_connections() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_replay_run_is_confined_end_to_end() {
     let (t, mut cfg) = setup();
     let owner = t.path().join("owner");
@@ -384,6 +390,7 @@ fn a_replay_run_is_confined_end_to_end() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn paths_the_host_names_and_symlinks_are_never_read() {
     let (t, mut cfg) = setup();
     let outside = t.path().join("elsewhere.pmv");
@@ -441,6 +448,7 @@ fn survivors(arg: &str) -> bool {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_deadline_stops_the_whole_process_group_at_once() {
     // Review scenario: a grandchild held stdout after its parent was killed.
     let (_t, mut cfg) = setup();
@@ -471,6 +479,7 @@ fn a_deadline_stops_the_whole_process_group_at_once() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn steps_are_tool_calls_and_are_enforced_while_the_run_goes() {
     let limits = Some(Limits {
         wall_secs: 60,
@@ -496,6 +505,7 @@ fn steps_are_tool_calls_and_are_enforced_while_the_run_goes() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn aero_is_cancelled_at_its_deadline_and_the_run_is_still_collected() {
     // Review scenario: Aero measured time only after a blocking RPC returned.
     let (_t, mut cfg) = setup();
@@ -520,6 +530,7 @@ fn aero_is_cancelled_at_its_deadline_and_the_run_is_still_collected() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_host_that_never_initialises_is_stopped_at_the_init_deadline() {
     let (t, mut cfg) = setup();
     let script = t.path().join("silent-host.sh");
@@ -541,6 +552,7 @@ fn a_host_that_never_initialises_is_stopped_at_the_init_deadline() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_duplicate_run_leaves_the_first_record_untouched() {
     // Review scenario: the refused second run overwrote the first run.json.
     let (_t, mut cfg) = setup();
@@ -574,6 +586,7 @@ fn live_runs_are_refused_until_batch_credentials_are_approved() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_fix_task_seeds_its_broken_extension_and_regrades_with_a_spot_check() {
     let (_t, cfg) = setup();
     let suite = Suite::load(&cfg.data_root).unwrap();
@@ -618,6 +631,7 @@ fn a_fix_task_seeds_its_broken_extension_and_regrades_with_a_spot_check() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn graders_the_host_cannot_feed_say_what_it_lacks() {
     // The fake host has no panel probes, seek, paired timing or evaluator.
     let (_t, cfg) = setup();
@@ -639,7 +653,30 @@ fn graders_the_host_cannot_feed_say_what_it_lacks() {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
+fn without_a_sandbox_nothing_is_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, mut cfg) = setup();
+    let suite = Suite::load(&cfg.data_root).unwrap();
+    let started = cfg.out.with_file_name("started");
+    cfg.mcp_bin = cfg.out.with_file_name("host.sh");
+    let script = format!("#!/bin/sh\ntouch {}\n", started.display());
+    std::fs::write(&cfg.mcp_bin, script).unwrap();
+    std::fs::set_permissions(&cfg.mcp_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cfg.harness_bin = Some(cfg.mcp_bin.clone());
+    let task = suite.task("add-vignette").unwrap();
+    let r = runner::run_slot(&suite, task, &slot(&task.id, HarnessId::None, 0), &cfg).unwrap();
+    assert!(r.error.unwrap().contains("only macOS (Seatbelt) has one"));
+    assert!(!r.success && !started.exists());
+    // A replay too, whose port comes before its sandbox.
+    let (suite, t) = self::task(&cfg, "", None);
+    let r = replay(&mut cfg, &suite, &t, HarnessId::Codex, 1);
+    assert!(r.error.is_some() && !r.success && !started.exists());
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_missing_host_binary_is_an_error_not_a_crash() {
     let (_t, mut cfg) = setup();
     cfg.mcp_bin = PathBuf::from("/nonexistent/powermove-mcp");

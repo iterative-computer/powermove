@@ -1583,8 +1583,13 @@ fn a_changed_file_that_cannot_be_kept_beside_the_project_is_still_told() {
         k.set_publish_hooks(child_disk("no-exclusive"));
         let (session, _) = open_file(&mut k, &file);
         let told = kept_beside(&mut k, &session);
+        // This launch tries again. In a later second the file finds a free
+        // name beside the project; in the same one its names are still
+        // taken, and it goes to the Trash there is now.
+        let in_trash = common::trashed(&native.join("Trash")).contains(&work);
         assert!(
             told.iter().any(|(w, path)| w == why
+                || (w == "trashed" && in_trash)
                 || path
                     .as_ref()
                     .is_some_and(|p| fs::read(p).is_ok_and(|b| b == work))),
