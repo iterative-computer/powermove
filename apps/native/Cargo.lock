@@ -6040,6 +6040,7 @@ name = "pm-exports"
 version = "0.1.0"
 dependencies = [
  "pm-captions",
+ "pm-export",
  "pm-kernel",
  "pm-model",
  "pm-scene3d",

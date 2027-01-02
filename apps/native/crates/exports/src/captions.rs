@@ -1,5 +1,5 @@
 //! Captions as subtitle files.
-use crate::{Error, ExportChild, Result, export_file_name, project::model};
+use crate::{Error, ExportChild, Result, export_file_name, project::model, request::write_text};
 use serde_json::{Value, json};
 
 /// A captions layer of project `p` as `args` asks for it: its file text, the
@@ -68,6 +68,7 @@ pub fn export(p: &Value, args: &Value, child: &dyn ExportChild, folder: &std::pa
     if let Some(asked) = args["path"].as_str().filter(|s| !s.trim().is_empty()) {
         std::fs::create_dir_all(folder)?;
         let extension = if format == "vtt" { "vtt" } else { "srt" };
+        let replace = args["replace"] == true;
         let stem = std::path::Path::new(asked.trim())
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -76,12 +77,12 @@ pub fn export(p: &Value, args: &Value, child: &dyn ExportChild, folder: &std::pa
             .strip_suffix(&format!(".{extension}"))
             .map(str::to_owned)
             .unwrap_or(stem);
-        let name = export_file_name(folder, &stem, extension, args["replace"] == true);
+        let name = export_file_name(folder, &stem, extension, replace);
         let path = folder.join(&name);
-        std::fs::write(&path, text.as_bytes())?;
+        write_text(&path, &text, replace)?;
         result["path"] = json!(path);
         if name != format!("{}.{extension}", stem.trim()) {
-            result["note"] = json!(format!("“{}.{extension}” is already in the export folder: written as “{name}” (replace: true writes over it).", stem.trim()));
+            result["note"] = json!(format!("“{}.{extension}” is already in the export folder: written as “{name}” (replace: true replaces it).", stem.trim()));
         }
     }
     result["text"] = json!(text);

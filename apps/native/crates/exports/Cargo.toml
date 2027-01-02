@@ -11,6 +11,7 @@ pm-kernel = { path = "../kernel" }
 pm-scene3d = { path = "../scene3d" }
 pm-model = { path = "../../../../engine/crates/pm-model" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
+pm-export = { path = "../../../../engine/crates/pm-export", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
