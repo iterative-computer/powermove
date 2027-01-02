@@ -946,7 +946,7 @@ fn resolve_v4_control_style(
     component: Option<Component>,
     table: &TokenTable,
 ) -> Option<ResolvedControlStyle> {
-    if table.controls.is_empty() || spec.blocks_control_overrides(panel_name) {
+    if (table.controls.is_empty() && node.r#type != "Glass") || spec.blocks_control_overrides(panel_name) {
         return None;
     }
     let node_id = node.props.get("id").and_then(Value::as_str);
@@ -972,6 +972,15 @@ fn resolve_v4_control_style(
         }
         None
     };
+    if node.r#type == "Glass" {
+        let mut style = resolve("card", panel_surface, "v4.glass")
+            .unwrap_or_else(|| ResolvedControlStyle::unmodified(&table.tokens));
+        let material = node.props.get("material")
+            .and_then(|v| serde_json::from_value::<ControlMaterial>(v.clone()).ok())
+            .unwrap_or(ControlMaterial::LiquidGlass);
+        style.default_material(material, &table.tokens);
+        return Some(style);
+    }
     let Some(comp) = component else {
         // Allow targeting any named V4 container/text node (e.g. `timeline:tabs`,
         // `timeline:head`, `viewer.bar`, `viewer.path`, `timeline:empty`) via
@@ -1238,24 +1247,11 @@ fn control_material(
     let header_id = node.props.get("id").and_then(Value::as_str);
     if let Some(cs) = control_style {
         sheet = sheet.rounded(px(cs.radius));
-        if is_selected {
-            if let Some(sf) = cs.selected_fill {
-                sheet = sheet.bg(rgb(sf));
-            }
-        } else if !bare {
-            if let Some(fill) = cs.fill {
-                sheet = sheet.bg(rgb(fill));
-            } else if matches!(cs.material, ControlMaterial::Transparent) {
-                sheet.background = None;
-            } else if cs.material.is_glass() {
-                let tint = cs.glass_tint.unwrap_or(t.colors.floating);
-                if cs.reduce_transparency {
-                    sheet = sheet.bg(rgb(tint));
-                } else {
-                    let alpha = cs.glass_opacity.unwrap_or(0.62);
-                    sheet = sheet.bg(pm_shell::kit::ink(tint, alpha));
-                }
-            }
+        if !bare && (!is_selected || cs.material.is_glass()) {
+            sheet = pm_shell::kit::apply_material(sheet, cs);
+        }
+        if is_selected && let Some(sf) = cs.selected_fill {
+            sheet = sheet.bg(rgb(sf));
         }
         if let Some(tc) = if is_selected {
             cs.active_text_color.or(cs.text_color)
@@ -2991,6 +2987,26 @@ mod tests {
         assert_eq!(facts(1., Some(2)).text(12.345), "12.35");
         assert_eq!(facts(1., Some(1)).text(-0.01), "0");
     }
+    #[::core::prelude::v1::test]
+    fn glass_nodes_follow_material_overrides_and_protection() {
+        let mut table = TokenTable::with_controls(
+            Tokens::new(pm_design::Scheme::Dark, Default::default()),
+            ControlStyleRegistry::default(),
+        );
+        let node = Node {
+            id: 1, r#type: "Glass".into(), parent: None, children: vec![],
+            props: json!({"id":"review"}).as_object().unwrap().clone(),
+            text: String::new(), listeners: Default::default(), input: None,
+        };
+        let material = |table: &TokenTable| resolve_v4_control_style("viewer", PanelSpec::of("viewer"), &node, None, table).unwrap().material;
+        assert_eq!(material(&table), ControlMaterial::LiquidGlass);
+        table.controls.set("review", serde_json::from_value(json!({"material":"flat"})).unwrap()).unwrap();
+        assert_eq!(material(&table), ControlMaterial::Flat);
+        assert!(resolve_v4_control_style("settings", PanelSpec::of("settings"), &node, None, &table).is_none());
+        table.controls.reset(Some("review")).unwrap();
+        assert_eq!(material(&table), ControlMaterial::LiquidGlass);
+    }
+
     #[::core::prelude::v1::test]
     fn tokens_resolve_through_one_flat_table() {
         let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());

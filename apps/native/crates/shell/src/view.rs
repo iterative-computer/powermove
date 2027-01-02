@@ -6615,7 +6615,9 @@ impl Editor {
                 // The panel's material everywhere around the page (its header
                 // and the edge it leaves the dividers), and in the corners the
                 // page rounds off: one surface, as every other panel.
-                let (whole, fill) = (shown, tint(c.panel, t.translucency.panel));
+                let whole = shown;
+                let fill = crate::kit::material_fill(&panel_style)
+                    .unwrap_or_else(|| tint(c.panel, t.translucency.panel));
                 let radius = (m.panel_radius - edge).max(0.);
                 panel = panel.child(
                     canvas(
@@ -6642,14 +6644,13 @@ impl Editor {
                 .is_some_and(|i| i.paints_own_ground(&id, cx))
             {
                 // Header only: the body paints its own ground (see below).
-            } else if !is_viewer || !native {
-                panel = panel.bg(if is_viewer {
-                    rgb(c.viewer)
-                } else if let Some(fill) = panel_style.fill {
-                    tint(fill, 1.)
-                } else {
-                    tint(c.panel, t.translucency.panel)
-                });
+            } else if !is_viewer {
+                panel = crate::kit::apply_material(
+                    panel.bg(tint(c.panel, t.translucency.panel)),
+                    &panel_style,
+                );
+            } else if !native {
+                panel = panel.bg(rgb(c.viewer));
             }
             // Most custom headers supply a solo title. The Viewer
             // deliberately has none, and the native Scopes header is tools only.
@@ -6711,9 +6712,7 @@ impl Editor {
             if panel_style.explicit_radius {
                 header = header.rounded_t(px(panel_style.radius));
             }
-            if let Some(fill) = header_style.fill {
-                header = header.bg(rgb(fill));
-            }
+            header = crate::kit::apply_material(header, &header_style);
             if let Some(h_val) = header_style.height {
                 header = header.h(px(h_val));
             }
@@ -8285,9 +8284,7 @@ impl Editor {
             if floating_style.shadow == Some(false) {
                 float_panel = float_panel.shadow_none();
             }
-            if let Some((color, alpha)) = floating_style.ground(floating_style.fill, 0.75) {
-                float_panel = float_panel.bg(crate::kit::ink(color, alpha));
-            }
+            float_panel = crate::kit::apply_material(float_panel, &floating_style);
             float_panel = framed(float_panel, &floating_style, 0., Styled::border);
             if !hide_header {
                 let mut float_hdr = div()
@@ -8297,9 +8294,7 @@ impl Editor {
                     .items_center()
                     .justify_between()
                     .px(px(m.inset));
-                if let Some(fill) = float_header_style.fill {
-                    float_hdr = float_hdr.bg(rgb(fill));
-                }
+                float_hdr = crate::kit::apply_material(float_hdr, &float_header_style);
                 let title_color = floating_style.text_color.unwrap_or(c.text);
                 float_hdr = float_hdr
                     .child(
@@ -8537,9 +8532,7 @@ impl Editor {
         .px(px(if t.aqua() { t.space.xl } else { m.inset + m.gap }))
         .text_size(px(if t.aqua() { t.typography.minimum.min(10.) } else { t.typography.minimum }))
         .text_color(rgb(c.muted));
-        if let Some(fill) = status_bar_style.fill {
-            status_bar = status_bar.bg(rgb(fill));
-        }
+        status_bar = crate::kit::apply_material(status_bar, &status_bar_style);
         if let Some(tc) = status_bar_style.text_color {
             status_bar = status_bar.text_color(rgb(tc));
         }
@@ -11094,6 +11087,39 @@ mod tests {
             let group = stack_rect(v, "fixture.pexels");
             assert!(group.intersection(viewport).h > v.tokens.metrics.header,
                 "a newly checked panel must be brought into the viewport");
+        });
+    }
+
+    #[gpui::test]
+    fn glass_styles_the_web_panel_rim_without_covering_the_page(cx: &mut TestAppContext) {
+        let kernel = Rc::new(Kernel::default());
+        kernel.native_pexels.set(true);
+        kernel.contributed.borrow_mut().push(("fixture.pexels".into(), "Pexels".into()));
+        let (view, cx) = cx.add_window_view(|_, cx| away_fixture(cx, kernel));
+        view.update(cx, |v, cx| {
+            assert!(v.shell_command("panel:toggle:fixture.pexels", cx));
+            let patch = serde_json::json!({
+                "material":"liquidGlass", "glassTint":"#E219A4", "glassOpacity":0.5
+            });
+            v.controls.set("panel.fixture.pexels", serde_json::from_value(patch).unwrap()).unwrap();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let body = view.read_with(cx, |v, _| {
+            v.native_body_rects.iter().find(|(id, _)| id == "fixture.pexels").unwrap().1
+        });
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            let fill = gpui::Background::from(super::tint(0xe219a4, 0.5));
+            let painted = window.painted_quads();
+            let mut rim = false;
+            for quad in painted.iter().filter(|q| q.background == fill.into()) {
+                rim = true;
+                let b = quad.bounds;
+                assert!(b.size.width.0 < body.w * scale || b.size.height.0 < body.h * scale,
+                    "the web page must show through the panel");
+            }
+            assert!(rim, "the panel tint must still paint around the page");
         });
     }
 
@@ -13683,7 +13709,12 @@ impl Editor {
         t: &Tokens,
     ) -> Option<ChromeRailPlan> {
         self.rail_mount(target)?;
-        let style = self.controls.resolve(t, "card", "panelHeader", target);
+        let surface = match target {
+            CHROME_TOP_BAR => "toolbar",
+            CHROME_BOTTOM_BAR => "statusBar",
+            _ => "sidebar",
+        };
+        let style = self.controls.resolve(t, "card", surface, target);
         if style.hidden {
             return None;
         }
@@ -13775,10 +13806,7 @@ impl Editor {
             .overflow_hidden()
             .text_color(rgb(style.text_color.unwrap_or(c.text)));
 
-        rail = rail.bg(match style.ground(style.fill, 0.68) {
-            Some((color, alpha)) => crate::kit::ink(color, alpha),
-            None => tint(c.panel, t.translucency.panel),
-        });
+        rail = crate::kit::apply_material(rail.bg(tint(c.panel, t.translucency.panel)), style);
         if let Some(fs) = style.font_size {
             rail = rail.text_size(px(fs));
         }
@@ -14135,7 +14163,7 @@ mod chrome_rail_tests {
         let (view, cx) = cx.add_window_view(|_, cx| {
             let mut editor = Editor::new(tokens.clone(), None, cx);
             editor.chrome.toolbar.visible = Some(false);
-            mount_rail(&mut editor, CHROME_TOP_BAR, UiComponentKind::Row, "Custom");
+            mount_rail(&mut editor, CHROME_TOP_BAR, UiComponentKind::Glass, "Custom");
             editor
                 .controls
                 .set(

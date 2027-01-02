@@ -1138,6 +1138,9 @@ declare namespace pm {
     function get(target?: string): Promise<ControlStyleState>;
     function set(target: string, style: ControlStylePatch): Promise<ControlStyleState>;
     function setMany(styles: Record<string, ControlStylePatch>): Promise<ControlStyleState>;
+    /** Mount a glass group with interactive children anywhere components are supported.
+     * Use toolbar.leading/center/afterAdd/trailing (optional .name suffix) for independent
+     * native items or chrome.topBar for a custom bar. Unmount the same target to remove it. */
     function mount(target: string, spec: UiComponentSpec, mode?: UiMountMode): Promise<ControlStyleState>;
     function unmount(target: string): Promise<ControlStyleState>;
     function reset(target?: string): Promise<ControlStyleState>;
@@ -2048,6 +2051,7 @@ interface ControlStylePatch {
   borderColor?: ControlColor;
   borderWidth?: number;
   accent?: ControlColor;
+  /** Tint for material "glass", "liquidGlass" or "tintedGlass". Use "flat" to remove glass while keeping the control. */
   glassTint?: ControlColor;
   glassOpacity?: number;
   opacity?: number;
@@ -2068,6 +2072,7 @@ type UiComponentKind =
   | "column"
   | "stack"
   | "group"
+  | "glass"
   | "card"
   | "section"
   | "divider"

@@ -63,6 +63,12 @@ pub(crate) fn validate(input: &Value) -> Result<Vec<Value>, &'static str> {
         {
             return Err("invalid/duplicate toolbar item");
         }
+        if let Some(material) = item.get("material")
+            && (id == "settings" || matches!(kind, "space" | "flexibleSpace")
+                || serde_json::from_value::<pm_design::ControlMaterial>(material.clone()).is_err())
+        {
+            return Err("invalid toolbar material or protected item");
+        }
         if let Some(builtin) = kind.strip_prefix("builtin:") {
             if builtin != id || !BUILTINS.contains(&builtin) || item.get("command").is_some() {
                 return Err("unknown native toolbar item or changed native identity/command");
@@ -116,12 +122,14 @@ fn toolbar_source_validation_accepts_native_and_rejects_invalid_or_protected_ite
     use serde_json::json;
     assert!(validate(&json!([])).is_ok()); // Native Settings is injected by the shell.
     assert!(validate(&json!([
-        {"id":"title","kind":"builtin:title"},
+        {"id":"title","kind":"builtin:title","material":"liquidGlass"},
         {"id":"snap","kind":"toggle","label":"Snap","command":"timeline.toggleSnapping","selectedWhen":"timeline.toggleSnapping"},
         {"id":"actions","kind":"menu","label":"Actions","items":[{"id":"pen","label":"Pen","command":"toolPen","args":[1]}]}
     ])).is_ok());
     for invalid in [
         json!([{"id":"a","kind":"bogus"}]),
+        json!([{"id":"tools","kind":"builtin:tools","material":"bogus"}]),
+        json!([{"id":"settings","kind":"builtin:settings","material":"flat"}]),
         json!([{"id":"a","kind":"button","label":"Bad"}]),
         json!([{"id":"a","kind":"button","label":"Bad","command":"settings"}]),
         json!([{"id":"Settings","kind":"label","label":"Fake"}]),

@@ -80,6 +80,23 @@ test("all tagged public controls and new compositional controls export native se
     "aria-checked": true,
   });
 });
+test("changing a Glass material keeps its mounted children", async () => {
+  const { root } = recorder();
+  const render = (material: "liquidGlass" | "flat") =>
+    root.render(
+      <UI.Glass surface="Toolbar" material={material}>
+        <UI.ToolbarItem label="Review" />
+      </UI.Glass>,
+    );
+  await render("liquidGlass");
+  const group = root.host.root.firstChild!;
+  expect(group.props.material).toBe("liquidGlass");
+  const child = group.firstChild!;
+  expect(child.props.label).toBe("Review");
+  await render("flat");
+  expect(root.host.root.firstChild!.props.material).toBe("flat");
+  expect(root.host.root.firstChild!.firstChild!.id).toBe(child.id);
+});
 test("menu navigation skips disabled entries and activates typed callback", async () => {
   const { root } = recorder();
   const selected: string[] = [];

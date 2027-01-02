@@ -565,6 +565,8 @@ pub enum UiComponentKind {
     Column,
     Stack,
     Group,
+    /// A horizontal, interactive group with a removable Liquid Glass background.
+    Glass,
     Card,
     Section,
     Divider,
@@ -593,6 +595,7 @@ impl UiComponentKind {
         "column",
         "stack",
         "group",
+        "glass",
         "card",
         "section",
         "divider",
@@ -1118,6 +1121,9 @@ impl ResolvedControlStyle {
         if let Some(material) = patch.material {
             self.material =
                 material.resolve_with_accessibility(tokens.accessibility.reduce_transparency);
+            if material.is_glass() && self.reduce_transparency {
+                self.fill = self.fill.or(self.glass_tint).or(Some(tokens.colors.floating));
+            }
         }
         if let Some(shape) = patch.shape {
             self.shape = shape;
@@ -1211,10 +1217,22 @@ impl ResolvedControlStyle {
         }
     }
 
+    /// Component defaults yield to explicit flat, solid and transparent overrides.
+    pub fn default_material(&mut self, material: ControlMaterial, tokens: &Tokens) {
+        if self.material == ControlMaterial::Auto {
+            self.has_override = true;
+            self.material = material.resolve_with_accessibility(self.reduce_transparency);
+            if material.is_glass() && self.reduce_transparency {
+                self.fill = self.fill.or(self.glass_tint).or(Some(tokens.colors.floating));
+            }
+        }
+    }
+
     /// Returns `true` when AppKit / native hosts should replace default capsule
     /// or Liquid Glass chrome with a custom flat/solid/squared appearance.
     pub fn wants_flat_native_replacement(&self) -> bool {
         self.has_override
+            && !self.material.is_glass()
             && (self.material.is_flat_or_solid()
                 || matches!(self.shape, ControlShape::Square | ControlShape::Rounded)
                 || self.fill.is_some()
@@ -1717,6 +1735,10 @@ impl ControlInventory {
             inv("toolbar.export", "appkit", "button", "toolbar", "Export dialog trigger button", true, true),
             inv("toolbar.panelLibrary", "appkit", "button", "toolbar", "Workspace panel library trigger button", true, true),
             inv("toolbar.ext", "appkit", "button", "toolbar", "Extension-contributed toolbar item slot", true, true),
+            inv("toolbar.leading", "appkit", "card", "toolbar", "Mount before the native toolbar tools", true, true),
+            inv("toolbar.center", "appkit", "card", "toolbar", "Mount in the center toolbar zone", true, true),
+            inv("toolbar.afterAdd", "appkit", "card", "toolbar", "Mount after Add", true, true),
+            inv("toolbar.trailing", "appkit", "card", "toolbar", "Mount in the trailing toolbar zone", true, true),
             // AppKit Liquid Glass
             inv("glass.backdrop", "appkit-glass", "card", "panel", "Window behind-content glass backdrop material", true, false),
             inv("glass.sidebar", "appkit-glass", "card", "sidebar", "Sidebar visual effect / glass material", true, false),
@@ -1730,14 +1752,14 @@ impl ControlInventory {
             inv("native.popup", "appkit-hosted", "popup", "inspector", "Hosted NSPopUpButton control", false, true),
             inv("native.segmented", "appkit-hosted", "segmented", "inspector", "Hosted NSSegmentedControl", false, true),
             inv("native.slider", "appkit-hosted", "slider", "inspector", "Hosted NSSlider control", false, true),
-            inv("native.button", "appkit-hosted", "button", "inspector", "Hosted NSButton control", false, true),
+            inv("native.button", "appkit-hosted", "button", "inspector", "Hosted NSButton control", true, true),
             inv("native.search", "appkit-hosted", "search", "inspector", "Hosted NSSearchField control", false, true),
             inv("native.text", "appkit-hosted", "input", "inspector", "Hosted NSTextField control", false, true),
             inv("native.well", "appkit-hosted", "button", "inspector", "Hosted NSColorWell control", false, true),
             inv("native.switch", "appkit-hosted", "switch", "inspector", "Hosted NSSwitch control", false, true),
             // GPUI Kit
-            inv("kit.button", "gpui-kit", "button", "panel", "GPUI kit push button", false, true),
-            inv("kit.iconButton", "gpui-kit", "iconButton", "panel", "GPUI kit icon button", false, true),
+            inv("kit.button", "gpui-kit", "button", "panel", "GPUI kit push button", true, true),
+            inv("kit.iconButton", "gpui-kit", "iconButton", "panel", "GPUI kit icon button", true, true),
             inv("kit.switch", "gpui-kit", "switch", "panel", "GPUI kit switch toggle", false, true),
             inv("kit.checkbox", "gpui-kit", "checkbox", "panel", "GPUI kit checkbox", false, true),
             inv("kit.slider", "gpui-kit", "slider", "panel", "GPUI kit continuous slider", false, true),
@@ -1745,7 +1767,7 @@ impl ControlInventory {
             inv("kit.disclosure", "gpui-kit", "disclosure", "panel", "GPUI kit collapsible section disclosure", false, true),
             inv("kit.menu", "gpui-kit", "menu", "menu", "GPUI kit popup menu surface", true, true),
             inv("kit.tooltip", "gpui-kit", "popover", "popover", "GPUI kit tooltip bubble", true, false),
-            inv("kit.card", "gpui-kit", "card", "panel", "GPUI kit surface card", false, true),
+            inv("kit.card", "gpui-kit", "card", "panel", "GPUI kit surface card", true, true),
             inv("kit.banner", "gpui-kit", "banner", "panel", "GPUI kit status banner", false, true),
             inv("kit.progress", "gpui-kit", "progress", "panel", "GPUI kit progress indicator", false, true),
             inv("kit.row", "gpui-kit", "row", "panel", "GPUI kit list/inspector row", false, true),
@@ -1754,20 +1776,21 @@ impl ControlInventory {
             inv("screen.recents", "gpui-workspace", "card", "home", "Recent projects", false, true),
             inv("screen.trash", "gpui-workspace", "card", "home", "Deleted projects", false, true),
             inv("screen.store", "gpui-workspace", "card", "store", "Extension Store", false, true),
-            inv("chrome.panelHeader", "gpui-workspace", "tabBar", "panelHeader", "Docked panel header band and action bar", false, true),
+            inv("chrome.panelHeader", "gpui-workspace", "tabBar", "panelHeader", "Docked panel header band and action bar", true, true),
             inv("chrome.tab", "gpui-workspace", "tab", "panelHeader", "Docked panel group tab", false, true),
             inv("chrome.floatingPanel", "gpui-workspace", "card", "floating", "Floating panel container frame and title bar", true, true),
-            inv("chrome.statusBar", "gpui-workspace", "banner", "statusBar", "Bottom workspace status bar", false, true),
+            inv("chrome.statusBar", "gpui-workspace", "banner", "statusBar", "Bottom workspace status bar", true, true),
             inv("chrome.statusWorkspace", "gpui-workspace", "select", "statusBar", "Status bar active workspace switcher", false, true),
             inv("chrome.splitter", "gpui-workspace", "button", "panel", "Dock resize splitter handle", false, false),
-            inv("chrome.topBar", "gpui-workspace", "card", "toolbar", "Custom window top chrome bar", false, true),
-            inv("chrome.bottomBar", "gpui-workspace", "card", "statusBar", "Custom window bottom chrome bar", false, true),
-            inv("chrome.leftRail", "gpui-workspace", "card", "sidebar", "Custom window left chrome rail", false, true),
-            inv("chrome.rightRail", "gpui-workspace", "card", "sidebar", "Custom window right chrome rail", false, true),
+            inv("chrome.topBar", "gpui-workspace", "card", "toolbar", "Custom window top chrome bar", true, true),
+            inv("chrome.bottomBar", "gpui-workspace", "card", "statusBar", "Custom window bottom chrome bar", true, true),
+            inv("chrome.leftRail", "gpui-workspace", "card", "sidebar", "Custom window left chrome rail", true, true),
+            inv("chrome.rightRail", "gpui-workspace", "card", "sidebar", "Custom window right chrome rail", true, true),
             // V4 Surface Components
-            inv("v4.button", "v4-surface", "button", "panel", "V4 declarative surface button", false, true),
-            inv("v4.segmented", "v4-surface", "segmented", "panel", "V4 declarative surface segmented control", false, true),
-            inv("timeline:mode", "v4-surface", "segmented", "timeline", "Timeline Layers | Tracks mode segmented toggle", false, true),
+            inv("v4.glass", "v4-surface", "card", "panel", "Glass containers in extension panels and screen forks", true, false),
+            inv("v4.button", "v4-surface", "button", "panel", "V4 declarative surface button", true, true),
+            inv("v4.segmented", "v4-surface", "segmented", "panel", "V4 declarative surface segmented control", true, true),
+            inv("timeline:mode", "v4-surface", "segmented", "timeline", "Timeline Layers | Tracks mode segmented toggle", true, true),
             inv("v4.slider", "v4-surface", "slider", "panel", "V4 declarative surface slider", false, true),
             inv("v4.switch", "v4-surface", "switch", "panel", "V4 declarative surface switch", false, true),
             inv("v4.checkbox", "v4-surface", "checkbox", "panel", "V4 declarative surface checkbox", false, true),
@@ -1776,8 +1799,8 @@ impl ControlInventory {
             inv("v4.popover", "v4-surface", "popover", "popover", "V4 declarative surface popover", true, true),
             inv("v4.disclosure", "v4-surface", "disclosure", "panel", "V4 declarative surface disclosure section", false, true),
             inv("v4.listItem", "v4-surface", "listItem", "panel", "V4 declarative surface list row", false, true),
-            inv("v4.toolbarItem", "v4-surface", "button", "panelHeader", "V4 declarative surface panel-header toolbar item", false, true),
-            inv("v4.banner", "v4-surface", "banner", "panel", "V4 declarative surface banner", false, true),
+            inv("v4.toolbarItem", "v4-surface", "button", "panelHeader", "V4 declarative surface panel-header toolbar item", true, true),
+            inv("v4.banner", "v4-surface", "banner", "panel", "V4 declarative surface banner", true, true),
             // WebKit Compat Host
             inv("webkit.root", "webkit-compat", "card", "webkit", "WebKit extension compat host root container", false, false),
             inv("webkit.button", "webkit-compat", "button", "webkit", "WebKit compat host button", false, true),

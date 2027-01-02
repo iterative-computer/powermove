@@ -16,7 +16,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use pm_design::{
-    ControlStyleRegistry, Elevation, ResolvedControlStyle, Text, Tokens,
+    ControlMaterial, ControlStyleRegistry, Elevation, ResolvedControlStyle, Text, Tokens,
     UiComponentKind, UiComponentSpec, is_protected_command, is_protected_ui_target,
     look::{Host, Slot},
     motion::{Animated, Preset},
@@ -458,6 +458,56 @@ pub(crate) fn framed<E: Styled>(
     d
 }
 
+/// Shared tint for GPUI elements and the painted rim of an embedded native page.
+pub(crate) fn material_fill(style: &ResolvedControlStyle) -> Option<Rgba> {
+    let fill = if style.disabled { style.disabled_fill.or(style.fill) } else { style.fill };
+    if style.material.is_glass() && !style.reduce_transparency {
+        let tint = style.glass_tint.or(fill);
+        let alpha = style.glass_opacity.unwrap_or(if tint.is_some() { 0.35 } else { 0.12 });
+        Some(ink(tint.unwrap_or(0xffffff), alpha))
+    } else if style.material == ControlMaterial::Transparent {
+        Some(ink(0, 0.))
+    } else {
+        fill.map(rgb)
+    }
+}
+
+/// GPUI paints the backdrop in the same clipped Metal pass as the content.
+/// Inset highlights leave layout, elevation and hit testing unchanged.
+pub fn apply_material<E: Styled>(mut d: E, style: &ResolvedControlStyle) -> E {
+    if let Some(fill) = material_fill(style) {
+        d = d.bg(fill);
+    }
+    if style.material.is_glass() && !style.reduce_transparency {
+        d = d.backdrop_blur(px(12.));
+        if style.shadow != Some(false) {
+            let edge = |y, color| BoxShadow {
+                color,
+                offset: point(px(0.), px(y)),
+                blur_radius: px(1.),
+                spread_radius: px(0.),
+                inset: true,
+            };
+            d.style().box_shadow.get_or_insert_default().extend([
+                edge(1., ink(0xffffff, 0.36).into()),
+                edge(-1., ink(0, 0.16).into()),
+            ]);
+        }
+    }
+    d
+}
+
+pub(crate) fn component_material(style: &mut ResolvedControlStyle, kind: UiComponentKind, t: &Tokens) {
+    if kind == UiComponentKind::Glass {
+        style.default_material(ControlMaterial::LiquidGlass, t);
+        let x = *style.padding_x.get_or_insert(t.space.sm);
+        let y = *style.padding_y.get_or_insert(t.space.xs);
+        if !style.explicit_radius {
+            style.radius = t.radius.around(t.metrics.control_radius, x.min(y));
+        }
+    }
+}
+
 /// The surface a style gives `d`: corner, ground, text colour, border,
 /// opacity and whether its shadow goes. Untouched when nothing styles it.
 pub fn apply_resolved_surface<E: Styled>(mut d: E, resolved: &ResolvedControlStyle) -> E {
@@ -465,9 +515,7 @@ pub fn apply_resolved_surface<E: Styled>(mut d: E, resolved: &ResolvedControlSty
         return d;
     }
     d = framed(d, resolved, 0., E::border).rounded(px(resolved.radius));
-    if let Some((color, alpha)) = resolved.ground(resolved.fill, 0.68) {
-        d = d.bg(ink(color, alpha));
-    }
+    d = apply_material(d, resolved);
     if let Some(text) = resolved.text_color {
         d = d.text_color(rgb(text));
     }
@@ -489,10 +537,6 @@ pub fn apply_resolved_box<E: Styled>(d: E, resolved: &ResolvedControlStyle) -> E
         d = d.hidden();
     }
     if resolved.disabled {
-        let fill = resolved.disabled_fill.or(resolved.fill);
-        if let Some((color, alpha)) = resolved.ground(fill, 0.68) {
-            d = d.bg(ink(color, alpha));
-        }
         if let Some(text) = resolved.muted_text_color {
             d = d.text_color(rgb(text));
         }
@@ -1624,6 +1668,7 @@ impl Kit {
         if let Some(inline) = &spec.style {
             resolved.overlay(inline, &self.t);
         }
+        component_material(&mut resolved, spec.kind, &self.t);
         if resolved.hidden {
             return div().hidden().into_any_element();
         }
@@ -1645,7 +1690,7 @@ impl Kit {
         let cmd_args = spec.command_args.clone();
         let el_id = SharedString::from(format!("comp-{}", spec.id));
         match spec.kind {
-            UiComponentKind::Row | UiComponentKind::Group => {
+            UiComponentKind::Row | UiComponentKind::Group | UiComponentKind::Glass => {
                 let mut d = div()
                     .id(el_id)
                     .flex()
@@ -1656,7 +1701,12 @@ impl Kit {
                 for child in &spec.children {
                     d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
-                apply_resolved_box(d, &resolved.with_stock_radius(0.)).into_any_element()
+                let style = if resolved.material.is_glass() || spec.kind == UiComponentKind::Glass {
+                    resolved
+                } else {
+                    resolved.with_stock_radius(0.)
+                };
+                apply_resolved_box(d, &style).into_any_element()
             }
             UiComponentKind::Column => {
                 let mut d = div()
@@ -1668,7 +1718,12 @@ impl Kit {
                 for child in &spec.children {
                     d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
-                apply_resolved_box(d, &resolved.with_stock_radius(0.)).into_any_element()
+                let style = if resolved.material.is_glass() || spec.kind == UiComponentKind::Glass {
+                    resolved
+                } else {
+                    resolved.with_stock_radius(0.)
+                };
+                apply_resolved_box(d, &style).into_any_element()
             }
             UiComponentKind::Stack => {
                 let mut d = div().id(el_id).relative().flex().aria_label(a11y_label);
@@ -2370,7 +2425,7 @@ pub(crate) fn component_class(kind: UiComponentKind) -> (&'static str, &'static 
         | UiComponentKind::Stack
         | UiComponentKind::Group => ("", "card"),
         UiComponentKind::Divider | UiComponentKind::Spacer => ("", ""),
-        UiComponentKind::Card => ("card", "card"),
+        UiComponentKind::Card | UiComponentKind::Glass => ("card", "card"),
         UiComponentKind::Section => ("disclosure", "card"),
         UiComponentKind::Button => ("button", "button"),
         UiComponentKind::Toggle => ("button", "toggle"),
@@ -2780,6 +2835,32 @@ mod tests {
     use super::*;
     use ::core::prelude::v1::test;
     use pm_design::{UiComponentKind, UiComponentOption, UiComponentSpec};
+
+    #[test]
+    fn glass_has_a_clipped_backdrop_and_an_opaque_accessibility_fallback() {
+        for reduced in [false, true] {
+            let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility {
+                reduce_transparency: reduced, ..Default::default()
+            });
+            let mut style = ResolvedControlStyle::unmodified(&tokens);
+            style.default_material(ControlMaterial::LiquidGlass, &tokens);
+            let raised = StyleRefinement::default().shadow_sm();
+            let shadows = raised.box_shadow.clone().unwrap();
+            let sheet = apply_resolved_box(raised, &style);
+            let painted = sheet.box_shadow.as_ref().unwrap();
+            assert!(painted.starts_with(&shadows));
+            assert_eq!(painted.len(), shadows.len() + if reduced { 0 } else { 2 });
+            assert!(sheet.background.is_some());
+            assert_eq!(sheet.backdrop_filter.is_some(), !reduced);
+            if reduced {
+                assert_eq!(style.material, ControlMaterial::Solid);
+                assert_eq!(style.fill, Some(tokens.colors.floating));
+            }
+            style.material = ControlMaterial::Flat;
+            style.default_material(ControlMaterial::LiquidGlass, &tokens);
+            assert!(apply_resolved_box(StyleRefinement::default(), &style).backdrop_filter.is_none());
+        }
+    }
 
     fn test_spec(id: &str, kind: UiComponentKind) -> UiComponentSpec {
         UiComponentSpec {

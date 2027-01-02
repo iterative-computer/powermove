@@ -128,6 +128,7 @@ pub fn glass_bar_centring(mtm: MainThreadMarker, capture: Option<&std::path::Pat
 /// protection on the real unified `NSToolbar`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolbarControlProbe {
+    pub tools_has_glass_view: bool,
     pub tools_is_flat_replacement: bool,
     pub tools_item_bordered: bool,
     pub tools_border_shape_capsule: bool,
@@ -247,6 +248,7 @@ fn inspect_toolbar_probe(toolbar: &NSToolbar, delegate: &ToolbarDelegate) -> Too
     let settings_item = find("settings");
 
     ToolbarControlProbe {
+        tools_has_glass_view: tools_view.as_ref().is_some_and(|v| v.downcast_ref::<NSGlassEffectView>().is_some()),
         tools_is_flat_replacement,
         tools_item_bordered,
         tools_border_shape_capsule,
@@ -278,9 +280,12 @@ pub fn probe_toolbar_with_controls(
         None,
     );
     let delegate = ToolbarDelegate::new(mtm, target.clone(), tokens.clone());
+    // As in Host, isolate each window from AppKit's toolbar family updates.
+    static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let toolbar = NSToolbar::initWithIdentifier(
         NSToolbar::alloc(mtm),
-        &NSString::from_str("pm.tools.controls.probe"),
+        &NSString::from_str(&format!("pm.tools.controls.probe.{id}")),
     );
     toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let window = unsafe {
@@ -433,6 +438,32 @@ pub fn probe_toolbar_source(mtm: MainThreadMarker, capture_dir: Option<&Path>) {
         set_centered(Some(&declared));
         assert_eq!(ids(), before);
         capture("after");
+        let apply = |t: &Tokens, registry: &ControlStyleRegistry| apply_toolbar_controls_on_delegate(
+            mtm, &toolbar, &delegate, &target, t, registry,
+            false, "toolSelect", &Default::default(), &(TOOLS[0].1, TOOLS[0].2.into()),
+            "rect", None, None,
+        );
+        let find = |name: &str| toolbar.items().iter()
+            .find(|item| item.itemIdentifier().to_string() == name).unwrap();
+        // With an NSButton as its view AppKit reports the button's border
+        // through the item. Keep its original state and tint only the bezel.
+        let agent_border = find("agent").isBordered();
+        let stock = ControlStyleRegistry::default();
+        let mut glass = stock.clone();
+        glass.set("glass.toolbar", serde_json::from_value(json!({"material":"liquidGlass"})).unwrap()).unwrap();
+        glass.set("toolbar.agent", serde_json::from_value(json!({
+            "material":"liquidGlass", "glassTint":"#5588FF"
+        })).unwrap()).unwrap();
+        apply(&tokens, &glass);
+        let agent = agent_launcher_button(&toolbar).unwrap();
+        assert_eq!(find("agent").isBordered(), agent_border);
+        assert!(agent.bezelColor().is_some());
+        assert_eq!(agent.bezelStyle(), NSBezelStyle::Glass);
+        assert_eq!(find("export").style(), NSToolbarItemStyle::Prominent);
+        assert!(find("export").backgroundTintColor().is_some());
+        apply(&tokens, &stock);
+        assert_eq!(agent.bezelStyle(), NSBezelStyle::AccessoryBarAction);
+        assert!(agent.bezelColor().is_none());
         let custom_declaration = fork.as_array().unwrap().clone();
         *target.ivars().toolbar_declaration.borrow_mut() = Some(custom_declaration.clone());
         reconcile_toolbar_order(&toolbar, order(Some(&custom_declaration)));
@@ -485,6 +516,43 @@ pub fn probe_toolbar_source(mtm: MainThreadMarker, capture_dir: Option<&Path>) {
         target.declared_toolbar_group(sel!(declaredToolbarGroup:), &group);
         assert_eq!(rx.try_recv().unwrap().name, "toolPen");
         capture("fork");
+        // Reapply a fork in the same window, then remove its materials.
+        let mut materials = custom_declaration.clone();
+        for item in &mut materials {
+            match native_id(item) {
+                "title" | "label" => item["material"] = json!("liquidGlass"),
+                "snap" => item["material"] = json!("flat"),
+                _ => {}
+            }
+        }
+        *target.ivars().toolbar_declaration.borrow_mut() = Some(materials);
+        apply(&tokens, &stock);
+        for id in ["title", "label"] {
+            assert!(find(id).view().unwrap().downcast_ref::<NSGlassEffectView>().is_some());
+        }
+        assert!(!snap.isBordered());
+        assert!(snap.image().is_some());
+        assert_eq!(snap.title().to_string(), "Snapping");
+        assert_eq!(menu.title().to_string(), "Actions");
+        assert_eq!(group.selectedIndex(), 1);
+        assert!(find("settings").isBordered());
+        capture("glass");
+        *target.ivars().toolbar_declaration.borrow_mut() = Some(custom_declaration.clone());
+        apply(&tokens, &stock);
+        assert!(snap.isBordered());
+        assert!(find("title").view().unwrap().downcast_ref::<TabStrip>().is_some());
+        assert!(find("label").view().unwrap().downcast_ref::<NSTextField>().is_some());
+        for (accessibility, patch) in [
+            (Accessibility { reduce_transparency: true, ..Default::default() }, json!({"material":"liquidGlass"})),
+            (Accessibility { increase_contrast: true, ..Default::default() }, json!({"textColor":"#5588FF"})),
+        ] {
+            let mut registry = stock.clone();
+            registry.set("toolbar.snap", serde_json::from_value(patch).unwrap()).unwrap();
+            apply(&Tokens::new(scheme, accessibility), &registry);
+            assert!(snap.isBordered());
+            assert!(snap.image().is_some());
+        }
+        apply(&tokens, &stock);
         if let Some(path) = std::env::var_os("PM_TOOLBAR_DECLARATION_JSON") {
             let published: Vec<Value> =
                 serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
