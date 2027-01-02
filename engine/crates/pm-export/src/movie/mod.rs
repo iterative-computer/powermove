@@ -29,6 +29,29 @@ use crate::settings::{AlphaOutput, AudioCodec, Codec, Container, ExportSpec, Ove
 use crate::verify::{self, Evidence, Expected, VerifyReport};
 use crate::{Delivered, Error};
 
+/// The editor runs proxy encoding in FFmpeg. Try the hardware here
+/// first, with the same driver check as an export, without opening a file
+/// or asking for the processor's library.
+#[cfg(target_os = "linux")]
+pub fn next_for_copy(
+    choices: &mut pm_media::encode::Encoders,
+    size: (u32, u32),
+    fps: f64,
+    ten: bool,
+    bitrate_bps: u32,
+) -> Option<pm_media::encode::Backend> {
+    let rate =
+        pm_time::Rate::new((fps * 1000.).round() as i64, 1000).unwrap_or(pm_time::Rate::FPS_30);
+    let mut spec = recording::spec(Path::new(""), size, rate, bitrate_bps);
+    if ten {
+        spec.codec = Codec::Hevc {
+            bitrate_bps,
+            ten_bit: true,
+        };
+    }
+    encoder::Encoder::next(&spec, choices)
+}
+
 /// The sink of a movie off the Mac.
 pub struct MovieSink {
     // Drop order: the muxer closes its file before `output` removes it.

@@ -7,6 +7,7 @@
 
 use std::ffi::c_int;
 use std::ptr;
+use std::time::{Duration, Instant};
 
 pub(super) use pm_media::encode::Backend;
 use pm_media::encode::Encoders;
@@ -58,8 +59,18 @@ pub struct Encoder {
 // The contexts are used from one thread at a time.
 unsafe impl Send for Encoder {}
 
+// Two jobs may both try the next Vulkan device after the first refused
+// their picture. The loader can crash creating one instance while FFmpeg
+// destroys another, including the instance for a missing device. Serialize
+// setup and teardown only. Encoding itself stays independent.
+fn vulkan_setup(backend: Backend) -> Option<std::sync::MutexGuard<'static, ()>> {
+    static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    matches!(backend, Backend::Vulkan(_)).then(|| SETUP.lock().unwrap())
+}
+
 impl Drop for Encoder {
     fn drop(&mut self) {
+        let _setup = vulkan_setup(self.backend);
         unsafe {
             ff::av_packet_free(&mut self.packet);
             ff::av_frame_free(&mut self.uploaded);
@@ -115,9 +126,21 @@ impl Encoder {
         mut choices: Encoders,
         prepare: Option<&Prepare>,
     ) -> Result<Option<Self>, Error> {
-        while let Some(backend) = choices.next() {
+        while let Some(backend) = Self::next(spec, &mut choices) {
             if backend == Backend::OpenH264 {
                 return Self::software(spec, prepare).map(Some);
+            }
+            if let Ok(encoder) = Self::open(spec, backend) {
+                return Ok(Some(encoder));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn next(spec: &ExportSpec, choices: &mut Encoders) -> Option<Backend> {
+        while let Some(backend) = choices.next() {
+            if !backend.hardware() {
+                return Some(backend);
             }
             if matches!(backend, Backend::Vulkan(_))
                 && unsafe { ff::av_hwdevice_find_type_by_name(c"vulkan".as_ptr()) } == ff::AV_HWDEVICE_TYPE_NONE
@@ -125,13 +148,68 @@ impl Encoder {
                 choices.skip_hardware();
                 continue;
             }
-            match Self::open(spec, backend) {
-                Ok(encoder) => return Ok(Some(encoder)),
+            match Self::check_speed(spec, backend) {
+                Ok(()) => return Some(backend),
                 Err(Error::Card(CardLacks::Encoder)) => choices.skip_hardware(),
                 Err(_) => continue,
             }
         }
-        Ok(None)
+        None
+    }
+
+    // A driver can open successfully but take half a second to signal
+    // every completed picture. Time output packets, not queued inputs:
+    // some encoders keep the pictures until finish. Never mix the trial
+    // stream, its timestamps or rate-control history into the movie.
+    pub(super) fn check_speed(spec: &ExportSpec, backend: Backend) -> Result<(), Error> {
+        // The same stalled device would hold up every change in the sheet,
+        // the smaller diagnostic encodes and each queued proxy in turn.
+        // Give it another chance after a short pause.
+        static STALLED: std::sync::Mutex<Vec<(Backend, Instant)>> = std::sync::Mutex::new(Vec::new());
+        {
+            let mut recent = STALLED.lock().unwrap();
+            recent.retain(|(_, at)| at.elapsed() < Duration::from_secs(30));
+            if recent.iter().any(|(b, _)| *b == backend) {
+                return Err(Error::VideoStopped);
+            }
+        }
+        let mut encoder = Self::open(spec, backend)?;
+        if !encoder.trial(spec)? {
+            STALLED.lock().unwrap().push((backend, Instant::now()));
+            return Err(Error::VideoStopped);
+        }
+        Ok(())
+    }
+
+    fn trial(&mut self, spec: &ExportSpec) -> Result<bool, Error> {
+        let (width, height) = (spec.width as usize, spec.height as usize);
+        let plane = |rows, code: u8| crate::convert::Plane {
+            row_samples: width,
+            rows,
+            data: if spec.codec.depth() == 10 {
+                PlaneData::U16(vec![u16::from(code) << 8; rows * width])
+            } else {
+                PlaneData::U8(vec![code; rows * width])
+            },
+        };
+        let input = EncoderInput {
+            format: spec.input_format(),
+            width: spec.width,
+            height: spec.height,
+            light: None,
+            planes: vec![plane(height, 16), plane(height / 2, 128)],
+        };
+        let mut times = Vec::with_capacity(4);
+        let mut out = |packet: *mut ff::AVPacket, _| {
+            times.push(Instant::now());
+            unsafe { ff::av_packet_unref(packet) };
+            Ok(())
+        };
+        for index in 0..4 {
+            self.encode(index, &input, &mut out)?;
+        }
+        self.finish(out)?;
+        Ok(matches!(times.as_slice(), [first, _, _, last] if timely(*last - *first, spec.rate.to_f64())))
     }
 
     fn software(spec: &ExportSpec, prepare: Option<&Prepare>) -> Result<Self, Error> {
@@ -172,6 +250,8 @@ impl Encoder {
             openh264_size(spec)?;
         }
         let mut this = Self::empty(backend);
+        // Drop the guard before `this` on an error: its Drop takes it too.
+        let _setup = vulkan_setup(backend);
         let (name, format, options) = choice(spec, backend);
         unsafe {
             let codec = ff::avcodec_find_encoder_by_name(cstr(name).as_ptr());
@@ -319,6 +399,20 @@ pub struct Parameters(pub *mut ff::AVCodecParameters);
 impl Drop for Parameters {
     fn drop(&mut self) {
         unsafe { ff::avcodec_parameters_free(&mut self.0) };
+    }
+}
+
+/// Allow an encoder several frame periods, even for high frame rates.
+/// This rejects severe stalls, not a card just below real time.
+fn timely(three: Duration, fps: f64) -> bool {
+    three.as_secs_f64() <= 3.0 * (4.0 / fps).clamp(0.1, 0.25)
+}
+
+#[test]
+fn trial_allows_a_slow_picture_but_not_a_stalled_driver() {
+    for fps in [12., 24., 30., 60., 120.] {
+        assert!(timely(Duration::from_millis(240), fps));
+        assert!(!timely(Duration::from_millis(1500), fps));
     }
 }
 
