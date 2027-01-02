@@ -55,13 +55,16 @@ fn config(s: Snapshot) -> ViewerConfig {
         audio: false,
     }
 }
+/// The picture of `stamp`, or a later one of the same document state: a paused
+/// picture's refinement may take its place between two looks.
 fn wait_frame(v: &Viewer, stamp: Stamp) -> FrameReport {
     let start = Instant::now();
     loop {
         let status = v.status();
         assert!(status.error.is_none(), "{:?}", status.error);
         if let Some(f) = status.frame
-            && f.stamp == stamp
+            && f.stamp.sequence >= stamp.sequence
+            && (Stamp { sequence: stamp.sequence, ..f.stamp }) == stamp
         {
             assert!(f.gpu_ok);
             return f;
