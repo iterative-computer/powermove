@@ -3729,10 +3729,7 @@ impl EngineHook for EngineJobs {
         progress: &dyn Fn(f64),
         stop: &pm_mcp::media_tools::Stop,
     ) -> Result<pm_mcp::services::Cutout> {
-        use pm_export::cutout::{ABSENT, KIND, Subject, Watch, cut_out, cut_out_still, reason};
-        if let Some(why) = ABSENT {
-            return Err(Error::invalid(why));
-        }
+        use pm_export::cutout::{KIND, Subject, Watch, cut_out, cut_out_still, reason};
         let subject = match subject {
             "person" => Subject::Person,
             "object" => Subject::Object,

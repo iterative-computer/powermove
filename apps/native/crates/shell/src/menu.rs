@@ -407,8 +407,6 @@ const ABSENT: &[&str] = &[
     // After Effects' own, and it doesn't run here.
     "bringWorkspace",
     "welcomeIntro",
-    // Until Linux finds a subject (`pm_export::cutout`).
-    "cutOutSubject",
 ];
 /// Whether this system has the part of the app `command` belongs to.
 pub fn is_here(command: &str) -> bool {

@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui::Context;
 use pm_builtins::media_import::{CutoutOf, ImportRequest};
-use pm_export::cutout::{ABSENT, KIND, Reading, Subject, Watch, cut_out, cut_out_still, reason};
+use pm_export::cutout::{KIND, Reading, Subject, Watch, cut_out, cut_out_still, reason};
 use pm_kernel::Published;
 use serde_json::{Value, json};
 use std::{
@@ -393,9 +393,6 @@ impl Controller {
         let Some(published) = self.published.clone() else {
             return;
         };
-        if let Some(why) = ABSENT {
-            return self.note(why.into(), cx);
-        }
         if self.cutting.is_some() {
             return self.note("A subject is already being cut out.".into(), cx);
         }

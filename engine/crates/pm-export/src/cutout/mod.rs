@@ -30,10 +30,6 @@ pub use movie::cut_out;
 pub(crate) use played::Played;
 pub use still::cut_out_still;
 
-/// Why no subject can be cut out on this system.
-pub const ABSENT: Option<&str> =
-    if cfg!(target_os = "macos") { None } else { Some("Cut Out Subject isn’t on Linux yet.") };
-
 /// What a cut-out video is: HEVC with alpha or ProRes 4444 in a QuickTime
 /// movie, or VP9 with alpha in a WebM.
 pub const KIND: &str = if cfg!(target_os = "macos") { "mov" } else { "webm" };
