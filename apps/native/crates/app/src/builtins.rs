@@ -527,6 +527,8 @@ pub struct Host {
     /// MCP panel tools).
     pub window_sizes: BTreeMap<String, (f32, f32)>,
     opening_windows: BTreeSet<String>,
+    #[cfg(test)]
+    pub(crate) before_export_mount: Option<async_channel::Receiver<()>>,
     /// When the Agent popover last gave way to a press in its editor (the
     /// toolbar's Agent item among them), so that same press's toggle does
     /// not open it again.
@@ -4250,7 +4252,6 @@ impl Controller {
         self.start_builtins(cx);
         if id == "export" {
             self.look_for_renders(cx);
-            self.look_for_links(cx);
         }
         if id == "settings" {
             // Settings › Interface: the interface as it looks now.
@@ -4302,6 +4303,9 @@ impl Controller {
         if let Some(existing) = self.builtins.windows.get(id).copied()
             && (existing.update(cx, |_, w, _| w.activate()).is_ok() || window_stands(&existing, cx))
         {
+            if id == "export" {
+                self.look_for_links(cx);
+            }
             return;
         }
         let Some(runtime) = self.builtins.runtime.clone() else {
@@ -4380,7 +4384,13 @@ impl Controller {
                     crate::project_extensions::Inventory::new(self, &p.snapshot),
                 )
             });
+        #[cfg(test)]
+        let before_mount = self.builtins.before_export_mount.take();
         cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            if id == "export" && let Some(wait) = before_mount {
+                let _ = wait.recv().await;
+            }
             let told = runtime.clone();
             let page_for = page.clone();
             let id_for = id.clone();
@@ -4443,6 +4453,11 @@ impl Controller {
                     let _ = this.update(cx, |v, cx| {
                         if v.builtins.owns_runtime(&runtime) {
                             v.drain_builtins(cx);
+                            // A parked sheet can't hear Send To. Start following links
+                            // after show, so a slow mount can't outlast the first poll.
+                            if id_for == "export" {
+                                v.look_for_links(cx);
+                            }
                         }
                     });
                 }

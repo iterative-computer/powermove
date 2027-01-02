@@ -264,3 +264,36 @@ fn space_let_go_over_the_viewer_draws_it(cx: &mut TestAppContext) {
     gizmos.update(&mut desk.vcx, |g, cx| g.arm_space(cx));
     desk.command("viewer.spaceUp", vec![]);
 }
+
+/// The Export sheet can take longer to mount than the first review-link poll.
+#[gpui::test]
+fn send_to_survives_a_slow_export_sheet(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    let (ready, wait) = async_channel::bounded(1);
+    desk.vcx.update(|window, cx| {
+        desk.controller.update(cx, |c, cx| {
+            assert!(c.builtins.runtime.as_ref().unwrap().is_parked("export"));
+            c.builtins.before_export_mount = Some(wait);
+            c.show_builtin("export", window, cx);
+        });
+    });
+    desk.settle();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    desk.controller.read_with(&desk.vcx, |c, _| {
+        assert!(!c.builtins.windows.contains_key("export"));
+    });
+    ready.try_send(()).unwrap();
+    desk.until("the Export sheet", |c| c.builtins.windows.contains_key("export"));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    // The next publication on the same panel follows any queued link facts.
+    let runtime = desk.controller.read_with(&desk.vcx, |c, _| c.builtins.runtime.clone().unwrap());
+    desk.wait(runtime.observe_export_ask(Value::Null).unwrap()).unwrap();
+    let page = desk.controller.update(cx, |c, cx| {
+        c.drain_builtins(cx);
+        c.builtins.export_form.as_mut().unwrap().form.take_publication().unwrap()
+    });
+    let shows = |id: &str| page.surface.nodes().values()
+        .any(|node| node.props.get("id").and_then(Value::as_str) == Some(id));
+    assert!(shows("export.row.destination"), "the video form is open");
+    assert!(shows("export.row.goes"), "Send To is missing");
+}
