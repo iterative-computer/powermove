@@ -2491,11 +2491,12 @@ impl Controller {
             }
         }
         if cmd.name == "workspaceSetLayout" {
-            crate::panel_bridge::begin_interface_mod(self, cx);
             let layout = cmd.args.first().cloned().unwrap_or(Value::Null);
             let shell = self.shell.clone();
             let owner = cx.entity().downgrade();
+            // The shell runs this command: it is read after its update.
             cx.defer(move |cx| {
+                let _ = owner.update(cx, crate::panel_bridge::begin_interface_mod);
                 let result = match shell.and_then(|s| s.upgrade()) {
                     Some(editor) => {
                         Self::apply_extension_workspace_layout(editor, &layout, cx)
