@@ -12,9 +12,6 @@
 //! second of context each side. Everything here blocks.
 use crate::pipeline::Word;
 use std::{
-    collections::HashMap,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -57,75 +54,6 @@ pub struct Aligner {
     network: std::sync::Mutex<graph::Network>,
     runtime: crate::runtime::Runtime,
     file: PathBuf,
-}
-
-/// A safetensors file's F32 tensors, read one at a time.
-struct Tensors {
-    file: File,
-    data: u64,
-    index: HashMap<String, (Vec<usize>, u64, u64)>,
-}
-impl Tensors {
-    fn open(path: &Path) -> Result<Self, String> {
-        let mut file = File::open(path).map_err(|e| format!("The aligner can’t be read: {e}"))?;
-        let mut len = [0u8; 8];
-        file.read_exact(&mut len).map_err(|e| e.to_string())?;
-        let len = u64::from_le_bytes(len);
-        if len > 16 << 20 {
-            return Err("The aligner file is damaged.".into());
-        }
-        let mut header = vec![0u8; len as usize];
-        file.read_exact(&mut header).map_err(|e| e.to_string())?;
-        let header: serde_json::Value =
-            serde_json::from_slice(&header).map_err(|_| "The aligner file is damaged.")?;
-        let mut index = HashMap::new();
-        for (name, t) in header.as_object().into_iter().flatten() {
-            if name == "__metadata__" {
-                continue;
-            }
-            if t["dtype"] != "F32" {
-                return Err(format!("The aligner’s {name} isn’t F32."));
-            }
-            let shape = t["shape"]
-                .as_array()
-                .map(|s| s.iter().filter_map(|d| d.as_u64()).map(|d| d as usize).collect())
-                .unwrap_or_default();
-            let at = &t["data_offsets"];
-            let (Some(a), Some(b)) = (at[0].as_u64(), at[1].as_u64()) else {
-                return Err("The aligner file is damaged.".into());
-            };
-            index.insert(name.clone(), (shape, a, b));
-        }
-        Ok(Self { file, data: 8 + len, index })
-    }
-    fn get(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
-        if crate::lifetime::closing() {
-            return Err("Speech is shutting down.".into());
-        }
-        let (have, a, b) = self
-            .index
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("The aligner lacks {name}."))?;
-        if have != shape || b - a != 4 * shape.iter().product::<usize>() as u64 {
-            return Err(format!("The aligner’s {name} has shape {have:?}, not {shape:?}."));
-        }
-        let mut bytes = vec![0u8; (b - a) as usize];
-        self.file
-            .seek(SeekFrom::Start(self.data + a))
-            .and_then(|_| self.file.read_exact(&mut bytes))
-            .map_err(|e| e.to_string())?;
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
-    }
-    fn pair(&mut self, name: &str, shape: &[usize]) -> Result<(Vec<f32>, Vec<f32>), String> {
-        Ok((
-            self.get(&format!("{name}.weight"), shape)?,
-            self.get(&format!("{name}.bias"), &shape[..1])?,
-        ))
-    }
 }
 
 impl Aligner {
