@@ -92,6 +92,7 @@ fn rt_trace_pipeline(
     layout: &wgpu::PipelineLayout,
     (cap_mask, cap_mask2, opaque_native): RtKey,
 ) -> wgpu::ComputePipeline {
+    super::expect_cut_down(cap_mask.is_some());
     let constants = cap_mask.map(|mask| [
         ("cap_mask", f64::from(mask)),
         ("cap_mask2", f64::from(cap_mask2)),
@@ -301,6 +302,11 @@ impl Compaction {
             self.rt_trace.insert(key, pipe);
         }
         &self.rt_trace[&key]
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cut_down(&self) -> bool {
+        self.sw_trace.is_none() && !self.rt_trace.is_empty() && self.rt_trace.keys().all(|(mask, ..)| mask.is_some())
     }
 
     fn ensure_sw_trace(

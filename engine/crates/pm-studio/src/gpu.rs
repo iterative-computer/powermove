@@ -476,6 +476,13 @@ pub(crate) enum Guides {
     Cover,
 }
 
+/// The path tracer is always cut down to what its scene has: AMD's compiler
+/// takes over a minute and 4 GB for the whole one, which looks like a hang.
+/// Only a test clears a scene's `CAP_VALID` and compares with the whole.
+fn expect_cut_down(cut_down: bool) {
+    debug_assert!(cut_down || cfg!(test), "the whole path tracer is about to be compiled");
+}
+
 /// Lazily compiled software-BVH pipelines (skipped on hardware-RT Macs until requested).
 struct SwPipelines {
     trace: wgpu::ComputePipeline,
@@ -2448,7 +2455,8 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
     }
 
     /// Its model still loads, or is missing. The software tracer would draw it
-    /// too, after most of a minute of compiling.
+    /// too, after most of a minute of compiling. So would the whole hardware
+    /// one, on an AMD card.
     #[test]
     fn an_empty_scene_needs_no_software_tracer() {
         let Ok(mut r) = Renderer::new(16, 16) else { return };
@@ -2462,14 +2470,19 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
         let light = |r: &Renderer| r.linear_beauty().chunks(4).map(|p| p[0] + p[1] + p[2]).sum::<f32>();
         // Its model comes, goes and comes back.
         for round in 0..2 {
+            r.set_adaptive_sampling(crate::environment::AdaptiveSampling { enabled: round == 1, min_samples: 4, ..Default::default() });
             r.set_scene(&empty, &nothing);
             r.trace(4, 1, true, 64);
             assert_eq!(light(&r), 0., "round {round}: an empty scene shows something");
             r.set_scene(&full, &filled);
             r.trace(4, 1, true, 64);
+            // The pixels that aren't done yet go on by themselves.
+            r.trace(4, 1, false, 64);
             assert!(light(&r) > 0., "round {round}: the model is missing");
         }
         assert!(r.sw.is_none(), "the software tracer was compiled");
+        assert!(r.rt.as_ref().unwrap().trace.is_none(), "the whole path tracer was compiled");
+        assert!(r.compaction.as_ref().unwrap().is_cut_down(), "the whole path tracer was compiled for some of the pixels");
     }
 
     #[test]
@@ -5482,6 +5495,8 @@ impl Renderer {
 
     fn ensure_sw(&mut self) {
         if self.sw.is_none() {
+            // There is no cut-down one without hardware rays.
+            expect_cut_down(self.rt.is_none() || !self.hardware_rt);
             self.sw = Some(Self::compile_sw(&self.device, &self.trace_layout));
         }
     }
@@ -5754,6 +5769,7 @@ impl Renderer {
     fn ensure_rt_trace(&mut self) {
         let Some(rt) = self.rt.as_mut() else { return };
         if rt.trace.is_none() {
+            expect_cut_down(false);
             rt.trace = Some(self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("main"),
                 layout: Some(&rt.pl),
@@ -6226,6 +6242,7 @@ impl Renderer {
         module: &wgpu::ShaderModule,
         (opaque_native, mask, caps2, mode_opt, flags): (bool, u32, u32, u32, u32),
     ) -> wgpu::ComputePipeline {
+        expect_cut_down(mask != u32::MAX);
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("trace reservoirs"),
             layout: Some(layout),
