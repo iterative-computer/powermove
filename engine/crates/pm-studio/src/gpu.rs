@@ -317,13 +317,23 @@ pub const DISPLAY_TONE_WGSL: &str = include_str!("shaders/display-tone.wgsl");
 /// Where [`Renderer::present_to`] draws one layer: premultiplied display
 /// color into `view` (a render attachment of `format`), only `layer`'s
 /// pixels (`None`: every object), the backdrop where `include_void`, rows
-/// bottom-up when `flip_y` (GL order, as the native engine's layers are).
+/// bottom-up when `flip_y` (GL order, as the native engine's layers are). A view
+/// larger than the trace gets it enlarged.
 pub struct PresentTarget<'a> {
     pub view: &'a wgpu::TextureView,
     pub format: wgpu::TextureFormat,
     pub layer: Option<u32>,
     pub include_void: bool,
     pub flip_y: bool,
+}
+
+impl PresentTarget<'_> {
+    /// The uniform of present.wgsl for a trace of this size.
+    fn settings(&self, width: u32, height: u32) -> [u32; 8] {
+        let flags = u32::from(self.flip_y) | (u32::from(self.include_void) << 1);
+        let size = self.view.texture().size();
+        [width, height, self.layer.map_or(0, |l| l + 1), flags, size.width, size.height, 0, 0]
+    }
 }
 
 /// Synchronous diagnostic wall times. Enable STUDIO_TIMINGS for a separate
@@ -7589,8 +7599,7 @@ impl Renderer {
         self.ensure_post_buffers();
         self.ensure_present(target.format);
         let present = self.present.as_ref().unwrap();
-        let flags = u32::from(target.flip_y) | (u32::from(target.include_void) << 1);
-        self.queue.write_buffer(&present.params, 0, bytemuck::cast_slice(&[self.width, self.height, target.layer.map_or(0, |l|l+1), flags]));
+        self.queue.write_buffer(&present.params, 0, bytemuck::cast_slice(&target.settings(self.width, self.height)));
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Studio prepared presentation"), layout: &present.layout,
             entries: &[
@@ -7628,7 +7637,7 @@ impl Renderer {
                 label: Some("studio present"),
                 entries: &[entry(0, wgpu::BufferBindingType::Uniform), entry(1, wgpu::BufferBindingType::Storage { read_only: true }), entry(2, wgpu::BufferBindingType::Storage { read_only: true })],
             });
-            let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("present params"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("present params"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             Present { layout, params, pipelines: Default::default() }
         });
         if present.pipelines.contains_key(&format) {
@@ -7943,8 +7952,7 @@ impl Renderer {
             cur = 1 - cur;
         }
         if let (Some(t), Some(p)) = (present, self.present.as_ref()) {
-            let flags = u32::from(t.flip_y) | (u32::from(t.include_void) << 1);
-            self.queue.write_buffer(&p.params, 0, bytemuck::cast_slice(&[w, h, t.layer.map_or(0, |l| l + 1), flags]));
+            self.queue.write_buffer(&p.params, 0, bytemuck::cast_slice(&t.settings(w, h)));
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("present"),
                 layout: &p.layout,

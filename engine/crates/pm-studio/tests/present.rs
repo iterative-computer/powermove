@@ -51,3 +51,36 @@ fn each_layer_receives_only_its_own_pixels() {
     assert_eq!(coverage[0].iter().zip(&coverage[1]).filter(|(a, b)| **a && **b).count(), 0);
     assert!(count(&coverage[0]) + count(&coverage[1]) < 256 * 144 / 2);
 }
+
+#[test]
+fn the_layers_of_an_enlarged_picture_make_the_whole_one() {
+    let Ok(mut r) = Renderer::new(128, 72) else { return }; // no GPU: nothing to test
+    let s = preset("chrome", "space-gray", 0.0).unwrap();
+    r.set_scene(&s, &s.prepare());
+    r.set_void(None);
+    r.trace(1, 6, true, 64);
+    r.prepare_frame(0, None).unwrap();
+    let mut draw = |layer| {
+        let texture = r.device().create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 256, height: 144, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        r.present_frame(PresentTarget { view: &view, format: wgpu::TextureFormat::Rgba8Unorm, layer, include_void: false, flip_y: true });
+        read(&r, &texture)
+    };
+    let whole = draw(None);
+    let layers = [0, 1, 2].map(|layer| draw(Some(layer)));
+    assert!(whole.chunks(4).filter(|p| p[3] > 0).count() > 3000);
+    for (i, pixel) in whole.chunks(4).enumerate() {
+        let mine: Vec<_> = layers.iter().map(|l| &l[i * 4..i * 4 + 4]).filter(|p| p[3] > 0).collect();
+        // One layer has the whole pixel.
+        assert!(if pixel[3] > 0 { mine == [pixel] } else { mine.is_empty() }, "pixel {i}: {mine:?} of {pixel:?}");
+    }
+}
