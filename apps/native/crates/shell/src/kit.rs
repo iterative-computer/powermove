@@ -2051,6 +2051,13 @@ impl Kit {
             | UiComponentKind::Section => {
                 self.render_component_container(spec, state, interaction, depth, resolved)
             }
+            // Words without a ground of their own keep off a group's ends.
+            UiComponentKind::Label | UiComponentKind::Switch | UiComponentKind::Checkbox
+                if interaction.bar.is_some() && depth > 1 && resolved.padding_x.is_none() =>
+            {
+                let words = self.render_component_control(spec, state, interaction, depth, resolved);
+                div().flex_none().px(px(self.t.space.sm)).child(words).into_any_element()
+            }
             _ => self.render_component_control(spec, state, interaction, depth, resolved),
         }
     }
