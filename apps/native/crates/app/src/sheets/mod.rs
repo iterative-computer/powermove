@@ -157,6 +157,7 @@ pub fn from_surface(surface: &Surface, tokens: &pm_design::Tokens) -> SheetParts
 }
 
 /// The height a sheet over `window` may have.
+#[cfg(not(target_os = "macos"))]
 pub fn room(window: &gpui::Window, t: &pm_design::Tokens) -> f32 {
     f32::from(window.viewport_size().height) - 2. * t.space.lg
 }
