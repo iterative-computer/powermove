@@ -32,9 +32,10 @@ const TRIAL: &str = ".trial";
 pub const PUT_BACK: &str = "--put-back";
 const LAUNCHER: &str = "bin/powermove-native";
 /// What the app's program is started with when it isn't the app: an agent's
-/// tools, a request's drawing, and tools over a socket. The launcher has the
-/// same list.
-const HELPERS: [&str; 3] = ["--powermove-mcp", "--draw-request", "--listen"];
+/// tools, a request's drawing, tools over a socket, and a job (an export, or
+/// the one kept ready for the next look) of an app or one of these. The
+/// launcher has the same list.
+const HELPERS: [&str; 4] = ["--powermove-mcp", "--draw-request", "--listen", "--engine-job"];
 
 /// Why this folder can't be replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,8 +213,8 @@ impl Claim {
     }
 }
 impl Folder {
-    /// Whether another app runs from here. The helpers of an agent app don't
-    /// count: they keep what they have open.
+    /// Whether another app runs from here. Helpers don't count: an agent's
+    /// keep what they have open, and a job ends with the app it belongs to.
     fn others(&self) -> bool {
         let (app, me) = (self.root.join(format!("{LAUNCHER}.bin")), std::process::id().to_string());
         processes().any(|process| {

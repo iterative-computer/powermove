@@ -337,8 +337,12 @@ fn the_last_app_from_the_folder_installs() {
     assert!(claim.install().is_err());
     other.kill().unwrap();
     other.wait().unwrap();
+    // Neither an agent's tools nor a job, which ends with its app, hold it up.
+    let mut job = run(&["-c", "echo; read line", "--engine-job"]);
     let mut tools = run(&["-c", "echo; read line", "--powermove-mcp"]);
     claim.install().unwrap();
+    job.kill().unwrap();
+    job.wait().unwrap();
     // The version before isn't thrown away under a program that runs from it.
     folder.started();
     claim.tidy();
