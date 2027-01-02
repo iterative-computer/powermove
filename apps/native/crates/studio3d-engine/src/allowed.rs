@@ -50,7 +50,7 @@ fn tried(card: &wgpu::AdapterInfo, amd_draws: bool) -> Result<(), String> {
         AMD if !amd_draws => Err("3D doesn’t work on AMD graphics cards yet, but everything else does".into()),
         AMD if mesa(&card.driver_info).is_none_or(|version| version < RAYS_FROM) => {
             let (year, quarter, fix) = RAYS_FROM;
-            Err(format!("3D needs Mesa {year}.{quarter}.{fix} or newer on AMD graphics cards"))
+            Err(format!("3D needs a newer driver for AMD graphics cards: Mesa {year}.{quarter}.{fix} or later"))
         }
         AMD => Ok(()),
         _ => Err("3D isn’t available on this maker’s graphics cards yet".into()),
@@ -73,8 +73,9 @@ pub fn card(device: &wgpu::Device) -> Result<(), String> {
 
 /// The sentence of [`may_draw`] at the end of a failure that names the layer.
 pub fn refusal(failure: &str) -> Option<&str> {
-    let why = failure.rsplit_once(": ").map_or(failure, |(_, why)| why);
-    ["3D needs ", "3D at ", "3D isn’t ", "3D doesn’t "].iter().any(|s| why.starts_with(s)).then_some(why)
+    // Such a sentence can have a colon of its own.
+    failure.rmatch_indices(": ").map(|(at, colon)| &failure[at + colon.len()..]).chain([failure])
+        .find(|why| ["3D needs ", "3D at ", "3D isn’t ", "3D doesn’t "].iter().any(|s| why.starts_with(s)))
 }
 
 /// The memory all of this program's renderers were let have. It is given back
@@ -239,8 +240,8 @@ mod tests {
             assert_eq!(answer(enough), Ok(()), "{enough}");
         }
         for old in ["Mesa 25.2.8-0ubuntu0.24.04.5", "Mesa 25.3.4", "Mesa 26.0.2", "25.10 (LLPC)"] {
-            let why = answer(old).unwrap_err();
-            assert_eq!(refusal(&why), Some("3D needs Mesa 26.0.3 or newer on AMD graphics cards"), "{old}");
+            let why = format!("layer cube in c: {}", answer(old).unwrap_err());
+            assert_eq!(refusal(&why), Some("3D needs a newer driver for AMD graphics cards: Mesa 26.0.3 or later"), "{old}");
         }
     }
 
