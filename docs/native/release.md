@@ -113,8 +113,10 @@ A changed commit needs a new build. A signed app is retained for 14 days.
 ## Linux
 
 The Linux app updates itself from `appcast-linux.xml` on the release that is
-**Latest**, signed with the same key as the Mac's feed. The workflow doesn't make
-it yet: no runner builds the Linux package. By hand, on Linux, make the package
+**Latest**, signed with the same key as the Mac's feed. **No release makes a Linux
+app today.** The workflow has no job yet that builds the package on a Linux runner,
+runs the two steps below and adds both files to the draft. By hand, on Linux, make
+the package
 ([packaging/linux/README.md](../../apps/native/packaging/linux/README.md)) with
 
 ```sh
