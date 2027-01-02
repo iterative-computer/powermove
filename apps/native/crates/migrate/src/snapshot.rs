@@ -25,6 +25,8 @@ pub enum BlobCopy {
     },
     /// Complete APFS snapshot, with no streaming fallback. Check the caller's
     /// free-space floor before and after every clone, regardless of logical size.
+    /// Few Linux disks can clone: there each file is copied, if its bytes leave
+    /// the floor free.
     CloneAll {
         min_free: u64,
     },
@@ -615,10 +617,15 @@ fn copy_snapshot_file(
             .context("clone snapshot free-space floor required")?;
         let input = open_regular(source)?;
         ensure!(input.metadata()?.len() == size, "source length changed");
-        ensure!(
-            try_clone(source, destination)?,
-            "clone-only snapshot requires filesystem cloning"
-        );
+        if !try_clone(source, destination)? {
+            ensure!(
+                cfg!(target_os = "linux"),
+                "clone-only snapshot requires filesystem cloning"
+            );
+            check_capacity_above(fs2::available_space(parent)?, floor, size)
+                .context("clone snapshot free-space floor required")?;
+            copy_verified_length(source, destination, size)?;
+        }
         File::open(destination)?.sync_all()?;
         ensure!(
             fs::metadata(destination)?.len() == size,
