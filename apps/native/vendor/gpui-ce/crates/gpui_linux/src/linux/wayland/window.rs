@@ -2454,6 +2454,11 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn surface_origin_moved(&self, by: Point<Pixels>) {
+        let client = self.borrow().client.get_client();
+        client.borrow_mut().surface_origin_moved(&self.0, by);
+    }
+
     fn set_pointer_bounds(&self, bounds: Option<Bounds<Pixels>>) {
         let state = self.borrow();
         let region = bounds.map(|bounds| {

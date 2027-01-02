@@ -55,6 +55,8 @@ pub(crate) struct TestWindowState {
     start_external_drag_result: bool,
     /// The sides that are tiled, for a window that draws its own frame.
     pub(crate) client_decorations: Option<crate::Tiling>,
+    /// Where the pointer last said it was on the surface.
+    pub(crate) pointer: Option<Point<Pixels>>,
 }
 
 #[derive(Clone)]
@@ -124,6 +126,7 @@ impl TestWindow {
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
             client_decorations: None,
+            pointer: None,
         })))
     }
     pub fn simulate_scheduled_frame(&self) -> bool {
@@ -297,7 +300,13 @@ impl PlatformWindow for TestWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        Point::default()
+        self.0.lock().pointer.unwrap_or_default()
+    }
+
+    fn surface_origin_moved(&self, by: Point<Pixels>) {
+        if let Some(pointer) = &mut self.0.lock().pointer {
+            *pointer += by;
+        }
     }
 
     fn modifiers(&self) -> crate::Modifiers {

@@ -432,6 +432,14 @@ impl WaylandClientState {
         };
         activation.activate(startup_activation_token, surface);
     }
+    /// The pointer stays where it is on `window`, which starts `by` further in.
+    pub(super) fn surface_origin_moved(&mut self, window: &WaylandWindowStatePtr, by: Point<Pixels>) {
+        if let Some(at) = &mut self.mouse_location
+            && self.mouse_focused_window.as_ref().is_some_and(|focused| focused.ptr_eq(window))
+        {
+            *at += by;
+        }
+    }
 }
 
 /// This struct is required to conform to Rust's orphan rules, so we can dispatch on the state but hand the

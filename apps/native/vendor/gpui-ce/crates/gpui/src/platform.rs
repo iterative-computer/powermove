@@ -1054,6 +1054,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// next frame on; what lies around it is for the windows behind. All of
     /// it without one.
     fn set_pointer_bounds(&self, _bounds: Option<Bounds<Pixels>>) {}
+    /// Powermove: from this frame on the window starts `by` further into its
+    /// surface. A system that says where the pointer is only when it moves
+    /// counts its last place on from there.
+    fn surface_origin_moved(&self, _by: Point<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     /// Returns the GPU context for this window's renderer.

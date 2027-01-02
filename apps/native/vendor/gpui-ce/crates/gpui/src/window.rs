@@ -1476,6 +1476,9 @@ pub struct Window {
     /// (`App::set_window_frame`).
     pub(crate) frame: Option<AnyView>,
     margin: Edges<Pixels>,
+    /// Where the window starts on its surface in the frame that shows: what
+    /// the pointer's places there count from.
+    shown_origin: Point<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
@@ -1928,7 +1931,7 @@ impl PlatformLinks {
             Box::new(move |event| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        let event = event.moved(Point::default() - window.origin());
+                        let event = event.moved(Point::default() - window.shown_origin);
                         window.dispatch_event(event, cx)
                     })
                     .log_err()
@@ -2378,6 +2381,7 @@ impl Window {
             reach: px(0.),
             frame: None,
             margin: Edges::default(),
+            shown_origin: Point::default(),
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3120,7 +3124,7 @@ impl Window {
         }
         self.measure();
         self.display_id = self.platform_window.display().map(|display| display.id());
-        self.mouse_position = self.platform_window.mouse_position() - self.origin();
+        self.mouse_position = self.platform_window.mouse_position() - self.shown_origin;
 
         self.refresh();
 
@@ -3457,7 +3461,7 @@ impl Window {
         self.reach = reach;
         self.set_client_inset(margin);
         self.measure();
-        self.mouse_position = self.platform_window.mouse_position() - self.origin();
+        self.mouse_position = self.platform_window.mouse_position() - self.shown_origin;
         self.refresh();
     }
 
@@ -3869,7 +3873,13 @@ impl Window {
             }
         }
         self.scroll_layer_frame += 1;
-        self.next_frame.scene.origin = self.origin().scale(self.scale_factor);
+        let origin = self.origin();
+        if origin != self.shown_origin {
+            self.platform_window.surface_origin_moved(origin - self.shown_origin);
+            self.shown_origin = origin;
+            self.mouse_position = self.platform_window.mouse_position() - origin;
+        }
+        self.next_frame.scene.origin = origin.scale(self.scale_factor);
         if !cx.mode.skip_drawing() {
             self.draw_roots(cx);
             let frame = self.scroll_layer_frame;
@@ -10436,6 +10446,31 @@ mod tests {
                 assert_eq!(window.viewport_size(), full);
                 assert_eq!(window.pointer_bounds(), None);
             })
+            .unwrap();
+    }
+
+    /// Maximized under a pointer at rest: what it was over stayed lit beside it,
+    /// and a press went there.
+    #[gpui::test]
+    fn the_pointer_keeps_its_place_when_the_margin_goes(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Pressed(vec![], Size::default()));
+        let mut platform = cx.test_window(window.into());
+        platform.0.lock().client_decorations = Some(crate::Tiling::default());
+        let full = platform.content_size();
+        cx.update_window(window.into(), |_, window, _| window.set_outer_margin(px(24.), px(10.)))
+            .unwrap();
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        platform.0.lock().pointer = Some(point(px(34.), px(44.)));
+        platform.0.lock().client_decorations = Some(crate::Tiling::tiled());
+        platform.simulate_resize(full);
+        let at = |cx: &mut TestAppContext| window.update(cx, |_, window, _| window.mouse_position()).unwrap();
+        assert_eq!(at(cx), point(px(10.), px(20.)));
+        platform.simulate_input(press(34., 44.));
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        assert_eq!(at(cx), point(px(10.), px(20.)));
+        platform.simulate_input(press(10., 20.));
+        window
+            .update(cx, |view, _, _| assert_eq!(view.0, [point(px(10.), px(20.)); 2]))
             .unwrap();
     }
 
