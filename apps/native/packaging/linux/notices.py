@@ -197,6 +197,8 @@ def write(root, sources, ffmpeg, oidn):
         "apps/native/crates/app/assets/settings-agent-icons/LICENSE-OpenCode",
         "apps/native/crates/runtime-v8/compiler/LICENSE.md",
         "apps/native/crates/runtime-v8/checker/LICENSE.txt",
+        "apps/native/crates/transcribe/src/subject/LICENSE-BiRefNet",
+        "apps/native/crates/transcribe/src/subject/LICENSE-vision.cpp",
         "apps/native/crates/wave/LICENSE",
         "engine/crates/pm-render/src/scene3d/ltc/LICENSE",
         "engine/crates/pm-render/src/three/r180/LICENSE",
@@ -218,6 +220,8 @@ def write(root, sources, ffmpeg, oidn):
         "Open Image Denoise and oneTBB: ../oidn/. Rust standard library: Rust-library.html.",
         *([f"transcribe.cpp {json.loads(speech.read_text())['version']} (MIT), ggml, miniz and Silero VAD: transcribe/."]
           if speech.exists() else []),
+        "Cut Out Subject finds subjects with BiRefNet by Peng Zheng and others (https://github.com/ZhengPeng7/BiRefNet, MIT),",
+        "whose weights it downloads from the author; its network is written after vision.cpp's (MIT): subject-LICENSE-*.",
         "System library copyright files refer to /usr/share/common-licenses. Copies are in common-licenses/.",
         "Rust and JavaScript licences follow below. Crate sources, including MPL-covered files,",
         "are available by name and version at https://crates.io.",

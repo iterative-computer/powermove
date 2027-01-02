@@ -19,6 +19,8 @@ pub mod lifetime;
 pub mod store;
 pub mod speakers;
 pub mod spoken;
+#[cfg(not(target_os = "macos"))]
+pub mod subject;
 mod tensors;
 pub mod vad;
 pub mod verify;
