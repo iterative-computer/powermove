@@ -465,7 +465,7 @@ pub fn portable_with_extensions(
             }
             // Reopening verifies a retained original by MIME type as well as
             // length and hash. An imported asset may only name its version.
-            let retained = pm_model::shared_tree::version_of(&project, &key).and_then(|version| {
+            let retained = pm_kernel::media_versions::version_of(&project, &key).and_then(|version| {
                 project
                     .get(pm_kernel::media_versions::FIELD)?
                     .get("originals")?

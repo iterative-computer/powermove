@@ -468,6 +468,17 @@ pub(crate) fn retarget(root: &Node, media: &mut MediaTable) {
     }
 }
 
+/// The version of its original that asset `id` of `project` uses.
+pub fn version_of<'a>(project: &'a Value, id: &str) -> Option<&'a str> {
+    let asset = project.get("assets")?.get(id)?;
+    if let Some(version) = asset.get("originalVersion") {
+        return version.as_str();
+    }
+    let baseline = project.get(FIELD)?.get("baselines")?.get(id)?;
+    let same = baseline.get("descriptor")?.identical(&descriptor(asset));
+    same.then(|| baseline.get("original")?.as_str())?
+}
+
 pub(crate) fn matches_record(entry: &MediaEntry, record: &Value) -> bool {
     let hash = record.get("sha256").and_then(Value::as_str);
     entry.length() as f64 == record.get("length").and_then(Value::as_f64).unwrap_or(-1.)
