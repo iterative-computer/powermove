@@ -2142,11 +2142,8 @@ mod tests {
     fn a_quit_goes_on_only_after_the_export_it_stopped_has_ended() {
         use crate::export_coordinator::{AgentExport, cancel_export, tasks};
         let export = AgentExport::start("Promo", "quit-stops-export", 120).unwrap();
-        let id = running_exports(&tasks().lock().unwrap().all())
-            .into_iter()
-            .find(|(_, title)| title == "Promo (Agent)")
-            .expect("it is running")
-            .0;
+        // Other tests have exports in the same list, by the same name too.
+        let id = export.id();
         let ended = || exports_ended(&tasks().lock().unwrap().all(), &[id]);
         assert!(!ended());
         assert!(cancel_export(id));

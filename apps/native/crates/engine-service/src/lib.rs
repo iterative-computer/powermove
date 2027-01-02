@@ -569,8 +569,11 @@ pub struct ViewerStatus {
     pub held_frames: u64,
     /// Paused pictures re-presented once because they never reached the glass.
     pub represented: u64,
-    /// Frames completed for display under this viewer (Performance panel).
+    /// Frames completed for display under this viewer, the same picture
+    /// shown again included.
     pub presented: u64,
+    /// The moments those frames showed (the playback rate).
+    pub moments: ShownMoments,
     /// Layers missing from the frame on screen, with why. The rest is drawn.
     pub layer_failures: Vec<pm_render::LayerFailure>,
     /// Effects the project uses whose provider isn't installed. Their
@@ -599,6 +602,18 @@ pub struct ViewerStatus {
     /// Clips the viewer plays from a proxy (View › Media). Never counted as
     /// originals.
     pub proxied: usize,
+}
+/// How many pictures of a new moment were shown one after the other: the same
+/// moment again is no new one, a loop's jump back is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShownMoments {
+    pub count: u64,
+    last: Option<Ticks>,
+}
+impl ShownMoments {
+    pub fn show(&mut self, time: Ticks) {
+        self.count += u64::from(self.last.replace(time) != Some(time));
+    }
 }
 impl ViewerStatus {
     // An older submission may complete after the same pose has been
@@ -4264,6 +4279,11 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                 }
                 v.status.layer_failures = f.submission.failures.to_vec();
                 v.status.presented += 1;
+                // One the screen never answered for was not shown. It is given up
+                // after the pictures that followed it, as a step back in time.
+                if t.display_callback > 0. {
+                    v.status.moments.show(f.spec.time);
+                }
                 // A captured frame's pixels stay with its stamp and time: a
                 // re-present of the same picture (no readback) keeps them.
                 let kept = v
@@ -7784,6 +7804,15 @@ mod worker_tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_moment_shown_again_is_no_new_picture_and_a_loop_is() {
+        let mut shown = ShownMoments::default();
+        for time in [0, 0, 1, 2, 2, 2, 0, 1] {
+            shown.show(Ticks::new(time).unwrap());
+        }
+        assert_eq!(shown.count, 5);
     }
 
     #[test]

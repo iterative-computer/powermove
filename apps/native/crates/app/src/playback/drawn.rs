@@ -337,7 +337,7 @@ impl Stage {
             falls = self.hear(&sample, film, v, cx);
         }
         let held = if film {
-            self.pick_film(&viewer, window);
+            self.pick_film(&viewer, v, window);
             false
         } else {
             self.pick(&viewer, v, window)
@@ -539,12 +539,13 @@ impl Stage {
         {
             self.placeholder = None;
         }
+        v.frame_facts.drew(new.time);
         (self.own.picture, self.waits) = (Some((new, Instant::now())), None);
         false
     }
     /// The same of a watcher's video, which nothing is drawn over that would
     /// have to fit it.
-    fn pick_film(&mut self, viewer: &Viewer, window: &Window) {
+    fn pick_film(&mut self, viewer: &Viewer, v: &Controller, window: &Window) {
         let Some(context) = gpui_wgpu::WgpuContextHandle::from_window(window) else {
             return;
         };
@@ -553,6 +554,7 @@ impl Stage {
         if let Some(new) = viewer.screen_picture(context.device())
             && old.is_none_or(|(old, _)| !Arc::ptr_eq(&old.texture, &new.texture))
         {
+            v.frame_facts.drew(new.time);
             self.film.picture = Some((new, Instant::now()));
         }
     }
@@ -829,6 +831,12 @@ impl Stage {
                 .and_then(|t| t.read(cx).audio_meter_rect()),
         );
         drop(host);
+        let rate = v.live_rate(v.frame_facts.drawn.get().count).map(|(text, room)| {
+            let run = room.style.to_run(text.len());
+            let line = window.text_system().shape_line(text.into(), room.size, &[run]);
+            let at = point(room.bounds.right() - line.width(), room.bounds.top());
+            (line, at, f32::from(room.bounds.size.height))
+        });
 
         clear_of(&covers, window, cx, |window, cx| {
             let line = playhead::figures(&shown.code, written, weight, ink, window.text_system());
@@ -839,6 +847,9 @@ impl Stage {
                     window.paint_quad(ground);
                 }
                 playhead::write(&line, *at, slot.h, window, cx);
+            }
+            if let Some((line, at, tall)) = &rate {
+                playhead::write(line, *at, *tall, window, cx);
             }
             if let Some(((r, y), at)) = meter {
                 self.meter.paint(
