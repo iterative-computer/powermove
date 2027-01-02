@@ -1498,8 +1498,8 @@ fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
     }
 }
 impl EngineJobs {
-    /// The mix as sound alone (wav: 24-bit 48 kHz; m4a: AAC through the
-    /// system's encoder), and with `stems` each track alone (its clips as
+    /// The mix as sound alone (wav: 24-bit 48 kHz; m4a: AAC from the
+    /// Mac's encoder, else from our FFmpeg), and with `stems` each track alone (its clips as
     /// they play, gain, fades and keys applied; master and limiter off).
     fn audio_export(
         &self,
@@ -1577,12 +1577,18 @@ impl EngineJobs {
                 .map_err(failed)?;
             let (_, _, clipped) = writer.finish().map_err(failed)?;
             if m4a {
-                let made = std::process::Command::new("/usr/bin/afconvert")
-                    .args(["-f", "m4af", "-d", "aac", "-b", &(kbps * 1000).to_string()])
-                    .arg(&wav)
-                    .arg(output.temp_path())
-                    .output();
-                match made {
+                let rate = (kbps * 1000).to_string();
+                let mut made = if cfg!(target_os = "macos") {
+                    let mut made = std::process::Command::new("/usr/bin/afconvert");
+                    made.args(["-f", "m4af", "-d", "aac", "-b", &rate]).arg(&wav);
+                    made
+                } else {
+                    let (ffmpeg, _) = crate::pro_media::ffmpeg().ok_or_else(|| failed("Powermove’s FFmpeg is missing. Install Powermove again."))?;
+                    let mut made = std::process::Command::new(ffmpeg);
+                    made.args(["-v", "error", "-y", "-i"]).arg(&wav).args(["-c:a", "aac", "-b:a", &rate, "-f", "ipod"]);
+                    made
+                };
+                match made.arg(output.temp_path()).output() {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => return Err(failed(format!("AAC encoding failed: {}", String::from_utf8_lossy(&o.stderr).trim()))),
                     Err(e) => return Err(failed(format!("AAC encoding failed: {e}"))),
