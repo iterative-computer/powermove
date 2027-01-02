@@ -492,6 +492,45 @@ fn hidden_work_that_is_open_or_unrecovered_is_left_alone() {
     assert!(!hidden(&root, "p"));
 }
 
+/// Put Back from the Trash shows the project on Home, also one nobody saved
+/// (Don't Save puts it there with its mark). So does opening it there and
+/// working on it. What was never marked comes back as it was.
+#[test]
+fn a_project_out_of_the_trash_shows_on_home() {
+    let layer = r##"[{"id":"l","name":"Box","type":"rect","start":0,"dur":1}]"##;
+    for (what, project) in [("blank", value()), ("a layer", with("layers", layer))] {
+        for (marked, opened) in [(true, false), (false, false), (true, true)] {
+            let root = TempDir::new("put-back");
+            left_hidden(&root, project.clone(), |_| {});
+            let mut k = kernel(&root.0);
+            if !marked {
+                k.shell(ShellCall::ShowHidden(vec!["p".into()])).unwrap();
+            }
+            let store = LibraryStore::open(&root.0);
+            let meta = || store.read("projectMeta.p").unwrap();
+            let before = (store.projects().unwrap()[0].raw.clone(), meta());
+            let moved = k.shell(ShellCall::Trash("p".into())).unwrap();
+            assert!(matches!(moved, ShellReply::Changed(true)));
+            if opened {
+                let (session, _) = open_p(&mut k, &root, RecoveryDecision::Recover);
+                widen(&mut k, "p", 640.);
+                k.shell(ShellCall::Close(session)).unwrap();
+            } else {
+                let back = k.shell(ShellCall::Restore("p".into())).unwrap();
+                assert!(matches!(back, ShellReply::Changed(true)));
+            }
+            assert!(store.trash().unwrap().is_empty());
+            assert!(!hidden(&root, "p"), "{what}, marked {marked}, opened {opened}");
+            if !marked {
+                assert_eq!((store.projects().unwrap()[0].raw.clone(), meta()), before, "{what}");
+            }
+            if !opened {
+                assert_eq!(at(&root), 1000., "{what}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_crash_during_a_preview_brings_back_the_work_and_not_the_preview() {
     for ended in [false, true] {

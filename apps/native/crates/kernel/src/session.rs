@@ -2791,8 +2791,18 @@ impl Kernel {
             (Destination::Library(slot), _) => slot.clone(),
             _ => id.clone(),
         };
-        // Recovered work is somebody's: Home shows its project, saved before or not.
-        let unsaved_new = !matches!(recovery, RecoveryResult::Recovered { .. })
+        // Recovered work is somebody's, and so is a project opened from the
+        // Trash, which a save takes out of it: Home shows them, saved before or not.
+        let trashed = match (&destination, &self.library) {
+            (Destination::Library(slot), Some(w)) => w
+                .rows("projectTrash")
+                .map_err(failure)?
+                .iter()
+                .any(|r| r.get("id").and_then(Value::as_str) == Some(slot)),
+            _ => false,
+        };
+        let unsaved_new = !trashed
+            && !matches!(recovery, RecoveryResult::Recovered { .. })
             && meta
                 .get("unsavedNew")
                 .and_then(Value::as_bool)
