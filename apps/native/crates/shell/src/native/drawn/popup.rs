@@ -101,9 +101,10 @@ pub fn show_popup_with_icons(
     show(window, cx, popup);
 }
 
-/// Choices of a pop-up control. A detail line and the current value are
-/// addressed by row index, including separators.
+/// Choices of the pop-up control `owner`. A detail line and the current value
+/// are addressed by row index, including separators.
 pub(crate) fn show_choices(
+    owner: EntityId,
     entries: Vec<MenuEntry>,
     anchor: Bounds<Pixels>,
     window: &mut Window,
@@ -113,9 +114,38 @@ pub(crate) fn show_choices(
     done: impl FnOnce(Option<String>, &mut Window, &mut App) + 'static,
 ) {
     let mut popup = Popup::new(entries, rect(anchor), done);
+    popup.owner = Some(owner);
     popup.levels[0].details = details;
     popup.preselect(selected);
     show(window, cx, popup);
+}
+
+/// The rows of `owner`'s list changed: if it is open, it shows them now.
+/// `moved` says where each of its rows is in the new ones.
+pub(crate) fn refresh_choices(
+    owner: EntityId,
+    entries: Vec<MenuEntry>,
+    details: Vec<String>,
+    moved: Vec<Option<usize>>,
+    cx: &mut App,
+) {
+    // After whatever draws or updates the list now.
+    cx.defer(move |cx| {
+        let layers: Vec<_> =
+            WINDOWS.with_borrow(|map| map.values().filter_map(|r| r.view.upgrade()).collect());
+        let open = |layer: &Entity<Layer>| {
+            layer.read(cx).popup.as_ref().is_some_and(|p| p.owner == Some(owner))
+        };
+        let Some(layer) = layers.into_iter().find(open) else {
+            return;
+        };
+        layer.update(cx, |layer, cx| {
+            if let Some(popup) = layer.popup.as_mut() {
+                popup.refresh(entries, details, &moved);
+                cx.notify();
+            }
+        });
+    });
 }
 
 pub(super) fn rect(b: Bounds<Pixels>) -> Rect {
@@ -129,6 +159,8 @@ pub(super) fn rect(b: Bounds<Pixels>) -> Rect {
 
 type Done = Box<dyn FnOnce(Option<String>, &mut Window, &mut App)>;
 pub(super) struct Popup {
+    /// The pop-up control whose list this is.
+    owner: Option<EntityId>,
     levels: Vec<Level>,
     anchor: Rect,
     pub above: bool,
@@ -232,6 +264,7 @@ impl Popup {
         done: impl FnOnce(Option<String>, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
+            owner: None,
             levels: vec![Level::new(items)],
             anchor,
             above: false,
@@ -250,6 +283,25 @@ impl Popup {
         level.selected = selected
             .filter(|&i| level.items.get(i).is_some_and(selectable))
             .or_else(|| level.items.iter().position(|i| i.checked && selectable(i)));
+    }
+
+    /// Other rows for an open list: the highlighted one stays highlighted, and
+    /// where it is on the screen, as far as the list can scroll.
+    fn refresh(&mut self, items: Vec<MenuEntry>, details: Vec<String>, moved: &[Option<usize>]) {
+        self.levels.truncate(1);
+        let level = &mut self.levels[0];
+        let to = |i: usize| moved.get(i).copied().flatten().filter(|&i| i < items.len());
+        let highlighted = level.selected.and_then(to);
+        // Without one, the first row in sight stays.
+        let first = (0..level.items.len()).find(|&i| level.top(i + 1) > level.offset);
+        let held = level.selected.filter(|_| highlighted.is_some()).or(first);
+        let held = held.and_then(|i| Some((to(i)?, level.top(i) - level.offset)));
+        (level.items, level.details) = (items, details);
+        if let Some((i, above)) = held {
+            level.offset = (level.top(i) - above).max(0.);
+        }
+        self.preselect(highlighted);
+        self.last = None;
     }
 
     pub(super) fn refresh_search(&mut self) {
@@ -1230,6 +1282,25 @@ mod tests {
         assert_eq!(level.hit(point(px(b.x + 2.), px(b.y + b.h - 1.))), Some(30));
         p.key("down", None, false);
         assert_eq!(p.key("enter", None, false), Action::Choose("31".into()));
+    }
+
+    #[test]
+    fn new_rows_leave_the_highlighted_one_where_it_is() {
+        let items = |n: usize| (0..n).map(|i| MenuEntry::item(format!("Item {i}"), i.to_string())).collect();
+        let mut p = Popup::new(items(40), Rect::default(), |_, _, _| {});
+        p.levels[0].details = vec!["Checking…".into(); 40];
+        p.preselect(Some(20));
+        p.layout(400., 240.);
+        let place = |p: &Popup| p.levels[0].top(p.levels[0].selected.unwrap()) - p.levels[0].offset;
+        let before = place(&p);
+        // Lower rows, and two more before all the others.
+        p.refresh(items(42), vec![], &(0..40).map(|i| Some(i + 2)).collect::<Vec<_>>());
+        p.layout(400., 240.);
+        assert_eq!((p.levels[0].selected, place(&p)), (Some(22), before));
+        // It is gone: nothing else is highlighted in its place.
+        p.refresh(items(3), vec![], &[None; 42]);
+        p.layout(400., 240.);
+        assert_eq!((p.levels[0].selected, p.levels[0].offset), (None, 0.));
     }
 
     #[test]

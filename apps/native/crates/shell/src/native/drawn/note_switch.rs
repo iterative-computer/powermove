@@ -122,7 +122,7 @@ impl NoteSwitch {
             }
         }
         let this = cx.entity().downgrade();
-        show_choices(entries, self.place.get(), window, cx, vec![], at, move |chosen, _, cx| {
+        show_choices(cx.entity_id(), entries, self.place.get(), window, cx, vec![], at, move |chosen, _, cx| {
             if let Some(n) = chosen.and_then(|n| n.parse().ok()) {
                 let _ = this.update(cx, |_, cx| cx.emit(Turned::To(n)));
             }

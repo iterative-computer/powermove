@@ -10,8 +10,9 @@ struct Stage {
     _heard: Subscription,
 }
 impl Render for Stage {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(div().absolute().left(px(20.)).top(px(20.)).w(px(200.)).child(self.control.clone()))
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let control = div().absolute().left(px(20.)).top(px(20.)).w(px(200.)).child(self.control.clone());
+        div().size_full().child(control).child(crate::native::menu_overlay(window, cx))
     }
 }
 
@@ -220,6 +221,39 @@ fn one_that_is_off_answers_nothing(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("space right");
         assert_eq!(said(&stage, cx), [] as [Value; 0]);
     }
+}
+
+#[gpui::test]
+fn an_open_list_takes_its_new_rows_and_keeps_the_highlighted_one(cx: &mut TestAppContext) {
+    let checking = json!([
+        {"v": "a", "label": "A"},
+        {"v": "b", "label": "B", "disabled": true, "detail": "Checking…"},
+        {"v": "c", "label": "C"},
+    ]);
+    let (stage, cx) = stage(cx, Kind::Popup, json!("a"), checking, |c| c.stretch());
+    let now = |rows: Value, cx: &mut VisualTestContext| {
+        stage.update(cx, |stage, cx| {
+            stage.control.update(cx, |c, cx| c.update(&json!("a"), rows.as_array().unwrap(), false, cx))
+        });
+        cx.run_until_parked();
+    };
+    let at = along(&stage, 0.5, cx);
+    // The one that was off can be chosen without opening the list again.
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    let ready = json!([{"v": "a", "label": "A"}, {"v": "b", "label": "B"}, {"v": "c", "label": "C"}]);
+    now(ready.clone(), cx);
+    cx.simulate_keystrokes("up enter");
+    assert_eq!(said(&stage, cx), [json!("b")]);
+    // Rows that come before the highlighted one move it along.
+    now(ready, cx);
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down");
+    now(json!([{"v": "z", "label": "Z"}, {"v": "a", "label": "A"}, {"v": "b", "label": "B"}]), cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(said(&stage, cx), [json!("b")]);
 }
 
 #[gpui::test]

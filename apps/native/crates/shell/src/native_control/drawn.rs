@@ -62,8 +62,8 @@ pub struct NativeControl {
     shown: Option<SharedString>,
     value: Value,
     options: Vec<Value>,
-    /// Rows and value that came while the menu was open and are more than new
-    /// titles: shown once it has closed.
+    /// Rows and value that came while a menu of its host's rows (`source`) was
+    /// open: shown once it has closed.
     waiting: Option<(Vec<Value>, Value)>,
     source: Option<RowSource>,
     disabled: bool,
@@ -489,7 +489,7 @@ impl NativeControl {
                 self.field.as_ref().unwrap().update(cx, |field, cx| field.set_value(&text, cx));
             }
         } else if self.is_popup() {
-            self.set_rows(options, value);
+            self.set_rows(options, value, cx);
         } else if self.options != options {
             self.options = options.to_vec();
         }
@@ -499,18 +499,47 @@ impl NativeControl {
         self.fit();
         cx.notify();
     }
-    /// Rows for the same values in the same order only change their titles,
-    /// open menu or not; others wait for an open menu to close, whose answer
-    /// names a row by its place.
-    fn set_rows(&mut self, options: &[Value], value: &Value) {
+    /// An open menu shows the new rows at once. Only one whose rows come from
+    /// its host (`fill_rows`) keeps them until it closes.
+    fn set_rows(&mut self, options: &[Value], value: &Value, cx: &mut Context<Self>) {
+        let open = self.menu_open && matches!(self.kind, Kind::Popup);
+        if open && self.source.is_some() {
+            self.waiting = Some((options.to_vec(), value.clone()));
+            return;
+        }
+        self.waiting = None;
+        if !open || self.options == options && self.value == *value {
+            self.options = options.to_vec();
+            return;
+        }
         let same = self.options.len() == options.len()
             && self.options.iter().zip(options).all(|(a, b)| row_value(a) == row_value(b));
-        if self.menu_open && matches!(self.kind, Kind::Popup) && !same {
-            self.waiting = Some((options.to_vec(), value.clone()));
-        } else {
-            self.waiting = None;
-            self.options = options.to_vec();
-        }
+        let choice = |o: &Value| !is_rule(o) && o["header"] != true;
+        let moved = self.options.iter().enumerate().map(|(i, old)| {
+            let at = |new: &Value| choice(new) && row_value(new) == row_value(old);
+            if same { Some(i) } else { options.iter().position(at).filter(|_| choice(old)) }
+        });
+        let moved = moved.collect();
+        (self.options, self.value) = (options.to_vec(), value.clone());
+        let (entries, details) = self.menu_rows();
+        crate::native::refresh_choices(cx.entity_id(), entries, details, moved, cx);
+    }
+    /// The rows of its menu and their detail lines. A row's command is its place.
+    fn menu_rows(&self) -> (Vec<MenuEntry>, Vec<String>) {
+        let ticks = self.options.iter().any(|o| o.get("checked").is_some());
+        let entries = self.options.iter().enumerate().map(|(i, o)| {
+            if is_rule(o) {
+                return MenuEntry::separator();
+            }
+            if o["header"] == true {
+                return MenuEntry::header(row_label(o));
+            }
+            let on = if ticks { o["checked"] == true } else { row_value(o) == &self.value };
+            let mut entry = MenuEntry::item(row_label(o), i.to_string()).checked(on);
+            entry.enabled = o["disabled"] != true;
+            entry
+        });
+        entries.zip(self.options.iter().map(|o| o["detail"].as_str().unwrap_or("").to_owned())).unzip()
     }
 
     fn measure(&self, text: &str, size: f32, weight: f32) -> f32 {
@@ -818,28 +847,13 @@ impl NativeControl {
             }
             self.options = rows;
         }
-        let ticks = self.options.iter().any(|o| o.get("checked").is_some());
-        let entries = self.options.iter().enumerate().map(|(i, o)| {
-            if is_rule(o) {
-                return MenuEntry::separator();
-            }
-            if o["header"] == true {
-                return MenuEntry::header(row_label(o));
-            }
-            let on = if ticks { o["checked"] == true } else { row_value(o) == &self.value };
-            let mut entry = MenuEntry::item(row_label(o), i.to_string()).checked(on);
-            entry.enabled = o["disabled"] != true;
-            entry
-        });
-        let (entries, details): (Vec<_>, Vec<_>) = entries
-            .zip(self.options.iter().map(|o| o["detail"].as_str().unwrap_or("").to_owned()))
-            .unzip();
+        let (entries, details) = self.menu_rows();
         let selected = self.options.iter().position(|o| !is_rule(o) && row_value(o) == &self.value);
         self.menu_open = true;
         cx.notify();
-        let (anchor, control) = (self.place.get(), cx.weak_entity());
+        let (anchor, control, owner) = (self.place.get(), cx.weak_entity(), cx.entity_id());
         window.defer(cx, move |window, cx| {
-            crate::native::show_choices(entries, anchor, window, cx, details, selected, move |row, _, cx| {
+            crate::native::show_choices(owner, entries, anchor, window, cx, details, selected, move |row, _, cx| {
                 let _ = control.update(cx, |c, cx| c.closed(row, cx));
             });
         });
