@@ -1,5 +1,5 @@
 //! Linux only. Cisco's binary is downloaded directly into this profile
-//! by the first export that needs it. The editor never loads it.
+//! when a processor encode needs it. Proxies open it in FFmpeg.
 use pm_export::Error;
 use pm_transcribe::store::File;
 use sha2::{Digest, Sha256};
@@ -120,7 +120,11 @@ fn install(
     Ok(())
 }
 
-pub fn prepare(profile: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(), Error> {
+fn library(
+    profile: &Path,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64),
+) -> Result<std::path::PathBuf, Error> {
     let allowed = || {
         if cancel.load(Ordering::Relaxed) {
             Err(Error::Cancelled)
@@ -136,7 +140,20 @@ pub fn prepare(profile: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> R
     let dir = profile.join(DIR);
     install(&dir, &CISCO, cancel, progress)?;
     allowed()?;
-    let library = dir.join(NAME).canonicalize().map_err(|_| failed())?;
+    dir.join(NAME).canonicalize().map_err(|_| failed())
+}
+
+/// A proxy runs in FFmpeg. Give just that process the verified library.
+pub fn for_proxy(
+    profile: &Path,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u64),
+) -> Result<fs::File, Error> {
+    fs::File::open(library(profile, cancel, progress)?).map_err(|_| failed())
+}
+
+pub fn prepare(profile: &Path, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<(), Error> {
+    let library = library(profile, cancel, progress)?;
     let path = CString::new(library.as_os_str().as_bytes()).map_err(|_| failed())?;
     // Keep this handle for the life of the job. FFmpeg looks up the loaded
     // SONAME only, so no library path or system installation is needed.
