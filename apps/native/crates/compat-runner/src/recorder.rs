@@ -1229,23 +1229,21 @@ impl NativeHost {
                     canvas.is_point_in_stroke(point)
                 })
             }
-            ("recorder.read", "toDataURL")
-                if values
-                    .first()
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/png")
-                    == "image/png" =>
-            {
+            // As a browser: a type it can't write is PNG, a quality out of range the default.
+            ("recorder.read", "toDataURL") => {
                 let (width, height) = canvas.size();
                 if width == 0 || height == 0 {
                     json!("data:,")
                 } else {
                     let source = canvas.snapshot().map_err(host_error)?;
-                    json!(format!(
-                        "data:image/png;base64,{}",
-                        base64::engine::general_purpose::STANDARD
-                            .encode(encode_png(&source.pixels)?)
-                    ))
+                    let asked = values.first().and_then(Value::as_str).unwrap_or_default();
+                    let (kind, bytes) = if asked.eq_ignore_ascii_case("image/jpeg") {
+                        let quality = values.get(1).and_then(Value::as_f64).filter(|q| (0. ..=1.).contains(q));
+                        ("image/jpeg", crate::image::jpeg(&source.pixels, quality.unwrap_or(0.92))?)
+                    } else {
+                        ("image/png", encode_png(&source.pixels)?)
+                    };
+                    json!(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
                 }
             }
             ("recorder.command", "translate") => {

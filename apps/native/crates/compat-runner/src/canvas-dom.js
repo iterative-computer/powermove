@@ -98,6 +98,9 @@ globalThis.__installNativeCanvas = function (owner) {
   prototype.toDataURL = function (...args) {
     return native(this).canvas.toDataURL(...args);
   };
+  prototype.toBlob = function (...args) {
+    native(this).canvas.toBlob(...args);
+  };
   // Images decode natively (`image.load`): ImageIO for rasters, resvg for SVG.
   // A realm-local source (blob:, data:) never reaches the page as a URL; the
   // page receives the image's bytes as a resource, like a canvas's pixels.
