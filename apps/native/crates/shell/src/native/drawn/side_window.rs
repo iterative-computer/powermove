@@ -102,13 +102,27 @@ impl Frame {
     }
 }
 
+/// Ctrl+W closes this window, and Ctrl+Q quits: the Mac has both from its menu
+/// bar, whichever window is in front.
+fn pressed(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    if event.keystroke.modifiers != Modifiers::control() {
+        return;
+    }
+    match event.keystroke.key.as_str() {
+        "w" => window.request_close(cx),
+        "q" => super::quit(&cx.to_async()),
+        _ => return,
+    }
+    cx.stop_propagation();
+}
+
 impl Render for Frame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.motion.frame(window);
         let content = window.framed();
         // A desktop that frames every window itself.
         if window.window_decorations() == Decorations::Server {
-            return div().size_full().children(content).into_any_element();
+            return div().size_full().track_focus(&self.focus).on_key_down(pressed).children(content).into_any_element();
         }
         let t = crate::tokens();
         let inks = Inks::of(&t, window.is_window_active());
@@ -154,12 +168,7 @@ impl Render for Frame {
             .relative()
             .size_full()
             .track_focus(&self.focus)
-            .on_key_down(|event, window, cx| {
-                if event.keystroke.modifiers == Modifiers::control() && event.keystroke.key == "w" {
-                    cx.stop_propagation();
-                    window.request_close(cx);
-                }
-            })
+            .on_key_down(pressed)
             .child(
                 rounded(div())
                     .bg(rgb(t.colors.window))
@@ -196,5 +205,28 @@ impl Render for Frame {
             )
             .children(edges(tiling, window))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Page;
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+    #[gpui::test]
+    fn quit_is_heard_in_a_window_beside_the_editors(cx: &mut TestAppContext) {
+        let quits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = quits.clone();
+        super::super::set_quit_hook(move || seen.set(seen.get() + 1));
+        cx.update(|cx| cx.set_window_frame(frame("test")));
+        let window = cx.add_window(|_, _| Page);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "q shift-ctrl-q ctrl-q");
+        assert_eq!(quits.get(), 1);
     }
 }
