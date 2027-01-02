@@ -254,3 +254,53 @@ fn without_the_studio_an_object_layer_effect_reads_the_projected_object() {
     assert!(worst < 0.02, "a 0 px blur changed the cube by {worst}");
     assert!(plain.chunks(4).any(|p| p[3] > 0.5), "the cube draws");
 }
+
+/// Glass and smoke before an object, shadows and three layers in one point: the
+/// viewer may trace them smaller than the frame, and draws a layer with an
+/// effect apart. Nothing may be lost where layers meet.
+#[test]
+fn a_neutral_effect_leaves_the_viewers_soft_edges_alone() {
+    let object = |id: &str, source: Value, material: Value, at: [f64; 3]| {
+        let comp = json!({"w":SIZE,"h":SIZE,"fps":30,"dur":1,"layers":[]});
+        pm_scene3d::service::new_layer(&comp, id, id, pm_scene3d::schema::Role::Object,
+            json!({"object":{"source":source,"material":{"p":material}}}),
+            json!({"position.x":at[0],"position.y":at[1],"position.z":at[2]}), true, None, 0.).unwrap()
+    };
+    let cube = json!({"primitive":"box","parameters":{"width":0.8,"height":0.8,"depth":0.8}});
+    let ball = json!({"primitive":"sphere","parameters":{"radius":0.45,"segments":48}});
+    let smoke = json!({"code":"volume(p=>2,{box:[[-.5,-.5,-.3],[.5,.5,.3]],n:8,color:#fff})"});
+    let mut worst = Vec::new();
+    for case in ["floor", "catcher", "glass", "smoke", "three"] {
+        let mut root = scene();
+        match case {
+            "glass" => layers(&mut root).push(object("front", ball.clone(), json!({"color":"#FFFFFF","roughness":0.02,"transmission":1}), [0.3, 0.2, 0.9])),
+            "smoke" => layers(&mut root).push(object("front", smoke.clone(), json!({}), [0.3, 0.2, 0.9])),
+            "three" => {
+                layers(&mut root).push(object("left", cube.clone(), json!({"color":"#D02020"}), [-0.5, 0.3, 0.9]));
+                layers(&mut root).push(object("right", cube.clone(), json!({"color":"#2040D0"}), [0.4, 0.5, 0.7]));
+            }
+            // The shadow falls on the background.
+            "catcher" => {
+                layers(&mut root).retain(|l| l["name"] != "Floor");
+                let camera = layers(&mut root).iter_mut().find(|l| l["name"] == "Camera").unwrap();
+                camera["d"]["data"]["environment"]["shadowCatcher"] = json!(true);
+            }
+            _ => {}
+        }
+        for export in [false, true] {
+            let plain = render(&root, export).unwrap();
+            for on in ["World", "every"] {
+                let mut with = root.clone();
+                for layer in layers(&mut with).iter_mut().filter(|l| on == "every" || l["name"] == on) {
+                    layer["fx"] = json!([{"id":"f1","type":"blur","version":2,"on":true,
+                        "p":{"amount":{"v":0,"kf":[],"expr":null}}}]);
+                }
+                let drawn = render(&with, export).unwrap();
+                let off = plain.iter().zip(&drawn).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                eprintln!("{case}, effect on {on}, export {export}: {off:.4}");
+                worst.push((case, on, export, off));
+            }
+        }
+    }
+    assert!(worst.iter().all(|w| w.3 < 0.02), "{worst:?}");
+}

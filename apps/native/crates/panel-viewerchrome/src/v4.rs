@@ -12,9 +12,9 @@ fn node_text(node: &Node) -> Option<&str> {
 }
 
 /// One instance per panel/realm generation, retired with that generation.
-/// `m.viewer_3d_collapse`: below this stage width the 3D group becomes one
-/// pull-down (3d-studio.md §2). A test keeps it equal to the token.
-pub const VIEWER_3D_COLLAPSE: f64 = 560.;
+/// A viewer narrower than this is told how wide it is: its bar may not hold
+/// all its words.
+const BAR_ROOM: f64 = 640.;
 /// An opaque ticket keeps full-width revisions and selection guards in Rust;
 /// it avoids shipping 60k selected IDs to JS for every chrome publication.
 #[derive(Default)]
@@ -193,19 +193,15 @@ impl Session {
                 m.insert("look", read("studioLook", "camera"));
                 m.insert("axes", read("studioAxes", "scene"));
                 m.insert("views", read("studioViews", "1"));
-                // Below the collapse width the group becomes one pull-down.
-                m.insert(
-                    "compact",
-                    // The bar spans every pane: 2 and 4 views are two columns.
-                    Value::Bool({
-                        let columns =
-                            match model.ui.viewer.get("studioViews").and_then(Value::as_str) {
-                                Some("2" | "4") => 2.,
-                                _ => 1.,
-                            };
-                        viewport.stage.width * columns < VIEWER_3D_COLLAPSE
-                    }),
-                );
+                // The bar spans every pane: 2 and 4 views are two columns.
+                let columns = match model.ui.viewer.get("studioViews").and_then(Value::as_str) {
+                    Some("2" | "4") => 2.,
+                    _ => 1.,
+                };
+                let width = viewport.stage.width * columns;
+                if width < BAR_ROOM {
+                    m.insert("width", Value::Number(width.round()));
+                }
                 Value::Object(m)
             } else {
                 Value::Null
@@ -280,17 +276,5 @@ impl Session {
             .ok_or(Error::Invalid("viewer argument"))?
             .clone();
         model.drive(id, argument, Some(viewport), caller)
-    }
-}
-
-#[cfg(test)]
-mod collapse_tests {
-    #[test]
-    fn the_collapse_width_is_the_token() {
-        let t = pm_design::Tokens::new(Default::default(), Default::default());
-        assert_eq!(
-            super::VIEWER_3D_COLLAPSE,
-            t.metrics.viewer_3d_collapse as f64
-        );
     }
 }

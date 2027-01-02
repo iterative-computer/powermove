@@ -33,6 +33,8 @@ pub enum FilterCompositeClip {
 #[derive(Clone, Copy)]
 pub struct FilterCompositeParameters {
     pub bounds: Bounds<ScaledPixels>,
+    /// What has to be blurred: the bounds, or less of them.
+    pub blurred: Bounds<ScaledPixels>,
     pub content_mask: Bounds<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
     pub corner_smoothing: f32,

@@ -5709,12 +5709,34 @@ impl Window {
             return;
         }
 
+        let mask = self.content_mask();
+        let mut content_mask = self.snapped_content_mask();
+        let mut shape = (bounds, corner_radii, corner_smoothing);
+        // The blur is cut to one rounded shape: the clip's, where this lies in
+        // it and one of its corners crosses the clip's.
+        let (start, end) = (bounds.origin - mask.shape.origin, mask.shape.bottom_right() - bounds.bottom_right());
+        let crosses = |across: Pixels, down: Pixels, own: Pixels, clip: Pixels| {
+            let (x, y) = (f32::from(clip - across - own), f32::from(clip - down - own));
+            x > 0. && y > 0. && x.hypot(y) + f32::from(own) > f32::from(clip) + 0.01
+        };
+        let (own, clip) = (corner_radii, mask.corner_radii.clamp_radii_for_quad_size(mask.shape.size));
+        let takes_clip = start.x.min(start.y).min(end.x).min(end.y) >= px(-0.01)
+            && (crosses(start.x, start.y, own.top_left, clip.top_left)
+                || crosses(end.x, start.y, own.top_right, clip.top_right)
+                || crosses(end.x, end.y, own.bottom_right, clip.bottom_right)
+                || crosses(start.x, end.y, own.bottom_left, clip.bottom_left));
+        if takes_clip {
+            shape = (mask.shape, clip, mask.corner_smoothing.0);
+            content_mask.bounds = content_mask.bounds.intersect(&self.snap_bounds(bounds));
+        }
+        let (bounds, corner_radii, corner_smoothing) = shape;
         self.next_frame.scene.insert_primitive(BackdropFilter {
             order: 0,
             bounds: self.snap_bounds(bounds),
-            content_mask: self.snapped_content_mask(),
+            content_mask,
             corner_radii: corner_radii.scale(scale_factor),
             corner_smoothing: corner_smoothing.clamp(0.0, 1.0),
+            takes_clip,
             filters,
             opacity: 1.0,
         });
@@ -9909,6 +9931,48 @@ mod tests {
         assert!(inset_gradient.bounds.size.width < inset_gradient.element_bounds.size.width);
         assert!(inset_gradient.bounds.size.height < inset_gradient.element_bounds.size.height);
         assert!(drop_gradient.order < inset_gradient.order);
+    }
+
+    /// Glass in a panel of 100 points with corners of 18: left, top, width, height, radius.
+    const GLASS: [[f32; 5]; 6] = [
+        [0., 80., 100., 20., 0.],  // a bar at its foot
+        [8., 8., 84., 20., 6.],    // less round than concentric, and wholly inside
+        [8., 50., 84., 42., 10.],  // concentric
+        [0., 0., 100., 40., 18.],  // at the edge, as round as the panel
+        [0., 40., 100., 20., 6.],  // at the edge, clear of the corners
+        [0., -10., 100., 20., 6.], // reaching out of it
+    ];
+    struct GlassInCornersView;
+    impl Render for GlassInCornersView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::div().size(px(100.)).rounded(px(18.)).overflow_hidden().children(GLASS.map(|[x, y, w, h, r]| {
+                crate::div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(r)).backdrop_blur(px(4.))
+            }))
+        }
+    }
+
+    #[gpui::test]
+    fn a_backdrop_is_cut_to_the_corners_it_crosses(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| GlassInCornersView);
+        window
+            .update(cx, |_, window, _| {
+                let scale = window.scale_factor();
+                let sides = |b: Bounds<crate::ScaledPixels>| {
+                    [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|side| side.0 / scale)
+                };
+                let filters = &window.rendered_frame.scene.backdrop_filters;
+                assert_eq!(filters.len(), GLASS.len());
+                for [x, y, w, h, r] in GLASS {
+                    let blurred = [x, y, w, h];
+                    let filter = filters.iter().find(|f| sides(f.blurred_bounds()) == blurred).expect("its own blur");
+                    let radii = filter.corner_radii;
+                    let radii = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left].map(|r| r.0 / scale);
+                    // The bar at the foot has the panel's corners; the others keep theirs.
+                    let (shape, radius) = if r == 0. { ([0., 0., 100., 100.], 18.) } else { (blurred, r) };
+                    assert_eq!((sides(filter.bounds), radii, filter.takes_clip), (shape, [radius; 4], r == 0.));
+                }
+            })
+            .unwrap();
     }
 
     #[gpui::test]

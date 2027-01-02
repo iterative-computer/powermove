@@ -477,7 +477,7 @@ fn every_movie_encoder_passes_the_same_check() {
                 continue;
             }
             if backend.hardware()
-                && let Err(e) = Encoder::check_speed(&spec, backend)
+                && let Err(e) = Encoder::check_speed(&spec, backend, encoder::Preset::P6)
             {
                 println!("{backend:?} {name}: trial: {e}");
                 continue;
@@ -676,6 +676,18 @@ fn a_lossless_movie_holds_the_very_frames() {
 #[test]
 #[ignore = "needs a working hardware encoder or Cisco’s OpenH264 loaded"]
 fn automatic_hd_encode_checks_the_selected_device() {
+    automatic_encode(1920, 1080, None);
+}
+
+#[cfg(not(feature = "lossless"))]
+#[test]
+#[ignore = "needs NVENC with 4K HEVC Main 10 and H.264"]
+fn automatic_uhd_encode_keeps_nvenc() {
+    automatic_encode(3840, 2160, Some(encoder::Backend::Nvenc));
+}
+
+#[cfg(not(feature = "lossless"))]
+fn automatic_encode(width: usize, height: usize, expected: Option<encoder::Backend>) {
     use crate::convert::{Plane, PlaneData};
     pm_media::ff::init();
     let bitrate_bps = 16_000_000;
@@ -683,10 +695,10 @@ fn automatic_hd_encode_checks_the_selected_device() {
         Codec::H264 { bitrate_bps, web: false },
         Codec::Hevc { bitrate_bps, ten_bit: true },
     ] {
-        let dir = Scratch::new("hd");
+        let dir = Scratch::new(&format!("hd-{height}"));
         let spec = ExportSpec {
-            width: 1920,
-            height: 1080,
+            width: width as u32,
+            height: height as u32,
             frames: 12,
             rate: Rate::FPS_30,
             codec,
@@ -697,30 +709,33 @@ fn automatic_hd_encode_checks_the_selected_device() {
             format: spec.input_format(),
             width: spec.width,
             height: spec.height,
-            planes: [1080, 540]
+            planes: [height, height / 2]
                 .into_iter()
                 .map(|rows| Plane {
                     data: if codec.depth() == 10 {
-                        PlaneData::U16(vec![512 << 6; rows * 1920])
+                        PlaneData::U16(vec![512 << 6; rows * width])
                     } else {
-                        PlaneData::U8(vec![128; rows * 1920])
+                        PlaneData::U8(vec![128; rows * width])
                     },
-                    row_samples: 1920,
+                    row_samples: width,
                     rows,
                 })
                 .collect(),
             light: None,
         };
         let sink = match MovieSink::new(&spec) {
-            Err(Error::Card(reason)) if matches!(codec, Codec::Hevc { .. }) => {
-                println!("1080p30 HEVC: {reason:?}");
+            Err(Error::Card(reason)) if expected.is_none() && matches!(codec, Codec::Hevc { .. }) => {
+                println!("{height}p30 HEVC: {reason:?}");
                 assert!(dir.names().is_empty());
                 continue;
             }
             result => result.unwrap(),
         };
         let backend = sink.encoder.backend();
-        println!("1080p30 {codec:?}: {backend:?}");
+        println!("{height}p30 {codec:?}: {backend:?}");
+        if let Some(expected) = expected {
+            assert_eq!(backend, expected);
+        }
         let mut to = Pipeline::new(spec.clone(), sink).unwrap();
         for _ in 0..spec.frames {
             to.push_encoder_input(&input).unwrap();

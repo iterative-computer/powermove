@@ -9636,6 +9636,46 @@ mod review_tests {
         }
         s.surface.read_with(&s.vcx, |t, _| assert_eq!(last(t), room.bottom()));
     }
+    /// Too wide for the tracks of a narrow timeline, it stands over the names
+    /// and not past the edge: the glass one, and the plain one of a flat style.
+    #[gpui::test]
+    fn the_change_bar_stays_in_a_narrow_timeline(cx: &mut TestAppContext) {
+        use pm_panel_timeline::changes::{Mark, Review, Treatment};
+        let flat = serde_json::json!({"controls": {"change-bar": {"material": "flat"}}});
+        let flat: pm_design::ControlStyleRegistry = serde_json::from_value(flat).unwrap();
+        for (room, column, plain) in [(554., 380., false), (465., 380., false), (900., 190., false), (554., 380., true), (465., 380., true), (900., 190., true)] {
+            let mut s = crate::timeline_tests::stage(cx, 20);
+            s.vcx.simulate_resize(gpui::size(gpui::px(room), gpui::px(400.)));
+            s.idle(cx);
+            let marks = vec![Mark { layer: "l1".into(), treatment: Treatment::Changed, lines: vec![], by: None }];
+            s.surface.update(&mut s.vcx, |t, cx| {
+                t.view.layer_column = column;
+                if plain {
+                    t.set_control_styles(flat.clone(), cx);
+                }
+                t.set_review(Arc::new(Review { marks, ..Default::default() }), [("l1".to_string(), 0.)].into(), cx)
+            });
+            s.idle(cx);
+            let bar = s.surface.read_with(&s.vcx, |t, _| {
+                // A Mac's test window has no glass text: both are plain there.
+                assert!(t.glass_bar.is_some() != plain || cfg!(target_os = "macos"));
+                let (bar, _) = t.covers().expect("the bar is drawn");
+                let (left, right) = (t.bounds.left(), t.bounds.right());
+                assert!(bar.left() >= left && bar.right() <= right, "{bar:?} in {left:?}..{right:?}");
+                let foot = t.bounds.bottom() - bar.bottom();
+                assert!(foot >= gpui::px(0.) && foot < bar.size.height * 2., "{bar:?} at the foot of {:?}", t.bounds);
+                let names = left + gpui::px(t.view.layer_column as f32);
+                assert!(room < 900. || bar.left() >= names, "{bar:?} over the names, {names:?}");
+                bar
+            });
+            // The row it stands over doesn't get its press.
+            let words = bar.origin + gpui::point(gpui::px(24.), bar.size.height / 2.);
+            s.vcx.simulate_click(words, gpui::Modifiers::none());
+            s.idle(cx);
+            let picked = s.rig.kernel.published(crate::v4_view_tests::PROJECT).unwrap().selection.layers().to_vec();
+            assert!(picked.is_empty(), "{picked:?}, {room} {plain}");
+        }
+    }
     #[gpui::test]
     fn layer_marks_expire_independently_without_dismissing_cuts(cx: &mut TestAppContext) {
         use pm_panel_timeline::changes::{Ghost, Mark, Review, Treatment};
@@ -9704,6 +9744,8 @@ mod review_tests {
 /// What the change bar's last button says of a pull that is pushed.
 const UNDO_SENT: &str = "Undo on This Mac";
 
+/// Tracks narrower than this can't hold the change bar and what it says.
+const BAR_ROOM: f64 = 400.;
 /// What the change bar's place depends on.
 #[derive(PartialEq)]
 struct BarRoom {
@@ -10354,7 +10396,8 @@ impl TimelineSurface {
         // Rows that came since may need no room, or none that helps.
         self.lift = None;
         let edge = self.tokens.space.md as f64;
-        let middle = (w - column - width) / 2.;
+        // Too wide for the tracks it ends with them, and begins over the names.
+        let middle = ((w - column - width) / 2.).min(w - column - edge - width);
         self.ensure_frame(cx);
         let Some(frame) = self.frame.clone() else { return middle };
         let across = [column + edge, w - edge];
@@ -10373,6 +10416,17 @@ impl TimelineSurface {
         });
         self.bar_place = Some(BarPlace { room, left, free_at: free.map(|_| self.view.scroll_y) });
         left
+    }
+    /// As wide as the bar may be: the tracks, or all of the timeline where
+    /// they are too narrow for it. And whether it is that.
+    fn bar_room(&self) -> (f64, bool) {
+        let room = f32::from(self.bounds.size.width) as f64 - 2. * self.tokens.space.md as f64;
+        let tracks = room - self.view.layer_column;
+        if tracks < BAR_ROOM { (room, true) } else { (tracks, false) }
+    }
+    /// The names are drawn after the tracks: what stands over them comes last.
+    fn over_names(&self, bar: impl IntoElement) -> AnyElement {
+        if self.bar_room().1 { deferred(bar).into_any_element() } else { bar.into_any_element() }
     }
     /// The bar's two answers, and what the second one does.
     fn review_words(&self) -> ([&'static str; 2], &'static str) {
@@ -10477,7 +10531,7 @@ impl TimelineSurface {
             }
             let bar = self.glass_bar.as_ref()?.0.clone();
             let (ground, quiet) = (self.tokens.colors.panel, self.tokens.colors.secondary);
-            let within = f32::from(self.bounds.size.width) as f64 - self.view.layer_column - 2. * self.tokens.space.md as f64;
+            let (within, _) = self.bar_room();
             bar.update(cx, |b, _| {
                 b.set_ground(ground);
                 if !going {
@@ -10510,14 +10564,20 @@ impl TimelineSurface {
             let bottom = bottom - margin;
             // It rises to its place, and sinks from it.
             let rise = if self.tokens.accessibility.reduce_motion { 0. } else { self.tokens.space.md * (1. - there) };
-            return Some(
+            return Some(self.over_names(
                 div()
                     .absolute()
                     .left(px((self.view.layer_column + left) as f32 - margin))
                     .bottom(px(bottom - rise))
-                    .child(div().relative().child(bar).children((!going).then(|| self.drawn_at(&self.change_bar_at))))
-                    .into_any_element(),
-            );
+                    // Over the names, they don't feel the pointer through it.
+                    .when(left < 0., |d| d.occlude())
+                    .child(div().relative().child(bar).children((!going).then(|| self.drawn_at(&self.change_bar_at)))),
+            ));
+        }
+        // The glass one may have been here until its style changed.
+        self.glass_bar = None;
+        if going {
+            return None;
         }
         let starts = &self.review_starts;
         let steps = self.review.steps(|l| starts.get(l).copied());
@@ -10569,25 +10629,29 @@ impl TimelineSurface {
                         cx.stop_propagation();
                     })),
             );
-        Some(
-            div()
-                .absolute()
-                .left(px(self.view.layer_column as f32))
-                .right_0()
-                .bottom(px(bottom))
-                .flex()
-                .justify_center()
-                .child(
-                    pm_shell::kit::apply_resolved_surface(
-                        kit.action_toast(SharedString::from(text), answers)
-                            .occlude()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(self.drawn_at(&self.change_bar_at)),
-                        &toast_style,
-                    ),
-                )
-                .into_any_element(),
-        )
+        let toast = kit
+            .action_toast(SharedString::from(text), answers)
+            .max_w(px(self.bar_room().0 as f32))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.drawn_at(&self.change_bar_at));
+        let mut toast = pm_shell::kit::apply_resolved_surface(toast, &toast_style).into_any_element();
+        let (view, column) = (cx.entity(), self.view.layer_column as f32);
+        // How wide it is shows once it is laid out; then it stands where the
+        // glass one would.
+        let place = move |room: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+            let own = toast.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
+            let left = view.update(cx, |s, cx| {
+                let left = s.bar_left(f32::from(own.width) as f64, f32::from(own.height) as f64, cx);
+                if s.lift.is_some() {
+                    s.move_rows(window, cx);
+                }
+                left
+            });
+            toast.prepaint_at(point(room.left() + px(column + left as f32), room.bottom() - px(bottom) - own.height), window, cx);
+            toast
+        };
+        Some(self.over_names(canvas(place, |_, mut toast, window, cx| toast.paint(window, cx)).absolute().inset_0()))
     }
 }
 impl TimelineSurface {
