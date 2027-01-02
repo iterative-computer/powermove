@@ -33,8 +33,9 @@ export interface ViewerModel {
     axes?: "scene" | "object";
     /** Panes in the viewer: one, two side by side, or four. */
     views?: "1" | "2" | "4";
-    /** The viewer is narrower than the 3D group: show one pull-down. */
-    compact?: boolean;
+    /** How wide the viewer is, in points, where its bar may not hold all its
+     * words. */
+    width?: number;
     /** Quality's refinement (3d-studio.md §3 status capsule). */
     refine?: {
       samplesDone: number;
@@ -124,6 +125,7 @@ export function snapshot(value: unknown): ViewerSnapshot {
     if (m.studio !== undefined && m.studio !== null) {
       const studio = record(m.studio);
       oneOf(studio.tier, ["fast", "live", "refine"]);
+      if (studio.width !== undefined) finite(studio.width);
       if (studio.render !== undefined) {
         const job = record(studio.render);
         for (const field of [job.id, job.width, job.height]) {

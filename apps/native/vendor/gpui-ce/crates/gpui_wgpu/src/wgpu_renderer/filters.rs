@@ -120,7 +120,7 @@ impl WgpuRenderer {
         ];
         let dilation = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * parameters.blur_radius;
         let scissor = ScissorRectangle::for_blurred_bounds(
-            parameters.bounds,
+            parameters.blurred,
             dilation,
             full_width,
             full_height,
@@ -260,6 +260,7 @@ impl WgpuRenderer {
                 &target,
                 FilterCompositeParameters {
                     bounds,
+                    blurred: bounds,
                     content_mask: bounds,
                     corner_radii: Corners::default(),
                     corner_smoothing: 0.0,
