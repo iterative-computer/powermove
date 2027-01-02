@@ -431,12 +431,18 @@ fn path_values(v: &Value) -> PathValues {
     }
 }
 
-/// FNV-1a 64 over the little-endian bits of every coordinate, as the generator computes it.
+/// FNV-1a 64 over the little-endian bits of every coordinate, as the generator
+/// computes it. JavaScript writes one NaN; arithmetic gives it a sign on x86.
 fn points_digest(points: &[Point]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for p in points {
         for c in [p.x, p.y] {
-            for byte in c.to_bits().to_le_bytes() {
+            let bits = if c.is_nan() {
+                0x7ff8_0000_0000_0000
+            } else {
+                c.to_bits()
+            };
+            for byte in bits.to_le_bytes() {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
