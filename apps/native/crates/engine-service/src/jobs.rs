@@ -172,11 +172,11 @@ pub fn exports_running() -> bool {
     EXPORTS_RUNNING.load(Ordering::Acquire) > 0
 }
 /// Counts an export child while its reader lives.
-struct Exporting;
+struct Exporting(#[allow(dead_code)] crate::memory::Busy);
 impl Exporting {
     fn start() -> Self {
         EXPORTS_RUNNING.fetch_add(1, Ordering::AcqRel);
-        Self
+        Self(crate::memory::busy())
     }
 }
 impl Drop for Exporting {
@@ -1362,6 +1362,7 @@ pub fn run_child_with_encoder(prepare: Option<PrepareEncoder>) -> Result<()> {
 }
 fn child(_prepare: Option<PrepareEncoder>) -> Result<()> {
     end_with_parent();
+    let _busy = crate::memory::busy();
     crate::preparing::watch(None);
     pm_studio3d_engine::allowed::ask_first();
     if let Some(ledger) = std::env::var_os(EXPORT_LEDGER_ENV) {

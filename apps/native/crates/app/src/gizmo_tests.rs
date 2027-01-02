@@ -48,6 +48,8 @@ struct Recorder {
     /// The text editor takes the keyboard a present after it is asked to
     /// (AppKit), not at once.
     late_focus: Cell<bool>,
+    #[cfg(not(target_os = "macos"))]
+    canvas_field: Cell<bool>,
     variant: RefCell<Option<String>>,
     /// Input times drag steps stamped for the viewer trace.
     stamps: RefCell<Vec<f64>>,
@@ -360,9 +362,13 @@ impl Host for Recording {
     fn text_input(
         &self,
         initial: &str,
-        _: &mut gpui::Window,
-        _: &mut App,
+        _window: &mut gpui::Window,
+        _cx: &mut App,
     ) -> Option<Rc<dyn TextInput>> {
+        #[cfg(not(target_os = "macos"))]
+        if self.0.canvas_field.get() {
+            return crate::gizmo::text::native_input(initial, _window, _cx);
+        }
         let input = Rc::new(FakeInput::default());
         input.late_focus.set(self.0.late_focus.get());
         *input.value.borrow_mut() = initial.into();
@@ -1884,6 +1890,26 @@ fn the_text_tool_keeps_the_key_typed_until_its_text_has_the_keyboard(cx: &mut Te
     input.focused.set(true);
     settle(cx, |_| !pm_shell::typing::expecting());
 }
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn viewer_canvas_field_commits_typing_instead_of_running_shortcuts(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    s.recorder.canvas_field.set(true);
+    s.recorder.tool.set(Some(Tool::Text));
+    let at = s.point_of([400., 300.]);
+    s.vcx.simulate_click(at, Modifiers::none());
+    let kernel = s.rig.kernel.clone();
+    settle(cx, move |_| kernel.published(PROJECT).unwrap().selection.layers() != ["l0"]);
+    let id = s.rig.kernel.published(PROJECT).unwrap().selection.layers()[0].clone();
+    s.vcx.simulate_input("Draft");
+    s.vcx.simulate_keystrokes("ctrl-a");
+    s.vcx.simulate_input("Drift");
+    s.vcx.simulate_keystrokes("escape");
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.text_open().is_none()));
+    assert_eq!(layer_value(&s.rig.kernel, &id).and_then(|l| text_of(&l)).as_deref(), Some("Drift"));
+}
+
 /// The Text tool's click makes a layer inside one gesture: typing writes it,
 /// Command-Return commits, the layer is named after its text, the tool goes
 /// back to Select and one Undo removes it all.

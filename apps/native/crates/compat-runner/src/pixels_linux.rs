@@ -11,7 +11,7 @@ use pm_color::{chroma, reference, tonemap, ycbcr};
 use pm_media::decode::DecodePurpose;
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::frame::{DecodedFrame, Layout, PlaneFormat};
-use pm_media::image::{ImageFormat, orient, rgba_unit, sniff};
+use pm_media::image::{ImageFormat, Rgba, orient, pool_rgba, rgba_unit, sniff};
 use pm_media::interpret::{Interpretation, VideoReading, interpret_still, resolve_video, still_cicp};
 use pm_media::pool::FramePool;
 use pm_protocol::color::{AlphaMode, ChromaSiting, MatrixCoefficients, Primaries, Transfer};
@@ -191,7 +191,22 @@ pub(crate) fn picture(file: &[u8]) -> Option<ImageData> {
     let pool = FramePool::new(0);
     let mut still = pm_media::image::read_bytes(file, &pool).ok()?;
     let mut read = interpret_still(&still.color, still.float, &Interpretation::default());
+    let matrix = still_cicp([1, 13, still.color.cicp.map_or(2, |c| c[2]), 1])?.2;
+    let siting = match still.color.chroma_location {
+        Some(1) => ChromaSiting::Center,
+        Some(2) => ChromaSiting::TopLeft,
+        Some(3) => ChromaSiting::Top,
+        Some(4) => ChromaSiting::BottomLeft,
+        Some(5) => ChromaSiting::Bottom,
+        _ => ChromaSiting::Left,
+    };
     if read.colorsync {
+        let format = &still.frame.format;
+        if format.layout != Layout::Rgba {
+            let (w, h) = (format.width, format.height);
+            let px = stored(&still.frame, matrix, siting)?;
+            still.frame = pool_rgba(&pool, w, h, Rgba::F32(&px), false, 32, "R′G′B′".into()).ok()?;
+        }
         // A profile that can't be read leaves the values as sRGB.
         match pm_media::image::imageio::convert_to_linear_srgb(&still, &pool, read.reading.alpha.value) {
             Ok(lit) => still = lit,
@@ -211,15 +226,6 @@ pub(crate) fn picture(file: &[u8]) -> Option<ImageData> {
             Colour::Light { curve, gamma: color.gamma.map(f64::from), to_709: conversion_between(&from, &srgb) }
         }
         _ => Colour::of(curve, primaries, read.reading.tone_map.map(|t| t.peak_nits), true)?,
-    };
-    let matrix = still_cicp([1, 13, color.cicp.map_or(2, |c| c[2]), 1])?.2;
-    let siting = match color.chroma_location {
-        Some(1) => ChromaSiting::Center,
-        Some(2) => ChromaSiting::TopLeft,
-        Some(3) => ChromaSiting::Top,
-        Some(4) => ChromaSiting::BottomLeft,
-        Some(5) => ChromaSiting::Bottom,
-        _ => ChromaSiting::Left,
     };
     let px = bytes(&still.frame, matrix, siting, read.reading.alpha.value, &colour)?;
     let (w, h) = (still.frame.format.width, still.frame.format.height);
@@ -353,6 +359,21 @@ mod tests {
         assert!(at(38, 32)[0] >= 205 && at(38, 32)[1] < 40, "{:?}", at(38, 32));
         assert!(at(38, 80)[0] < 20 && at(38, 80)[1] >= 160, "{:?}", at(38, 80));
         assert!(at(2, 80)[..3].iter().all(|v| v.abs_diff(0xD0) < 4), "{:?}", at(2, 80));
+    }
+    /// An AVIF holds Y′CbCr, and goes through its Adobe RGB profile all the same.
+    #[test]
+    fn an_avif_goes_through_its_profile() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../engine/fixtures/still-avif-icc-adobe-alpha.avif");
+        let file = std::fs::read(file).unwrap();
+        let still = pm_media::image::read_bytes(&file, &FramePool::new(0)).unwrap();
+        let shown = picture(&file).unwrap();
+        // The same values with no profile are less vivid: Adobe RGB is wider.
+        let bare = stored(&still.frame, MatrixCoefficients::Bt601, ChromaSiting::Left).unwrap();
+        let spread = |px: [f32; 3]| px.iter().fold(0f32, |a, v| a.max(*v)) - px.iter().fold(1f32, |a, v| a.min(*v));
+        let sum = |px: &mut dyn Iterator<Item = [f32; 3]>| px.map(spread).sum::<f32>();
+        let was = sum(&mut bare.chunks_exact(4).map(|p| [p[0], p[1], p[2]].map(|v| v.clamp(0., 1.))));
+        let is = sum(&mut shown.bytes().chunks_exact(4).map(|p| [p[0], p[1], p[2]].map(|v| f32::from(v) / 255.)));
+        assert!(is > was * 1.02, "{is} {was}");
     }
     /// The pictures of the folder `PICTURES`, each beside itself as PNG.
     #[test]

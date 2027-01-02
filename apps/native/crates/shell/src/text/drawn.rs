@@ -19,6 +19,7 @@ pub fn available(_: &Window) -> bool {
 
 pub struct TextField {
     kind: TextKind,
+    canvas_rect: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
     tokens: pm_design::Tokens,
     label: RefCell<SharedString>,
     pub(super) value: String,
@@ -78,6 +79,7 @@ impl TextField {
     ) -> Self {
         Self {
             kind,
+            canvas_rect: None,
             tokens,
             label: RefCell::new(label.to_owned().into()),
             value: value.into(),
@@ -117,6 +119,22 @@ impl TextField {
             composer_epoch: None,
             composer_optimistic: false,
             submitted: None,
+        }
+    }
+
+    /// The viewer lays out the glyphs and supplies the input method's anchor.
+    pub fn set_canvas_rect(&mut self, rect: Rc<Cell<Option<Bounds<Pixels>>>>) {
+        self.canvas_rect = Some(rect);
+    }
+
+    pub fn canvas_mark(&self) -> Option<Range<usize>> {
+        self.editor.marked.clone().map(|r| utf16(&self.editor.text, r))
+    }
+
+    pub fn select_canvas(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        if !self.composing() {
+            self.editor.select(selection(bytes(&self.editor.text, range)));
+            self.moved(cx);
         }
     }
 

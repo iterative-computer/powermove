@@ -1,8 +1,6 @@
 //! Settings › Panels & Effects: the kinds, and a row for each extension.
 use super::*;
 
-/// A listed extension's height, as the Mac's.
-const ROW: f32 = 44.;
 /// The mark of the extension whose page is shown.
 const HERO: f32 = 32.;
 
@@ -21,7 +19,7 @@ impl Draw<'_, '_> {
     pub(super) fn list(&mut self, node: &Node) -> AnyElement {
         let (of, generation, id) = (self.form.of, self.generation, node.id);
         let rule = self.t.metrics.border;
-        let step = ROW + rule;
+        let step = metadata(node)["rowHeight"].as_f64().unwrap_or(44.) as f32 + rule;
         let count = node.props.get("count").and_then(Value::as_u64).unwrap_or(0);
         let start = node.props.get("range").and_then(|range| range[0].as_u64()).unwrap_or(0);
         let end = start + node.children.len() as u64;
@@ -66,6 +64,7 @@ impl Draw<'_, '_> {
         let (of, generation, t) = (self.form.of, self.generation, self.t);
         let (s, meta) = (t.settings, metadata(node));
         let hero = meta["extensionHero"] == true;
+        let panel = meta["panelPreview"].as_str().filter(|_| !hero);
         let part = |id: &Id| self.surface.node(*id);
         let opens = node.children.iter().filter_map(part).find(|n| layout(n) == "nameButton").map(|n| n.id);
         let mut row = div()
@@ -76,8 +75,11 @@ impl Draw<'_, '_> {
             .gap(px(s.app_icon_gap))
             .px(px(s.row_inset))
             .py(px(if hero { s.row_inset } else { 0. }))
-            .when(!hero, |d| d.h(px(ROW)))
-            .child(self.badge(meta, hero));
+            .when(!hero, |d| d.h(px(if panel.is_some() { 66. } else { 44. })))
+            .child(match panel {
+                Some(id) => self.panel_picture(id),
+                None => self.badge(meta, hero),
+            });
         let Some(opens) = opens else {
             // Its own page: the copy, then its switch.
             for (i, &child) in node.children.iter().enumerate() {

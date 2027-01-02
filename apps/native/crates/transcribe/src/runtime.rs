@@ -12,12 +12,23 @@ use std::{
 pub const VERSION: &str = "0.6.0";
 pub const HEADER_HASH: &str = "bbf5386cbd965136";
 pub const SAMPLE_RATE: usize = 16_000;
+
+/// Per-model worker count. Recognition and alignment run concurrently,
+/// so letting either pool use every core can slow both down.
+pub fn cpu_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .saturating_sub(2)
+        .clamp(1, 6)
+}
+
 const ERR_ABORTED: c_int = 13;
 const ERR_OUTPUT_TRUNCATED: c_int = 18;
 const ERR_OUTPUT_REPETITION: c_int = 19;
 const TIMESTAMPS_AUTO: c_int = 1;
 const BACKEND_AUTO: c_int = 0;
 const BACKEND_CPU: c_int = 1;
+const ERR_OOM: c_int = 7;
 const ERR_BACKEND: c_int = 8;
 #[cfg(target_os = "linux")]
 const LIBRARY: &str = "libtranscribe.so";
@@ -157,9 +168,10 @@ impl std::error::Error for Error {}
 type Result<T> = std::result::Result<T, Error>;
 
 /// The loaded runtime. Keep one per process; models borrow it.
+#[derive(Clone)]
 pub struct Runtime {
-    lib: Library,
-    dir: PathBuf,
+    lib: std::sync::Arc<Library>,
+    pub(crate) dir: PathBuf,
 }
 fn reinstall(problem: impl std::fmt::Display) -> Error {
     Error::Runtime(format!(
@@ -210,7 +222,7 @@ impl Runtime {
         let lib = unsafe { Library::new(dir.join(LIBRARY)) }
             .map_err(|e| reinstall(format!("its library didn’t load ({e})")))?;
         let runtime = Self {
-            lib,
+            lib: std::sync::Arc::new(lib),
             dir: dir.to_owned(),
         };
         let size: Symbol<unsafe extern "C" fn(c_int) -> u64> =
@@ -275,6 +287,7 @@ impl Runtime {
         self.load_model(file, threads, BACKEND_CPU)
     }
     fn load_model(&self, file: &Path, threads: usize, backend: c_int) -> Result<Model<'_>> {
+        let lease = crate::lifetime::acquire().ok_or(Error::Cancelled)?;
         let path = CString::new(file.to_string_lossy().as_bytes())
             .map_err(|_| Error::Call("The model path has a NUL byte.".into()))?;
         let init: Symbol<unsafe extern "C" fn(*mut ModelLoadParams)> =
@@ -303,6 +316,7 @@ impl Runtime {
         let supports: Symbol<unsafe extern "C" fn(*mut c_void, c_int) -> bool> =
             self.symbol("transcribe_model_supports")?;
         let mut model = Model {
+            _lease: lease,
             runtime: self,
             file: file.to_owned(),
             threads,
@@ -340,7 +354,9 @@ impl Runtime {
     }
 }
 fn retry_on_cpu(backend: c_int, status: c_int) -> bool {
-    cfg!(target_os = "linux") && backend == BACKEND_AUTO && status == ERR_BACKEND
+    // The driver may refuse the weights at load time or the scratch
+    // buffers for a longer window after the idle probe succeeded.
+    backend == BACKEND_AUTO && matches!(status, ERR_BACKEND | ERR_OOM)
 }
 /// A loaded model and its session. Dropping frees both.
 pub struct Model<'a> {
@@ -354,6 +370,7 @@ pub struct Model<'a> {
     pub languages: Vec<String>,
     /// The model can tidy its transcript, so runs ask for it verbatim.
     verbatim: bool,
+    _lease: crate::lifetime::Lease<'static>,
 }
 // SAFETY: transcribe.cpp handles are used from one thread at a time; `Model`
 // is moved to the transcription worker, never shared.
@@ -368,7 +385,7 @@ unsafe fn owned(p: *const c_char) -> String {
 }
 extern "C" fn abort_requested(flag: *mut c_void) -> bool {
     // SAFETY: `flag` is the AtomicBool `run` registered and outlives the run.
-    unsafe { &*(flag as *const AtomicBool) }.load(Ordering::Relaxed)
+    crate::lifetime::closing() || unsafe { &*(flag as *const AtomicBool) }.load(Ordering::Relaxed)
 }
 impl Model<'_> {
     /// The device actually chosen by AUTO, for comparisons.
@@ -415,6 +432,9 @@ impl Model<'_> {
         language: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<RunResult> {
+        if crate::lifetime::closing() {
+            return Err(Error::Cancelled);
+        }
         let rt = self.runtime;
         let init: Symbol<unsafe extern "C" fn(*mut RunParams)> =
             rt.symbol("transcribe_run_params_init")?;
@@ -453,7 +473,7 @@ impl Model<'_> {
             set_abort(self.session, std::ptr::null_mut(), std::ptr::null_mut());
             status
         };
-        if cancel.load(Ordering::Relaxed) || status == ERR_ABORTED {
+        if crate::lifetime::closing() || cancel.load(Ordering::Relaxed) || status == ERR_ABORTED {
             return Err(Error::Cancelled);
         }
         // A driver can fail after registration. Retry this window once,
@@ -544,8 +564,9 @@ impl Drop for Model<'_> {
 mod tests {
     use super::*;
     #[test]
-    #[cfg(target_os = "linux")]
-    fn only_a_device_failure_retries_once() {
+    fn device_failure_and_allocation_failure_retry_once() {
+        assert!(retry_on_cpu(BACKEND_AUTO, ERR_OOM));
+        assert!(!retry_on_cpu(BACKEND_CPU, ERR_OOM));
         assert!(retry_on_cpu(BACKEND_AUTO, ERR_BACKEND));
         assert!(!retry_on_cpu(BACKEND_CPU, ERR_BACKEND));
         assert!(!retry_on_cpu(BACKEND_AUTO, ERR_ABORTED));

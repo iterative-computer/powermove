@@ -56,7 +56,10 @@ class RecorderDouble implements RecorderHost {
     if (name === "get") return this.surfaces.get(id)!.state[args[0]];
     if (name.startsWith("create") && name !== "createImageData")
       return "paint-handle";
-    if (name === "toDataURL") return "data:" + args[0] + ";base64,synthetic";
+    if (name === "toDataURL")
+      return this.surfaces.get(id)!.width === 0
+        ? "data:,"
+        : "data:" + args[0] + ";base64,c3ludGhldGlj";
     return { name, args, surface: id };
   }
   release(id: string): void {
@@ -113,6 +116,23 @@ test("paint handles, clipping/text/pixel commands and encode use native host", (
   expect(
     host.surfaces.get(canvas.surface)!.commands.map((x) => x[0]),
   ).toContain("paint.addColorStop");
+});
+test("toBlob hands over the picture as a file, later", async () => {
+  const host = new RecorderDouble();
+  const got: (Blob | null)[] = [];
+  const blob = (canvas: RecorderCanvas, ...args: [string?, number?]) =>
+    new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((file) => resolve((got.push(file), file)), ...args);
+      expect(got).toHaveLength(0);
+    });
+  const file = await blob(new RecorderCanvas(host, 4, 4), "image/jpeg", 0.5);
+  expect(file!.type).toBe("image/jpeg");
+  expect(await file!.text()).toBe("synthetic");
+  got.length = 0;
+  expect(await blob(new RecorderCanvas(host, 0, 4))).toBeNull();
+  expect(() => new RecorderCanvas(host, 1, 1).toBlob(null as never)).toThrow(
+    TypeError,
+  );
 });
 test("lifetime and invalid state errors remain explicit", () => {
   const host = new RecorderDouble(),

@@ -565,8 +565,8 @@ pub trait Refining {
 /// Re-times words (seconds from the decoded start) and says what the aligner
 /// heard by itself, if it can.
 pub type Retime = Box<dyn FnOnce(&mut [Word]) -> Option<Vec<Word>> + Send>;
-/// The aligner beside the speech model, on its own thread: one is on the CPU
-/// and the other on the GPU, so a file takes as long as the slower of them.
+/// The aligner processes decoded windows on its own thread while the
+/// recognizer works through its chunk queue. Either can fall back to CPU.
 struct Refiner<'s> {
     audio: SyncSender<Vec<f32>>,
     thread: ScopedJoinHandle<'s, Option<Retime>>,

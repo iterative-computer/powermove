@@ -2982,9 +2982,13 @@ impl Controller {
                 cx,
             );
         }
+        #[cfg(target_os = "macos")]
         if let Some(form) = &self.builtins.settings_form {
             form.refresh_panel_previews(self, cx);
-            #[cfg(not(target_os = "macos"))]
+        }
+        #[cfg(not(target_os = "macos"))]
+        if self.builtins.settings_form.is_some() {
+            self.refresh_panel_previews(cx);
             self.refresh_settings_window(cx);
         }
     }
@@ -4241,6 +4245,10 @@ impl Controller {
             self.look_for_renders(cx);
             self.look_for_links(cx);
         }
+        if id == "settings" {
+            // Settings › Interface: the interface as it looks now.
+            self.picture_interface(std::time::Duration::ZERO, cx);
+        }
         // The drawn Settings window has none of these pages. Measuring
         // storage also republishes every editor panel when it finishes.
         if id == "settings" && cfg!(target_os = "macos") {
@@ -4248,8 +4256,6 @@ impl Controller {
             // and Settings › Storage what both folders take now.
             self.refresh_waiting_folders(cx);
             self.refresh_storage(cx);
-            // Settings › Mods & Extensions: the interface as it looks now.
-            self.picture_interface(std::time::Duration::ZERO, cx);
             // Settings › Account shows the plan and credits as they are now:
             // an Aero turn since the last read spent some.
             cx.defer(crate::cloud::refresh_billing);
@@ -7710,9 +7716,9 @@ impl crate::gizmo::Host for ControllerDelegate {
         &self,
         initial: &str,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Option<Rc<dyn crate::gizmo::text::TextInput>> {
-        crate::gizmo::text::native_input(initial, window)
+        crate::gizmo::text::native_input(initial, window, cx)
     }
 }
 struct SurfaceWindow {

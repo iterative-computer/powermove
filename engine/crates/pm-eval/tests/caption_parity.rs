@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
+use pm_eval::captions::{self, Align, WordAnimation};
 use pm_model::json::{Value, parse};
 
 #[path = "support/caption_replay.rs"]
@@ -79,12 +80,91 @@ impl Stats {
         }
     }
 }
+/// What the reference has since gained, worked out from its own numbers: its
+/// margin holds a grown word, and now also the neighbours that word moves
+/// out, by half the widest word's growth; and the words a pop has shown so
+/// far stand where a line of just them would.
+fn since_the_reference(op: &str, case: &Value, want: &V) -> V {
+    let mut want = want.clone();
+    let V::O(result) = &mut want else { return want };
+    let Some(V::O(frame)) = result.get_mut("frame").filter(|_| op == "frame") else {
+        return want;
+    };
+    let content = caption_replay::node(case, "content");
+    let style = captions::frame_style(content.get("style"));
+    let pop = style.word_animation == WordAnimation::Pop;
+    let growth = (style.highlight_scale / 100.0).max(if pop { 1.1 } else { 1.0 });
+    let shown: Vec<bool> = list(&mut frame.get_mut("states").unwrap().clone())
+        .iter_mut()
+        .map(|state| *number(state, "alpha") > 0.0)
+        .collect();
+    let layout = frame.get_mut("layout").unwrap();
+    let (size, width) = (*number(layout, "size"), *number(layout, "width"));
+    let mut widest = 0.0f64;
+    for line in list(field(layout, "lines")) {
+        let words = list(field(line, "words"));
+        // Where each word is, how wide, and whether it shows.
+        let places: Vec<(f64, f64, bool)> = words
+            .iter_mut()
+            .map(|w| {
+                let index = *number(w, "index") as usize;
+                let shows = shown.get(index).is_some_and(|s| *s);
+                (*number(w, "x"), *number(w, "width"), shows)
+            })
+            .collect();
+        widest = places.iter().fold(widest, |most, place| most.max(place.1));
+        let mut seen = places.iter().filter(|place| place.2);
+        let Some(first) = seen.next().filter(|_| pop && places.iter().any(|p| !p.2)) else {
+            continue;
+        };
+        let last = seen.last().unwrap_or(first);
+        let (left, right) = (first.0, last.0 + last.1);
+        let shift = match style.align {
+            Align::Left => -left,
+            Align::Center => (width - left - right) / 2.0,
+            Align::Right => width - right,
+        };
+        words.iter_mut().for_each(|w| *number(w, "x") += shift);
+    }
+    let room = style.stroke + size * (growth - 1.0) + 4.0;
+    let Some(V::N(margin)) = frame.get_mut("margin") else {
+        panic!("a margin")
+    };
+    assert_eq!(*margin, room.ceil(), "the reference's margin");
+    if style.highlight || style.word_animation != WordAnimation::None {
+        *margin = (room + (widest + 2.0 * style.stroke) * (growth - 1.0) / 2.0).ceil();
+    }
+    want
+}
+
+fn field<'v>(v: &'v mut V, key: &str) -> &'v mut V {
+    match v {
+        V::O(fields) => fields.get_mut(key).unwrap(),
+        _ => panic!("{key}: {v:?}"),
+    }
+}
+
+fn number<'v>(v: &'v mut V, key: &str) -> &'v mut f64 {
+    match field(v, key) {
+        V::N(n) => n,
+        other => panic!("{key}: {other:?}"),
+    }
+}
+
+fn list(v: &mut V) -> &mut Vec<V> {
+    match v {
+        V::A(items) => items,
+        _ => panic!("{v:?}"),
+    }
+}
+
 #[test]
 fn captions_match_typescript() {
     let vectors = load();
     let mut stats = Stats::default();
     caption_replay::replay(&vectors, &mut |op, case, ours, want| {
         *stats.ops.entry(op.to_owned()).or_default() += 1;
+        let want = &since_the_reference(op, case, want);
         if !stats.same(&ours, want) && stats.failures.len() < 30 {
             stats.failures.push(format!(
                 "{op} {}: ours {ours:?}, want {want:?}",

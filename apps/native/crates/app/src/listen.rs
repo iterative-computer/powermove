@@ -347,6 +347,9 @@ pub fn joins(
             both.spawn(move || {
                 let mut ems: Vec<Option<align::Emissions>> = Vec::with_capacity(sound.len());
                 for (chunk, base) in sound.chunks(6).zip((0..).step_by(6)) {
+                    if pm_transcribe::lifetime::closing() {
+                        break;
+                    }
                     std::thread::scope(|s| {
                         let handles: Vec<_> = chunk
                             .iter()
@@ -385,6 +388,9 @@ pub fn joins(
     let lap = Instant::now();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for (k, join) in joins.iter_mut().enumerate() {
+        if pm_transcribe::lifetime::closing() {
+            return json!({"error": "Listening was cancelled."});
+        }
         let (a, b) = windows[k];
         let mut v = match cached[k].clone() {
             Some(hit) => hit,

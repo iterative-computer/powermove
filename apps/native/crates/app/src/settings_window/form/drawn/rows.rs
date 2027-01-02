@@ -15,6 +15,8 @@ impl Draw<'_, '_> {
         }
         match style {
             "row" if metadata(node)["extensionBadge"].is_string() => return Some(self.extension(node)),
+            "interfaces" => return Some(self.interfaces(node)),
+            "tweakMenu" => return Some(self.tweak_menu(node)),
             "disclosureRow" => return Some(self.disclosure(node)),
             "value" => return Some(self.value(node)),
             "help" => return Some(self.help(node)),
@@ -39,13 +41,13 @@ impl Draw<'_, '_> {
         }
     }
 
-    /// A row's name with ⓘ beside it, then what is said under it. `None`
+    /// A row's name with its ⓘ or ••• beside it, then what is said under it. `None`
     /// where the name has none.
     fn copy(&mut self, node: &Node) -> Option<AnyElement> {
         let help = *node
             .children
             .iter()
-            .find(|id| self.surface.node(**id).is_some_and(|n| layout(n) == "help"))?;
+            .find(|id| self.surface.node(**id).is_some_and(|n| matches!(layout(n), "help" | "tweakMenu")))?;
         let (&name, said) = node.children.split_first()?;
         let gap = px(self.t.space.xs);
         let first = div()

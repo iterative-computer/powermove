@@ -135,6 +135,8 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "hand.raised" => g(drawn!("hand")),
         #[cfg(not(target_os = "macos"))]
         "rotate.right" => g(pierre!("Reload")),
+        #[cfg(not(target_os = "macos"))]
+        "macwindow" => g(drawn!("window")),
         "window.menu" => g(drawn!("menu")),
         "window.maximize" => g(drawn!("maximize")),
         "window.restore" => g(drawn!("restore")),
