@@ -33,6 +33,7 @@ fn open_wheel() -> (MutexGuard<'static, ()>, KernelActor, KernelHandle, EngineSe
         composition: "c".into(),
         media: Default::default(),
         output: Output { width: 1640, height: 922, display: 1, headroom: 1., crop: None },
+        #[cfg(target_os = "macos")]
         layer: None,
         rate: pm_time::Rate::FPS_30,
         end: None,
