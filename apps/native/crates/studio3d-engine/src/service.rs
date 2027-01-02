@@ -889,8 +889,8 @@ impl StudioService {
         // Image Denoise would hold input up for seconds. There it traces more
         // samples instead, a short piece at a time, and leaves little to clean.
         // Scenes an export upscales take no such denoiser: they are the
-        // export's picture in both.
-        let settled = matches!(tier, Tier::Final { denoise: Denoise::Guided, .. })
+        // export's picture in both. Without the scaler that is every scene.
+        let settled = SCALER && matches!(tier, Tier::Final { denoise: Denoise::Guided, .. })
             && quality.is_some_and(|q| q.denoise)
             && source.is_cancellable_preview();
         let denoise = match tier {
