@@ -2598,7 +2598,8 @@ function ReplyFiles({
 }
 
 /** What a reply names besides its words: interactive visual replies (each
- * opens in its own viewer) and the images, videos and sounds it mentions
+ * opens in its own viewer, or is the text of its page on a system without
+ * one) and the images, videos and sounds it mentions
  * (each opens in its own app; a web address only when asked). */
 function ReplyCards({
   value: v,
@@ -2617,6 +2618,16 @@ function ReplyCards({
     <>
       {visuals.map((reply) => {
         const r = obj(reply);
+        if (typeof r.text === "string")
+          return (
+            <div key={str(r.id)} role="group" label={str(r.title)} style={card}>
+              <text style={strong}>{str(r.title)}</text>
+              <text style={faint}>
+                {r.text ? "Text of an interactive visualization" : "Interactive visualization"}
+              </text>
+              {r.text && <text style={reading}>{r.text}</text>}
+            </div>
+          );
         return (
           <div
             key={str(r.id)}

@@ -1364,6 +1364,30 @@ test("media and visual replies a streamed reply names get their cards", async ()
   assertWire(commits);
   root.dispose();
 });
+test("a visual reply is its text where the system can't show it", async () => {
+  const { root, commits } = mount();
+  const rows: Row[] = [
+    turn()[0]!,
+    {
+      id: "live:t",
+      commandId: "t",
+      chosen: {},
+      open: false,
+      value: {
+        id: "t",
+        kind: "text",
+        text: "Here it is",
+        visualReplies: [{ id: "v1", title: "Timing chart", text: "One · 4 s\nTwo · 7 s" }],
+      },
+    },
+  ];
+  await root.render(<AgentView publication={withRows(rows)} send={() => {}} />);
+  const { nodes } = root.inspect();
+  expect(nodes.some((n) => n.text === "One · 4 s\nTwo · 7 s")).toBe(true);
+  expect(nodes.some((n) => n.text === "Open")).toBe(false);
+  assertWire(commits);
+  root.dispose();
+});
 test("working timer copy", () => {
   expect(elapsed(62_999)).toBe("1:02");
   expect(elapsed(-1)).toBe("0:00");
