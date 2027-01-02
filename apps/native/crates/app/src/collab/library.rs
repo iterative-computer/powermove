@@ -3,7 +3,7 @@
 //! and what the others have; on an extension's page where it is at home, and
 //! what is asked and told of what came of either. What it stands on is
 //! [`crate::library_sync`].
-use pm_environment::here;
+use pm_environment::{here, words::HERE};
 use super::{
     ask_sheet::{self, Part, Pick, Row, Said, Words},
     asking,
@@ -38,7 +38,7 @@ const ANOTHER: &str = "Changes from Another Computer";
 /// The rows' ids and actions start so; in an id the workspace is next.
 const ID: &str = "workspaces.library.";
 /// In place of the workspace, for what is about none.
-const HERE: &str = "mac";
+const HOME: &str = "mac";
 
 /// What the rows wait for, and what the window told of.
 #[derive(Default)]
@@ -375,10 +375,10 @@ fn at_home(status: &Status, name: &ExtensionId, id: &ExtensionCloudId, home: Opt
         }
         // What it is kept together with is said by itself.
         None if linked(status, id) => {}
-        None => rows.push(on(HERE, &format!("home.{id}"), "", ONLY_HERE, "It’s in none of your workspaces.")),
+        None => rows.push(on(HOME, &format!("home.{id}"), "", ONLY_HERE, "It’s in none of your workspaces.")),
     }
     if !could_go(status, name).is_empty() {
-        let row = on(HERE, &format!("bring.{id}"), "", "Another Workspace", "Everyone there can use it then.");
+        let row = on(HOME, &format!("bring.{id}"), "", "Another Workspace", "Everyone there can use it then.");
         rows.push(press(row, "bring", "Add to Workspace…", id.as_str()));
     }
     rows.into_iter().map(|row| on_page_of(name, row)).collect()
