@@ -1581,11 +1581,8 @@ impl Controller {
                 .0
                 .iter()
                 .any(|card| card.id == replacement_id)
-            || self
-                .shell
-                .as_ref()
-                .and_then(WeakEntity::upgrade)
-                .is_some_and(|shell| shell.read(cx).panels(cx).contains(replacement_id));
+            || pm_shell::layout::PANELS.contains(&replacement_id)
+            || self.contributed_panels().iter().any(|(id, _)| id == replacement_id);
         if !registered {
             return Err(format!("Unknown replacement panel: {replacement_id}"));
         }
