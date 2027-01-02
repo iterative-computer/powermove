@@ -86,6 +86,9 @@ struct Params {
     extent: [f32; 4],
     /// See [`Apart::words`].
     apart: [u32; 4],
+    /// Where a dispatch begins: the first row of pixels for [`Area::Rows`], then
+    /// the first place in the list for [`Area::Tiles`].
+    part: [u32; 4],
 }
 
 /// The layers of a scene that are drawn as a picture of their own, to be laid
@@ -753,11 +756,25 @@ const PARAMS_RING_SLOTS: usize = 32;
 const PARAMS_STRIDE: u64 = 512;
 const _: () = assert!(std::mem::size_of::<Params>() as u64 <= PARAMS_STRIDE);
 
-/// `tiles`: what refine.wgsl wrote, its count before the indirect arguments.
-fn dispatch_tiles(pass: &mut wgpu::ComputePass<'_>, w: u32, h: u32, tiles: Option<&wgpu::Buffer>) {
-    match tiles {
-        Some(args) => pass.dispatch_workgroups_indirect(args, 4),
-        None => pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1),
+/// What of the picture a tracing pass draws.
+#[derive(Clone, Copy)]
+enum Area<'a> {
+    All,
+    /// The tiles that refine.wgsl listed: its count, then the indirect arguments.
+    Listed(&'a wgpu::Buffer),
+    /// This many rows of tiles, from the one in [`Params::part`] on.
+    Rows(u32),
+    /// This many of the tiles that refine.wgsl listed, from the one in
+    /// [`Params::part`] on.
+    Tiles(u32),
+}
+
+fn dispatch_tiles(pass: &mut wgpu::ComputePass<'_>, w: u32, h: u32, area: Area<'_>) {
+    match area {
+        Area::All => pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1),
+        Area::Listed(args) => pass.dispatch_workgroups_indirect(args, 4),
+        Area::Rows(rows) => pass.dispatch_workgroups(w.div_ceil(8), rows, 1),
+        Area::Tiles(tiles) => pass.dispatch_workgroups(tiles, 1, 1),
     }
 }
 
@@ -2849,6 +2866,9 @@ pub struct Renderer {
     pub samples: u32,
     /// Completed Native dispatches since the last reset (for running-mean accumulation across reset=false continuations).
     native_steps: u32,
+    /// Set for a picture that gives way to newer input: how much of it to have
+    /// the GPU draw at once. What is queued can no longer be stopped.
+    parts: Option<compact::Parts>,
     #[cfg(feature = "oidn")]
     frame_doubt: Option<frame_doubt::Pass>,
     /// Rays the moments of this frame each take besides the ones asked for.
@@ -3320,6 +3340,7 @@ impl Renderer {
             bounds: [0.0, 0.0, 0.0, 1.0],
             samples: 0,
             native_steps: 0,
+            parts: None,
             #[cfg(feature = "oidn")]
             frame_doubt: None,
             more_rays: 0,
@@ -5172,6 +5193,7 @@ impl Renderer {
             ambient:[0.;4],
             extent: self.base.extent,
             apart: [0; 4],
+            part: [0; 4],
         };
         self.exposure = scene.exposure;
         // Product scenes show their backdrop; the app's layers leave the void transparent.
@@ -5985,7 +6007,7 @@ impl Renderer {
         group: &wgpu::BindGroup,
         w: u32,
         h: u32,
-        tiles: Option<&wgpu::Buffer>,
+        area: Area<'_>,
         mask: u32,
         caps2: u32,
         mode_opt: u32,
@@ -5999,7 +6021,7 @@ impl Renderer {
             pass.set_bind_group(0, group, &[]);
             pass.set_bind_group(1, rt.group.as_ref(), &[]);
             pass.set_bind_group(2, &split.group, &[]);
-            dispatch_tiles(&mut pass, w, h, tiles);
+            dispatch_tiles(&mut pass, w, h, area);
         }
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -6460,7 +6482,7 @@ impl Renderer {
         if shares {
             self.encode_shared_trace(enc, &kernel, &group);
         } else {
-            self.encode_trace(enc, &kernel, &group, reservoirs.as_ref(), None);
+            self.encode_trace(enc, &kernel, &group, reservoirs.as_ref(), Area::All);
         }
         if let Some(pipeline) = &kernel.glow_add {
             self.encode_glow_add(enc, pipeline, &group);
@@ -6622,11 +6644,11 @@ impl Renderer {
 
     /// One dispatch of a prepared kernel, over the whole frame or over the tiles
     /// that refine.wgsl counted.
-    fn encode_trace(&self, enc: &mut wgpu::CommandEncoder, kernel: &TraceKernel, group: &wgpu::BindGroup, reservoirs: Option<&wgpu::BindGroup>, tiles: Option<&wgpu::Buffer>) {
+    fn encode_trace(&self, enc: &mut wgpu::CommandEncoder, kernel: &TraceKernel, group: &wgpu::BindGroup, reservoirs: Option<&wgpu::BindGroup>, area: Area<'_>) {
         let (w, h) = (self.width, self.height);
         if let Some(mask) = kernel.aniso_split {
             let rt = self.rt.as_ref().unwrap();
-            Self::encode_aniso_split_passes(enc, rt, group, w, h, tiles, mask, kernel.caps2, kernel.mode_opt);
+            Self::encode_aniso_split_passes(enc, rt, group, w, h, area, mask, kernel.caps2, kernel.mode_opt);
             return;
         }
         let mut pass = enc.begin_compute_pass(&named_pass("studio trace"));
@@ -6648,11 +6670,61 @@ impl Renderer {
             pass.set_pipeline(&self.sw.as_ref().unwrap().trace);
         }
         pass.set_bind_group(0, group, &[]);
-        dispatch_tiles(&mut pass, w, h, tiles);
+        dispatch_tiles(&mut pass, w, h, area);
         if let Some((mask, caps2)) = kernel.lean {
             pass.set_pipeline(&self.rt.as_ref().unwrap().trace_specialized[&(mask, caps2, kernel.mode_opt)]);
-            dispatch_tiles(&mut pass, w, h, tiles);
+            dispatch_tiles(&mut pass, w, h, area);
         }
+    }
+
+    /// [`Self::encode_trace`] for a picture that gives way to newer input, in
+    /// parts that the GPU is done with one after the other: rows of tiles, or
+    /// runs of the `listed` ones. Each pixel is the one of the undivided pass.
+    /// Returns an encoder for what follows, or `None` if it was cancelled on
+    /// the way.
+    fn trace_in_parts(
+        &mut self, mut enc: wgpu::CommandEncoder, kernel: &TraceKernel, group: &wgpu::BindGroup,
+        reservoirs: Option<&wgpu::BindGroup>, samples: u32, listed: Option<u32>, cancelled: &dyn Fn() -> bool,
+    ) -> Option<wgpu::CommandEncoder> {
+        let at = std::mem::offset_of!(Params, part) as u64;
+        // A part is as slow as its slowest tile. The listed tiles are the hardest
+        // of the picture: small parts of them take nearly as long as large ones,
+        // so there are two, alike. Four made the finished picture a sixth later
+        // and a stop hardly sooner. How fast the rest went says nothing of them.
+        let (total, pixels, most_parts) = match listed {
+            Some(tiles) => (tiles, 64, 2),
+            None => (self.height.div_ceil(8), self.width.div_ceil(8) * 64, 8),
+        };
+        // A dispatch takes no more than this many workgroups across.
+        let least = total.div_ceil(most_parts).min(65_535);
+        let mut from = 0;
+        while from < total {
+            if cancelled() {
+                return None;
+            }
+            let began = Instant::now();
+            let fits = match listed {
+                Some(_) => least,
+                None => self.parts.as_ref().unwrap().next(0, u32::MAX, samples).count / pixels,
+            };
+            let count = fits.max(least).min(total - from);
+            let (start, area) = match listed {
+                Some(_) => ([0, from, 0, 0], Area::Tiles(count)),
+                None => ([from * 8, 0, 0, 0], Area::Rows(count)),
+            };
+            self.queue.write_buffer(&self.params, at, bytemuck::bytes_of(&start));
+            self.encode_trace(&mut enc, kernel, group, reservoirs, area);
+            self.queue.submit([enc.finish()]);
+            self.wait();
+            if listed.is_none() {
+                let part = compact::Part { start: 0, count: count * pixels };
+                self.parts.as_mut().unwrap().note(part, samples, began.elapsed().as_secs_f64() * 1000.);
+            }
+            from += count;
+            enc = self.device.create_command_encoder(&Default::default());
+        }
+        self.queue.write_buffer(&self.params, at, bytemuck::bytes_of(&[0u32; 4]));
+        Some(enc)
     }
 
     /// Photons to launch for the whole map under the current budget.
@@ -6721,6 +6793,7 @@ impl Renderer {
                 pass.dispatch_workgroups(batch.div_ceil(64).min(4096), batch.div_ceil(64 * 4096), 1);
             }
             self.queue.submit([enc.finish()]);
+            if self.parts.is_some() { self.wait(); }
             emitted += batch;
             index += 1;
             if emitted < count {
@@ -6830,7 +6903,7 @@ impl Renderer {
         }
         let mut staged = [0u8; PARAMS_RING_SLOTS * PARAMS_STRIDE as usize];
 
-        while left > 0 {
+        'trace: while left > 0 {
             let step_start=step_timings.then(Instant::now);
             if cancelled() || progress.is_some_and(|p|!p(spp-left,spp)){break;}
             if !first && budget_ms > 0 && start.elapsed().as_millis() >= budget_ms as u128 { break; }
@@ -6887,6 +6960,10 @@ impl Renderer {
             if first && self.stores_floor_light() {
                 let p = self.trace_params(&kernel, 1, bounces, clamp, true, mapped);
                 self.solve_floor_light(p, photons);
+                if self.parts.is_some() {
+                    self.wait();
+                    if cancelled() { self.film_reset = true; break; }
+                }
             }
             // Build 1..=batch_chunk steps in this submission.
             // Stop the chunk right after the very first step when adaptive edge
@@ -6979,8 +7056,16 @@ impl Renderer {
                 }
                 if use_compact {
                     self.encode_compact_step(&mut enc, &group, rebuild, kernel.mask, kernel.caps2, false, None);
+                } else if self.parts.is_some() && batch_chunk == 1 {
+                    let samples = chunk_samples;
+                    let Some(rest) = self.trace_in_parts(enc, &kernel, &group, reservoirs.as_ref(), samples, None, cancelled) else {
+                        // Part of the picture is missing: nothing goes on from here.
+                        self.film_reset = true;
+                        break 'trace;
+                    };
+                    enc = rest;
                 } else {
-                    self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref(), None);
+                    self.encode_trace(&mut enc, &kernel, &group, reservoirs.as_ref(), Area::All);
                 }
                 if let Some(pipeline) = &kernel.glow_add {
                     self.encode_glow_add(&mut enc, pipeline, &group);

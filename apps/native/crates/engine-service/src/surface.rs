@@ -32,6 +32,10 @@ pub(crate) fn cancel(view: &mut crate::View, reason: &str) {
         let _ = pending.reply.try_send(Err(reason.into()));
     }
 }
+/// Whether somebody waits to hear what they clicked.
+pub(crate) fn clicked(view: &crate::View) -> bool {
+    view.surface_queries.iter().any(|p| p.kind == SurfaceQueryKind::Click)
+}
 impl Viewer {
     /// Query a displayed frame in normalized top-left composition coordinates.
     /// Convert fit/pan/zoom/crop into composition coordinates before calling.

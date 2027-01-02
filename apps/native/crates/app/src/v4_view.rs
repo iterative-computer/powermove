@@ -707,6 +707,8 @@ pub struct SurfaceView {
     /// The control the left button is down on: it shows pressed (a deeper
     /// wash than hover) until the button comes up, as a Mac button does.
     pressed: Option<Id>,
+    /// Where the Agent's Comment button was pressed, until the release.
+    comment_press: Option<Point<Pixels>>,
     /// The section heading that shows its chevron.
     heading: HeadingHover,
     scrolls: BTreeMap<Id, ScrollHandle>,
@@ -1003,6 +1005,7 @@ impl SurfaceView {
             motion: Default::default(),
             washes: Default::default(),
             pressed: None,
+            comment_press: None,
             heading: HeadingHover::default(),
             ready_text: None,
             presence: HashMap::new(),
@@ -7294,6 +7297,34 @@ impl SurfaceView {
                     }
                 }),
             );
+        }
+        // The Comment button can leave a still pointer between the press and
+        // the release: switching interfaces lays the panel out again. That is
+        // still one click. A release on the button is `on_click`'s below.
+        if !disabled
+            && clickable
+            && self.prepared.panel.agent_surface
+            && node.semantic.as_deref() == Some("agent-comment")
+        {
+            /// A pointer that moved further left the button itself (points).
+            const STILL: f64 = 4.;
+            element = element
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, event: &MouseDownEvent, _, _| v.comment_press = Some(event.position)),
+                )
+                .on_mouse_down_out(cx.listener(|v, _: &MouseDownEvent, _, _| v.comment_press = None))
+                .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, _| v.comment_press = None))
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |v, event: &MouseUpEvent, window, cx| {
+                        let Some(pressed) = v.comment_press.take() else { return };
+                        if (event.position - pressed).magnitude() <= STILL {
+                            let detail = v.detail(event.position, Some(0), 0, event.click_count, event.modifiers);
+                            v.activate(id, detail, window, cx);
+                        }
+                    }),
+                );
         }
         if !disabled && (clickable || events.double_click) {
             let node_layer_drag = node.timeline_layer_drag.is_some();
