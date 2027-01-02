@@ -994,6 +994,11 @@ fn finish_quit(cx: &mut App) {
 }
 pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
     if cx.try_global::<QuitCoordinator>().is_none() {
+        cx.on_app_quit(|_| {
+            crate::transcription::shutdown();
+            std::future::ready(())
+        })
+        .detach();
         let (delegate, rx) = crate::platform::quit_guard();
         // The Quit item and Cmd-Q come here from now on.
         let chosen = delegate.clone();
