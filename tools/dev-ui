@@ -121,6 +121,9 @@ if [ -z "${POWERMOVE_GLSL_COMPILER:-}" ]; then
 fi
 
 export CARGO=$repo/tools/dev-ui PM_DEV_UI_GRAPH=1
+# The CLI takes its cargo and its linker from PATH. These hold the build lock
+# for each full build, and make a patch use the app's own statics.
+PATH=$repo/tools/dev-ui-bin:$PATH
 build=(--macos --package pm-native-app --bin powermove-native --profile hot-reload
   --features hot-reload --target "$triple" --skip-assets --locked)
 cd "$native"
@@ -130,8 +133,8 @@ out=$CARGO_TARGET_DIR/$triple/hot-reload
 if [ -x "$out/powermove-native" ]; then
   export PM_BUILD_MIN_FREE_GB=${PM_BUILD_MIN_FREE_GB:-2}
 fi
-# The long compile holds the build lock; the session after it does not. At a
-# commit that was built before, the session's own build is short enough.
+# The long compile. At a commit that was built before, the session's own build
+# is short enough.
 app=$CARGO_TARGET_DIR/dx/powermove-native/debug/macos/PowermoveNative.app/Contents
 head=$(git -C "$repo" rev-parse HEAD)
 if [ ! -x "$out/powermove-native" ] || [ "$(cat "$app/built" 2>/dev/null)" != "$head" ]; then

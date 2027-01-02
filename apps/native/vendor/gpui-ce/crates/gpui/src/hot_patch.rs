@@ -7,9 +7,12 @@
 //!
 //! - a thread-local of the patch is pointed at the storage of the one it
 //!   replaces, which both then share;
-//! - a static gets the bytes of the one it replaces. Old code that still runs
-//!   (a task, a timer) keeps the old one, and the two can part ways from there:
-//!   the reason to restart when a patched app misbehaves.
+//! - a static gets the bytes of the one it replaces. What it points to then has
+//!   two owners, and code from before the patch that still runs (a task, a
+//!   timer) keeps using the old one. So this is only for what the linker could
+//!   not give the patch the app's own static for (`tools/dev-ui-bin/cc`): one
+//!   whose type changed, or that an earlier patch brought in. It says so, and
+//!   the app is best restarted.
 //!
 //! Development builds only (`hot-patching` with debug assertions).
 
@@ -200,6 +203,7 @@ impl State {
         {
             anyhow::bail!("it was made for the app before the restart, save the file again");
         }
+        let mut copied = 0;
         for (name, new) in patch.image.variables {
             if let Some(old) = self.0.get(&name).filter(|old| old.kind == new.kind) {
                 // SAFETY: both are live variables of one name and type, in
@@ -211,15 +215,23 @@ impl State {
                             descriptor.add(1).write(old.address);
                             descriptor.write(forward_thread_local as *const () as usize);
                         }
-                        Kind::Static => std::ptr::copy_nonoverlapping(
-                            old.address as *const u8,
-                            new.address as *mut u8,
-                            old.size.min(new.size),
-                        ),
+                        Kind::Static => {
+                            copied += 1;
+                            std::ptr::copy_nonoverlapping(
+                                old.address as *const u8,
+                                new.address as *mut u8,
+                                old.size.min(new.size),
+                            )
+                        }
                     }
                 }
             }
             self.0.insert(name, new);
+        }
+        if copied > 0 {
+            eprintln!(
+                "Hot patch: {copied} statics are new or changed and were copied. Press r if the app misbehaves."
+            );
         }
         // Before the switch, which redraws the windows.
         TAKEN.fetch_add(1, Ordering::Relaxed);
