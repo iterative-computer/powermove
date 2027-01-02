@@ -2019,6 +2019,8 @@ fn worker(
         fail_generation(live, &config);
     }
     drop(current);
+    // Its memory goes back before anyone hears that the realm is gone.
+    drop(shared_builtin);
     control.closing.store(true, Ordering::Release);
     drop(receiver);
     control.disposed.store(true, Ordering::Release);

@@ -225,7 +225,7 @@ impl Render for Picture {
 }
 
 impl Controller {
-    pub(super) fn master(&self, viewer: &Viewer) -> anyhow::Result<()> {
+    pub(crate) fn master(&self, viewer: &Viewer) -> anyhow::Result<()> {
         viewer.mastering(self.output_mode.mastering())
     }
     /// The popout shows the viewer's pictures, with the guides alone.

@@ -23,7 +23,7 @@ test('a code is all in its mail, and nobody lands on the newsletter list', async
   const [code, mac] = loops.outbox;
   expect(code).toMatchObject({ to: 'mara@example.com', from: 'Powermove <sign-in@mail.trypowermove.com>', subject: 'Your Powermove sign-in code', preview: 'Your code is 123456. It expires in 5 minutes.' });
   for (const line of ['Your sign-in code', '123456', 'It expires in 5 minutes.', 'Powermove · trypowermove.com']) expect(code!.text).toContain(line);
-  for (const line of ['Your approval code', '654321', '“Studio Mac”. 3 days later, that Mac can approve', 'never give it to anyone']) expect(mac!.text).toContain(line);
+  for (const line of ['Your approval code', '654321', '“Studio Mac”. 3 days later, that computer can approve', 'never give it to anyone']) expect(mac!.text).toContain(line);
   // The whole of what Loops is sent: no contact is made of it.
   expect(Object.keys(code!.body)).toEqual(['email', 'transactionalId', 'dataVariables']);
   expect(loops.audience.size).toBe(0);

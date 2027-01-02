@@ -698,10 +698,8 @@ impl FontResolver for BrokerResolver {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "system"))]
-type Registry = crate::registry::CoreTextRegistry;
-#[cfg(all(target_os = "linux", feature = "system"))]
-type Registry = crate::registry::LinuxRegistry;
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "system"))]
+type Registry = crate::registry::NativeRegistry;
 
 /// The font service of one engine launch, answering the render threads' asks ([`serve`]).
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "system"))]
