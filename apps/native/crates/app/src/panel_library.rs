@@ -364,7 +364,7 @@ impl PanelLibrary {
         let drawn = source_window.and_then(|handle| {
             handle
                 .update(cx, |_, window, _| {
-                    let frame = window.render_to_image().ok()?;
+                    let frame = crate::panel_bridge::window_pixels(window).ok()?;
                     let (w, h) = (frame.width(), frame.height());
                     Some((frame.into_raw(), w, h, window.scale_factor()))
                 })

@@ -35,7 +35,7 @@ pub use comment_press::click_through;
 use super::tab_layout::{DRAG_EDGE, TabLayout, wheel_delta};
 use tab_scroll::TabScroll;
 
-use super::shared::*;
+use super::{shared::*, toolbar_style::*};
 use crate::{
     keyboard::{Class, Effect, Key, POINTER, Resolver},
     menu::{self, TOOLS},
@@ -2297,12 +2297,7 @@ impl TabView {
             .as_ref()
             .filter(|s| s.wants_flat_native_replacement());
         let ink = if let Some(s) = custom {
-            let rgb = if selected.get() {
-                s.active_text_color.or(s.text_color)
-            } else {
-                s.text_color.or(s.muted_text_color)
-            };
-            rgb.map(native_color).unwrap_or_else(|| {
+            tab_text(s, selected.get()).map(native_color).unwrap_or_else(|| {
                 if selected.get() {
                     NSColor::labelColor()
                 } else {
@@ -2356,16 +2351,7 @@ impl TabView {
             let shape = || {
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius)
             };
-            let fill_rgb = if selected.get() || lifted.get() {
-                s.selected_fill.or(s.active_fill).or(s.fill)
-            } else if hovered.get() {
-                s.hover_fill.or(s.fill)
-            } else if s.material == ControlMaterial::Transparent {
-                None
-            } else {
-                s.fill
-            };
-            if let Some(rgb) = fill_rgb {
+            if let Some(rgb) = tab_fill(s, selected.get() || lifted.get(), hovered.get()) {
                 native_color(rgb)
                     .colorWithAlphaComponent(f64::from(s.opacity))
                     .setFill();
@@ -3930,40 +3916,9 @@ impl PMFlatToolbarButton {
         let enabled = self.isEnabled() && !style.disabled;
         let is_accent = self.ivars().is_accent.get();
 
-        let (accent, text) = if is_accent {
-            (Some(tokens.colors.accent), tokens.colors.selected_text)
-        } else {
-            (None, tokens.colors.text)
-        };
-        let fill_rgb = if !enabled {
-            style.disabled_fill.or(style.fill)
-        } else if selected {
-            style
-                .selected_fill
-                .or(style.active_fill)
-                .or(accent)
-                .or(Some(tokens.colors.selected_fill))
-        } else if pressed {
-            style
-                .active_fill
-                .or(style.selected_fill)
-                .or(style.hover_fill)
-                .or(style.fill)
-        } else if hovered {
-            style.hover_fill.or(style.fill).or(Some(tokens.colors.hover))
-        } else {
-            style.flat_fill(accent)
-        };
+        let look = flat_look(&style, &tokens, FlatState { enabled, selected, pressed, hovered, accent: is_accent });
 
-        let text_rgb = if !enabled {
-            style.muted_text_color.unwrap_or(tokens.colors.muted)
-        } else if selected || pressed {
-            style.selected_text().unwrap_or(text)
-        } else {
-            style.text_color.unwrap_or(text)
-        };
-
-        let ink = native_color(text_rgb);
+        let ink = native_color(look.text);
         self.setContentTintColor(Some(&ink));
         self.ivars().icon_view.setContentTintColor(Some(&ink));
         self.ivars().label_field.setTextColor(Some(&ink));
@@ -3972,12 +3927,8 @@ impl PMFlatToolbarButton {
         }
         self.ivars().label_field.setFont(Some(&self.resolved_font()));
         self.layout_subviews();
-        flat_layer(self, &style, style.radius, fill_rgb, true);
-        self.setAlphaValue(if enabled {
-            f64::from(style.opacity)
-        } else {
-            f64::from(style.opacity) * 0.55
-        });
+        flat_layer(self, &style, style.radius, look.fill, true);
+        self.setAlphaValue(look.opacity);
     }
 }
 
@@ -4245,73 +4196,6 @@ impl PMFlatToolsView {
         }
     }
 
-}
-
-fn resolve_component_style(
-    tokens: &Tokens,
-    controls: &ControlStyleRegistry,
-    kind: UiComponentKind,
-    surface: &str,
-    spec: &UiComponentSpec,
-) -> ResolvedControlStyle {
-    let mut r = controls.resolve(tokens, crate::kit::component_class(kind).1, surface, &spec.id);
-    if let Some(s) = &spec.style {
-        // This bar draws a component's own border as given, not thickened
-        // for Increase Contrast.
-        let border_width = s.border_width.unwrap_or(r.border_width);
-        r.overlay(s, tokens);
-        r.border_width = border_width;
-        r.has_override = true;
-    }
-    crate::kit::component_material(&mut r, kind, tokens);
-    if !r.has_override {
-        r.fill = Some(tokens.colors.field);
-        r.hover_fill = Some(tokens.colors.hover);
-        r.selected_fill = Some(tokens.colors.selected_fill);
-        r.border_color = Some(tokens.colors.hairline);
-        r.border_width = tokens.metrics.border.max(1.0);
-    }
-    if spec.style.as_ref().is_some_and(|s| s.fill.is_some()) {
-        return r;
-    }
-    match spec.variant.as_deref() {
-        Some("accent" | "primary") => {
-            r.fill = r.accent.or(Some(tokens.colors.accent));
-            r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
-        }
-        Some("destructive") => {
-            r.fill = Some(tokens.colors.danger);
-            r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
-        }
-        Some("quiet" | "subtle") if !r.material.is_glass() && r.material != ControlMaterial::Solid => {
-            r.material = ControlMaterial::Transparent;
-            r.fill = None;
-            r.border_width = 0.0;
-        }
-        _ => {}
-    }
-    r
-}
-
-/// `registry` with every control bound to a panel (`stateKey:
-/// "panels.<id>"`) given whether that panel is docked as its value.
-fn bind_panel_state(
-    registry: &ControlStyleRegistry,
-    open: &std::collections::BTreeSet<String>,
-) -> ControlStyleRegistry {
-    fn bind(spec: &mut pm_design::UiComponentSpec, open: &std::collections::BTreeSet<String>) {
-        if let Some(panel) = spec.state_key.as_deref().and_then(|k| k.strip_prefix("panels.")) {
-            spec.value = Some(serde_json::Value::Bool(open.contains(panel)));
-        }
-        for child in &mut spec.children {
-            bind(child, open);
-        }
-    }
-    let mut bound = registry.clone();
-    for mount in bound.components.values_mut() {
-        bind(&mut mount.component, open);
-    }
-    bound
 }
 
 fn wire_component_command(view: &NSView, target: &Target, command: Option<&str>, fallback_id: &str) {
@@ -4761,38 +4645,6 @@ fn toolbar_glass(
     background
 }
 
-/// Resolve each item separately. A flat Tools group must never suppress
-/// neighboring glass, including the system-owned Settings item.
-fn toolbar_style(
-    tokens: &Tokens,
-    registry: &ControlStyleRegistry,
-    target: &Target,
-    class: &str,
-    name: &str,
-) -> ResolvedControlStyle {
-    let mut style = registry.resolve(tokens, class, "toolbar", &format!("toolbar.{name}"));
-    if style.material == ControlMaterial::Auto && !style.wants_flat_native_replacement() {
-        let bar = registry.resolve(tokens, "card", "toolbar", "glass.toolbar");
-        let declared = target.ivars().toolbar_declaration.borrow().as_ref()
-            .and_then(|items| items.iter().find(|i| toolbar_source::native_id(i) == name))
-            .and_then(|i| i.get("material"))
-            .and_then(|v| serde_json::from_value::<ControlMaterial>(v.clone()).ok());
-        let material = declared.unwrap_or_else(|| {
-            if bar.hidden || bar.wants_flat_native_replacement() {
-                ControlMaterial::Flat
-            } else {
-                bar.material
-            }
-        });
-        if material != ControlMaterial::Auto {
-            style.glass_tint = style.glass_tint.or(bar.glass_tint);
-            style.glass_opacity = style.glass_opacity.or(bar.glass_opacity);
-            style.default_material(material, tokens);
-        }
-    }
-    style
-}
-
 fn apply_item_material(item: &NSToolbarItem, style: &ResolvedControlStyle, base: &ToolbarAppearance) {
     if style.material.is_glass() {
         item.setBordered(true);
@@ -4813,37 +4665,6 @@ fn apply_item_material(item: &NSToolbarItem, style: &ResolvedControlStyle, base:
         item.setStyle(base.style);
         item.setBackgroundTintColor(base.background_tint_color.as_deref());
     }
-}
-
-fn resolve_tab_style(tokens: &Tokens, registry: &ControlStyleRegistry) -> ResolvedControlStyle {
-    let tab = registry.resolve(tokens, "tab", "toolbar", "toolbar.title");
-    if tab.has_override {
-        return tab;
-    }
-    registry.resolve(tokens, "label", "toolbar", "toolbar.title")
-}
-
-fn zone_component_mounts<'a>(
-    registry: &'a ControlStyleRegistry,
-    zone: &str,
-) -> Vec<&'a pm_design::UiComponentMount> {
-    let prefixes: &[&str] = match zone {
-        "leading" => &["toolbar.leading"],
-        "center" => &["toolbar.center"],
-        "after-add" => &["toolbar.afterAdd", "toolbar.after-add", "toolbar.ext"],
-        "trailing" => &["toolbar.trailing"],
-        _ => &[],
-    };
-    registry
-        .components
-        .iter()
-        .filter(|(k, _)| {
-            prefixes
-                .iter()
-                .any(|p| *k == *p || k.starts_with(&format!("{p}.")))
-        })
-        .map(|(_, m)| m)
-        .collect()
 }
 
 fn toolbar_menu_for(
@@ -4973,6 +4794,7 @@ fn apply_toolbar_controls_on_delegate(
     shown_task_status: Option<&TaskStatus>,
 ) {
     let previous = delegate.ivars().control_styles.replace(registry.clone());
+    let declaration = target.ivars().toolbar_declaration.borrow().clone();
 
     let compose_mounted =
         |mount: &pm_design::UiComponentMount, existing: &NSView| -> Retained<NSView> {
@@ -5006,7 +4828,7 @@ fn apply_toolbar_controls_on_delegate(
         let mount = registry.components.get(&format!("toolbar.{name}"));
 
         if name == "tools" {
-            let resolved = toolbar_style(tokens, registry, target, "segmented", "tools");
+            let resolved = toolbar_style(tokens, registry, declaration.as_deref(), "segmented", "tools");
             let want_flat = resolved.wants_flat_native_replacement();
             let mapped = target.ivars().tool_segments.borrow().clone();
             let mut item = item;
@@ -5154,8 +4976,7 @@ fn apply_toolbar_controls_on_delegate(
             name.as_str(),
             "add" | "export" | "panelLibrary" | "tasks" | "sync"
         ) {
-            let class = if name == "add" { "menuButton" } else { "button" };
-            let resolved = toolbar_style(tokens, registry, target, class, &name);
+            let resolved = toolbar_style(tokens, registry, declaration.as_deref(), item_class(&name), &name);
             let mut item = item;
             if matches!(name.as_str(), "add" | "tasks" | "export" | "panelLibrary" | "sync") {
                 let is_stock_item = if matches!(name.as_str(), "export" | "panelLibrary" | "sync") {
@@ -5328,7 +5149,7 @@ fn apply_toolbar_controls_on_delegate(
         }
 
         if name == "agent" {
-            let resolved = toolbar_style(tokens, registry, target, "button", "agent");
+            let resolved = toolbar_style(tokens, registry, declaration.as_deref(), "button", "agent");
             if let Some(mount) = mount {
                 let composed = match base.as_ref().and_then(|b| b.view.as_ref()) {
                     Some(v) => compose_mounted(mount, v),
@@ -5354,7 +5175,7 @@ fn apply_toolbar_controls_on_delegate(
 
         if !TOOLBAR_ORDER.contains(&name.as_str()) && base.is_some() {
             let base = base.as_ref().unwrap();
-            let resolved = toolbar_style(tokens, registry, target, "button", &name);
+            let resolved = toolbar_style(tokens, registry, declaration.as_deref(), "button", &name);
             if let Some(mount) = mount {
                 let mounted = if mount.mode == UiMountMode::Replace {
                     build_native_component_view(mtm, target, tokens, registry, &mount.component)
@@ -5398,7 +5219,7 @@ fn apply_toolbar_controls_on_delegate(
                 item.setBordered(false);
                 item.setView(Some(&composed));
             } else if let Some(b) = &base {
-                let style = toolbar_style(tokens, registry, target, "label", "title");
+                let style = toolbar_style(tokens, registry, declaration.as_deref(), "label", "title");
                 if style.material.is_glass() {
                     let tabs = &delegate.ivars().tabs;
                     item.setBordered(false);
@@ -6076,29 +5897,13 @@ impl Host {
         self.sync_toolbar_items();
     }
 
-    fn ext_toolbar_item_hidden(&self, entry: &ExtensionToolbarItem, strip: &str) -> bool {
-        if self.hide_extension_items {
-            return true;
-        }
-        let zone_target = format!("toolbar.{}", entry.zone);
-        let item_target = format!("toolbar.{}", entry.id);
-        self.control_toolbar_hidden.iter().any(|h| {
-            let h = h.trim();
-            h.eq_ignore_ascii_case("toolbar.ext")
-                || h.eq_ignore_ascii_case("extensions")
-                || h.eq_ignore_ascii_case(strip)
-                || h.eq_ignore_ascii_case(&zone_target)
-                || h.eq_ignore_ascii_case(&entry.id)
-                || h.eq_ignore_ascii_case(&item_target)
-        })
-    }
-
     fn sync_toolbar_items(&self) {
         for (strip, zone) in EXT_TOOLBAR_ZONES {
             let combined: Vec<ExtensionToolbarItem> = self
                 .ext_toolbar_items
                 .iter()
-                .filter(|item| item.zone == zone && !self.ext_toolbar_item_hidden(item, strip))
+                .filter(|item| item.zone == zone && !self.hide_extension_items
+                    && !extension_hidden(&self.control_toolbar_hidden, strip, item))
                 .cloned()
                 .chain(
                     self.control_toolbar_items
@@ -6175,17 +5980,10 @@ impl Host {
                 stack.addArrangedSubview(&v);
             }
         } else {
-            let ext_resolved = toolbar_style(t, &self.control_styles, target, "button", "ext");
+            let ext_resolved = toolbar_style(t, &self.control_styles, target.ivars().toolbar_declaration.borrow().as_deref(), "button", "ext");
             let ext_flat = ext_resolved.wants_flat_native_replacement();
             tb_item.setBordered(false);
-            let lit = |entry: &ExtensionToolbarItem| {
-                entry.active
-                    || entry
-                        .state_key
-                        .as_deref()
-                        .and_then(|k| k.strip_prefix("panels."))
-                        .is_some_and(|panel| self.open_panels.contains(panel))
-            };
+            let lit = |entry: &ExtensionToolbarItem| extension_lit(entry, &self.open_panels);
             let mut index = 0;
             while index < items.len() {
                 let entry = items[index];
@@ -6935,14 +6733,8 @@ impl Host {
             _ => base.hidden,
         };
         let style_hidden = {
-            let class = match target.as_str() {
-                "tools" => "segmented",
-                "add" => "menuButton",
-                "title" => "label",
-                _ => "button",
-            };
             self.control_styles
-                .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{target}"))
+                .resolve(&self.tokens, item_class(&target), "toolbar", &format!("toolbar.{target}"))
                 .hidden
         };
         hide_toolbar_item(&item, hidden || style_hidden || toolbar_hidden(&mods, &target));
@@ -11486,7 +11278,7 @@ impl Host {
             flat.sync_selection(command);
         }
         let tools_mounted = self.control_styles.components.contains_key("toolbar.tools");
-        let tools_flat = toolbar_style(&self.tokens, &self.control_styles, &self._target, "segmented", "tools")
+        let tools_flat = toolbar_style(&self.tokens, &self.control_styles, self._target.ivars().toolbar_declaration.borrow().as_deref(), "segmented", "tools")
             .wants_flat_native_replacement();
         for item in self._toolbar.items().to_vec() {
             if item.itemIdentifier().to_string() != "tools" {

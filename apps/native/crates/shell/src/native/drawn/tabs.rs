@@ -2,8 +2,11 @@
 //! editors that take turns in it: Home, a scrolling row of tabs, the whole
 //! list once they no longer fit, New Project. In Separate Windows the bar
 //! names the one project, with its menu, its branch and its state.
-use super::super::{shared::*, tab_layout::*};
-use super::{Host, OPEN, title_bar::Chrome};
+use super::super::{shared::*, tab_layout::*, toolbar_style::tab_fill};
+use super::{
+    Host, OPEN,
+    title_bar::{Chrome, flat_ground},
+};
 use crate::{
     kit::{Kit, ink, key},
     motion::animate,
@@ -535,6 +538,7 @@ impl Name<'_> {
 }
 
 /// The inks of the bar in a window in front and in one behind.
+#[derive(Clone, Copy)]
 pub(super) struct Inks {
     pub text: u32,
     pub secondary: u32,
@@ -1001,6 +1005,8 @@ impl Chrome {
             tab::FILL_HOVER * over
         };
         let shade = tab::ink(t.scheme);
+        let own = self.tab_style.clone();
+        let radius = own.as_ref().map_or(t.metrics.control_radius, |style| style.radius);
         let color = if cell.selected { inks.text } else { inks.secondary };
         let focus = self.stop(&id, cx);
         let close_id = SharedString::from(format!("{id}.close"));
@@ -1021,7 +1027,7 @@ impl Chrome {
             .left(px(x))
             .w(px(cell.width))
             .h(px(height))
-            .rounded(px(t.metrics.control_radius))
+            .rounded(px(radius))
             // Carried over its neighbours, their names don't show through it.
             .when(held.is_some(), |d| d.bg(rgb(c.window)))
             .when(held == Some(true), |d| d.opacity(0.45))
@@ -1030,15 +1036,13 @@ impl Chrome {
             .aria_selected(cell.selected)
             .track_focus(&focus)
             .tooltip(kit.tooltip(cell.tip.clone()))
-            .when(fill > 0.002, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(t.metrics.control_radius))
-                        .bg(ink(shade, fill)),
-                )
+            .when(own.is_none() && fill > 0.002, |d| {
+                d.child(div().absolute().inset_0().rounded(px(radius)).bg(ink(shade, fill)))
             })
+            .children(own.map(|style| {
+                let fill = tab_fill(&style, cell.selected || held.is_some(), over > 0.5);
+                flat_ground(div().absolute().inset_0().opacity(style.opacity), t, &style, fill)
+            }))
             .when(cell.edited || cell.attention, |d| {
                 d.child(
                     div()
@@ -1051,7 +1055,7 @@ impl Chrome {
                 )
             })
             .child(name.element(cell.width, cell.lead, over))
-            .children(self.ring(&focus, t.metrics.control_radius, t, window))
+            .children(self.ring(&focus, radius, t, window))
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 // A press of the mouse is `press`'s; this is the keyboard.
                 if matches!(e, ClickEvent::Keyboard(_)) || page.is_some() {
@@ -1457,6 +1461,7 @@ impl Chrome {
             .w(px(width))
             .px(px(pad))
             .rounded(px(t.metrics.control_radius))
+            .when_some(self.tab_style.as_ref(), |d, style| flat_ground(d, &t, style, style.flat_fill(None)))
             .aria_label(spoken)
             .when(working, |d| {
                 d.child(
