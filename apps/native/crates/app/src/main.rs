@@ -733,6 +733,13 @@ fn run_app() -> Result<()> {
     if platform::forward_launch(&profile, launch.take()) {
         return Ok(());
     }
+    // GPUI would run on without a window, and every later start would hand
+    // itself over to that.
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        platform::has_display(),
+        "Powermove needs a desktop to open its window on: neither WAYLAND_DISPLAY nor DISPLAY is set"
+    );
     // A locked keyring's question waits for the window (`cloud::init`).
     #[cfg(target_os = "linux")]
     pm_cloud_client::keyring::starting();
