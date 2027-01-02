@@ -68,16 +68,52 @@ unsafe impl Send for Encoder {}
 
 // Two jobs may both try the next Vulkan device after the first refused
 // their picture. The loader can crash creating one instance while FFmpeg
-// destroys another, including the instance for a missing device. Serialize
-// setup and teardown only. Encoding itself stays independent.
-fn vulkan_setup(backend: Backend) -> Option<std::sync::MutexGuard<'static, ()>> {
-    static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    matches!(backend, Backend::Vulkan(_)).then(|| SETUP.lock().unwrap_or_else(|e| e.into_inner()))
+// destroys another, including the instance for a missing device. NVIDIA's
+// encoders have a turn of their own. Serialize setup and teardown only.
+// Encoding itself stays independent.
+fn setup(backend: Backend) -> Option<std::sync::MutexGuard<'static, ()>> {
+    static VULKAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static NVIDIA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = match backend {
+        Backend::Vulkan(_) => &VULKAN,
+        Backend::Nvenc => {
+            start_nvidia();
+            &NVIDIA
+        }
+        _ => return None,
+    };
+    Some(turn.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Starts NVIDIA's driver for this process, once, and keeps it loaded. FFmpeg
+/// loads its libraries with an encoder and unloads them with the last one,
+/// and each time they come they add exit handlers, which can't run while an
+/// encoder is open. Who must wait for an encoder at the end of the process adds
+/// a handler after this. Does nothing on a computer without the driver.
+pub fn start_nvidia() {
+    #[cfg(target_os = "linux")]
+    {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        // SAFETY: these are the libraries FFmpeg loads, and `cuInit` takes its
+        // flags and returns a status (cuda.h). A failure is FFmpeg's to report.
+        STARTED.call_once(|| unsafe {
+            let cuda = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_LAZY);
+            if cuda.is_null() {
+                return;
+            }
+            let init = libc::dlsym(cuda, c"cuInit".as_ptr());
+            if !init.is_null() {
+                let init: unsafe extern "C" fn(libc::c_uint) -> c_int = std::mem::transmute(init);
+                init(0);
+            }
+            libc::dlopen(c"libnvidia-encode.so.1".as_ptr(), libc::RTLD_LAZY);
+        });
+    }
 }
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        let _setup = vulkan_setup(self.backend);
+        let _setup = setup(self.backend);
         unsafe {
             ff::av_packet_free(&mut self.packet);
             ff::av_frame_free(&mut self.uploaded);
@@ -278,7 +314,7 @@ impl Encoder {
         }
         let mut this = Self::empty(backend);
         // Drop the guard before `this` on an error: its Drop takes it too.
-        let _setup = vulkan_setup(backend);
+        let _setup = setup(backend);
         this.preset = preset;
         let (name, format, options) = choice(spec, backend, preset);
         unsafe {

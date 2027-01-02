@@ -2346,6 +2346,7 @@ impl Backend {
     }
     /// Nobody looks at the sheet: its check ends before the next encoder, and
     /// the sheet asks again when it opens.
+    #[cfg(target_os = "linux")]
     fn stop_export_checks(&mut self) {
         self.native.export_checks.stop();
         let done = &self.native.export_probe.lock().unwrap().done;
@@ -3894,6 +3895,7 @@ impl Backend {
                 self.native.export_open = command == "export.reveal";
                 self.native.platform.push((command.into(), args.clone()));
                 let snapshot = self.export_snapshot()?;
+                #[cfg(target_os = "linux")]
                 if !self.native.export_open {
                     self.stop_export_checks();
                 }
