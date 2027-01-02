@@ -1,6 +1,6 @@
 {
-  "id": "58240ad3-1ba3-46c1-8e29-a5ee6e262e92",
-  "prevId": "5a24f0eb-c02c-4745-bebf-44d7dc528a1d",
+  "id": "5a24f0eb-c02c-4745-bebf-44d7dc528a1d",
+  "prevId": "6ee3f657-0d94-44bf-bbe8-e1ca7b52efcd",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -6995,59 +6995,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.account_photos": {
-      "name": "account_photos",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "png": {
-          "name": "png",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "account_photos_user_id_user_id_fk": {
-          "name": "account_photos_user_id_user_id_fk",
-          "tableFrom": "account_photos",
-          "tableTo": "user",
-          "columnsFrom": [
-            "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "account_photos_user_id_unique": {
-          "name": "account_photos_user_id_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "user_id"
-          ]
-        }
-      },
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.session": {
       "name": "session",
       "schema": "",
@@ -7209,13 +7156,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
-        },
-        "avatar": {
-          "name": "avatar",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "jsonb_build_object('face', (array['dizzy', 'clover', 'cuppa', 'fizz', 'frill', 'pip', 'chime', 'fiddle', 'quill', 'torch', 'skip', 'crimp', 'flint', 'notch', 'prong', 'slink', 'curl', 'drift', 'plop', 'vault', 'flare', 'dawn', 'glint', 'nova', 'streak'])[1 + floor(random() * 25)::int], 'colour', (array['yellow', 'green', 'pink', 'red', 'blue', 'orange'])[1 + floor(random() * 6)::int])"
         }
       },
       "indexes": {},
@@ -7238,12 +7178,7 @@
         }
       },
       "policies": {},
-      "checkConstraints": {
-        "user_avatar": {
-          "name": "user_avatar",
-          "value": "\"user\".\"avatar\" ? 'photo' or \"user\".\"avatar\" ?& array['face', 'colour']"
-        }
-      },
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.verification": {

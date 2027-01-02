@@ -82,7 +82,7 @@ real('two runs at once: the second says so', async () => {
 });
 
 real('a Library that was its person’s is their default workspace’s, with their Macs, their links and their Store list', async () => {
-  await migrate(own as string, { until: '0025_every_guest_and_what_was_blocked' });
+  await migrate(own as string, { until: '0026_every_guest_and_what_was_blocked' });
   await db.query(`insert into "user" (id, name, email) values ('ann', 'Ann', 'ann@example.com'), ('bo', 'Bo', 'bo@example.com')`);
   const [ann, bo] = (await rows(`select id from workspaces order by personal_of`)).map((row) => row.id), glow = 'ext_00000001-0000-4000-8000-000000000000';
   const [{ id: studio }] = await rows(`insert into workspaces (name) values ('Studio') returning id`);
@@ -93,7 +93,7 @@ real('a Library that was its person’s is their default workspace’s, with the
   await db.query(`insert into workspace_extensions (workspace_id, id, extension_id, commit) values ($1, 'ext_t', 'glow', $2)`, [studio, 'b'.repeat(40)]);
   await db.query(`insert into library_links (user_id, id, extension_id, workspace_id, team_id) values ('ann', $1, 'glow', $2, 'ext_t')`, [glow, studio]);
 
-  await migrate(own as string, { until: '0027_every_workspace_has_a_library' });
+  await migrate(own as string, { until: '0028_every_workspace_has_a_library' });
   expect(await rows('select workspace_id, user_id, on_since is not null as on from libraries order by user_id')).toEqual([{ workspace_id: ann, user_id: 'ann', on: true }, { workspace_id: bo, user_id: 'bo', on: false }]);
   expect(await rows('select id, workspace_id, user_id from library_macs')).toEqual([{ id: mac, workspace_id: ann, user_id: 'ann' }]);
   expect(await rows('select user_id, items, revision, mac from store_lists')).toEqual([{ user_id: 'ann', items: [{ edited: true }], revision: 3, mac }]);

@@ -25,7 +25,7 @@ test('every account is made with a workspace of its own, named after the person'
 test('the backfill gives an account made before workspaces one, and running it again changes nothing', () => withData(async (data) => {
   await data.db.insert(user).values({ id: 'old', name: 'Old', email: 'old@example.com' });
   await data.db.delete(workspaces);
-  const backfill = readFileSync(resolve(import.meta.dir, '../drizzle/0012_workspaces.sql'), 'utf8').split('--> statement-breakpoint').pop()!;
+  const backfill = readFileSync(resolve(import.meta.dir, '../drizzle/0013_workspaces.sql'), 'utf8').split('--> statement-breakpoint').pop()!;
   for (let i = 0; i < 2; i++) await data.db.execute(sql.raw(backfill));
   expect((await data.db.select().from(workspaces)).map((w) => [w.name, w.defaultOf])).toEqual([['Old’s Workspace', 'old']]);
   expect(await data.db.select().from(workspaceMembers)).toHaveLength(1);

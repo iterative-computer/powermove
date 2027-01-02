@@ -1,6 +1,6 @@
 {
-  "id": "4e2fc5ca-9be4-4a35-b94f-64a7114baa0a",
-  "prevId": "912ed4f5-af31-4046-9edc-7767f54e8b06",
+  "id": "912ed4f5-af31-4046-9edc-7767f54e8b06",
+  "prevId": "e27e56be-39c4-4022-accb-b58773e439c8",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -46,46 +46,6 @@
           ]
         }
       },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.account_seen": {
-      "name": "account_seen",
-      "schema": "",
-      "columns": {
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "at": {
-          "name": "at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "account_seen_user_id_user_id_fk": {
-          "name": "account_seen_user_id_user_id_fk",
-          "tableFrom": "account_seen",
-          "tableTo": "user",
-          "columnsFrom": [
-            "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
@@ -4202,13 +4162,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'{}'"
-        },
-        "drawn": {
-          "name": "drawn",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
         },
         "failure": {
           "name": "failure",

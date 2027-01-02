@@ -1,6 +1,6 @@
 {
-  "id": "4998401d-8344-487f-9e29-f6ab845ef0d6",
-  "prevId": "7a121118-ce77-4c8d-a844-f7d11598cc89",
+  "id": "7a121118-ce77-4c8d-a844-f7d11598cc89",
+  "prevId": "da14dca5-cbe9-484e-8776-61d34a5c1936",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -5797,6 +5797,12 @@
         },
         "comp": {
           "name": "comp",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "client": {
+          "name": "client",
           "type": "text",
           "primaryKey": false,
           "notNull": true

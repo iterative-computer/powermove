@@ -1,6 +1,6 @@
 {
-  "id": "245cea33-4e91-41a4-87d7-78ea0a15f092",
-  "prevId": "21e983fd-341f-40ce-ba34-251cc20638e3",
+  "id": "21e983fd-341f-40ce-ba34-251cc20638e3",
+  "prevId": "18febdc1-ecff-42b0-94fd-3b0fc8b34b7e",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -287,23 +287,7 @@
           "default": "now()"
         }
       },
-      "indexes": {
-        "checkout_sessions_workspace_unique": {
-          "name": "checkout_sessions_workspace_unique",
-          "columns": [
-            {
-              "expression": "workspace_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "checkout_sessions_user_id_user_id_fk": {
           "name": "checkout_sessions_user_id_user_id_fk",
@@ -2544,23 +2528,7 @@
           "default": "now()"
         }
       },
-      "indexes": {
-        "stripe_customers_workspace_unique": {
-          "name": "stripe_customers_workspace_unique",
-          "columns": [
-            {
-              "expression": "workspace_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "stripe_customers_user_id_user_id_fk": {
           "name": "stripe_customers_user_id_user_id_fk",

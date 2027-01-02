@@ -1,6 +1,6 @@
 {
-  "id": "7a121118-ce77-4c8d-a844-f7d11598cc89",
-  "prevId": "da14dca5-cbe9-484e-8776-61d34a5c1936",
+  "id": "da14dca5-cbe9-484e-8776-61d34a5c1936",
+  "prevId": "4d7f7137-7cf5-4d2a-b6a3-ebbd0a349c28",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -2034,12 +2034,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "review_id": {
-          "name": "review_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
         "action": {
           "name": "action",
           "type": "text",
@@ -2155,19 +2149,6 @@
           "tableTo": "projects",
           "columnsFrom": [
             "project_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "moderation_log_review_id_reviews_id_fk": {
-          "name": "moderation_log_review_id_reviews_id_fk",
-          "tableFrom": "moderation_log",
-          "tableTo": "reviews",
-          "columnsFrom": [
-            "review_id"
           ],
           "columnsTo": [
             "id"

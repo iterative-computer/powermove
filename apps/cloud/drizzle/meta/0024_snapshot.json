@@ -1,6 +1,6 @@
 {
-  "id": "e27e56be-39c4-4022-accb-b58773e439c8",
-  "prevId": "2c08d8f0-1eef-4f59-b6a8-dfd3375f3b44",
+  "id": "2c08d8f0-1eef-4f59-b6a8-dfd3375f3b44",
+  "prevId": "b3d734be-c5dc-4d82-adbc-3ade63017428",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -266,12 +266,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
-        },
-        "plan": {
-          "name": "plan",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         },
         "url": {
           "name": "url",
@@ -4431,13 +4425,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "past_bytes": {
-          "name": "past_bytes",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
         }
       },
       "indexes": {},

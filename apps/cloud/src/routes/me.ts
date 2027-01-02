@@ -50,7 +50,7 @@ const setName = (data: Data, userId: string, name: string): Promise<void> => dat
   const [before] = await tx.select({ name: user.name, email: user.email }).from(user).where(eq(user.id, userId)).for('no key update');
   if (!before) throw new ApiError({ error: 'unauthorized' });
   await tx.update(user).set({ name }).where(eq(user.id, userId));
-  // As the database named it (drizzle/0012_workspaces.sql), when nobody has called it anything since.
+  // As the database named it (drizzle/0013_workspaces.sql), when nobody has called it anything since.
   await tx.update(workspaces).set({ name: `${name}’s Workspace` })
     .where(and(eq(workspaces.defaultOf, userId), eq(workspaces.name, `${before.name.trim() || before.email.split('@')[0]}’s Workspace`)));
   for (const { id } of await tx.select({ id: workspaceMembers.workspaceId }).from(workspaceMembers).where(eq(workspaceMembers.userId, userId))) changed({ workspace: id });

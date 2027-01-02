@@ -1,6 +1,6 @@
 {
-  "id": "21e983fd-341f-40ce-ba34-251cc20638e3",
-  "prevId": "18febdc1-ecff-42b0-94fd-3b0fc8b34b7e",
+  "id": "18febdc1-ecff-42b0-94fd-3b0fc8b34b7e",
+  "prevId": "b81d9d1a-6b43-43bc-bc45-e0b09029760c",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -178,12 +178,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
         "period_start": {
           "name": "period_start",
           "type": "timestamp with time zone",
@@ -224,19 +218,6 @@
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
-        },
-        "billing_reversals_workspace_id_workspaces_id_fk": {
-          "name": "billing_reversals_workspace_id_workspaces_id_fk",
-          "tableFrom": "billing_reversals",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -254,12 +235,6 @@
           "type": "text",
           "primaryKey": true,
           "notNull": true
-        },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         },
         "session_id": {
           "name": "session_id",
@@ -301,19 +276,6 @@
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
-        },
-        "checkout_sessions_workspace_id_workspaces_id_fk": {
-          "name": "checkout_sessions_workspace_id_workspaces_id_fk",
-          "tableFrom": "checkout_sessions",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -339,25 +301,12 @@
           "primaryKey": false,
           "notNull": true
         },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
         "kind": {
           "name": "kind",
           "type": "credit_kind",
           "typeSchema": "public",
           "primaryKey": false,
           "notNull": true
-        },
-        "usage": {
-          "name": "usage",
-          "type": "credit_usage",
-          "typeSchema": "public",
-          "primaryKey": false,
-          "notNull": false
         },
         "pool": {
           "name": "pool",
@@ -546,27 +495,6 @@
           "method": "btree",
           "with": {}
         },
-        "credit_ledger_workspace_period_idx": {
-          "name": "credit_ledger_workspace_period_idx",
-          "columns": [
-            {
-              "expression": "workspace_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "period_start",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
         "credit_ledger_created_idx": {
           "name": "credit_ledger_created_idx",
           "columns": [
@@ -590,19 +518,6 @@
           "tableTo": "user",
           "columnsFrom": [
             "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "credit_ledger_workspace_id_workspaces_id_fk": {
-          "name": "credit_ledger_workspace_id_workspaces_id_fk",
-          "tableFrom": "credit_ledger",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
           ],
           "columnsTo": [
             "id"
@@ -845,12 +760,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
         "price_id": {
           "name": "price_id",
           "type": "text",
@@ -885,19 +794,6 @@
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
-        },
-        "extra_usage_offers_workspace_id_workspaces_id_fk": {
-          "name": "extra_usage_offers_workspace_id_workspaces_id_fk",
-          "tableFrom": "extra_usage_offers",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
@@ -921,12 +817,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
-        },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         },
         "payment_intent_id": {
           "name": "payment_intent_id",
@@ -981,21 +871,6 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
-        },
-        "extra_usage_pauses_workspace_idx": {
-          "name": "extra_usage_pauses_workspace_idx",
-          "columns": [
-            {
-              "expression": "workspace_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
@@ -1005,19 +880,6 @@
           "tableTo": "user",
           "columnsFrom": [
             "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "extra_usage_pauses_workspace_id_workspaces_id_fk": {
-          "name": "extra_usage_pauses_workspace_id_workspaces_id_fk",
-          "tableFrom": "extra_usage_pauses",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
           ],
           "columnsTo": [
             "id"
@@ -2508,12 +2370,6 @@
           "primaryKey": true,
           "notNull": true
         },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
         "stripe_customer_id": {
           "name": "stripe_customer_id",
           "type": "text",
@@ -2536,19 +2392,6 @@
           "tableTo": "user",
           "columnsFrom": [
             "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "stripe_customers_workspace_id_workspaces_id_fk": {
-          "name": "stripe_customers_workspace_id_workspaces_id_fk",
-          "tableFrom": "stripe_customers",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
           ],
           "columnsTo": [
             "id"
@@ -2618,12 +2461,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
-        },
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         },
         "stripe_customer_id": {
           "name": "stripe_customer_id",
@@ -2710,27 +2547,6 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
-        },
-        "subscriptions_workspace_idx": {
-          "name": "subscriptions_workspace_idx",
-          "columns": [
-            {
-              "expression": "workspace_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "current_period_start",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
@@ -2740,19 +2556,6 @@
           "tableTo": "user",
           "columnsFrom": [
             "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "subscriptions_workspace_id_workspaces_id_fk": {
-          "name": "subscriptions_workspace_id_workspaces_id_fk",
-          "tableFrom": "subscriptions",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
           ],
           "columnsTo": [
             "id"
@@ -3534,16 +3337,6 @@
       "values": [
         "plan",
         "extra"
-      ]
-    },
-    "public.credit_usage": {
-      "name": "credit_usage",
-      "schema": "public",
-      "values": [
-        "inference",
-        "transcription",
-        "storage",
-        "render"
       ]
     },
     "public.invite_state": {

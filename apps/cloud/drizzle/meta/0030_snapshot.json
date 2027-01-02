@@ -1,6 +1,6 @@
 {
-  "id": "5a24f0eb-c02c-4745-bebf-44d7dc528a1d",
-  "prevId": "6ee3f657-0d94-44bf-bbe8-e1ca7b52efcd",
+  "id": "6ee3f657-0d94-44bf-bbe8-e1ca7b52efcd",
+  "prevId": "1e9f8e63-c88a-4049-b768-6d3e6a45911a",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -3051,85 +3051,6 @@
       "compositePrimaryKeys": {
         "project_guests_project_id_user_id_pk": {
           "name": "project_guests_project_id_user_id_pk",
-          "columns": [
-            "project_id",
-            "user_id"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.project_has": {
-      "name": "project_has",
-      "schema": "",
-      "columns": {
-        "project_id": {
-          "name": "project_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "commit": {
-          "name": "commit",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "branch": {
-          "name": "branch",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "at": {
-          "name": "at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "project_has_project_id_projects_id_fk": {
-          "name": "project_has_project_id_projects_id_fk",
-          "tableFrom": "project_has",
-          "tableTo": "projects",
-          "columnsFrom": [
-            "project_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "project_has_user_id_user_id_fk": {
-          "name": "project_has_user_id_user_id_fk",
-          "tableFrom": "project_has",
-          "tableTo": "user",
-          "columnsFrom": [
-            "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "project_has_project_id_user_id_pk": {
-          "name": "project_has_project_id_user_id_pk",
           "columns": [
             "project_id",
             "user_id"

@@ -1,6 +1,6 @@
 {
-  "id": "2c08d8f0-1eef-4f59-b6a8-dfd3375f3b44",
-  "prevId": "b3d734be-c5dc-4d82-adbc-3ade63017428",
+  "id": "b3d734be-c5dc-4d82-adbc-3ade63017428",
+  "prevId": "d635be96-4f06-4058-bcf1-098e9bbae2e8",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4462,102 +4462,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.storage_lapses": {
-      "name": "storage_lapses",
-      "schema": "",
-      "columns": {
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "part": {
-          "name": "part",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "since": {
-          "name": "since",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "due_at": {
-          "name": "due_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "limit_bytes": {
-          "name": "limit_bytes",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "disputed": {
-          "name": "disputed",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "seen_at": {
-          "name": "seen_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "told": {
-          "name": "told",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "first_told_at": {
-          "name": "first_told_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "told_at": {
-          "name": "told_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "storage_lapses_workspace_id_workspaces_id_fk": {
-          "name": "storage_lapses_workspace_id_workspaces_id_fk",
-          "tableFrom": "storage_lapses",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "storage_lapses_workspace_id_part_pk": {
-          "name": "storage_lapses_workspace_id_part_pk",
-          "columns": [
-            "workspace_id",
-            "part"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.storage_payments": {
       "name": "storage_payments",
       "schema": "",
@@ -4730,84 +4634,6 @@
           ]
         }
       },
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.storage_removals": {
-      "name": "storage_removals",
-      "schema": "",
-      "columns": {
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "sha256": {
-          "name": "sha256",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "size": {
-          "name": "size",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "planned_at": {
-          "name": "planned_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "done_at": {
-          "name": "done_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "held_since": {
-          "name": "held_since",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "confirmed_at": {
-          "name": "confirmed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "storage_removals_workspace_id_workspaces_id_fk": {
-          "name": "storage_removals_workspace_id_workspaces_id_fk",
-          "tableFrom": "storage_removals",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "storage_removals_workspace_id_sha256_pk": {
-          "name": "storage_removals_workspace_id_sha256_pk",
-          "columns": [
-            "workspace_id",
-            "sha256"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false

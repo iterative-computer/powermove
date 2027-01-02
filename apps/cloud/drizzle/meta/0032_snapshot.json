@@ -1,6 +1,6 @@
 {
-  "id": "ce841cb3-cd7d-4ca5-b84a-c187d0113a21",
-  "prevId": "58240ad3-1ba3-46c1-8e29-a5ee6e262e92",
+  "id": "58240ad3-1ba3-46c1-8e29-a5ee6e262e92",
+  "prevId": "5a24f0eb-c02c-4745-bebf-44d7dc528a1d",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -77,39 +77,6 @@
           "tableTo": "user",
           "columnsFrom": [
             "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.admin_sessions": {
-      "name": "admin_sessions",
-      "schema": "",
-      "columns": {
-        "session_id": {
-          "name": "session_id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "admin_sessions_session_id_session_id_fk": {
-          "name": "admin_sessions_session_id_session_id_fk",
-          "tableFrom": "admin_sessions",
-          "tableTo": "session",
-          "columnsFrom": [
-            "session_id"
           ],
           "columnsTo": [
             "id"

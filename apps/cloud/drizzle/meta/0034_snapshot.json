@@ -1,6 +1,6 @@
 {
-  "id": "4d7f7137-7cf5-4d2a-b6a3-ebbd0a349c28",
-  "prevId": "52671191-3938-40fc-93ff-81193182350b",
+  "id": "52671191-3938-40fc-93ff-81193182350b",
+  "prevId": "ce841cb3-cd7d-4ca5-b84a-c187d0113a21",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -3593,52 +3593,6 @@
           ]
         }
       },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.project_pictures": {
-      "name": "project_pictures",
-      "schema": "",
-      "columns": {
-        "project_id": {
-          "name": "project_id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "jpeg": {
-          "name": "jpeg",
-          "type": "bytea",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "project_pictures_project_id_projects_id_fk": {
-          "name": "project_pictures_project_id_projects_id_fk",
-          "tableFrom": "project_pictures",
-          "tableTo": "projects",
-          "columnsFrom": [
-            "project_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},

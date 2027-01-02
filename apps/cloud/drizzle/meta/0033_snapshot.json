@@ -1,6 +1,6 @@
 {
-  "id": "52671191-3938-40fc-93ff-81193182350b",
-  "prevId": "ce841cb3-cd7d-4ca5-b84a-c187d0113a21",
+  "id": "ce841cb3-cd7d-4ca5-b84a-c187d0113a21",
+  "prevId": "58240ad3-1ba3-46c1-8e29-a5ee6e262e92",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -2612,12 +2612,6 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
-        },
-        "session_id": {
-          "name": "session_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -2648,21 +2642,6 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
-        },
-        "person_keys_session_idx": {
-          "name": "person_keys_session_idx",
-          "columns": [
-            {
-              "expression": "session_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
@@ -2677,19 +2656,6 @@
             "id"
           ],
           "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "person_keys_session_id_session_id_fk": {
-          "name": "person_keys_session_id_session_id_fk",
-          "tableFrom": "person_keys",
-          "tableTo": "session",
-          "columnsFrom": [
-            "session_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },

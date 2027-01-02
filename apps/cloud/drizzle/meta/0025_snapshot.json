@@ -1,6 +1,6 @@
 {
-  "id": "912ed4f5-af31-4046-9edc-7767f54e8b06",
-  "prevId": "e27e56be-39c4-4022-accb-b58773e439c8",
+  "id": "e27e56be-39c4-4022-accb-b58773e439c8",
+  "prevId": "2c08d8f0-1eef-4f59-b6a8-dfd3375f3b44",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -741,13 +741,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "cleared": {
-          "name": "cleared",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         }
       },
       "indexes": {},
@@ -938,82 +931,6 @@
             "workspace_id",
             "id",
             "sha"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.extension_origins": {
-      "name": "extension_origins",
-      "schema": "",
-      "columns": {
-        "workspace_id": {
-          "name": "workspace_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "tree": {
-          "name": "tree",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "made_from": {
-          "name": "made_from",
-          "type": "text[]",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {
-        "extension_origins_from_idx": {
-          "name": "extension_origins_from_idx",
-          "columns": [
-            {
-              "expression": "made_from",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "gin",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "extension_origins_workspace_id_workspaces_id_fk": {
-          "name": "extension_origins_workspace_id_workspaces_id_fk",
-          "tableFrom": "extension_origins",
-          "tableTo": "workspaces",
-          "columnsFrom": [
-            "workspace_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "extension_origins_workspace_id_id_tree_pk": {
-          "name": "extension_origins_workspace_id_id_tree_pk",
-          "columns": [
-            "workspace_id",
-            "id",
-            "tree"
           ]
         }
       },
@@ -1431,12 +1348,6 @@
       "name": "guest_content",
       "schema": "",
       "columns": {
-        "seq": {
-          "name": "seq",
-          "type": "bigserial",
-          "primaryKey": true,
-          "notNull": true
-        },
         "workspace_id": {
           "name": "workspace_id",
           "type": "uuid",
@@ -1505,19 +1416,17 @@
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "guest_content_once": {
-          "name": "guest_content_once",
-          "nullsNotDistinct": false,
+      "compositePrimaryKeys": {
+        "guest_content_workspace_id_sha_extension_id_pk": {
+          "name": "guest_content_workspace_id_sha_extension_id_pk",
           "columns": [
             "workspace_id",
             "sha",
-            "extension_id",
-            "guest"
+            "extension_id"
           ]
         }
       },
+      "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false
@@ -3448,6 +3357,18 @@
           "notNull": true,
           "default": false
         },
+        "guest": {
+          "name": "guest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "guest_at": {
+          "name": "guest_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "accepted_by": {
           "name": "accepted_by",
           "type": "text",
@@ -3461,23 +3382,7 @@
           "notNull": false
         }
       },
-      "indexes": {
-        "project_versions_id_idx": {
-          "name": "project_versions_id_idx",
-          "columns": [
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "project_versions_project_id_projects_id_fk": {
           "name": "project_versions_project_id_projects_id_fk",
@@ -3498,6 +3403,19 @@
           "tableTo": "user",
           "columnsFrom": [
             "by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "project_versions_guest_user_id_fk": {
+          "name": "project_versions_guest_user_id_fk",
+          "tableFrom": "project_versions",
+          "tableTo": "user",
+          "columnsFrom": [
+            "guest"
           ],
           "columnsTo": [
             "id"
@@ -5489,91 +5407,6 @@
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.version_guests": {
-      "name": "version_guests",
-      "schema": "",
-      "columns": {
-        "project_id": {
-          "name": "project_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "tree": {
-          "name": "tree",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "guest": {
-          "name": "guest",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "at": {
-          "name": "at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "version_guests_guest_user_id_fk": {
-          "name": "version_guests_guest_user_id_fk",
-          "tableFrom": "version_guests",
-          "tableTo": "user",
-          "columnsFrom": [
-            "guest"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
-          "onUpdate": "no action"
-        },
-        "version_guests_version_fk": {
-          "name": "version_guests_version_fk",
-          "tableFrom": "version_guests",
-          "tableTo": "project_versions",
-          "columnsFrom": [
-            "project_id",
-            "id",
-            "tree"
-          ],
-          "columnsTo": [
-            "project_id",
-            "id",
-            "tree"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "version_guests_once": {
-          "name": "version_guests_once",
-          "nullsNotDistinct": false,
-          "columns": [
-            "project_id",
-            "id",
-            "tree",
-            "guest"
-          ]
-        }
-      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false

@@ -1,6 +1,6 @@
 {
-  "id": "66006f16-37a1-45c5-ad43-d25de500abb4",
-  "prevId": "25019f1b-a737-4791-a0b1-e58121a920d5",
+  "id": "25019f1b-a737-4791-a0b1-e58121a920d5",
+  "prevId": "5e84b32c-b5b9-4014-b5ff-f86d297675fc",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -2728,13 +2728,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "guests": {
-          "name": "guests",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         },
         "leased_until": {
           "name": "leased_until",
