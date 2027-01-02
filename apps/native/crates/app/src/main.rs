@@ -115,6 +115,8 @@ mod see_changes;
 mod transcript_panel;
 #[cfg(test)]
 mod gizmo_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod lease_tests;
 mod layer_commands;
 mod looks;
 mod frame_facts;
