@@ -476,6 +476,12 @@ fn every_movie_encoder_passes_the_same_check() {
             if backend == OpenH264 && !h264 {
                 continue;
             }
+            if backend.hardware()
+                && let Err(e) = Encoder::check_speed(&spec, backend)
+            {
+                println!("{backend:?} {name}: trial: {e}");
+                continue;
+            }
             let encoder = match Encoder::open(&spec, backend) {
                 Ok(encoder) => encoder,
                 Err(e) => {
@@ -664,4 +670,64 @@ fn a_lossless_movie_holds_the_very_frames() {
         assert_eq!((made.report.frames, worst), (75, 0.0));
     }
     assert_eq!(dir.names().len(), 2);
+}
+
+#[cfg(not(feature = "lossless"))]
+#[test]
+#[ignore = "needs a working hardware encoder or Cisco’s OpenH264 loaded"]
+fn automatic_hd_encode_checks_the_selected_device() {
+    use crate::convert::{Plane, PlaneData};
+    pm_media::ff::init();
+    let bitrate_bps = 16_000_000;
+    for codec in [
+        Codec::H264 { bitrate_bps, web: false },
+        Codec::Hevc { bitrate_bps, ten_bit: true },
+    ] {
+        let dir = Scratch::new("hd");
+        let spec = ExportSpec {
+            width: 1920,
+            height: 1080,
+            frames: 12,
+            rate: Rate::FPS_30,
+            codec,
+            destination: dir.0.join("film.mp4"),
+            ..card::h264()
+        };
+        let input = EncoderInput {
+            format: spec.input_format(),
+            width: spec.width,
+            height: spec.height,
+            planes: [1080, 540]
+                .into_iter()
+                .map(|rows| Plane {
+                    data: if codec.depth() == 10 {
+                        PlaneData::U16(vec![512 << 6; rows * 1920])
+                    } else {
+                        PlaneData::U8(vec![128; rows * 1920])
+                    },
+                    row_samples: 1920,
+                    rows,
+                })
+                .collect(),
+            light: None,
+        };
+        let sink = match MovieSink::new(&spec) {
+            Err(Error::Card(reason)) if matches!(codec, Codec::Hevc { .. }) => {
+                println!("1080p30 HEVC: {reason:?}");
+                assert!(dir.names().is_empty());
+                continue;
+            }
+            result => result.unwrap(),
+        };
+        let backend = sink.encoder.backend();
+        println!("1080p30 {codec:?}: {backend:?}");
+        let mut to = Pipeline::new(spec.clone(), sink).unwrap();
+        for _ in 0..spec.frames {
+            to.push_encoder_input(&input).unwrap();
+        }
+        let made = to.finish().unwrap();
+        assert_eq!(made.report.frames, spec.frames);
+        assert_eq!(made.report.hardware_encoder, Some(backend.hardware()));
+        assert_eq!(dir.names(), ["film.mp4"]);
+    }
 }

@@ -2557,6 +2557,10 @@ impl<S: pm_export::Sink> pm_export::Sink for FencedSink<S> {
         self.hold()?;
         self.inner.video_owned(index, input)
     }
+    #[cfg(target_os = "linux")]
+    fn compact_readback(&self) -> bool {
+        self.inner.compact_readback()
+    }
     #[cfg(target_os = "macos")]
     fn pixel_buffer_pool(&self) -> Option<pm_export::mac::pixbuf::PoolHandle> {
         self.inner.pixel_buffer_pool()

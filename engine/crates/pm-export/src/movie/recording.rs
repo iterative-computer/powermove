@@ -14,7 +14,7 @@ pub struct Recording {
     last: EncoderInput,
 }
 
-fn spec(path: &Path, (width, height): (u32, u32), rate: Rate, bitrate_bps: u32) -> ExportSpec {
+pub(super) fn spec(path: &Path, (width, height): (u32, u32), rate: Rate, bitrate_bps: u32) -> ExportSpec {
     ExportSpec {
         width,
         height,
