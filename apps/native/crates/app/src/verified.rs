@@ -631,7 +631,7 @@ fn letters_heard(plan: &Plan, pcm: &[f32], f: &mut Value) {
 /// else: `skipped` then says why, and `ok` is null, neither passed nor
 /// failed, unless what was read is already blocking.
 pub fn check(path: &Path, plan: &Plan, size: (u32, u32), fps: f64, burned: bool, cancel: &AtomicBool) -> Value {
-    let cancelled = || cancel.load(Ordering::Acquire);
+    let cancelled = || pm_transcribe::lifetime::closing() || cancel.load(Ordering::Acquire);
     let mut skipped: Option<&str> = None;
     let started = std::time::Instant::now();
     // Where the time goes (ms per step), said with the result (w261: the

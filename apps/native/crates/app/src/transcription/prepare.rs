@@ -1,6 +1,6 @@
 //! Warm Vulkan on a separate model in the editor. An already open Vulkan
 //! process doesn't see new disk cache entries from another process.
-use super::{runtime, store};
+use super::{lifetime, runtime, store};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -10,8 +10,6 @@ use std::{
     time::Duration,
 };
 
-static STOP: AtomicBool = AtomicBool::new(false);
-static PROBE: Mutex<()> = Mutex::new(());
 // One worker drains requests in order, so the recognizer is ready before
 // the optional word timing graph starts compiling.
 #[derive(Clone, Copy, PartialEq)]
@@ -40,6 +38,9 @@ pub(crate) fn likely() {
 
 /// Always return immediately. Until the probe succeeds, use the CPU.
 pub(super) fn request(file: &Path) -> bool {
+    if lifetime::closing() {
+        return false;
+    }
     let Some(service) = crate::transcripts::get() else {
         return false;
     };
@@ -58,7 +59,7 @@ pub(super) fn request(file: &Path) -> bool {
             // On Linux nice applies to the calling thread alone.
             // SAFETY: no pointers or borrowed data.
             unsafe { libc::nice(10) };
-            while !STOP.load(Ordering::Relaxed) {
+            while !lifetime::closing() {
                 let Some(file) = MODELS
                     .lock()
                     .unwrap()
@@ -69,8 +70,7 @@ pub(super) fn request(file: &Path) -> bool {
                     break;
                 };
                 std::thread::sleep(Duration::from_millis(500));
-                let _one = PROBE.lock().unwrap();
-                if STOP.load(Ordering::Relaxed) || service.busy() {
+                if lifetime::closing() || service.busy() {
                     continue;
                 }
                 let cancel = AtomicBool::new(false);
@@ -78,7 +78,7 @@ pub(super) fn request(file: &Path) -> bool {
                     && std::thread::scope(|scope| {
                         let task = scope.spawn(|| probe(&file, &cancel));
                         while !task.is_finished() {
-                            if STOP.load(Ordering::Relaxed) || service.busy() {
+                            if lifetime::closing() || service.busy() {
                                 cancel.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -106,12 +106,6 @@ pub(super) fn request(file: &Path) -> bool {
         models.pop();
     }
     false
-}
-
-/// Drop the probe model before the GPU library tears down its device.
-pub(super) fn stop() {
-    STOP.store(true, Ordering::Relaxed);
-    drop(PROBE.lock());
 }
 
 /// Transcribe.cpp has no readiness query. Exercise three encoder sizes

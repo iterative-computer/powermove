@@ -5,6 +5,7 @@
 //! FFmpeg and resampled to 16 kHz mono on that thread. Everything here blocks:
 //! call [`transcribe`] off the main thread.
 use pm_transcribe::{
+    lifetime,
     pipeline::{self, Audio, Recognizer, Segment, Timing},
     priority::{self, Class, adopt},
     runtime::{Model, RunResult, Runtime},
@@ -199,7 +200,7 @@ enum Ask {
     Job(Box<Job>),
     /// A caller borrowed the word aligner without a recognition job.
     KeepWarm,
-    Release(mpsc::Sender<()>),
+    Stop,
 }
 struct Loaded {
     file: PathBuf,
@@ -209,6 +210,7 @@ struct Loaded {
 /// Keep both models warm between nearby requests, then give the memory
 /// back to the viewer. The runtime itself stays loaded until exit.
 const MODEL_IDLE: Duration = Duration::from_secs(120);
+static ACTIVE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static WORKER: OnceLock<Mutex<mpsc::Sender<Ask>>> = OnceLock::new();
 fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
     WORKER.get_or_init(|| {
@@ -218,19 +220,25 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
             .spawn(move || {
                 let mut loaded: Option<Loaded> = None;
                 while let Some(ask) = next_request(&rx, &mut loaded) {
+                    if lifetime::closing() {
+                        break;
+                    }
                     match ask {
                         Ask::KeepWarm => {}
                         Ask::Job(mut job) => {
+                            *ACTIVE.lock().unwrap() = Some(job.cancel.clone());
                             job.begun.store(true, Ordering::Release);
                             let result = run(&mut loaded, &mut job);
+                            *ACTIVE.lock().unwrap() = None;
                             let _ = job.reply.send(result);
                         }
-                        Ask::Release(done) => {
-                            loaded = None;
-                            let _ = done.send(());
-                        }
+                        Ask::Stop => break,
                     }
                 }
+                drop(loaded);
+                // A concurrent load finishes under this lock. Never take it
+                // on the exit thread, which has a deadline.
+                *ALIGNER.lock().unwrap_or_else(|e| e.into_inner()) = None;
             })
             .expect("transcription thread");
         Mutex::new(tx)
@@ -261,23 +269,26 @@ fn next_request(rx: &mpsc::Receiver<Ask>, loaded: &mut Option<Loaded>) -> Option
         return rx.recv().ok();
     }
 }
-/// The speech runtime's GPU library checks, as the process exits, that
-/// every model it made is gone, and aborts otherwise: a crash report on
-/// every quit after a transcription. Registered once the runtime has
-/// loaded (so it runs before that library's own exit code), this frees the
-/// loaded model on the worker, waiting at most two seconds for a job that
-/// is still running.
+/// Finish before native exit handlers tear down ggml’s shared state.
+/// The app and headless hosts use the same deadline, even if the exit
+/// handler also runs.
+pub(crate) fn shutdown() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        lifetime::shutdown(Duration::from_secs(2), stop_worker);
+    });
+}
+
 extern "C" fn release_at_exit() {
-    #[cfg(target_os = "linux")]
-    prepare::stop();
-    if let Ok(mut cached) = ALIGNER.try_lock() { *cached = None; }
-    let Some(worker) = WORKER.get() else { return };
-    let (done, freed) = mpsc::channel();
-    let asked = worker
-        .try_lock()
-        .is_ok_and(|w| w.send(Ask::Release(done)).is_ok());
-    if asked {
-        let _ = freed.recv_timeout(std::time::Duration::from_secs(2));
+    shutdown();
+}
+
+fn stop_worker() {
+    if let Some(cancel) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        cancel.store(true, Ordering::Release);
+    }
+    if let Some(worker) = WORKER.get() {
+        let _ = worker.lock().unwrap_or_else(|e| e.into_inner()).send(Ask::Stop);
     }
 }
 /// The model runs on the GPU here, and its helper threads only spin beside
@@ -310,7 +321,7 @@ fn run(
     loaded: &mut Option<Loaded>,
     job: &mut Job,
 ) -> Result<pipeline::Heard, Failure> {
-    if job.cancel.load(Ordering::Relaxed) {
+    if lifetime::closing() || job.cancel.load(Ordering::Relaxed) {
         return Err(Failure::Cancelled);
     }
     let runtime = runtime()?;
@@ -418,6 +429,9 @@ fn aligner(file: &Path) -> Option<Arc<pm_transcribe::align::Aligner>> {
     #[cfg(not(target_os = "linux"))]
     let cpu_only = false;
     let mut cached = ALIGNER.lock().unwrap_or_else(|e| e.into_inner());
+    if lifetime::closing() {
+        return None;
+    }
     if let Some(existing) = cached.as_ref()
         && existing.file == file && existing.cpu_only == cpu_only
     {
@@ -425,6 +439,7 @@ fn aligner(file: &Path) -> Option<Arc<pm_transcribe::align::Aligner>> {
     }
     *cached = None;
     match pm_transcribe::align::Aligner::load(runtime().ok()?, file, cpu_only) {
+        Ok(_) if lifetime::closing() => None,
         Ok(a) => {
             let model = Arc::new(a);
             *cached = Some(Alignment { file: file.to_owned(), cpu_only, model: model.clone() });
@@ -1024,10 +1039,15 @@ fn ask_to_hear(
 }
 /// The word aligner, when it is downloaded.
 pub fn word_aligner() -> Option<Arc<pm_transcribe::align::Aligner>> {
-    let model = aligner(&store()?.aligner_file()?)?;
-    // A standalone alignment may be the first use of either model.
-    let _ = worker().lock().unwrap_or_else(|e| e.into_inner()).send(Ask::KeepWarm);
-    Some(model)
+    if lifetime::closing() {
+        return None;
+    }
+    let file = store()?.aligner_file()?;
+    // Start the cache owner before loading, even for standalone use.
+    let owner = worker();
+    let model = aligner(&file)?;
+    owner.lock().ok()?.send(Ask::KeepWarm).ok()?;
+    (!lifetime::closing()).then_some(model)
 }
 
 /// How a cloud request's audio travels.

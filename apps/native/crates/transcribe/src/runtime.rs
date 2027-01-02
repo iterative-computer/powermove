@@ -287,6 +287,7 @@ impl Runtime {
         self.load_model(file, threads, BACKEND_CPU)
     }
     fn load_model(&self, file: &Path, threads: usize, backend: c_int) -> Result<Model<'_>> {
+        let lease = crate::lifetime::acquire().ok_or(Error::Cancelled)?;
         let path = CString::new(file.to_string_lossy().as_bytes())
             .map_err(|_| Error::Call("The model path has a NUL byte.".into()))?;
         let init: Symbol<unsafe extern "C" fn(*mut ModelLoadParams)> =
@@ -315,6 +316,7 @@ impl Runtime {
         let supports: Symbol<unsafe extern "C" fn(*mut c_void, c_int) -> bool> =
             self.symbol("transcribe_model_supports")?;
         let mut model = Model {
+            _lease: lease,
             runtime: self,
             file: file.to_owned(),
             threads,
@@ -368,6 +370,7 @@ pub struct Model<'a> {
     pub languages: Vec<String>,
     /// The model can tidy its transcript, so runs ask for it verbatim.
     verbatim: bool,
+    _lease: crate::lifetime::Lease<'static>,
 }
 // SAFETY: transcribe.cpp handles are used from one thread at a time; `Model`
 // is moved to the transcription worker, never shared.
@@ -382,7 +385,7 @@ unsafe fn owned(p: *const c_char) -> String {
 }
 extern "C" fn abort_requested(flag: *mut c_void) -> bool {
     // SAFETY: `flag` is the AtomicBool `run` registered and outlives the run.
-    unsafe { &*(flag as *const AtomicBool) }.load(Ordering::Relaxed)
+    crate::lifetime::closing() || unsafe { &*(flag as *const AtomicBool) }.load(Ordering::Relaxed)
 }
 impl Model<'_> {
     /// The device actually chosen by AUTO, for comparisons.
@@ -429,6 +432,9 @@ impl Model<'_> {
         language: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<RunResult> {
+        if crate::lifetime::closing() {
+            return Err(Error::Cancelled);
+        }
         let rt = self.runtime;
         let init: Symbol<unsafe extern "C" fn(*mut RunParams)> =
             rt.symbol("transcribe_run_params_init")?;
@@ -467,7 +473,7 @@ impl Model<'_> {
             set_abort(self.session, std::ptr::null_mut(), std::ptr::null_mut());
             status
         };
-        if cancel.load(Ordering::Relaxed) || status == ERR_ABORTED {
+        if crate::lifetime::closing() || cancel.load(Ordering::Relaxed) || status == ERR_ABORTED {
             return Err(Error::Cancelled);
         }
         // A driver can fail after registration. Retry this window once,

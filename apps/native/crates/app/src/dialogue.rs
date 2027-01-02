@@ -285,6 +285,9 @@ pub fn reading(
     {
         let mut out: Vec<Word> = Vec::with_capacity(words.len());
         for i in 0..words.len() {
+            if pm_transcribe::lifetime::closing() {
+                return Err("Reading the dialogue was cancelled.".into());
+            }
             let w = &words[i];
             let next = words.get(i + 1).map_or(f64::INFINITY, |n| n.start);
             let prev = if i > 0 { words[i - 1].end } else { 0. };
