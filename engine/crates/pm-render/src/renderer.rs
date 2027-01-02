@@ -3524,13 +3524,19 @@ mod vector_trim_tests {
         playing.set_vector_cache_budget(1 << 20, 4096);
         for frame in 0..6 {
             let kept = playing.pool.blocks().idle_bytes();
-            assert!(frame < 2 || kept > 0, "frame {frame} reuses memory");
+            // Only Metal keeps memory (`pm_gpu::Blocks`); elsewhere each
+            // texture has its own, and the bits must be the same.
+            if cfg!(target_os = "macos") {
+                assert!(frame < 2 || kept > 0, "frame {frame} reuses memory");
+            } else {
+                assert_eq!(kept, 0, "frame {frame}");
+            }
             assert!(draw(&mut playing, frame) == draw(&mut renderer(), frame), "frame {frame}");
         }
         // Counted with the pool's targets, and freed with them.
         let idle = |r: &Renderer| r.pool.blocks().idle_bytes();
         let (kept, total) = (idle(&playing), playing.target_pool_bytes());
-        assert!(kept > 0 && total >= kept);
+        assert!((kept > 0) == cfg!(target_os = "macos") && total >= kept);
         playing.pool.blocks().trim(kept / 2);
         assert!(idle(&playing) <= kept / 2);
         assert_eq!(playing.target_pool_bytes(), total - kept + idle(&playing));
