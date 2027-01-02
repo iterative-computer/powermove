@@ -2,12 +2,15 @@ import { AgentPanel, HostAgentModel } from "./index";
 import type { Menu } from "./view";
 import type { BuiltinEnv, Mounted } from "../../src/builtin";
 
-export async function mount(env: BuiltinEnv): Promise<Mounted> {
+export async function mount(
+  env: Pick<BuiltinEnv, "host" | "report" | "root" | "platform">,
+): Promise<Mounted> {
   const { host, report, root, platform } = env;
   let agentPublish: ((publication: any) => void) | undefined;
   const model = await HostAgentModel.connect(host, {
     read: "panel.agent.read",
     dispatch: "panel.agent.dispatch",
+    writeClipboard: (text) => platform("ext.clipboard.writeText", { text }),
     subscribe(publish) {
       agentPublish = publish;
       return () => {
