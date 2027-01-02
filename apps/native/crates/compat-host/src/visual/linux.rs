@@ -1,6 +1,6 @@
-//! The app's side of the viewer: it starts `pm-visual-helper` for the first
-//! reply, tells it which to show, and lets it go when its last window closed.
-//! Nothing here waits for it, so it may hang or crash without the app.
+//! The app's side of the viewer: it starts a `pm-visual-helper` for each reply
+//! and gives it that one to show; it ends with its window. Nothing here waits
+//! for it, so it may hang or crash without the app and the other windows.
 use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -26,10 +26,8 @@ pub struct Reply {
     pub background: String,
     pub foreground: String,
 }
-/// The helper's lines: the sandbox holds and a window is there, and every
-/// window is closed after this many replies.
+/// The helper's one line: the sandbox holds and the window is there.
 pub(super) const READY: &str = "ready";
-pub(super) const IDLE: &str = "idle ";
 
 /// WebKitGTK by its library's name: the one for GTK 4, then the one for GTK 3.
 pub(super) const LIBRARIES: [&str; 2] = ["libwebkitgtk-6.0.so.4", "libwebkit2gtk-4.1.so.0"];
@@ -57,11 +55,13 @@ const ENVIRONMENT: [&str; 17] = [
 ];
 
 struct Helper {
-    number: u64,
-    replies: Sender<String>,
-    sent: u64,
+    reply: String,
+    pid: u32,
+    lines: Sender<String>,
 }
-static HELPER: Mutex<(u64, Option<Helper>)> = Mutex::new((0, None));
+static OPEN: Mutex<Vec<Helper>> = Mutex::new(vec![]);
+/// A page was shown, so one that isn't later says nothing about this system.
+static WORKS: AtomicBool = AtomicBool::new(false);
 /// The helper couldn't show a page on this system. Kept until the app is
 /// started again.
 static REFUSED: AtomicBool = AtomicBool::new(false);
@@ -94,38 +94,30 @@ pub fn show(app: &str, reply: &Reply, refused: impl FnOnce() + Send + 'static) {
 fn send(program: &Path, app: &str, reply: &Reply, refused: impl FnOnce() + Send + 'static) {
     let mut line = serde_json::to_string(reply).expect("a reply is plain text");
     line.push('\n');
-    let mut state = HELPER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(helper) = &mut state.1 {
-        match helper.replies.send(line) {
-            Ok(()) => {
-                helper.sent += 1;
-                return;
-            }
-            Err(unsent) => line = unsent.0,
-        }
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if open.iter().any(|h| h.reply == reply.id && h.lines.send(line.clone()).is_ok()) {
+        return;
     }
-    state.0 += 1;
-    let number = state.0;
     let Ok(mut child) = start(program, app) else {
         REFUSED.store(true, Ordering::Release);
-        drop(state);
+        drop(open);
         return refused();
     };
     let mut stdin = child.stdin.take().expect("piped");
-    let (replies, lines) = channel::<String>();
-    let _ = replies.send(line);
-    state.1 = Some(Helper { number, replies, sent: 1 });
-    drop(state);
-    // A reply is larger than a pipe holds. Dropping `replies` ends the helper.
+    let (lines, queue) = channel::<String>();
+    let _ = lines.send(line);
+    open.push(Helper { reply: reply.id.clone(), pid: child.id(), lines });
+    drop(open);
+    // A reply is larger than a pipe holds.
     std::thread::spawn(move || {
-        for line in lines {
+        for line in queue {
             if stdin.write_all(line.as_bytes()).is_err() {
                 break;
             }
         }
     });
     std::thread::spawn(move || {
-        if !listen(&mut child, number) {
+        if !follow(&mut child) {
             REFUSED.store(true, Ordering::Release);
             refused();
         }
@@ -145,30 +137,19 @@ fn start(program: &Path, app: &str) -> std::io::Result<Child> {
         .stderr(Stdio::null())
         .spawn()
 }
-/// Follows a helper to its end. False if it never got a window up by itself.
-fn listen(child: &mut Child, number: u64) -> bool {
-    let mut ready = false;
-    let mine = |state: &Option<Helper>| state.as_ref().is_some_and(|h| h.number == number);
-    for line in BufReader::new(child.stdout.take().expect("piped")).lines().map_while(Result::ok) {
-        if line == READY {
-            ready = true;
-        } else if let Some(shown) = line.strip_prefix(IDLE) {
-            let mut state = HELPER.lock().unwrap_or_else(|e| e.into_inner());
-            // One sent since keeps it.
-            if mine(&state.1)
-                && state.1.as_ref().is_some_and(|h| shown.parse() == Ok(h.sent))
-            {
-                state.1 = None;
-            }
-        }
+/// Follows a helper to its end. False if this system can't show a page.
+fn follow(child: &mut Child) -> bool {
+    let mut line = String::new();
+    let _ = BufReader::new(child.stdout.take().expect("piped")).read_line(&mut line);
+    if line.trim_end() == READY {
+        WORKS.store(true, Ordering::Release);
     }
+    let pid = child.id();
     let status = child.wait();
-    let mut state = HELPER.lock().unwrap_or_else(|e| e.into_inner());
-    if mine(&state.1) {
-        state.1 = None;
-    }
+    OPEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.pid != pid);
     // Ended from outside before it was ready (a logout) says nothing.
-    ready || status.is_ok_and(|s| matches!(s.signal(), Some(libc::SIGTERM | libc::SIGKILL)))
+    WORKS.load(Ordering::Acquire)
+        || status.is_ok_and(|s| matches!(s.signal(), Some(libc::SIGTERM | libc::SIGKILL)))
 }
 
 #[cfg(test)]
@@ -176,16 +157,16 @@ mod tests {
     use super::*;
     use std::{os::unix::fs::PermissionsExt, sync::mpsc::Receiver, time::Duration};
 
-    /// A program in the helper's place, and who hears that it refused.
-    fn shown(folder: &Path, script: &str) -> Receiver<()> {
-        let program = folder.join("helper");
+    /// Shows `id` by a script in the helper's place; who hears that it refused.
+    fn shown(folder: &Path, id: &str, script: &str) -> Receiver<()> {
+        let program = folder.join(id);
         std::fs::write(&program, format!("#!/bin/sh\ncd {}\n{script}\n", folder.display())).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        ask(&program)
+        ask(folder, id)
     }
-    fn ask(program: &Path) -> Receiver<()> {
+    fn ask(folder: &Path, id: &str) -> Receiver<()> {
         let reply = Reply {
-            id: "visual-1".into(),
+            id: id.into(),
             title: "Chart".into(),
             document: "x".repeat(300_000),
             height: 300.,
@@ -194,7 +175,9 @@ mod tests {
             foreground: "#000000".into(),
         };
         let (tell, heard) = channel();
-        send(program, "app", &reply, move || drop(tell.send(())));
+        send(&folder.join(id), "app", &reply, move || {
+            let _ = tell.send(());
+        });
         heard
     }
     fn until(what: impl Fn() -> bool) {
@@ -206,46 +189,55 @@ mod tests {
         }
         panic!("it never came to that");
     }
-    fn running() -> bool {
-        HELPER.lock().unwrap().1.is_some()
+    fn open() -> Vec<String> {
+        OPEN.lock().unwrap().iter().map(|h| h.reply.clone()).collect()
     }
-    /// One test, since there is one helper.
+    /// One test, since what a system can show is kept for all.
     #[test]
-    fn the_app_outlives_whatever_its_helper_does() {
+    fn the_app_outlives_whatever_its_helpers_do() {
         let folder = std::env::temp_dir().join(format!("pm-visual-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let long = Duration::from_secs(5);
         // No library or no sandbox, by an answer or an abort: text from now on.
         for script in ["exit 3", "kill -ABRT $$"] {
-            assert!(shown(&folder, script).recv_timeout(long).is_ok(), "{script}");
-            until(|| !running());
+            assert!(shown(&folder, "none", script).recv_timeout(long).is_ok(), "{script}");
+            until(|| open().is_empty());
         }
-        // One that hangs takes no reply, and the app doesn't wait for it. A
-        // crash after its first window is that window's end, no refusal.
-        let refused = shown(&folder, "echo ready; echo $$ > pid; exec sleep 60");
-        let _ = ask(&folder.join("helper"));
+        REFUSED.store(false, Ordering::Release);
+        // One that hangs takes no reply, and the app doesn't wait for it.
+        let hangs = shown(&folder, "hangs", "echo ready; echo $$ > pid; exec sleep 60");
+        let _ = ask(&folder, "hangs");
         until(|| std::fs::read_to_string(folder.join("pid")).is_ok_and(|p| p.ends_with('\n')));
-        let pid = std::fs::read_to_string(folder.join("pid")).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGSEGV) };
-        until(|| !running());
-        assert!(refused.recv_timeout(long).is_err());
-        // It is let go once every reply it got is closed, not one too early,
-        // and sees nothing of the app's own environment.
-        let refused = shown(
+        // Each has its own, asked for again it gets the reply again, and it
+        // sees nothing of the app's own environment.
+        let stays = shown(
             &folder,
-            "gate() { until [ -e $1 ]; do sleep .02; done; }
-             env > seen; echo ready; gate both; read a; echo idle 1; : > one; gate go
-             read b; echo idle 2; read c; [ -n \"$b\" ] && : > end",
+            "stays",
+            "env > seen; echo ready; read a; : > one; read b; [ -n \"$b\" ] && : > two; read c",
         );
-        let _ = ask(&folder.join("helper"));
-        std::fs::write(folder.join("both"), "").unwrap();
         until(|| folder.join("one").exists());
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(running());
-        std::fs::write(folder.join("go"), "").unwrap();
-        until(|| folder.join("end").exists() && !running());
-        assert!(refused.recv_timeout(long).is_err());
+        let _ = ask(&folder, "stays");
+        until(|| folder.join("two").exists());
+        assert_eq!(open(), ["hangs", "stays"]);
+        // One that crashes, at its start too, ends alone and refuses nothing.
+        let crashes = shown(&folder, "crashes", "kill -TRAP $$");
+        assert!(crashes.recv_timeout(long).is_err());
+        let pid = std::fs::read_to_string(folder.join("pid")).unwrap();
+        unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGSEGV) };
+        until(|| open() == ["stays"]);
+        assert!(hangs.recv_timeout(long).is_err());
+        // Closed and asked for again, it is started again.
+        let _ = ask(&folder, "stays");
+        until(|| open().is_empty());
+        assert!(stays.recv_timeout(long).is_err());
+        std::fs::remove_file(folder.join("two")).unwrap();
+        let _ = ask(&folder, "stays");
+        assert_eq!(open(), ["stays"]);
+        let _ = ask(&folder, "stays");
+        until(|| folder.join("two").exists());
+        let _ = ask(&folder, "stays");
+        until(|| open().is_empty());
+        assert!(!REFUSED.load(Ordering::Acquire));
         let seen = std::fs::read_to_string(folder.join("seen")).unwrap();
         assert!(seen.contains("PATH="));
         assert!(!seen.contains("CARGO"), "{seen}");

@@ -1,21 +1,20 @@
-//! `pm-visual-helper`: the windows visual replies are shown in, one each, and
-//! the system's WebKitGTK in them, which is looked for as it starts. It is a
-//! program of its own so that a page, WebKit or GTK that hangs or crashes
-//! takes nothing of the app along, and so that they load the system's
-//! libraries, never the ones the app brings.
+//! `pm-visual-helper`: the window a visual reply is shown in, and the system's
+//! WebKitGTK in it, which is looked for as it starts. It is a program of its
+//! own, and one for each window, so that a page, WebKit or GTK that hangs or
+//! crashes takes nothing of the app and no other window along, and so that
+//! they load the system's libraries, never the ones the app brings.
 //!
 //! What the Mac's viewer promises holds here (`mac.rs`): the document's
 //! Content Security Policy, nothing kept, no bridge to the app, no way past
 //! the document, and no camera, files, dialogs or windows for it. A page is
 //! given to WebKit only once its process is seen in WebKit's sandbox, which
 //! WebKit leaves out without a word where it believes it can't have one.
-use super::linux::{IDLE, LIBRARIES, READY, Reply};
+use super::linux::{LIBRARIES, READY, Reply};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell},
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
     io::{BufRead, Write},
     ptr::{null, null_mut},
-    rc::Rc,
     sync::OnceLock,
 };
 
@@ -26,7 +25,7 @@ type Text = *const c_char;
 type Callback = *const c_void;
 /// What the program ends with where no page can be shown.
 const REFUSED: i32 = 3;
-/// How long the first window may take, in seconds.
+/// How long the window may take, in seconds.
 const PATIENCE: c_uint = 20;
 
 macro_rules! library {
@@ -125,7 +124,7 @@ impl Library {
     }
 }
 
-/// One reply's window.
+/// The reply, its window and its page.
 struct Viewer {
     reply: Reply,
     window: Object,
@@ -135,32 +134,22 @@ struct Viewer {
     /// Whether that was the reply, no longer the empty page before it.
     shown: Cell<bool>,
 }
-#[derive(Default)]
-struct State {
-    open: Vec<Rc<Viewer>>,
-    /// Replies received, and whether a window was ever shown.
-    received: u64,
-    ready: bool,
-    context: Shared,
-}
-/// The web context and, in 6.0, the network session every page has.
-struct Shared(Object, Object);
-impl Default for Shared {
-    fn default() -> Self {
-        Self(null_mut(), null_mut())
-    }
-}
 thread_local! {
-    static STATE: RefCell<State> = RefCell::default();
+    /// On GTK's thread alone.
+    static VIEWER: OnceCell<Viewer> = const { OnceCell::new() };
 }
-fn viewer(found: impl Fn(&Viewer) -> bool) -> Option<Rc<Viewer>> {
-    STATE.with_borrow(|s| s.open.iter().find(|v| found(v)).cloned())
+/// Asks the viewer, once there is one.
+fn viewer<T>(ask: impl FnOnce(&Viewer) -> T) -> Option<T> {
+    VIEWER.with(|v| v.get().map(ask))
 }
 
 /// Ends the program: this system can't show a page.
 fn refuse() -> ! {
+    end(REFUSED)
+}
+fn end(code: i32) -> ! {
     // SAFETY: a plain process call; GTK's own exit handlers have nothing to save.
-    unsafe { libc::_exit(REFUSED) }
+    unsafe { libc::_exit(code) }
 }
 fn say(line: &str) {
     let mut out = std::io::stdout().lock();
@@ -170,7 +159,7 @@ fn text(s: &str) -> CString {
     CString::new(s.replace('\0', "\u{fffd}")).expect("no zero is left")
 }
 
-/// The whole program. Its one argument is the app the windows belong to.
+/// The whole program. Its one argument is the app the window belongs to.
 pub fn helper() -> i32 {
     // WebKit aborts where it finds no sandbox, and a memory dump of that
     // would hold the answer up. One byte means none, to a dump's reader too.
@@ -201,15 +190,13 @@ pub fn helper() -> i32 {
         if started == 0 {
             return REFUSED;
         }
-        let context = context(l);
-        STATE.with_borrow_mut(|s| s.context = context);
         std::thread::spawn(read);
         (l.g_main_loop_run)((l.g_main_loop_new)(null_mut(), 0));
     }
     0
 }
-/// Reads replies until the app lets go of the program or is gone itself: then
-/// it ends, even if GTK hangs.
+/// Reads the reply, and again each time its window is to come forward, until
+/// the app is gone: then it ends, even if GTK hangs.
 fn read() {
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         if let Ok(reply) = serde_json::from_str::<Reply>(&line) {
@@ -218,25 +205,24 @@ fn read() {
             unsafe { (library().g_idle_add)(received, reply) };
         }
     }
-    // SAFETY: as in `refuse`.
-    unsafe { libc::_exit(0) }
+    end(0)
 }
 unsafe extern "C" fn received(reply: Object) -> c_int {
     // SAFETY: `read` made it, for this one call.
     let reply = *unsafe { Box::from_raw(reply.cast::<Reply>()) };
-    STATE.with_borrow_mut(|s| s.received += 1);
-    match viewer(|v| v.reply.id == reply.id) {
-        Some(open) if open.shown.get() => unsafe { (library().gtk_window_present)(open.window) },
-        Some(_) => {}
+    match viewer(|v| v.shown.get().then_some(v.window)) {
+        Some(Some(window)) => unsafe { (library().gtk_window_present)(window) },
+        Some(None) => {}
         None => unsafe { open(reply) },
     }
     0
 }
 
-/// Nothing a page makes is kept, and its network is an address where nobody
-/// answers: should the document's policy ever let something through, it stays
-/// here, a name to look up included.
-unsafe fn context(l: &Library) -> Shared {
+/// The page's web context and, in 6.0, its network session. Nothing it makes is
+/// kept, and its network is an address where nobody answers: should the
+/// document's policy ever let something through, it stays here, a name to look
+/// up included.
+unsafe fn context(l: &Library) -> (Object, Object) {
     const NOWHERE: &CStr = c"http://127.0.0.1:0";
     const CUSTOM: c_int = 2;
     unsafe {
@@ -257,7 +243,7 @@ unsafe fn context(l: &Library) -> Shared {
         };
         let downloads = if l.four { session } else { context };
         on(downloads, c"download-started", download as Callback);
-        Shared(context, session)
+        (context, session)
     }
 }
 unsafe fn on(object: Object, signal: &CStr, callback: Callback) {
@@ -266,7 +252,7 @@ unsafe fn on(object: Object, signal: &CStr, callback: Callback) {
     };
 }
 
-/// A window for `reply`, not shown yet: its page is empty until `loaded` has
+/// The window for `reply`, not shown yet: its page is empty until `loaded` has
 /// seen the sandbox.
 unsafe fn open(reply: Reply) {
     let l = library();
@@ -288,7 +274,7 @@ unsafe fn open(reply: Reply) {
         ] {
             (l.g_object_set)(settings, name.as_ptr(), 0 as c_int, end);
         }
-        let (context, session) = STATE.with_borrow(|s| (s.context.0, s.context.1));
+        let (context, session) = context(l);
         let kind = (l.webkit_web_view_get_type)();
         let page = if l.four {
             (l.g_object_new)(
@@ -334,7 +320,6 @@ unsafe fn open(reply: Reply) {
             l.own::<unsafe extern "C" fn(c_int) -> Object>(c"gtk_window_new")(0)
         };
         on(window, if l.four { c"close-request" } else { c"delete-event" }, closing as Callback);
-        on(window, c"destroy", closed as Callback);
         (l.gtk_window_set_title)(window, text(&reply.title).as_ptr());
         let bar = (l.gtk_header_bar_new)();
         if !l.four {
@@ -351,14 +336,13 @@ unsafe fn open(reply: Reply) {
         let hold = if l.four { c"gtk_window_set_child" } else { c"gtk_container_add" };
         l.own::<unsafe extern "C" fn(Object, Object)>(hold)(window, page);
 
-        let given = Cell::new(false);
-        let viewer = Viewer { reply, window, page, given, shown: Cell::new(false) };
-        STATE.with_borrow_mut(|s| s.open.push(Rc::new(viewer)));
+        let viewer = Viewer { reply, window, page, given: Cell::new(false), shown: Cell::new(false) };
+        VIEWER.with(|v| v.set(viewer).is_ok());
         (l.webkit_web_view_load_html)(page, c"".as_ptr(), null());
     }
 }
 /// The title bar in the document's colours, and GTK's parts light or dark as
-/// the app is. All windows follow the reply opened last, as the app does.
+/// the app is.
 unsafe fn dress(l: &Library, reply: &Reply) {
     const APPLICATION: c_uint = 600;
     let css = text(&format!(
@@ -386,27 +370,23 @@ unsafe fn dress(l: &Library, reply: &Reply) {
 /// reply takes its place and the window comes up.
 unsafe extern "C" fn loaded(page: Object, event: c_int, _: Object) {
     const FINISHED: c_int = 3;
-    let Some(viewer) = viewer(|v| v.page == page).filter(|v| !v.shown.get()) else { return };
-    if event != FINISHED {
+    if event != FINISHED || viewer(|v| v.shown.replace(true)) != Some(false) {
         return;
     }
     if !guarded() {
         refuse();
     }
-    let l = library();
-    viewer.shown.set(true);
-    viewer.given.set(false);
-    unsafe {
-        (l.webkit_web_view_load_html)(page, text(&viewer.reply.document).as_ptr(), null());
+    viewer(|v| unsafe {
+        let l = library();
+        v.given.set(false);
+        (l.webkit_web_view_load_html)(page, text(&v.reply.document).as_ptr(), null());
         if !l.four {
-            l.own::<unsafe extern "C" fn(Object)>(c"gtk_widget_show_all")(viewer.window);
+            l.own::<unsafe extern "C" fn(Object)>(c"gtk_widget_show_all")(v.window);
         }
-        (l.gtk_window_present)(viewer.window);
+        (l.gtk_window_present)(v.window);
         libc::alarm(0);
-    }
-    if !STATE.with_borrow_mut(|s| std::mem::replace(&mut s.ready, true)) {
-        say(READY);
-    }
+    });
+    say(READY);
 }
 /// Whether every web page's process below this one is in a sandbox: in a
 /// process namespace of its own, with its system calls filtered.
@@ -447,7 +427,7 @@ fn guarded() -> bool {
     !pages.is_empty() && pages.iter().all(|guarded| *guarded)
 }
 
-unsafe extern "C" fn policy(page: Object, decision: Object, kind: c_int, _: Object) -> c_int {
+unsafe extern "C" fn policy(_: Object, decision: Object, kind: c_int, _: Object) -> c_int {
     const NAVIGATION: c_int = 0;
     const RESPONSE: c_int = 2;
     let l = library();
@@ -462,8 +442,7 @@ unsafe extern "C" fn policy(page: Object, decision: Object, kind: c_int, _: Obje
         let url = if request.is_null() { null() } else { (l.webkit_uri_request_get_uri)(request) };
         let url = if url.is_null() { "".into() } else { CStr::from_ptr(url).to_string_lossy() };
         let allow = match kind {
-            NAVIGATION => viewer(|v| v.page == page)
-                .is_some_and(|v| super::allowed(&url, !v.given.replace(true))),
+            NAVIGATION => viewer(|v| super::allowed(&url, !v.given.replace(true))) == Some(true),
             RESPONSE => url == "about:blank",
             _ => false,
         };
@@ -521,39 +500,18 @@ unsafe extern "C" fn menu(_: Object, menu: Object) -> c_int {
     }
 }
 /// A page whose process ended, by a crash or for its memory, has nothing to
-/// show. Before the first window it means there is no sandbox to start it in.
-unsafe extern "C" fn terminated(page: Object, _: c_int, _: Object) {
-    let Some(viewer) = viewer(|v| v.page == page) else { return };
-    if !STATE.with_borrow(|s| s.ready) {
+/// show. Before the window it means there is no sandbox to start it in.
+unsafe extern "C" fn terminated(_: Object, _: c_int, _: Object) {
+    if viewer(|v| v.shown.get()) != Some(true) {
         refuse();
     }
-    // WebKit still uses the page after this signal.
-    unsafe { (library().g_idle_add)(close, viewer.window) };
+    end(0)
 }
-unsafe extern "C" fn close(window: Object) -> c_int {
-    if viewer(|v| v.window == window).is_some() {
-        let l = library();
-        let destroy = if l.four { c"gtk_window_destroy" } else { c"gtk_widget_destroy" };
-        unsafe { l.own::<unsafe extern "C" fn(Object)>(destroy)(window) };
-    }
-    0
-}
-/// The process of a page whose script never ends wouldn't go with the window.
-/// GTK 3 passes an event too, which nothing here needs.
-unsafe extern "C" fn closing(window: Object, _: Object) -> c_int {
-    if let Some(viewer) = viewer(|v| v.window == window) {
-        type End = unsafe extern "C" fn(Object);
-        unsafe { library().own::<End>(c"webkit_web_view_terminate_web_process")(viewer.page) };
-    }
-    0
-}
-/// A closed window gives its page back now.
-unsafe extern "C" fn closed(window: Object, _: Object) {
-    let idle = STATE.with_borrow_mut(|s| {
-        s.open.retain(|v| v.window != window);
-        s.open.is_empty().then_some(s.received)
-    });
-    if let Some(received) = idle {
-        say(&format!("{IDLE}{received}"));
-    }
+/// The window closes, and the program with it. The process of a page whose
+/// script never ends wouldn't go by itself. GTK 3 passes an event too, which
+/// nothing here needs.
+unsafe extern "C" fn closing(_: Object, _: Object) -> c_int {
+    type End = unsafe extern "C" fn(Object);
+    viewer(|v| unsafe { library().own::<End>(c"webkit_web_view_terminate_web_process")(v.page) });
+    end(0)
 }
