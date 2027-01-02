@@ -68,6 +68,16 @@ impl Button {
             menu: vec![],
         }
     }
+    /// It in words where its glyph has no picture here.
+    fn told_apart(mut self) -> Self {
+        if !crate::symbol::pictured(&self.glyph) {
+            self.glyph.clear();
+            if self.words.is_empty() {
+                self.words = self.name.clone();
+            }
+        }
+        self
+    }
     /// It with an extension's or the agent's own name, glyph, badge and hint.
     fn patched(mut self, patch: Option<&ExtensionToolbarMod>) -> Self {
         let name = self.name.clone();
@@ -78,7 +88,7 @@ impl Button {
         if let Some(label) = patch.label.as_ref().filter(|label| !label.is_empty()) {
             self.name = label.clone();
         }
-        if let Some(icon) = &patch.icon {
+        if let Some(icon) = patch.icon.as_ref().filter(|icon| crate::symbol::pictured(icon)) {
             self.glyph = icon.clone();
         }
         if let Some(tip) = patch.tooltip.as_ref().or(patch.label.as_ref()) {
@@ -592,6 +602,7 @@ impl Bar {
             menu: item.menu.iter().map(extension_row).collect(),
             ..Button::new(&item.id, item.icon.as_deref().unwrap_or_default(), name)
         }
+        .told_apart()
     }
 
     /// An item the toolbar's own extension declares.
@@ -612,11 +623,8 @@ impl Bar {
             button.tip = Some(text(v, "tooltip")).filter(|tip| !tip.is_empty()).unwrap_or(label);
             button.enabled = toolbar_items::enabled(desc, disabled) && toolbar_items::enabled(v, disabled);
             button.lit = toolbar_items::selected(v, &self.tool, around.menu).unwrap_or(false);
-            if button.glyph.is_empty() {
-                button.words = button.name.clone();
-            }
             button.act = act;
-            button
+            button.told_apart()
         };
         let buttons = match toolbar_items::text(desc, "kind").unwrap_or_default() {
             "label" => {
@@ -858,6 +866,13 @@ mod tests {
         assert_eq!(command_and_args(&star.command), ("toolShape".into(), vec![json!("star")]));
     }
 
+    #[test]
+    fn a_glyph_without_a_picture_is_its_name() {
+        let button = |glyph: &str| Button::new("one", glyph, "One").told_apart();
+        assert_eq!((button("star").words.as_str(), button("star").glyph.as_str()), ("", "star"));
+        assert_eq!((button("no.such").words.as_str(), button("no.such").glyph.as_str()), ("One", ""));
+        assert_eq!(Button { words: "Two".into(), ..Button::new("one", "no.such", "One") }.told_apart().words, "Two");
+    }
     #[test]
     fn hidden_and_renamed_items_and_extensions_are_heard() {
         let bar = Bar {

@@ -81,6 +81,15 @@ fn in_bar(spec: &UiComponentSpec) -> UiComponentSpec {
     if spec.kind == UiComponentKind::Section {
         spec.kind = UiComponentKind::Column;
     }
+    if spec.icon.as_deref().is_some_and(|icon| !crate::symbol::pictured(icon)) {
+        spec.icon = None;
+        if spec.label.as_ref().is_none_or(String::is_empty) {
+            spec.label = spec.tooltip.clone().or_else(|| Some(spec.effective_accessibility_label()));
+        }
+        if spec.kind == UiComponentKind::IconButton {
+            spec.kind = UiComponentKind::Button;
+        }
+    }
     let says = spec.kind.is_interactive() && !matches!(spec.kind, UiComponentKind::Segmented | UiComponentKind::TabBar)
         || spec.kind == UiComponentKind::Icon;
     if says && spec.tooltip.is_none() {
@@ -284,6 +293,7 @@ impl Chrome {
             open: Rc::new(move |id, window, cx| {
                 let _ = weak.update(cx, |this, cx| this.open_stop(id, window, cx));
             }),
+            round: None,
             field: Rc::new(move |id| match measured {
                 true => Some(Empty.into_any_element()),
                 false => fields.get(id).map(|field| field.clone().into_any_element()),

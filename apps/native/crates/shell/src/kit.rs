@@ -1920,6 +1920,8 @@ pub(crate) struct BarSeat {
     pub open: Rc<dyn Fn(&str, &mut Window, &mut App)>,
     /// The text field of the input with this id.
     pub field: Rc<dyn Fn(&str) -> Option<AnyElement>>,
+    /// The corner of what stands in a container, concentric with its own.
+    pub round: Option<f32>,
 }
 
 impl ComponentInteraction {
@@ -1939,6 +1941,15 @@ impl ComponentInteraction {
             Some(bar) => (bar.take)(d, id, radius),
             None => d,
         }
+    }
+    /// For what stands in a container of this style.
+    fn inside(&self, style: &ResolvedControlStyle, t: &Tokens) -> Self {
+        let mut inside = self.clone();
+        if let Some(bar) = &mut inside.bar {
+            let air = style.padding_x.unwrap_or(0.).min(style.padding_y.unwrap_or(0.));
+            bar.round = Some(t.radius.nested(style.radius, air));
+        }
+        inside
     }
 }
 
@@ -1972,7 +1983,7 @@ impl Kit {
     /// How a component looks in the toolbar: what both platforms agree on,
     /// painted for the kinds that stand on a ground there.
     pub(crate) fn bar_style(&self, spec: &UiComponentSpec) -> ResolvedControlStyle {
-        use UiComponentKind::*;
+        use {UiComponentKind::*, pm_design::ControlShape};
         let t = &self.t;
         let mut style =
             crate::native::toolbar_style::resolve_component_style(t, &self.controls, spec.kind, "toolbar", spec);
@@ -1987,6 +1998,13 @@ impl Kit {
             if !style.material.is_glass() {
                 style.shadow.get_or_insert(false);
             }
+            // A capsule round controls is as round as they are and its air.
+            let round = matches!(style.shape, ControlShape::Capsule | ControlShape::Pill);
+            if round && style.height.is_none() && style.radius == t.metrics.control / 2. {
+                style.radius = t.radius.around(style.radius, style.padding_y.unwrap_or(0.));
+            }
+            // A colour alone would draw a line a point wide.
+            style.border_color = style.border_color.filter(|_| style.border_width > 0.);
         }
         style
     }
@@ -2005,9 +2023,12 @@ impl Kit {
         }
 
         let surface = if spec.kind == UiComponentKind::TabBar { "panelHeader" } else { "panel" };
-        let in_bar = interaction.bar.is_some();
-        let resolved = if in_bar {
-            self.bar_style(spec)
+        let resolved = if let Some(bar) = &interaction.bar {
+            let mut resolved = self.bar_style(spec);
+            if let Some(round) = bar.round.filter(|_| !resolved.explicit_radius) {
+                resolved.radius = round;
+            }
+            resolved
         } else {
             let mut resolved = self.resolve(component_class(spec.kind).0, surface, &spec.id);
             if let Some(inline) = &spec.style {
@@ -2047,6 +2068,7 @@ impl Kit {
         let t = &self.t;
         let c = &t.colors;
         let in_bar = interaction.bar.is_some();
+        let interaction = &interaction.inside(&resolved, t);
         let a11y_label = spec.effective_accessibility_label();
         let el_id = SharedString::from(format!("comp-{}", spec.id));
         match spec.kind {
@@ -2676,9 +2698,13 @@ impl Kit {
                 let is_select = spec.kind == UiComponentKind::Select;
                 let selected_id = live_value.and_then(|v| v.as_str());
                 let (selected_opt, next_opt) = select_option_state(&spec.options, selected_id);
+                // In the bar only a select shows what is chosen, as on the Mac.
+                let named = interaction.bar.is_some() && !is_select;
                 let display_label = selected_opt
+                    .filter(|_| !named)
                     .map(|o| o.label.clone())
                     .or_else(|| spec.label.clone())
+                    .or_else(|| (named && spec.icon.is_some()).then(String::new))
                     .unwrap_or_else(|| a11y_label.clone());
                 let trail = if is_select {
                     "chevron.up.chevron.down"

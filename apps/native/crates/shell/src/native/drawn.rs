@@ -96,6 +96,14 @@ fn open<T>(of: impl Fn(&Open) -> Option<T>) -> Vec<T> {
     })
 }
 
+/// Tokens as light or dark as `window` shows itself, which its person, an
+/// agent or an extension may have set apart from the system.
+fn tokens_in(window: &Window) -> Tokens {
+    let window = window.window_handle();
+    let shown = open(|one| Some(one.host.upgrade().filter(|_| one.window == window)?.try_borrow().ok()?.tokens.scheme));
+    shown.first().map_or_else(crate::tokens, |scheme| crate::theme::tokens(*scheme, crate::native::settings()))
+}
+
 pub struct Host {
     pub window: OsWindow,
     sender: async_channel::Sender<Command>,
@@ -623,13 +631,16 @@ impl Host {
             return Clicked::Menu(name);
         }
         let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        let was = window.mouse_position();
         let refused = fired(|| {
             let down = MouseDownEvent { button, position: at, modifiers, click_count: 1, first_mouse: false };
             let up = MouseUpEvent { button, position: at, modifiers, click_count: 1 };
-            let over = MouseMoveEvent { position: at, pressed_button: None, modifiers };
-            window.dispatch_event(PlatformInput::MouseMove(over), cx);
+            let over = |position| PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers });
+            window.dispatch_event(over(at), cx);
             window.dispatch_event(PlatformInput::MouseDown(down), cx);
             window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            // The pointer itself is where the person has it.
+            window.dispatch_event(over(was), cx);
         });
         match refused {
             true => Clicked::Persons(name),

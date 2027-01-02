@@ -2280,7 +2280,7 @@ fn grab_window(
         restore
     });
     window.draw(cx).clear(cx);
-    let frame = window.render_to_image();
+    let frame = window_pixels(window);
     editor.update(cx, |e, cx| {
         e.solid_materials(restore);
         cx.notify();
@@ -2322,7 +2322,7 @@ fn grab_window(
     })
 }
 
-/// The window drawn once more, without the room for its shadow.
+/// The window drawn once more.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn window_picture(
     c: &Entity<Controller>,
@@ -2330,12 +2330,20 @@ pub(crate) fn window_picture(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<::image::RgbaImage> {
-    let full = grab_window(c, editor, window, cx).ok()?.image;
-    let scale = window.scale_factor();
-    let pixels = |v: Pixels| (f32::from(v) * scale).round() as u32;
+    Some(grab_window(c, editor, window, cx).ok()?.image)
+}
+
+/// What the window drew, without the room for its shadow: its places are
+/// those of the window.
+pub(crate) fn window_pixels(window: &Window) -> gpui::Result<::image::RgbaImage> {
+    let full = window.render_to_image()?;
     let (margin, size) = (window.outer_margin(), window.viewport_size());
+    if margin == Default::default() {
+        return Ok(full);
+    }
+    let pixels = |v: Pixels| (f32::from(v) * window.scale_factor()).round() as u32;
     let (left, top) = (pixels(margin.left), pixels(margin.top));
-    Some(::image::imageops::crop_imm(&full, left, top, pixels(size.width), pixels(size.height)).to_image())
+    Ok(::image::imageops::crop_imm(&full, left, top, pixels(size.width), pixels(size.height)).to_image())
 }
 
 fn encode_window_capture(
@@ -2446,7 +2454,7 @@ fn grab(
             handle
                 .update(cx, |_, w, cx| {
                     w.draw(cx).clear(cx);
-                    let frame = w.render_to_image();
+                    let frame = window_pixels(w);
                     w.refresh();
                     (frame, w.scale_factor())
                 })
@@ -2458,7 +2466,7 @@ fn grab(
                 restore
             });
             window.draw(cx).clear(cx);
-            let frame = window.render_to_image();
+            let frame = window_pixels(window);
             editor.update(cx, |e, cx| {
                 e.solid_materials(restore);
                 cx.notify();
