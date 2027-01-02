@@ -109,6 +109,12 @@ def describe(number, release=False, feed=None, key=None):
     return info
 
 
+def document(icon):
+    """A project's icon: a page with the app's icon on it, as on the Mac."""
+    icon = icon.replace('width="1024" height="1024"', 'x="35" y="50" width="56" height="56"', 1)
+    return (HERE / "document.svg").read_text().replace("<!-- package.py puts the app's icon here -->", icon)
+
+
 def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, info, *, local=False):
     lib = root / "lib"
     lib.mkdir(parents=True)
@@ -202,8 +208,11 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, info, *, local=Fals
     copy(HERE / f"{APP}.desktop", root / f"share/applications/{APP}.desktop")
     copy(HERE / f"{APP}.xml", root / f"share/mime/packages/{APP}.xml")
     copy(HERE / f"{APP}.policy", root / f"share/polkit-1/actions/{APP}.policy")
-    copy(HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg",
-         root / f"share/icons/hicolor/scalable/apps/{APP}.svg")
+    icon = HERE.parents[1] / "crates/shell/icons/powermove/powermove.svg"
+    copy(icon, root / f"share/icons/hicolor/scalable/apps/{APP}.svg")
+    page = root / "share/icons/hicolor/scalable/mimetypes/application-x-powermove.svg"
+    page.parent.mkdir(parents=True)
+    page.write_text(document(icon.read_text()))
     copy(HERE.parents[1] / "bundle/little-victory-deep.wav",
          root / "share/sounds/powermove/little-victory-deep.wav")
     shutil.copytree(oidn / "share/doc/oidn", root / "share/doc/oidn")

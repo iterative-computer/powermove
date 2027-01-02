@@ -1,5 +1,5 @@
 #!/bin/sh
-# Puts Powermove into this user's desktop: the menu entry, the icon, and .pmv
+# Puts Powermove into this user's desktop: the menu entry, the icons, and .pmv
 # files and powermove: links that open it. With --remove it goes out again:
 # projects and settings stay, and what Powermove can make again is deleted.
 set -eu
@@ -15,6 +15,7 @@ data=$(folder "${XDG_DATA_HOME:-}" "$HOME/.local/share")
 profile=$data/$app.native-beta
 entry=applications/$app.desktop
 icon=icons/hicolor/scalable/apps/$app.svg
+page=icons/hicolor/scalable/mimetypes/application-x-powermove.svg
 kind=mime/packages/$app.xml
 # What the system asks the person before Powermove shares or spends for them.
 # It reads such questions only from its own folder.
@@ -41,7 +42,7 @@ remove() {
         esac
     done
     "$root/bin/powermove-native" --leave-agent-apps || true
-    for file in "$entry" "$icon" "$kind"; do rm -f "$data/$file"; done
+    for file in "$entry" "$icon" "$page" "$kind"; do rm -f "$data/$file"; done
     if [ -d "$data/mime" ] && [ -d "$data/applications" ]; then lists; fi
     # Lists and folders that were there only for Powermove.
     if [ -z "$(ls -A "$data/mime/packages" 2>/dev/null)" ]; then
@@ -52,7 +53,7 @@ remove() {
     if [ -z "$(find "$data/applications" -name '*.desktop' 2>/dev/null)" ]; then
         rm -f "$data/applications/mimeinfo.cache"
     fi
-    for dir in mime/application mime/packages mime applications icons/hicolor/scalable/apps icons/hicolor/scalable icons/hicolor icons; do
+    for dir in mime/application mime/packages mime applications icons/hicolor/scalable/apps icons/hicolor/scalable/mimetypes icons/hicolor/scalable icons/hicolor icons; do
         rmdir "$data/$dir" 2>/dev/null || true
     done
     for dir in shader-cache font-cache cache caches media-cache extensions-build; do rm -rf "${profile:?}/$dir"; done
@@ -108,9 +109,8 @@ install() {
         exit 1
         ;;
     esac
-    for file in "$entry" "$icon" "$kind"; do mkdir -p "$data/${file%/*}"; done
-    cp "$root/share/$icon" "$data/$icon"
-    cp "$root/share/$kind" "$data/$kind"
+    for file in "$entry" "$icon" "$page" "$kind"; do mkdir -p "$data/${file%/*}"; done
+    for file in "$icon" "$page" "$kind"; do cp "$root/share/$file" "$data/$file"; done
     # Quoting is parsed twice, first by the desktop file and then by Exec.
     program=$(printf '%s\n' "$root/bin/powermove-native" | sed 's/[\\"$`]/\\&/g; s/\\/\\\\/g; s/%/%%/g')
     while IFS= read -r line; do

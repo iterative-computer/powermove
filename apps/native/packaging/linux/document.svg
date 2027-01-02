@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <path d="M28 5.5H78.5L106.5 33.5V114.5A8 8 0 0 1 98.5 122.5H28A8 8 0 0 1 20 114.5V13.5A8 8 0 0 1 28 5.5Z" fill="#FFF" stroke="#A9A9AE" stroke-width="3"/>
+  <path d="M78.5 5.5V25.5A8 8 0 0 0 86.5 33.5H106.5Z" fill="#E4E4E8" stroke="#A9A9AE" stroke-width="3" stroke-linejoin="round"/>
+  <!-- package.py puts the app's icon here -->
+</svg>

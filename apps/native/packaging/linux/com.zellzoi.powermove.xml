@@ -2,7 +2,10 @@
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-powermove">
     <comment>Powermove project</comment>
-    <icon name="com.zellzoi.powermove"/>
+    <!-- Also as the generic one: a desktop's own theme has the usual blank page,
+         and its icons go before any of ours. -->
+    <icon name="application-x-powermove"/>
+    <generic-icon name="application-x-powermove"/>
     <glob pattern="*.pmv"/>
   </mime-type>
 </mime-info>
