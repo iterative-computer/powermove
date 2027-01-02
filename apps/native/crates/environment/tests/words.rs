@@ -1,6 +1,7 @@
 //! What a person or an agent reads names this computer, not a Mac: a sentence
 //! for the Mac in shared code goes through `here!` or `local` (`here` in the
 //! panels), or is one of two a `cfg` chooses from.
+use pm_environment::words::local;
 use std::{fs, path::Path};
 
 /// The words themselves, and files the Mac alone compiles or hears from.
@@ -10,7 +11,7 @@ const LEFT: [&str; 5] = [
 /// Kept and sent as they are; `pm_ext_history::said` shows them.
 const STORED: [&str; 2] = ["Edited on this Mac", "Saved on this Mac"];
 const WHOSE: [&str; 9] = ["this ", "This ", "your ", "Your ", "their ", "Their ", "every ", "other ", "another "];
-const ONLY_THERE: [&str; 4] = ["Keychain", "Touch ID", "in Finder", "in System Settings"];
+const ONLY_THERE: [&str; 6] = ["Keychain", "Touch ID", "in Finder", "in System Settings", "· Return", "Shift-Return"];
 const KEYS: [char; 4] = ['⌘', '⌥', '⇧', '⌃'];
 
 fn of_a_mac(text: &str) -> bool {
@@ -64,6 +65,11 @@ fn look(file: &Path, name: &str, found: &mut Vec<String>) {
         }
         let near = lines[n.saturating_sub(4)..=n].join("\n");
         let chosen = ["here!(", "here(", "local(", "target_os"].iter().any(|how| near.contains(how));
+        // Nobody is asked for one password or another where the Mac names one.
+        let passwords = |text: &str| text.replace("password keyring", "").matches("password").count();
+        if said(text).iter().any(|text| passwords(&local(text)) > passwords(text).max(1)) {
+            found.push(format!("{name}:{}: {}", n + 1, local(text)));
+        }
         if !chosen && said(text).iter().any(|text| !STORED.contains(&text.as_str()) && of_a_mac(text)) {
             found.push(format!("{name}:{}: {text}", n + 1));
         }

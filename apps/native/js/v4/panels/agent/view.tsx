@@ -4192,8 +4192,8 @@ function LiveLine({
 /** What Send does with the words in the composer, and says it does. */
 export function sendAs(s: Snapshot, n: NativeFacts): { does: "save" | "send" | "steer" | "queue"; label: string; title: string } {
   if (s.queue?.some((q) => q.editing))
-    return { does: "save", label: "Save queued message", title: "Save this queued message · Return" };
-  if (s.runId === null) return { does: "send", label: "Send", title: "Send · Return" };
+    return { does: "save", label: "Save queued message", title: here("Save this queued message · Return", "Save this queued message · Enter") };
+  if (s.runId === null) return { does: "send", label: "Send", title: here("Send · Return", "Send · Enter") };
   if (steersNow(s, n))
     return {
       does: "steer",
@@ -5084,7 +5084,10 @@ function Composer({
         multiline
         id="agent-composer-text"
         label="Message Powermove agent"
-        title="Return to send · Shift-Return for a new line · @ for layers and media · / for shortcuts"
+        title={here(
+          "Return to send · Shift-Return for a new line · @ for layers and media · / for shortcuts",
+          "Enter to send · Shift+Enter for a new line · @ for layers and media · / for shortcuts",
+        )}
         value={s.draft.text}
         disabled={fieldDisabled}
         metadata={{
