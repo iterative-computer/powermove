@@ -31,10 +31,10 @@ const plain = (name: string) => {
 /** Loops doesn't say what it does to a value that looks like markup, an entity or another variable, so none does. */
 const inert = (value: string) => value.replace(/[<>{}]/g, (mark) => ({ '<': '‹', '>': '›', '{': '(', '}': ')' })[mark]!).replace(/&/g, '&\u2060');
 
-/** The code that lets a Mac speak for the account's person (person.ts). */
+/** The code that lets a computer speak for the account's person (person.ts). */
 export const macCodeEmail = (code: string, mac: string, wait: string | null): Mail => ({
   subject: 'Your Powermove approval code', preview: 'It expires in 10 minutes.', heading: 'Your approval code',
-  what: `Enter this code in Powermove on “${plain(mac)}”${wait ? `. ${wait} later, that Mac` : ' and that Mac'} can approve invites and sharing for you, with Touch ID or its password, and keeps your extensions the same as on your other Macs.`,
+  what: `Enter this code in Powermove on “${plain(mac)}”${wait ? `. ${wait} later, that computer` : ' and that computer'} can approve invites and sharing for you, with your fingerprint or password, and keeps your extensions the same as on your other computers.`,
   code,
   note: 'It expires in 10 minutes. Type it in yourself: never give it to anyone, or to an agent. If you didn’t ask for it, someone else may be signed in to your account.',
 });
@@ -50,7 +50,7 @@ export const inviteEmail = (from: { name: string; email: string }, to: { workspa
 };
 
 export const projectGoneEmail = (project: string): Mail => messageEmail('A project shared with you is gone', [
-  `The owner of “${plain(project)}” closed their Powermove account, so you can’t push or pull it any more.`, 'What is on your Mac stays there.',
+  `The owner of “${plain(project)}” closed their Powermove account, so you can’t push or pull it any more.`, 'What is on your computer stays there.',
 ]);
 
 /** A reminder that footage is about to go. `why`: no plan holds it any more, or what was paid for past the plan runs out. */
@@ -61,14 +61,14 @@ export const footageEndingEmail = (workspace: string, { why, sent, on, bytes, ow
   if (sent === 'only') return messageEmail(`Review videos in “${plain(workspace)}” leave the cloud on ${day}`, [
     `The plan of “${plain(workspace)}” has no review links.`,
     `They can be watched until ${day}. Then we’ll take the videos ${amount && `(${amount}) `}out of the cloud. Comments stay.`,
-    'Projects, their footage and history stay in the cloud, and nothing on your Mac changes.',
+    'Projects, their footage and history stay in the cloud, and nothing on your computer changes.',
     keep,
   ]);
   return messageEmail(`Footage in “${plain(workspace)}” leaves the cloud on ${day}`, [
     why === 'plan' ? `“${plain(workspace)}” stores what its plan doesn’t cover.` : `The extra storage “${plain(workspace)}” paid for runs out, and nothing renews it.`,
     ...sent && why === 'plan' ? ['Videos at review links go too: this plan has no links. Comments stay.'] : [],
     `From ${day} we’ll take ${amount && `${amount} of `}footage out of the cloud, files only old versions use first. Until then, open its projects in Powermove to download what you need.`,
-    'Edits, their history and extensions stay in the cloud, and nothing on your Mac changes.',
+    'Edits, their history and extensions stay in the cloud, and nothing on your computer changes.',
     keep,
   ]);
 };
