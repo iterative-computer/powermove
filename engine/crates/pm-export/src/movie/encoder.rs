@@ -8,6 +8,8 @@
 use std::ffi::c_int;
 use std::ptr;
 
+pub(super) use pm_media::encode::Backend;
+use pm_media::encode::Encoders;
 use pm_media::sys::ffmpeg as ff;
 use pm_protocol::priority::{ExportSettings, QualityTier};
 
@@ -39,20 +41,6 @@ pub fn prepare_openh264(
     // An explicit bitrate wins, including one set by a delivery destination.
     let rate = settings.delivery.bitrate_kbps.is_none().then(|| openh264_mbps(settings.quality) * 1_000_000);
     let _ = PREPARE.set((Box::new(prepare), rate));
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Backend {
-    Nvenc,
-    Vulkan(u32),
-    OpenH264,
-    Ffv1,
-}
-
-impl Backend {
-    fn hardware(self) -> bool {
-        matches!(self, Self::Nvenc | Self::Vulkan(_))
-    }
 }
 
 /// Where encoded packets go: the packet and the unit of its times.
@@ -93,10 +81,11 @@ impl Encoder {
         }
         let told = std::env::var("PM_MEMORY_FREE").ok();
         let memory = room(spec, available(told.as_deref()));
-        if memory.is_ok() && let Ok(encoder) = Self::open(spec, Backend::Nvenc) {
-            return Ok(encoder);
+        let mut choices = Encoders::new(matches!(spec.codec, Codec::Hevc { .. }));
+        if memory.is_err() {
+            choices.skip_hardware();
         }
-        if let Some(encoder) = Self::fallback(spec, Backend::Nvenc, memory.is_ok(), prepare)? {
+        if let Some(encoder) = Self::select(spec, choices, prepare)? {
             return Ok(encoder);
         }
         memory?;
@@ -110,7 +99,9 @@ impl Encoder {
         let previous = self.backend;
         // Release the driver's pinned frames before opening the next encoder.
         *self = Self::empty(previous);
-        match Self::fallback(spec, previous, true, prepare)? {
+        let mut choices = Encoders::new(matches!(spec.codec, Codec::Hevc { .. }));
+        choices.find(|&backend| backend == previous);
+        match Self::select(spec, choices, prepare)? {
             Some(next) => {
                 *self = next;
                 Ok(true)
@@ -119,22 +110,31 @@ impl Encoder {
         }
     }
 
-    fn fallback(
+    fn select(
         spec: &ExportSpec,
-        previous: Backend,
-        try_card: bool,
+        mut choices: Encoders,
         prepare: Option<&Prepare>,
     ) -> Result<Option<Self>, Error> {
-        let first = match previous {
-            Backend::Vulkan(index) => index + 1,
-            _ => 0,
-        };
-        if try_card && let Some(encoder) = Self::vulkan(spec, first) {
-            return Ok(Some(encoder));
+        while let Some(backend) = choices.next() {
+            if backend == Backend::OpenH264 {
+                return Self::software(spec, prepare).map(Some);
+            }
+            if matches!(backend, Backend::Vulkan(_))
+                && unsafe { ff::av_hwdevice_find_type_by_name(c"vulkan".as_ptr()) } == ff::AV_HWDEVICE_TYPE_NONE
+            {
+                choices.skip_hardware();
+                continue;
+            }
+            match Self::open(spec, backend) {
+                Ok(encoder) => return Ok(Some(encoder)),
+                Err(Error::Card(CardLacks::Encoder)) => choices.skip_hardware(),
+                Err(_) => continue,
+            }
         }
-        if !matches!(spec.codec, Codec::H264 { .. }) {
-            return Ok(None);
-        }
+        Ok(None)
+    }
+
+    fn software(spec: &ExportSpec, prepare: Option<&Prepare>) -> Result<Self, Error> {
         openh264_size(spec)?;
         let mut software = spec.clone();
         if let Some(prepare) = prepare {
@@ -146,7 +146,7 @@ impl Encoder {
             }
         }
         match Self::open(&software, Backend::OpenH264) {
-            Ok(encoder) => Ok(Some(encoder)),
+            Ok(encoder) => Ok(encoder),
             Err(_) if prepare.is_none() && PREPARE.get().is_none() => Err(Error::NeedsOpenH264),
             Err(_) => Err(Error::OpenH264("OpenH264 can’t export this video size or frame rate.".into())),
         }
@@ -154,22 +154,6 @@ impl Encoder {
 
     pub fn hardware(&self) -> bool {
         self.backend.hardware()
-    }
-
-    // A laptop may have more than one adapter. FFmpeg numbers them from
-    // zero and returns ENODEV when there are no more.
-    fn vulkan(spec: &ExportSpec, first: u32) -> Option<Self> {
-        if unsafe { ff::av_hwdevice_find_type_by_name(c"vulkan".as_ptr()) } == ff::AV_HWDEVICE_TYPE_NONE {
-            return None;
-        }
-        for index in first..16 {
-            match Self::open(spec, Backend::Vulkan(index)) {
-                Ok(encoder) => return Some(encoder),
-                Err(Error::Card(CardLacks::Encoder)) => break,
-                Err(_) => continue,
-            }
-        }
-        None
     }
 
     fn empty(backend: Backend) -> Self {
@@ -345,8 +329,9 @@ fn for_a_page(spec: &ExportSpec) -> bool {
 /// The encoder for `spec`, the frames it takes, and its options.
 fn choice(spec: &ExportSpec, backend: Backend) -> (&'static str, c_int, Vec<(&'static str, String)>) {
     let ten = spec.codec.depth() == 10;
+    let name = backend.name(matches!(spec.codec, Codec::Hevc { .. }));
     if backend == Backend::OpenH264 {
-        return ("libopenh264", ff::AV_PIX_FMT_YUV420P, vec![("profile", "high".into())]);
+        return (name, ff::AV_PIX_FMT_YUV420P, vec![("profile", "high".into())]);
     }
     if backend == Backend::Ffv1 {
         let format = if ten {
@@ -354,12 +339,12 @@ fn choice(spec: &ExportSpec, backend: Backend) -> (&'static str, c_int, Vec<(&'s
         } else {
             ff::AV_PIX_FMT_YUV420P
         };
-        return ("ffv1", format, vec![("level", "3".into()), ("slicecrc", "1".into())]);
+        return (name, format, vec![("level", "3".into()), ("slicecrc", "1".into())]);
     }
-    let (name, profile) = match spec.codec {
-        Codec::Hevc { ten_bit: true, .. } => ("hevc_nvenc", "main10"),
-        Codec::Hevc { .. } => ("hevc_nvenc", "main"),
-        _ => ("h264_nvenc", "high"),
+    let profile = match spec.codec {
+        Codec::Hevc { ten_bit: true, .. } => "main10",
+        Codec::Hevc { .. } => "main",
+        _ => "high",
     };
     let format = if ten {
         ff::AV_PIX_FMT_P010LE
@@ -367,11 +352,6 @@ fn choice(spec: &ExportSpec, backend: Backend) -> (&'static str, c_int, Vec<(&'s
         ff::AV_PIX_FMT_NV12
     };
     if matches!(backend, Backend::Vulkan(_)) {
-        let name = if matches!(spec.codec, Codec::Hevc { .. }) {
-            "hevc_vulkan"
-        } else {
-            "h264_vulkan"
-        };
         return (name, format, vec![("profile", profile.into()), ("tune", "hq".into())]);
     }
     let options = [
@@ -391,7 +371,7 @@ fn choice(spec: &ExportSpec, backend: Backend) -> (&'static str, c_int, Vec<(&'s
 // Level 5.2 counts padded 16×16 macroblocks, including partial blocks
 // along both edges. Don't fetch a codec that can't take the picture.
 fn openh264_size(spec: &ExportSpec) -> Result<(), Error> {
-    if spec.width.div_ceil(16) * spec.height.div_ceil(16) > 36_864 {
+    if !pm_media::encode::openh264_fits(spec.width, spec.height) {
         return Err(Error::Card(CardLacks::Size));
     }
     Ok(())
@@ -432,32 +412,13 @@ unsafe fn vulkan_frames(c: &mut ff::AVCodecContext, index: u32) -> Result<(), Er
     }
 }
 
-/// What stays free for everything else on the computer.
-const SPARE: u64 = 1_500_000_000;
+pub use pm_media::encode::available;
 
-/// Refuses an encoder that would take the computer's last memory. NVENC pins
-/// its frames in main memory, where they can't be swapped and no limit on the
-/// process holds them back: measured, up to 365 bytes a pixel for 8 bits and
-/// 441 for 10, over 12 GB for an 8K picture.
 pub fn room(spec: &ExportSpec, available: Option<u64>) -> Result<(), Error> {
-    let a_pixel = if spec.codec.depth() == 10 { 450 } else { 375 };
-    let needed = u64::from(spec.width) * u64::from(spec.height) * a_pixel;
-    match available {
-        Some(available) if available < needed + SPARE => Err(Error::Memory { needed, available }),
-        _ => Ok(()),
+    match pm_media::encode::shortfall(spec.width, spec.height, spec.codec.depth() == 10, available) {
+        Some((needed, available)) => Err(Error::Memory { needed, available }),
+        None => Ok(()),
     }
-}
-
-/// The memory a program can still take without anything being swapped out. A
-/// box of the cloud's can't see it, and is `told` (`pm-machine`); what isn't a
-/// number counts as not told.
-pub fn available(told: Option<&str>) -> Option<u64> {
-    if let Some(told) = told.and_then(|told| told.parse().ok()) {
-        return Some(told);
-    }
-    let all = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = all.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
-    Some(line.trim().strip_suffix(" kB")?.parse::<u64>().ok()? * 1024)
 }
 
 /// What kept the card from opening an encoder for `spec`: smaller and
@@ -466,8 +427,8 @@ fn lacks(spec: &ExportSpec) -> CardLacks {
     let opens = |codec| {
         let mut small = spec.clone();
         (small.width, small.height, small.codec) = (640, 360, codec);
-        Encoder::open(&small, Backend::Nvenc).is_ok()
-            || Encoder::vulkan(&small, 0).is_some()
+        // This diagnostic asks only what hardware can do.
+        Encoder::select(&small, Encoders::hardware_only(), None).is_ok_and(|e| e.is_some())
     };
     let bitrate_bps = 4_000_000;
     let hevc = Codec::Hevc {
