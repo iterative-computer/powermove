@@ -1774,12 +1774,17 @@ fn three_video_instances_reuse_converted_targets_and_retire_after_a_cut() {
         }
         assert!(media.stand_ins.is_empty());
         if frame > 0 {
-            assert_eq!(
-                pm_perf::snapshot()
-                    .since(&before)
-                    .get(pm_perf::Counter::TextureAllocs),
-                0
-            );
+            let work = pm_perf::snapshot().since(&before);
+            let allocs = work.get(pm_perf::Counter::TextureAllocs);
+            if cfg!(target_os = "macos") {
+                assert_eq!(allocs, 0);
+            } else {
+                // Each new 4:2:0 picture is copied into three planes there,
+                // together half a byte per pixel and plane; a target is more.
+                let bytes = work.get(pm_perf::Counter::TextureAllocBytes);
+                assert!(allocs <= 9, "{allocs}");
+                assert_eq!(bytes, allocs * 256 * 144 / 2);
+            }
         }
         gpu.queue.submit([encoder.finish()]);
         media.flush();

@@ -250,6 +250,9 @@ mod tests {
 
     #[test]
     fn the_card_names_the_file_and_parses() {
+        // As every renderer with fonts does; without them no text is drawn.
+        #[cfg(target_os = "linux")]
+        crate::text::host::install_svg_fonts();
         for tier in [Tier::Compact, Tier::Named, Tier::Full] {
             let doc = svg("cursor <rectangle> & scale up.mp4", 1920.0, 1080.0, tier);
             assert!(doc.contains("Media Offline"));
