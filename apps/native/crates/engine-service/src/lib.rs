@@ -3784,7 +3784,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
         id: u64,
         stamp: Stamp,
         viewer: Option<bool>,
-        /// A resting viewer's: whatever another viewer wants comes first.
+        /// A resting viewer's: whatever another viewer wants comes first, and
+        /// so does what was clicked.
         gives_way: bool,
     }
     let progress_work = Arc::new(Mutex::new(None::<Drawing>));
@@ -3819,7 +3820,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     .is_none_or(|v| v.stamp != stamp || !v.commands.is_empty())
                 || (gives_way
                     && state.views.iter().any(|(other, v)| {
-                        *other != id && ((v.dirty && !v.hidden) || !v.commands.is_empty())
+                        surface::clicked(v)
+                            || *other != id && ((v.dirty && !v.hidden) || !v.commands.is_empty())
                     }))
         });
         Some(studio::ViewerFrame { fast, superseded })
@@ -5879,7 +5881,8 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     v.dirty = true;
                     if studio_still == Some(StudioStill::Final) {
                         // The quick picture is still up. Given way to another
-                        // viewer, the finished one is asked for again after it.
+                        // viewer or a click, the finished one is asked for again
+                        // after it.
                         if v.stamp == stamp
                             && v.commands.is_empty()
                             && let Some(r) = runtime.get_mut(&id)

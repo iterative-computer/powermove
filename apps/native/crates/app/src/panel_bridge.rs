@@ -4924,6 +4924,9 @@ pub(crate) struct InterfaceAppState {
     layer_column: Option<f64>,
     /// For old mods only: built-in forks and locally agent-created UI extensions.
     legacy_interfaces: std::collections::BTreeSet<String>,
+    /// Made on this Mac, not from the Store, and drawing part of the window now.
+    #[serde(default)]
+    local_chrome: std::collections::BTreeSet<String>,
     /// Registered extension panel ids; stock reset parks them without
     /// disabling the extensions or letting host re-registration dock them.
     registered_extension_panels: std::collections::BTreeSet<String>,
@@ -4985,6 +4988,15 @@ fn live_interface_owners(ctrl: &Controller) -> std::collections::BTreeSet<String
         owners.extend(runtime.interface_sources().into_values());
     }
     owners
+}
+
+/// Whether this extension was made or copied here, and not installed from the
+/// Store.
+fn local_extension(ctrl: &Controller, id: &str) -> bool {
+    pm_mcp::extensions::extension_id(id)
+        && crate::extensions::roots(&ctrl.profile).into_iter().rev().map(|root| root.join(id))
+            .find(|folder| folder.join("manifest.json").is_file())
+            .is_some_and(|folder| pm_ext_history::key(&folder, id).starts_with("local~"))
 }
 
 fn legacy_interface_extension(ctrl: &Controller, id: &str, live_owner: bool) -> bool {
@@ -5070,6 +5082,8 @@ fn capture_interface_app(ctrl: &Controller, cx: &mut Context<Controller>) -> Int
         enabled_extensions,
         legacy_interfaces: interface_extensions.iter()
             .filter(|id| legacy_interface_extension(ctrl, id, live_owners.contains(*id))).cloned().collect(),
+        local_chrome: interface_extensions.iter()
+            .filter(|id| live_owners.contains(*id) && local_extension(ctrl, id)).cloned().collect(),
         interface_extensions,
         registered_extension_panels,
         workspace_record: read_kernel_workspace(ctrl).filter(pm_shell::workspace::usable),
@@ -5641,6 +5655,18 @@ fn drawn_with(
         .collect()
 }
 
+/// What an interface's window, page and stand-ins name.
+fn interface_names(
+    interface: &pm_shell::interface_mod::InterfaceBaseline, app: &InterfaceAppState,
+) -> std::collections::BTreeSet<String> {
+    let chrome = &interface.plane.chrome;
+    chrome.extensions.iter()
+        .chain(chrome.panel_replacements.values())
+        .chain(chrome.window.iter().map(|window| &window.panel))
+        .chain(app.panel_replacements.values())
+        .cloned().collect()
+}
+
 /// Every extension a saved interface draws with: what it turned on, and what
 /// its window, page and stand-ins name. One saved while its extensions were
 /// still starting lists too few.
@@ -5649,15 +5675,10 @@ fn extensions_named(
 ) -> Vec<String> {
     let mut ids: std::collections::BTreeSet<String> =
         serde_json::from_value(saved["extensions"].clone()).unwrap_or_default();
-    let chrome = &target.plane.chrome;
     let state = ctrl.kernel.state();
     ids.extend(
-        chrome.extensions.iter()
-            .chain(chrome.panel_replacements.values())
-            .chain(chrome.window.iter().map(|window| &window.panel))
-            .chain(app.panel_replacements.values())
-            .filter(|id| state.extensions.get(*id).is_some_and(|entry| entry.installed))
-            .cloned(),
+        interface_names(target, app).into_iter()
+            .filter(|id| state.extensions.get(id).is_some_and(|entry| entry.installed)),
     );
     ids.into_iter().collect()
 }
@@ -6219,7 +6240,14 @@ fn suspend_interface_state(
         }
         None => legacy_stock_state(current, current_app),
     };
-    let ids = current_app.added_interfaces(&app);
+    let mut ids: std::collections::BTreeSet<String> =
+        current_app.added_interfaces(&app).into_iter().collect();
+    // One its maker had on before the interface began (it was published for
+    // it, or stayed on after an earlier Off) goes too: its viewer rows and
+    // bars are this interface's, and nothing else would take them away.
+    let (drawn, kept) = (interface_names(current, current_app), interface_names(&target, &app));
+    ids.extend(drawn.intersection(&current_app.local_chrome).filter(|id| !kept.contains(*id)).cloned());
+    let ids: Vec<String> = ids.into_iter().collect();
     let saved = json!({"name": fact["activeName"], "subtitle": fact["activeSubtitle"],
         "state": current, "extensions": ids});
     (target, app, ids, saved)
@@ -6836,6 +6864,42 @@ mod interface_mod_revert_tests {
         for excluded in ["tool", "viewport", "playhead", "current_time", "playing", "selection", "scroll_time"] {
             assert!(saved.get(excluded).is_none(), "{excluded} is editing state");
         }
+    }
+
+    /// An agent published `own-look` before the interface it draws began, so
+    /// the baseline has it on: its viewer header and transport stayed after
+    /// the switch. A tool that was on, an interface from the Store and the
+    /// baseline's own stand-in stay.
+    #[::core::prelude::v1::test]
+    fn switching_off_takes_the_interfaces_own_extension_that_was_already_on() {
+        use pm_shell::interface_mod::InterfaceBaseline;
+        let on = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<std::collections::BTreeSet<_>>();
+        let enabled = ["own-look", "my-viewer", "store-look", "own-tool"];
+        let before = InterfaceAppState {
+            enabled_extensions: on(&enabled),
+            interface_extensions: on(&enabled),
+            local_chrome: on(&["own-look", "my-viewer", "own-tool"]),
+            panel_replacements: BTreeMap::from([("viewer".into(), "my-viewer".into())]),
+            ..Default::default()
+        };
+        let mut after = before.clone();
+        for panel in ["assets", "inspector", "timeline"] {
+            after.panel_replacements.insert(panel.into(), "own-look".into());
+        }
+        after.panel_replacements.insert("fxbrowser".into(), "store-look".into());
+        let plane = pm_shell::control_plane::EditorControlPlane::default();
+        let baseline = InterfaceBaseline::new(plane.clone(), json!(before), None);
+        let current = InterfaceBaseline::new(plane, json!(after), Some("Own Look".into()));
+        let (_, off, ids, saved) =
+            suspend_interface_state(&current, &after, Some(baseline), &json!({"activeName":"Own Look"}));
+        assert_eq!(ids, ["own-look"]);
+        // And it is what turning the interface on again brings back.
+        assert_eq!(saved["extensions"], json!(["own-look"]));
+        assert_eq!(off.panel_replacements, before.panel_replacements);
+        // Off is off: with nothing of it drawn, nothing else goes.
+        let stock = InterfaceBaseline::new(Default::default(), json!(before), None);
+        let (_, _, ids, _) = suspend_interface_state(&stock, &before, Some(stock.clone()), &json!({}));
+        assert!(ids.is_empty(), "{ids:?}");
     }
 
     #[::core::prelude::v1::test]

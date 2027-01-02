@@ -5360,6 +5360,10 @@ impl Controller {
                     }
                     Ok(Value::Null)
                 }
+                "agent.comment" => {
+                    self.host.borrow().send_command(comment_button(&self.tool), vec![]);
+                    Ok(Value::Null)
+                }
                 // Aero on Free: Checkout for the plan the backend offers.
                 "agent.subscribe" => {
                     self.show_payer(cx);
@@ -8622,6 +8626,11 @@ mod canvas_menu_tests {
     }
 }
 
+/// What the Agent's Comment button does with this tool in hand.
+fn comment_button(tool: &str) -> &'static str {
+    if tool == "toolComment" { "toolSelect" } else { "toolComment" }
+}
+
 /// Requests answered while their panel is still mounting: they only read
 /// or measure, never edit. The Export sheet asks for its 3D estimate from its
 /// first snapshot; the Project panel asks for its list/grid choice before
@@ -8634,7 +8643,8 @@ fn answers_before_ready(operation: &str) -> bool {
     operation.starts_with("ext.")
         || matches!(
             operation,
-            "export.estimate" | "project.view" | "settings.sidebar"
+            // The tool in hand is the window's, whatever became of the panel.
+            "agent.comment" | "export.estimate" | "project.view" | "settings.sidebar"
         )
 }
 
@@ -8678,6 +8688,16 @@ mod project_view_tests {
         assert!(super::answers_before_ready("project.view"));
         assert!(super::answers_before_ready("export.estimate"));
         assert!(!super::answers_before_ready("project.effect"));
+    }
+    /// The Comment button goes by the tool in hand, never by what the panel
+    /// last heard of it: pressed right after Esc it picks the tool up again.
+    #[test]
+    fn the_comment_button_goes_by_the_tool_in_hand() {
+        assert!(super::answers_before_ready("agent.comment"));
+        assert_eq!(super::comment_button("toolComment"), "toolSelect");
+        for tool in ["toolSelect", "toolText", "toolHand", "ext.tool:pin"] {
+            assert_eq!(super::comment_button(tool), "toolComment");
+        }
     }
     /// Each project keeps its own list/grid choice; one never chosen opens
     /// as a list.

@@ -30,6 +30,7 @@ struct Params {
   ambient: vec4f,     // xyz: ambient light, w: offline policy or prior neural jitter weight
   extent: vec4f,      // world half-extents about bounds.xyz, w: valid
   apart: vec4u,       // the layers left out of this picture, see left_out()
+  part: vec4u,        // where a pass is drawn in parts: x: its first row, y: its first listed tile
 }
 
 // Per-triangle shading data in BVH order (positions live in `pos`).
@@ -8157,7 +8158,7 @@ fn second_look(gid: vec2u) -> vec2u {
   if (shares_light()) { return shared_pixel(gid); }
   if (!exposure().second) { return gid; }
   let list = 2u * P.dims.x * P.dims.y + 256u;
-  let slot = (gid.y / 8u) * 256u + gid.x / 8u;
+  let slot = P.part.y + (gid.y / 8u) * 256u + gid.x / 8u;
   if (slot >= u32(ebuf[list].x)) { return vec2u(0xffffffffu); }
   let tile = u32(ebuf[list + 1u + slot].x);
   let across = (P.dims.x + 7u) / 8u;
@@ -8167,7 +8168,7 @@ fn second_look(gid: vec2u) -> vec2u {
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) lid: u32) {
   load_wg_lights(lid);
-  trace_pixel(second_look(gid.xy), false);
+  trace_pixel(second_look(gid.xy + vec2u(0u, P.part.x)), false);
 }
 
 // ── Normals packed in two floats (octahedral) ──

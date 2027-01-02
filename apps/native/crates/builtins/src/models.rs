@@ -3246,12 +3246,10 @@ impl Backend {
                     }
                     if action["type"] == "comment" {
                         // The viewer's Comment tool, or Select once it is on.
-                        let on = self.native.facts["tool"]["tool"] == "comment";
-                        let tool = if on { "toolSelect" } else { "toolComment" };
+                        // The window tells which: the tool known here can be
+                        // one from before the panels last caught up.
                         drop(state);
-                        self.native
-                            .platform
-                            .push(("command".into(), json!({"name":tool, "args":[]})));
+                        self.native.platform.push(("agent.comment".into(), Value::Null));
                         link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
