@@ -20,6 +20,7 @@ use libc::{
     BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W, c_int,
     c_ulong,
 };
+use pm_environment::Landlock;
 use std::io::Error as IoError;
 
 const NO_LANDLOCK: Error = Error::Invalid(
@@ -37,7 +38,7 @@ const MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 const ADDRESSES: u64 = 64 * 1024 * 1024 * 1024;
 
 pub fn require_walls() -> Result<()> {
-    if landlock_version() < 1 {
+    if Landlock::version() < 1 {
         return Err(NO_LANDLOCK);
     }
     let kills = libc::SECCOMP_RET_KILL_PROCESS;
@@ -159,45 +160,17 @@ fn own_network() {
     }
 }
 
-fn landlock_version() -> i64 {
-    const VERSION: u32 = 1;
-    // SAFETY: with this flag the kernel only answers with a number.
-    unsafe {
-        libc::syscall(
-            libc::SYS_landlock_create_ruleset,
-            std::ptr::null::<u8>(),
-            0,
-            VERSION,
-        )
-    }
-}
-
 /// From here on this thread, and those it starts, open nothing by name.
 fn no_files() -> Result<()> {
-    /// `landlock_ruleset_attr`.
-    #[repr(C)]
-    struct Handled {
-        files: u64,
-        network: u64,
-        scopes: u64,
-    }
-    let version = landlock_version();
+    let version = Landlock::version();
     let since = |first: i64, rights: u64| if version >= first { rights } else { 0 };
-    // What is handled and has no rule is refused. An older kernel knows less.
-    let handled = Handled {
+    // An older kernel knows less.
+    let all = Landlock {
         files: since(1, 0x1fff) | since(2, 1 << 13) | since(3, 1 << 14) | since(5, 1 << 15),
         network: since(4, 0b11),
         scopes: since(6, 0b11),
     };
-    // SAFETY: a structure the kernel copies, and a descriptor that is ours.
-    let confined = unsafe {
-        let size = size_of::<Handled>();
-        let rules = libc::syscall(libc::SYS_landlock_create_ruleset, &handled, size, 0);
-        let confined =
-            rules != -1 && libc::syscall(libc::SYS_landlock_restrict_self, rules, 0) == 0;
-        libc::close(rules as c_int);
-        confined
-    };
+    let confined = all.refuse().is_ok();
     let refused = std::fs::read_dir("/").is_err_and(|e| e.raw_os_error() == Some(libc::EACCES));
     if confined && refused {
         Ok(())

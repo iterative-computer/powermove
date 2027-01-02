@@ -9,6 +9,7 @@ publish = false
 macos-sandbox = ["v8/v8_enable_sandbox"]
 
 [dependencies]
+pm-environment = { path = "../environment" }
 pm-perf = { path = "../../../../engine/crates/pm-perf" }
 pm-memory = { path = "../../../../engine/crates/pm-memory" }
 v8 = "=152.2.0"
