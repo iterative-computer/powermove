@@ -1154,7 +1154,7 @@ pub fn layer_menu(published: &Published, pressed: &str, time: f64, can_paste: bo
             ],
         ));
     }
-    if every(&|l| matches!(l.kind.as_str(), "video" | "image")) {
+    if pm_shell::menu::is_here("cutOutSubject") && every(&|l| matches!(l.kind.as_str(), "video" | "image")) {
         rows.push(plain("Cut Out Subject", "cutOutSubject"));
     }
     if facts.selected.len() == 2 {

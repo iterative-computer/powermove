@@ -569,7 +569,8 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     desk.select(&["v"]);
     let video = labels(&menu(&desk, "v", 1.));
     // Only pictures have a subject to cut out.
-    assert_eq!(video[8..10], ["Pre-compose…", "Cut Out Subject"]);
+    assert_eq!(video[8], "Pre-compose…");
+    assert_eq!(video[9] == "Cut Out Subject", pm_shell::menu::is_here("cutOutSubject"));
     let off = || crate::layer_commands::disabled(Some(&desk.published()), &desk.layers());
     assert!(!off().contains("cutOutSubject"));
     desk.select(&["v", "a"]);
