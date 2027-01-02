@@ -465,6 +465,17 @@ fn answer(state: &mut Value, method: &str, path: &str, body: &Value) -> Answer {
             Ok(json!({"as": role, "proxiesOnly": false, "project": null, "extensions": state["extensions"], "held": [],
                 "blocked": state["blocked"], "cleared": []}))
         }
+        // This person's own picture: a face, or a photo that is asked for next.
+        ("PUT", ["", "v1", "me", "avatar"]) => {
+            if body["photo"].is_string() {
+                let photo = fresh(state);
+                state["photos"][&photo] = body["photo"].clone();
+                return Ok(json!({"avatar": {"photo": photo}}));
+            }
+            let other = body["shuffle"] == true;
+            Ok(json!({"avatar": if other { avatar("ana") } else { body.clone() }}))
+        }
+        ("GET", ["photos", id]) => Some(state["photos"][*id].clone()).filter(Value::is_string).ok_or((404, "not_found")),
         ("PUT", ["workspaces", _, "blocked", ext, tree]) => {
             state["blocked"].as_array_mut().unwrap().push(json!({"id": ext, "tree": tree, "derived": false}));
             Ok(DONE)
