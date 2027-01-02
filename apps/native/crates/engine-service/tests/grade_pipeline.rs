@@ -22,6 +22,9 @@
 //!   mean 0.00005);
 //! - ProRes 4444 (12-bit Y′CbCr through a lossy codec) against the PNG:
 //!   0.005 at the worst pixel, 0.0006 on average (measured 0.0032, 0.00031);
+//!   away from a Mac, which alone makes ProRes, VP9 (8-bit, a quarter of the
+//!   colour samples): in brightness 0.03 at the worst pixel and 0.0035 on
+//!   average (measured 0.0192, 0.0021), in colour 0.01 on average (0.0065);
 //! - scopes: at most 1 pixel in 200 counted in a different level than the
 //!   same scope of the PNG (measured 1 in 575 at worst, the waveform).
 use pm_engine_service::{jobs::*, *};
@@ -29,7 +32,7 @@ use pm_protocol::{
     clock::{SeekMode, TransportCommand as C},
     color::{OutputColor, Precision, QuickTimeTag},
     common::{FrameRate, PlaybackRate, SessionId, Size, TICKS_PER_SECOND, TickRange, Ticks},
-    priority::{AlphaOutput, ExportFormat, ExportSettings, JobSpec, JobState, ProResProfile},
+    priority::{AlphaOutput, ExportFormat, ExportSettings, JobSpec, JobState, ProResProfile, WebmCodec},
 };
 use serde_json::{Value, json};
 use std::{
@@ -387,40 +390,52 @@ fn a_graded_frame_is_the_same_in_the_viewer_the_cache_the_scopes_and_the_export(
         "the picture spans the range: {spread:?}"
     );
 
-    let mov = dir.path().join("master.mov");
+    // The video file, which off a Mac can't be ProRes.
+    let (name, format, pix, limits) = if cfg!(target_os = "macos") {
+        let profile = ProResProfile::P4444;
+        ("master.mov", ExportFormat::ProRes { profile }, "yuv444p12le", (0.005, 0.0006))
+    } else {
+        let codec = WebmCodec::Vp9;
+        ("master.webm", ExportFormat::Webm { codec }, "yuv420p", (0.03, 0.0035))
+    };
+    let video = dir.path().join(name);
     export(
         &snapshot,
         &media,
-        &mov,
-        ExportFormat::ProRes {
-            profile: ProResProfile::P4444,
-        },
+        &video,
+        format,
         OutputColor::Rec709QuickTime {
             candidate: QuickTimeTag::Cicp1_13_1,
         },
         AlphaOutput::None,
     );
-    // The decoder's own 12-bit Y′CbCr planes (no conversion by FFmpeg), then
+    // The decoder's own Y′CbCr planes (no conversion by FFmpeg), then
     // BT.709 limited range to R′G′B′ here.
     let planes = ffmpeg(
-        &[
-            "-frames:v",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuv444p12le",
-        ],
-        &mov,
-        &dir.path().join("mov.raw"),
+        &["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", pix],
+        &video,
+        &dir.path().join("video.raw"),
     );
     let count = (W * H) as usize;
-    assert_eq!(planes.len(), count * 6);
-    let plane = |n: usize, i: usize| code(&planes[(n * count + i) * 2..]);
-    let prores: Vec<[f64; 3]> = (0..count)
+    let wide = pix.ends_with("12le");
+    // Samples in units of 8-bit codes, and the chroma plane's side.
+    let (sample, half) = if wide { (2, 1) } else { (1, 2) };
+    let side = W as usize / half;
+    let chroma = count / (half * half);
+    assert_eq!(planes.len(), (count + 2 * chroma) * sample);
+    let plane = |i: usize| {
+        if wide {
+            code(&planes[i * 2..]) / 16.
+        } else {
+            f64::from(planes[i])
+        }
+    };
+    let filmed: Vec<[f64; 3]> = (0..count)
         .map(|i| {
-            let y = (plane(0, i) - 256.) / 3504.;
-            let (cb, cr) = ((plane(1, i) - 2048.) / 3584., (plane(2, i) - 2048.) / 3584.);
+            let (x, y) = (i % W as usize / half, i / W as usize / half);
+            let c = count + y * side + x;
+            let y = (plane(i) - 16.) / 219.;
+            let (cb, cr) = ((plane(c) - 128.) / 224., (plane(c + chroma) - 128.) / 224.);
             [
                 y + 1.5748 * cr,
                 y - 0.187_324 * cb - 0.468_124 * cr,
@@ -428,10 +443,22 @@ fn a_graded_frame_is_the_same_in_the_viewer_the_cache_the_scopes_and_the_export(
             ]
         })
         .collect();
-    let (worst, mean) = difference(&prores, &exported);
+    let (mut worst, mut mean) = difference(&filmed, &exported);
+    if !wide {
+        // A quarter of the colour samples can't follow an edge: pixel by
+        // pixel it is the brightness that has to agree.
+        let luma = |frame: &[[f64; 3]]| -> Vec<[f64; 3]> {
+            let y = |p: &[f64; 3]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+            frame.iter().map(|p| [y(p); 3]).collect()
+        };
+        eprintln!("{name} vs PNG, in colour: worst {worst:.5}, mean {mean:.6}");
+        assert!(mean < 0.01, "{name} against the 16-bit PNG, in colour: mean {mean:.6}");
+        (worst, mean) = difference(&luma(&filmed), &luma(&exported));
+    }
+    eprintln!("{name} vs PNG: worst {worst:.5}, mean {mean:.6}");
     assert!(
-        worst < 0.005 && mean < 0.0006,
-        "ProRes 4444 against the 16-bit PNG: worst {worst:.5}, mean {mean:.6}"
+        worst < limits.0 && mean < limits.1,
+        "{name} against the 16-bit PNG: worst {worst:.5}, mean {mean:.6}"
     );
 
     // The viewer, paused then playing, at full quality.
@@ -647,8 +674,10 @@ fn a_graded_frame_is_the_same_in_the_viewer_the_cache_the_scopes_and_the_export(
         std::thread::sleep(Duration::from_millis(5));
     };
     let (worst, mean) = difference(&presented, &paused);
+    // A Vulkan card may round a half float either way, here and there.
+    let rounding = if cfg!(target_os = "macos") { 1e-4 } else { 5e-4 };
     assert!(
-        worst < 1e-4,
+        worst < rounding && mean < 1e-6,
         "cached playback against the paused viewer: worst {worst:e}, mean {mean:e}"
     );
     let (worst, mean) = difference(&presented, &exported);
@@ -1002,7 +1031,7 @@ fn a_v1_project_reads_its_video_the_same_from_the_library_and_from_its_file() {
 }
 
 /// A proxy really made from `original` by the app's generator (ProRes Proxy
-/// at full size).
+/// at full size, and where that isn't made the HEVC or H.264 in its place).
 fn proxy_of(dir: &Path, original: &Path) -> PathBuf {
     use pm_protocol::priority::{ProxyFormat, ProxySize};
     let codecs = PathBuf::from(std::env::var_os("PM_FFMPEG_DIR").unwrap()).join("bin");

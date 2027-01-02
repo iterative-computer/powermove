@@ -180,17 +180,15 @@ fn run(fonts: RenderFonts) {
     );
     // The compat page measures with the engine's own faces for the families
     // it has; a family this Mac lacks is left to the page's standard font, as
-    // today's DOM resolved it. Another system needn't have any of the three.
-    if cfg!(not(target_os = "macos")) {
-        return;
-    }
+    // today's DOM resolved it.
+    let has = if cfg!(target_os = "macos") { ["Helvetica", "system-ui"] } else { ["Inter", "Noto Sans"] };
     let faces = text_host::page_faces(&FontsFor::Job(None), &[
-        ("Helvetica".into(), 400, false),
+        (has[0].into(), 400, false),
         ("No Such Family Q".into(), 400, false),
-        ("system-ui".into(), 400, false),
+        (has[1].into(), 400, false),
     ]);
     let families: Vec<&str> = faces.iter().map(|f| f.family.as_str()).collect();
-    assert_eq!(families, ["Helvetica", "system-ui"]);
+    assert_eq!(families, has);
     assert!(faces.iter().all(|f| f.bytes.len() > 1000));
     assert_ne!(faces[0].bytes, faces[1].bytes);
 }

@@ -173,7 +173,8 @@ fn provider_ids_layers_progress_and_resource_invalidation() {
             live.layers[0].texture.width(),
             live.layers[0].texture.height()
         ),
-        (64, 48)
+        // MetalFX draws it at full size again; without one it stays at half.
+        if cfg!(all(feature = "metalfx", target_os = "macos")) { (64, 48) } else { (32, 24) }
     );
     assert_eq!(live.samples, 1);
     assert_eq!(
