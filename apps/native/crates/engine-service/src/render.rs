@@ -1283,6 +1283,11 @@ impl Engine {
         self.media_seen.clear();
         self.compat_document = None;
         self.resources = Arc::default();
+        // The renderer gave up the effects and programs made for the document:
+        // the same one opened again needs them again.
+        self.effects_for = None;
+        self.effects_edition = None;
+        self.prewarm_key = None;
         self.studio_content = None;
         #[cfg(feature = "kernel")]
         {
@@ -4243,6 +4248,11 @@ mod lifetime_tests {
         engine.drag_frame = false;
         engine.sync_studio(&at(5), t).unwrap();
         assert_eq!(engine.effects_registered, 2, "the release registers again");
+        // Closing a document takes its effects out of the renderer: opened
+        // again as it was, it would draw without them.
+        engine.release_project_memory();
+        engine.sync_studio(&at(5), t).unwrap();
+        assert_eq!(engine.effects_registered, 3, "so does opening it again");
     }
     /// The settling renderer's caches are held to its part of the engine's
     /// grant and counted with the engine's (its own decode service too); a
