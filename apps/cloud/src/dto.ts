@@ -2,7 +2,7 @@ import { eq, getTableColumns, inArray } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { publishers as publishersTable, repos as reposTable, releases as releasesTable } from './db/schema';
 import type { Db } from './db/client';
-import type { ExtensionDetailDto, LineageDto, ListingDto, ReleaseDto } from '@powermove/registry/wire';
+import type { ExtensionDetailDto, LineageDto, ListingDto, PublisherDto, ReleaseDto } from '@powermove/registry/wire';
 import type { InferSelectModel } from 'drizzle-orm';
 import type { extensions, publishers, repos, releases } from './db/schema';
 import type { ExtensionManifest } from '@powermove/registry/manifest';
@@ -20,9 +20,15 @@ export const latestColumns = {
   treeSha: releasesTable.treeSha, tarSha256: releasesTable.tarSha256,
 };
 type Latest = Pick<Release, 'id' | 'version' | 'publishedAt' | 'apiVersion' | 'sizeBytes' | 'yankedAt' | 'permissions'>;
+export function toPublisher(owner: Owner): PublisherDto {
+  return {
+    id: owner.id, handle: owner.handle, tombstoned: owner.tombstonedAt !== null, verified: owner.verifiedAt !== null,
+    name: owner.name, avatarUrl: owner.avatarKey && `/v1/store/icons/${owner.avatarKey}`,
+  };
+}
 export function toListing(repo: Repo, extension: Extension, owner: Owner, latest: Latest | null, lineage: LineageDto | null = null): ListingDto {
   return {
-    repoId: repo.id, owner: { id: owner.id, handle: owner.handle, tombstoned: owner.tombstonedAt !== null, verified: owner.verifiedAt !== null }, slug: repo.slug,
+    repoId: repo.id, owner: toPublisher(owner), slug: repo.slug,
     name: extension.name, tagline: extension.tagline, category: extension.category as ListingDto['category'],
     iconUrl: extension.iconKey ? `/v1/store/icons/${extension.iconKey}` : null, visibility: repo.visibility,
     latest: latest ? { id: latest.id, version: latest.version, publishedAt: latest.publishedAt.toISOString(), apiVersion: latest.apiVersion, sizeBytes: latest.sizeBytes, yankedAt: latest.yankedAt?.toISOString() ?? null } : null,

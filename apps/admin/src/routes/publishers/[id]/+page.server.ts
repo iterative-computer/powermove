@@ -15,6 +15,15 @@ export const load: PageServerLoad = async (event) => {
 };
 
 export const actions: Actions = {
+  clear: async (event) => {
+    requireAdmin(event.locals);
+    try {
+      await cloud(event, `/v1/admin/publishers/${encodeURIComponent(event.params.id)}/profile`, { method: 'DELETE', schema: Admin.ClearProfile.Res });
+    } catch (e) {
+      const { status, message } = problem(e);
+      return fail(status, { message });
+    }
+  },
   verified: async (event) => {
     requireAdmin(event.locals);
     const verified = (await event.request.formData()).get('verified') === 'true';

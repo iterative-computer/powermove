@@ -426,31 +426,37 @@ pub fn includes_text(contributes: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+/// The calendar day an ISO 8601 time starts with.
+fn iso_day(iso: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = iso.get(..10)?.split('-');
+    let year = parts.next()?.parse().ok()?;
+    let month = parts
+        .next()?
+        .parse()
+        .ok()
+        .filter(|m| (1..=12).contains(m))?;
+    let day = parts
+        .next()?
+        .parse()
+        .ok()
+        .filter(|d| (1..=31).contains(d))?;
+    Some((year, month, day))
+}
+/// `Sep 2026`.
+pub fn month_year(iso: &str) -> Option<String> {
+    let (year, month, _) = iso_day(iso)?;
+    Some(format!("{} {year}", MONTHS[month as usize - 1]))
+}
 /// "Today", "Yesterday", "3 days ago", then "Sep 19" (and the year once it
 /// isn't this one), from an ISO date against `today` (`(year, month, day)`).
 pub fn relative_date(iso: &str, today: (i32, u32, u32)) -> String {
-    let parse = |s: &str| -> Option<(i32, u32, u32)> {
-        let mut parts = s.get(..10)?.split('-');
-        let year = parts.next()?.parse().ok()?;
-        let month = parts
-            .next()?
-            .parse()
-            .ok()
-            .filter(|m| (1..=12).contains(m))?;
-        let day = parts
-            .next()?
-            .parse()
-            .ok()
-            .filter(|d| (1..=31).contains(d))?;
-        Some((year, month, day))
-    };
-    let Some(then) = parse(iso) else {
+    let Some(then) = iso_day(iso) else {
         return String::new();
     };
     let days = civil_days(today) - civil_days(then);
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     match days {
         ..=0 => "Today".into(),
         1 => "Yesterday".into(),
@@ -515,6 +521,10 @@ pub struct Listing {
     pub repo_id: String,
     pub handle: String,
     pub verified: bool,
+    /// Its maker's public name, when they gave one.
+    pub owner_name: Option<String>,
+    /// Its maker's picture, admitted as `icon_url` is.
+    pub avatar_url: Option<String>,
     pub slug: String,
     pub name: String,
     pub tagline: String,
@@ -534,6 +544,7 @@ pub struct Listing {
 impl Listing {
     pub fn from_value(value: &Value) -> Option<Self> {
         let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        let owned = |path: &str| value.pointer(path).and_then(Value::as_str).map(str::to_owned);
         let latest_obj = value.get("latest").filter(|l| !l.is_null());
         let latest = latest_obj.and_then(|l| {
             Some((
@@ -553,6 +564,8 @@ impl Listing {
             repo_id: text("repoId")?,
             handle: value.pointer("/owner/handle")?.as_str()?.to_owned(),
             verified: value.pointer("/owner/verified") == Some(&Value::Bool(true)),
+            owner_name: owned("/owner/name"),
+            avatar_url: owned("/owner/avatarUrl"),
             slug: text("slug")?,
             name: text("name").unwrap_or_default(),
             tagline: text("tagline").unwrap_or_default(),
@@ -582,6 +595,97 @@ impl Listing {
     /// `publisher/slug`, the Store coordinate.
     pub fn coordinate(&self) -> String {
         format!("{}/{}", self.handle, self.slug)
+    }
+}
+/// A person's public profile. What they never wrote is `None`: nothing is
+/// taken from the account they sign in with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Profile {
+    pub handle: String,
+    pub verified: bool,
+    pub name: Option<String>,
+    pub bio: Option<String>,
+    /// An `https` page of theirs.
+    pub link: Option<String>,
+    pub avatar_url: Option<String>,
+    /// When they took their handle (ISO 8601).
+    pub joined: String,
+    /// The extensions they share, most installed first.
+    pub listings: Vec<Listing>,
+    /// The newest releases of those extensions, newest first.
+    pub releases: Vec<Released>,
+}
+/// One release on a profile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Released {
+    pub repo_id: String,
+    pub version: String,
+    pub notes: Option<String>,
+    pub published_at: String,
+}
+impl Profile {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        Some(Self {
+            handle: text("handle")?,
+            verified: value.get("verified") == Some(&Value::Bool(true)),
+            name: text("name"),
+            bio: text("bio"),
+            link: text("link").filter(|link| link.starts_with("https://")),
+            avatar_url: text("avatarUrl"),
+            joined: text("joinedAt").unwrap_or_default(),
+            listings: value
+                .get("items")?
+                .as_array()?
+                .iter()
+                .filter_map(Listing::from_value)
+                .collect(),
+            releases: value
+                .get("releases")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|release| {
+                    let text = |key: &str| Some(release.get(key)?.as_str()?.trim().to_owned());
+                    Some(Released {
+                        repo_id: text("repoId")?,
+                        version: text("version")?,
+                        notes: text("notes").filter(|notes| !notes.is_empty()),
+                        published_at: text("publishedAt")?,
+                    })
+                })
+                .collect(),
+        })
+    }
+    /// What the page is titled: their name, else their handle.
+    pub fn title(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.handle)
+    }
+    /// How often their extensions were installed, together.
+    pub fn installs(&self) -> u64 {
+        self.listings.iter().map(|l| l.install_count).sum()
+    }
+}
+/// A page's address as people read it: no scheme, no `www.`, no last slash.
+pub fn shown_link(link: &str) -> &str {
+    let link = link.strip_prefix("https://").unwrap_or(link);
+    let link = link.strip_prefix("www.").unwrap_or(link);
+    link.strip_suffix('/').unwrap_or(link)
+}
+/// The `https` address someone means by what they typed: a bare
+/// `name.com` gets its scheme; empty stays empty.
+pub fn typed_link(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() || text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("https://{text}")
     }
 }
 fn strings(value: Option<&Value>) -> Vec<String> {
