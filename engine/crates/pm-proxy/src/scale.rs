@@ -20,6 +20,7 @@ pub(crate) enum Codes<'a> {
 /// The pixel format the encoder takes for a recipe.
 pub(crate) fn encoder_format(recipe: &ProxyRecipe) -> &'static str {
     match recipe.codec() {
+        "h264" => "yuv420p",
         "prores_4444" => "ayuv64le",
         "hevc_10" | "hevc_small" => "p010le",
         _ => "p216le",
@@ -35,6 +36,7 @@ pub(crate) fn filter(recipe: &ProxyRecipe, codes: &Codes<'_>) -> String {
         "ayuv64le" if alpha => "yuva444p16le",
         "ayuv64le" => "yuv444p16le",
         "p010le" => "yuv422p10le",
+        "yuv420p" => "yuv422p",
         _ => "yuv422p16le",
     };
     let (before, read) = match codes {

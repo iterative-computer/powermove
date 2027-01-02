@@ -1,10 +1,9 @@
 //! Pro media control (plan section 1): proxy and optimized media made on a
-//! worker into this Mac's media storage, their Background Tasks, and what
+//! worker into local media storage, their Background Tasks, and what
 //! the viewer and the Project panel learn from them.
 //!
-//! - Generation is `pm_proxy::generate`: validated, content-addressed
-//!   transcodes (proxies at Settings › Media's size and format; optimized
-//!   media as full-size ProRes 422 HQ, 4444 for alpha or deep sources).
+//! - Generation goes through `pm_proxy`: validated, content-addressed
+//!   transcodes at the requested size, full size for optimized media.
 //! - Renditions are keyed by content identity (a media-cache object's name,
 //!   or the BLAKE3 of a linked file, hashed once per file state), so
 //!   byte-identical originals share them and an offline original keeps its
@@ -159,7 +158,11 @@ impl Preferences {
             (
                 "media.proxySize",
                 "Proxy Size",
-                "Automatic is half the original's height, never below 540p.",
+                if cfg!(target_os = "linux") {
+                    "Automatic fits within HD. Without a video encoder on the graphics card, proxies are 8-bit H.264, up to 1080p."
+                } else {
+                    "Automatic is half the original's height, never below 540p."
+                },
                 v(&self.size),
                 vec![
                     (serde_json::json!("automatic"), "Automatic"),
@@ -170,6 +173,7 @@ impl Preferences {
                     (serde_json::json!("p720"), "720p"),
                 ],
             ),
+            #[cfg(not(target_os = "linux"))]
             (
                 "media.proxyFormat",
                 "Proxy Format",
@@ -619,6 +623,10 @@ struct State {
     /// Runtime facts, independent of the saved project and user proxy intent.
     preview_checked: HashSet<String>,
     preview_large: HashSet<String>,
+    /// Only sources for which hardware already declined and the processor
+    /// encoder was unavailable. Other clips still get to try the card.
+    #[cfg(target_os = "linux")]
+    preview_deferred: HashSet<String>,
     /// Contents whose generated movie renditions from before the proxy
     /// recipe that tags colour were checked this run ([`earlier_recipe`]).
     recipe_checked: HashSet<String>,
@@ -1150,6 +1158,61 @@ impl Inner {
         {
             *io = Some(tx);
         }
+    }
+
+    /// A preview is optional. Leave the original playing without a
+    /// failed task when the processor encoder cannot be installed.
+    #[cfg(target_os = "linux")]
+    fn defer_preview(&self, ticket: Ticket, content: &str) {
+        let mut tasks = self.tasks.lock().unwrap();
+        if tasks.worker_state(ticket) != Ok(TaskState::Running) {
+            return;
+        }
+        let _ = tasks.cancel(ticket.id);
+        let _ = tasks.settle_control(ticket);
+        let _ = tasks.retire(ticket.id);
+        let mut state = self.state.lock().unwrap();
+        state.jobs.remove(&ticket.id);
+        state.preview_deferred.insert(content.to_owned());
+    }
+
+    fn generate_video(
+        &self,
+        request: pm_proxy::GenerationRequest<'_>,
+        _preview: Option<(Ticket, &str)>,
+    ) -> Result<pm_proxy::GeneratedProxy, pm_proxy::ProxyError> {
+        #[cfg(target_os = "linux")]
+        {
+            let cancel = request.control.cancel;
+            let pause = request.control.on_pause;
+            let library = || {
+                let file = pm_builtins::delivery::openh264::for_proxy(
+                    &self.profile,
+                    _preview.is_some(),
+                    cancel,
+                    &|n| pause(Some(pm_proxy::PauseReason::GettingOpenH264(n))),
+                );
+                pause(None);
+                file.map_err(|e| {
+                    if cancel.load(Ordering::Relaxed) {
+                        pm_proxy::ProxyError::Cancelled
+                    } else if let Some((ticket, content)) = _preview {
+                        self.defer_preview(ticket, content);
+                        pm_proxy::ProxyError::Cancelled
+                    } else {
+                        pm_proxy::ProxyError::InvalidMedia(e.to_string())
+                    }
+                })
+            };
+            pm_proxy::generate_with_encoders(
+                request,
+                pm_export::movie::next_for_copy,
+                // Tests use the test machine's codecs and never download.
+                if cfg!(test) { None } else { Some(&library) },
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        pm_proxy::generate(request)
     }
 
     fn preferences(&self) -> Preferences {
@@ -1752,22 +1815,26 @@ impl Inner {
                 let _ = tx.send(());
             }
         };
-        let generated = pm_proxy::generate(pm_proxy::GenerationRequest {
-            source: &source,
-            source_hash: &hash,
-            format,
-            size,
-            ffmpeg: &ffmpeg,
-            ffprobe: &ffprobe,
-            store: &store,
-            control: pm_proxy::GenerationControl {
-                cancel: &stop,
-                pause: &pause,
-                on_pause: &on_pause,
-                on_progress: &on_progress,
-            },
-        })
-        .map_err(|e| failure(classify(&e), reason(&e)))?;
+        let generated = self
+            .generate_video(
+                pm_proxy::GenerationRequest {
+                    source: &source,
+                    source_hash: &hash,
+                    format,
+                    size,
+                    ffmpeg: &ffmpeg,
+                    ffprobe: &ffprobe,
+                    store: &store,
+                    control: pm_proxy::GenerationControl {
+                        cancel: &stop,
+                        pause: &pause,
+                        on_pause: &on_pause,
+                        on_progress: &on_progress,
+                    },
+                },
+                automatic.then_some((ticket, &content)),
+            )
+            .map_err(|e| failure(classify(&e), reason(&e)))?;
         // A file changed while encoding is not this rendition's source.
         if Source::of(&source).as_ref() != Some(&before_source) {
             return Err(failure(TaskFailureCode::Unknown, "the source changed"));
@@ -1908,7 +1975,9 @@ impl Inner {
                     .preview_checked
                     .contains(&content);
                 if unchecked {
-                    let large = picture(path).is_some_and(|(w, h, ..)| w > 1920 || h > 1080);
+                    let large = picture_with_alpha(path).is_some_and(|(w, h, _, _, alpha)| {
+                        (w > 1920 || h > 1080) && !(cfg!(target_os = "linux") && alpha)
+                    });
                     let mut state = inner.state.lock().unwrap();
                     state.preview_checked.insert(content.clone());
                     if large {
@@ -1929,7 +1998,15 @@ impl Inner {
                     .and_then(|r| r.proxy.as_ref())
                     .is_some_and(|proxy| state.present.contains(&proxy.path));
                 if state.preview_large.contains(&content) && !original_only && !ready {
+                    #[cfg(target_os = "linux")]
+                    let deferred = state.preview_deferred.contains(&content);
                     drop(state);
+                    #[cfg(target_os = "linux")]
+                    if deferred
+                        && !pm_builtins::delivery::openh264::preview_available(&inner.profile)
+                    {
+                        continue;
+                    }
                     let original = (asset.clone(), "Prepare HD preview".into(), path.clone());
                     if inner.baseline.load(Ordering::Acquire) {
                         previews.push(original);
@@ -2047,6 +2124,8 @@ impl ProMedia {
                     preview_checked: HashSet::new(),
                     recipe_checked: HashSet::new(),
                     preview_large: HashSet::new(),
+                    #[cfg(target_os = "linux")]
+                    preview_deferred: HashSet::new(),
                     watched: HashMap::new(),
                 }),
                 profile,
@@ -2440,7 +2519,7 @@ impl ProMedia {
         };
         let made = match sound {
             true => pm_proxy::generate_sound(request),
-            false => pm_proxy::generate(request).map(Some),
+            false => inner.generate_video(request, None).map(Some),
         };
         Ok(made.map_err(|e| reason(&e))?.map(|made| made.stored.path))
     }
@@ -2557,6 +2636,10 @@ impl ProMedia {
                 state.jobs.get(&id).map_or(Rendition::Proxy, |j| j.kind),
                 *required,
             )),
+            #[cfg(target_os = "linux")]
+            Some((pm_proxy::PauseReason::GettingOpenH264(percent), _)) => {
+                Some(format!("Downloading OpenH264… {percent}%"))
+            }
             Some((pm_proxy::PauseReason::InteractiveWork, _)) => {
                 Some("Waiting while the viewer plays or an export runs".into())
             }
@@ -3380,6 +3463,33 @@ mod tests {
 
     fn clip(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
         let (ffmpeg, _) = ffmpeg().expect("FFmpeg");
+        // The fixtures exercise timing, alpha, PCM and colour tags. Make
+        // them lossless on Linux, where there is no VideoToolbox.
+        #[cfg(target_os = "linux")]
+        let (name, args) = {
+            let mut out = Vec::new();
+            let mut input = args.iter().copied();
+            while let Some(arg) = input.next() {
+                match arg {
+                    "prores_videotoolbox" | "h264_videotoolbox" => out.push("ffv1"),
+                    "-profile:v" => {
+                        input.next();
+                    }
+                    "ayuv64le" => out.push("yuva444p10le"),
+                    "p216le" => out.push("yuv422p10le"),
+                    "nv12" => out.push("yuv420p"),
+                    _ => out.push(arg),
+                }
+            }
+            (
+                if name == "opaque.mp4" {
+                    "opaque.mov"
+                } else {
+                    name
+                },
+                out,
+            )
+        };
         let out = dir.join(name);
         let status = std::process::Command::new(&ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-y"])
@@ -3395,7 +3505,10 @@ mod tests {
     /// An image sequence read in place larger than HD gets its automatic
     /// HD preview, made from its own files, which Automatic mode plays.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn a_large_image_sequence_gets_its_hd_preview_from_its_files() {
         let Some((ffmpeg, _)) = ffmpeg() else {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -3595,7 +3708,10 @@ mod tests {
     /// proxy of the earlier frames is withdrawn from the catalog the viewer
     /// and draft exports read, and a new proxy is made from the new frames.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn an_open_project_follows_a_sequence_rendered_again() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -3692,7 +3808,10 @@ mod tests {
     /// again from the frames when the project identifies its media, and a
     /// proxy the person attached is left as it is.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn a_sequence_proxy_an_earlier_build_made_is_made_again() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -3820,7 +3939,10 @@ mod tests {
     /// original's codes, reads right as its original reads, and is kept; a
     /// proxy the person attached is never touched.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn a_movie_proxy_an_earlier_recipe_made_of_rgb_footage_is_made_again() {
         let Some((ffmpeg, _)) = ffmpeg() else {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -3947,7 +4069,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn a_sequence_takes_a_proxy_of_its_frames_at_its_rate() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -4019,7 +4144,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn attach_checks_alpha_audio_start_and_colour() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -4169,7 +4297,10 @@ mod tests {
     /// and reaches the catalog; after a location change the next task
     /// writes into the new location.
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn created_proxies_reach_the_catalog_and_follow_the_location() {
         if ffmpeg().is_none() {
             eprintln!("NOT RUN: no FFmpeg pair (PM_FFMPEG_DIR/bin)");
@@ -4335,7 +4466,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "Linux cannot make ProRes proxies or optimized media with VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn cold_open_queues_without_competing_with_the_first_frame() {
         let (dir, media) = service();
         media
@@ -4409,7 +4543,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn two_workers_keep_independent_pause_and_cancel_state() {
         if ffmpeg().is_none() {
             return;
@@ -4525,7 +4662,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(target_os = "macos"), ignore = "its video is encoded by VideoToolbox")]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux")),
+        ignore = "needs a movie encoder"
+    )]
     fn reopening_identified_media_creates_its_missing_hd_preview() {
         pm_proxy::set_test_disk_reserve(Some(1 << 30));
         let (_dir, media) = service();
@@ -4573,6 +4713,46 @@ mod tests {
         reopened.decorate("existing", &mut catalog, &["a".into()]);
         assert!(catalog.proxies.contains_key("a"));
         assert!(catalog.automatic_proxies.contains("a"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_encoder_leaves_no_failed_preview_or_repeated_jobs() {
+        use pm_builtins::delivery::openh264;
+        let (_dir, media) = service();
+        let inner = &media.inner;
+        inner.first_frame_ready.store(false, Ordering::Release);
+        openh264::set_enabled(&inner.profile, false).unwrap();
+        let originals = [
+            ("a", media.objects().join("a.mov")),
+            ("b", media.objects().join("b.mov")),
+        ];
+        for (asset, path) in &originals {
+            std::fs::write(path, asset).unwrap();
+            let content = inner.content_of(path, &AtomicBool::new(false)).unwrap();
+            let mut state = inner.state.lock().unwrap();
+            state.preview_checked.insert(content.clone());
+            state.preview_large.insert(content);
+        }
+        let clips = [
+            ("a", originals[0].1.as_path()),
+            ("b", originals[1].1.as_path()),
+        ];
+        identify(&media, "p", &clips);
+        for _ in 0..2 {
+            let ticket = inner.tasks.lock().unwrap().start_next().unwrap();
+            let path = inner.state.lock().unwrap().jobs[&ticket.id].source.clone();
+            let content = inner.content_of(&path, &AtomicBool::new(false)).unwrap();
+            inner.defer_preview(ticket, &content);
+        }
+        for _ in 0..3 {
+            identify(&media, "p", &clips);
+            assert!(inner.tasks.lock().unwrap().all().is_empty());
+            assert!(inner.state.lock().unwrap().jobs.is_empty());
+        }
+        openh264::set_enabled(&inner.profile, true).unwrap();
+        identify(&media, "p", &clips);
+        assert_eq!(inner.tasks.lock().unwrap().all().len(), 2);
     }
 
     #[test]

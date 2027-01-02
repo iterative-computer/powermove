@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -90,16 +91,25 @@ def check_version(version, latest):
         raise ValueError(f"Version {version} must be newer than {latest}")
 
 
-def verify_app(plist, version, repo, key):
+def verify_app(plist, version, repo, key, feed="appcast.xml"):
     expected = {
         "CFBundleShortVersionString": version,
         "CFBundleVersion": version,
-        "SUFeedURL": f"https://github.com/{repo}/releases/latest/download/appcast.xml",
+        "SUFeedURL": f"https://github.com/{repo}/releases/latest/download/{feed}",
         "SUPublicEDKey": key,
     }
     for name, value in expected.items():
         if not value or plist.get(name) != value:
             raise ValueError(f"Release app has unexpected {name}")
+
+
+def verify_linux(archive, version, repo, key):
+    """The Linux package says the same about itself, and asks its own feed."""
+    with tarfile.open(archive, "r:xz") as package:
+        info = json.load(package.extractfile("Powermove/share/powermove/info.json"))
+    if info.get("CFBundleIdentifier") != "com.zellzoi.powermove":
+        raise ValueError("Linux package was made without --release")
+    verify_app(dict(info, CFBundleVersion=version), version, repo, key, "appcast-linux.xml")
 
 
 def main(mode):
@@ -122,6 +132,11 @@ def main(mode):
         plist = temp / "out/Powermove.app/Contents/Info.plist"
         verify_app(plistlib.loads(plist.read_bytes()), os.environ["PM_RELEASE_VERSION"],
                    repo, os.environ["PM_SPARKLE_PUBLIC_KEY"])
+        return
+    if mode == "verify-linux":
+        version = os.environ["PM_RELEASE_VERSION"]
+        verify_linux(temp / f"linux/Powermove-{version}-linux-x86_64.tar.xz", version, repo,
+                     os.environ["PM_SPARKLE_PUBLIC_KEY"])
         return
     if mode == "prebuild":
         item = prebuild(repo, branch, sha)

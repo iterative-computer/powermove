@@ -36,6 +36,8 @@ Powermove updates itself with Sparkle, a standard Mac updater.
 
 To check now, choose Powermove › Check for Updates….
 
+On Linux, Powermove downloads a new version by itself, checks its signature and puts it in place when you quit. Turn that off with Settings › General › Download Updates Automatically, and it asks you first. If Powermove's folder isn't yours to change, for example because your system's package manager installed it, Check for Updates… tells you about a new version and opens the releases page.
+
 Powermove › What's New… shows what's new in Powermove 2, with a link to the release notes for each version on GitHub.
 
 ## Which version do I have?

@@ -18,7 +18,7 @@ use pm_protocol::color::{AlphaMode, Primaries, Transfer, may_unpremultiply};
 use serde_json::Value;
 use tempfile::{NamedTempFile, TempDir};
 
-use crate::generate::{GeneratedProxy, GenerationControl, GenerationRequest, PauseReason};
+use crate::generate::{GeneratedProxy, GenerationControl, GenerationRequest, PauseReason, Prepare};
 use crate::{ProxyError, ProxyRecipe, Result, estimated_output_bytes};
 
 const MAX_MANIFEST_BYTES: u64 = 32 << 20;
@@ -678,12 +678,13 @@ fn wait_for_disk(
 fn transcode(
     request: &GenerationRequest<'_>,
     manifest: &SequenceManifest,
-    recipe: &ProxyRecipe,
+    recipe: &mut ProxyRecipe,
     color: SequenceColor,
     frames: SequenceFrames,
     destination: &Path,
     staged: &TempDir,
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
+    prepare: Option<&Prepare<'_>>,
 ) -> Result<()> {
     let source_ext = manifest.frames[0]
         .path
@@ -742,15 +743,19 @@ fn transcode(
         "-frames:v",
         &manifest.frames.len().to_string(),
         "-an",
-        "-vf",
-        &scale,
         "-fps_mode",
         "passthrough",
         "-enc_time_base",
         "demux",
+    ]);
+    #[cfg(not(target_os = "linux"))]
+    command.args([
+        "-vf",
+        &scale,
         "-pix_fmt",
         crate::scale::encoder_format(recipe),
     ]);
+    #[cfg(not(target_os = "linux"))]
     match recipe.codec() {
         "prores_4444" => {
             command.args([
@@ -808,7 +813,7 @@ fn transcode(
             let fps = f64::from(manifest.rate.num) / f64::from(manifest.rate.den);
             command.args(["-c:v", "hevc_videotoolbox", "-allow_sw", "1"]);
             command.args(["-profile:v", "main10", "-tag:v", "hvc1"]);
-            command.args(["-b:v", &recipe.small_rate(fps)]);
+            command.args(["-b:v", &recipe.small_rate(fps).to_string()]);
         }
         _ => {
             return Err(ProxyError::InvalidMedia(
@@ -832,16 +837,29 @@ fn transcode(
         .arg("-metadata")
         .arg(format!("{SEQUENCE_FRAMES_TAG}={}", frames.tag()));
     command.args(["-movflags", "+use_metadata_tags+write_colr", "-f", "mov"]);
-    command.arg(destination);
-    crate::generate::run_encoder(
-        request,
-        command,
-        destination,
-        estimated_output_bytes(recipe, manifest.frames.len() as u64),
-        disk_space,
-        None,
-        None,
-    )
+    let estimated = estimated_output_bytes(recipe, manifest.frames.len() as u64);
+    #[cfg(target_os = "linux")]
+    return crate::linux::Video {
+        recipe,
+        scale: &scale,
+        fps: f64::from(manifest.rate.num) / f64::from(manifest.rate.den),
+        prepare,
+    }
+    .run(request, command, destination, estimated, disk_space, None);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = prepare;
+        command.arg(destination);
+        crate::generate::run_encoder(
+            request,
+            command,
+            destination,
+            estimated,
+            disk_space,
+            None,
+            None,
+        )
+    }
 }
 
 fn probe(ffprobe: &Path, path: &Path) -> Result<Value> {
@@ -876,6 +894,7 @@ fn validate(
     let stream = &streams[0];
     let (primaries, transfer, matrix) = color.tags();
     let expected_tag = match recipe.codec() {
+        "h264" => "avc1",
         "prores_4444" => "ap4h",
         "prores_proxy" => "apco",
         "prores_lt" => "apcs",
@@ -902,8 +921,8 @@ fn validate(
         .video
         .as_ref()
         .ok_or_else(|| ProxyError::Validation("sequence proxy video probe missing".into()))?;
-    if video.codec.bit_depth < recipe.source_depth.min(10)
-        || (recipe.source_depth > 10 && !recipe.is_small() && video.codec.bit_depth < 12)
+    crate::generate::check_keyframes(recipe, video)?;
+    if video.codec.bit_depth < recipe.required_depth()
         || (recipe.source_has_alpha && video.alpha.is_none())
     {
         return Err(ProxyError::Validation(
@@ -938,6 +957,7 @@ pub(crate) fn generate_sequence(
     disk_space: &dyn Fn(&Path) -> Result<(u64, u64)>,
     manifest: SequenceManifest,
     hashed: bool,
+    prepare: Option<&Prepare<'_>>,
 ) -> Result<GeneratedProxy> {
     let hash = manifest.content_hash()?;
     if hash != request.source_hash.to_ascii_lowercase() {
@@ -957,20 +977,12 @@ pub(crate) fn generate_sequence(
         color,
         frames,
     } = frame_facts(&manifest, &request.control)?;
-    let recipe = ProxyRecipe {
+    let mut recipe = ProxyRecipe {
         sequence: Some(crate::store::SEQUENCE_PIPELINE),
         ..ProxyRecipe::new(request.format, request.size, width, height, depth, alpha)?
     };
-    match request.store.lookup(&hash, &recipe) {
-        Ok(Some(stored)) => {
-            return Ok(GeneratedProxy {
-                stored,
-                reused: true,
-            });
-        }
-        Err(ProxyError::CorruptStore(_)) => request.store.remove(&hash, &recipe)?,
-        Ok(None) => (),
-        Err(error) => return Err(error),
+    if let Some(hit) = crate::generate::cached(&request, &recipe)? {
+        return Ok(hit);
     }
     wait_for_disk(
         &request,
@@ -984,12 +996,13 @@ pub(crate) fn generate_sequence(
     transcode(
         &request,
         &manifest,
-        &recipe,
+        &mut recipe,
         color,
         frames,
         destination.path(),
         &staged,
         disk_space,
+        prepare,
     )?;
     verify_frames(&manifest, &request.control)?;
     validate(

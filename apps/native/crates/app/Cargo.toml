@@ -158,6 +158,7 @@ futures-lite = "2"
 pollster = "0.4"
 md-5 = "0.10"
 gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
+pm-updater = { path = "../updater" }
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
