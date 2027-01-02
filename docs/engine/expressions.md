@@ -129,8 +129,9 @@ engine matches Apple silicon on every target.
 
 The fallback `pow` (wasm32 without `js-pow`) handles every C99 Annex F special
 case itself; pxfm 0.1.30's `f_pow` gets `pow(NaN, 0)`, negative zero and
-negative infinite bases with non-integer exponents wrong, and rounds some
-subnormal results wrongly (`pow(2, -1075)` is 5e-324, not 0). It agrees with
+negative infinite bases with non-integer exponents wrong, and results below
+2^-1022 too (`pow(10, -323.4)` is 5e-309, not 5e-324), which are made from two
+normal ones instead. It agrees with
 macOS's `pow` on 399,652 of 400,000 sampled inputs. `pm-wasm` should enable
 `js-pow` and provide `{ pm_expr: { pow: Math.pow } }` when instantiating.
 
