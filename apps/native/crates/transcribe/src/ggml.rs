@@ -38,9 +38,13 @@ pub(crate) struct Init {
 const _: () = assert!(size_of::<Init>() == 24 && std::mem::offset_of!(Init, no_alloc) == 16);
 
 macro_rules! api {
-    ($($name:ident ($($arg:ty),*) $(-> $result:ty)?;)+) => {
+    (
+        subject { $($own:ident ($($own_arg:ty),*) -> $own_result:ty;)+ }
+        $($name:ident ($($arg:ty),*) $(-> $result:ty)?;)+
+    ) => {
         pub(crate) struct Api {
             $(pub $name: unsafe extern "C" fn($($arg),*) $(-> $result)?,)+
+            $(#[cfg(not(target_os = "macos"))] pub $own: unsafe extern "C" fn($($own_arg),*) -> $own_result,)+
             device_by_type: unsafe extern "C" fn(i32)->Handle,
             /// Our own addition to ggml (`transcribe.patch`): not in every runtime.
             #[cfg(not(target_os = "macos"))]
@@ -62,6 +66,7 @@ macro_rules! api {
                 unsafe {
                     let api=Self{
                         $($name:*base.get(concat!("ggml_",stringify!($name)).as_bytes()).map_err(|e|e.to_string())?,)+
+                        $(#[cfg(not(target_os = "macos"))] $own:*base.get(concat!("ggml_",stringify!($own)).as_bytes()).map_err(|e|e.to_string())?,)+
                         device_by_type:*registry.get(b"ggml_backend_dev_by_type").map_err(|e|e.to_string())?,
                         #[cfg(not(target_os = "macos"))]
                         conv_2d_deform:base.get(b"ggml_conv_2d_deform").ok().map(|f|*f),
@@ -77,6 +82,21 @@ macro_rules! api {
     }
 }
 api! {
+    // What only the network that finds subjects takes.
+    subject {
+        cast(Handle,Handle,i32)->Handle;
+        reshape_4d(Handle,Handle,i64,i64,i64,i64)->Handle;
+        repeat_4d(Handle,Handle,i64,i64,i64,i64)->Handle;
+        concat(Handle,Handle,Handle,i32)->Handle;
+        get_rows(Handle,Handle,Handle)->Handle;
+        roll(Handle,Handle,i32,i32,i32,i32)->Handle;
+        mean(Handle,Handle)->Handle;
+        relu(Handle,Handle)->Handle;
+        sigmoid(Handle,Handle)->Handle;
+        flash_attn_ext(Handle,Handle,Handle,Handle,Handle,f32,f32,f32)->Handle;
+        conv_2d_direct(Handle,Handle,Handle,i32,i32,i32,i32,i32,i32)->Handle;
+        interpolate(Handle,Handle,i64,i64,i64,i64,u32)->Handle;
+    }
     tensor_overhead()->usize;
     init(Init)->Handle;
     free(Handle);
@@ -107,29 +127,17 @@ api! {
     cont(Handle,Handle)->Handle;
     cont_2d(Handle,Handle,i64,i64)->Handle;
     cont_3d(Handle,Handle,i64,i64,i64)->Handle;
-    cast(Handle,Handle,i32)->Handle;
     transpose(Handle,Handle)->Handle;
     permute(Handle,Handle,i32,i32,i32,i32)->Handle;
     scale(Handle,Handle,f32)->Handle;
     reshape_3d(Handle,Handle,i64,i64,i64)->Handle;
-    reshape_4d(Handle,Handle,i64,i64,i64,i64)->Handle;
-    repeat_4d(Handle,Handle,i64,i64,i64,i64)->Handle;
-    concat(Handle,Handle,Handle,i32)->Handle;
-    get_rows(Handle,Handle,Handle)->Handle;
-    roll(Handle,Handle,i32,i32,i32,i32)->Handle;
     norm(Handle,Handle,f32)->Handle;
-    mean(Handle,Handle)->Handle;
     add(Handle,Handle,Handle)->Handle;
     mul(Handle,Handle,Handle)->Handle;
     gelu_erf(Handle,Handle)->Handle;
-    relu(Handle,Handle)->Handle;
-    sigmoid(Handle,Handle)->Handle;
     soft_max(Handle,Handle)->Handle;
-    flash_attn_ext(Handle,Handle,Handle,Handle,Handle,f32,f32,f32)->Handle;
     mul_mat(Handle,Handle,Handle)->Handle;
     prec_set_acc(Handle,i32)->bool;
-    conv_2d_direct(Handle,Handle,Handle,i32,i32,i32,i32,i32,i32)->Handle;
-    interpolate(Handle,Handle,i64,i64,i64,i64,u32)->Handle;
     pad_ext(Handle,Handle,i32,i32,i32,i32,i32,i32,i32,i32)->Handle;
 }
 
