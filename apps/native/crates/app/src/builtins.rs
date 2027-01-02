@@ -863,8 +863,10 @@ impl Controller {
             pm_mcp::catalog::names(),
             pm_mcp::catalog::composition_names(),
         );
-        // A visual reply is a web page, and only the Mac has a viewer for one.
-        if cfg!(not(target_os = "macos")) {
+        // A visual reply is a web page, which not every system can show.
+        let visuals = pm_compat_host::visual::available();
+        runtime.set_visual_viewer(visuals);
+        if !visuals {
             for tools in [&mut environment.tools, &mut environment.composition_tools] {
                 tools.retain(|tool| tool != "publish_visual_reply");
             }
@@ -3055,6 +3057,7 @@ impl Controller {
         // The default fork source suppresses its duplicate alert in this case.
         state["protectedOffline"] = json!(protected_alert.is_some());
         let use_native_style = state["nativeStyleOverride"] == true && !forked;
+        let rate = state["rate"].is_string().then(|| self.frame_facts.rate_room.clone());
         runtime.update_status_bar(state);
         // Native style overrides retain their exact look in the stock bar.
         // A fork is still drawn; its author sees the resolved native styles.
@@ -3113,6 +3116,7 @@ impl Controller {
             v.attach(window, cx);
             v.bind_chrome_focus("status-workspace", workspace_focus.clone());
             v.set_chrome_mounts(mounts, mount_stamp, cx);
+            v.rate_room = rate;
             if *v.tokens() != tokens || v.controls() != &controls {
                 v.retheme_with_controls(tokens, controls, cx);
             }
@@ -5520,9 +5524,6 @@ impl Controller {
                     self.show_builtin("agent", window, cx);
                     Ok(Value::Null)
                 }
-                #[cfg(not(target_os = "macos"))]
-                "agent.visual" => Err("Visualizations can\u{2019}t be shown on this system yet.".to_owned().into()),
-                #[cfg(target_os = "macos")]
                 "agent.visual" => {
                     let input = &request.input;
                     let dark = self.host.borrow().tokens.scheme == pm_design::Scheme::Dark;
@@ -5530,18 +5531,39 @@ impl Controller {
                         input["html"].as_str().unwrap_or_default(),
                         dark,
                     );
-                    let parent = pm_shell::os_window(window)
-                        .unwrap_or_else(|| self.host.borrow().window.clone());
-                    let viewer = pm_compat_host::visual::show(
-                        Some(&parent),
-                        input["id"].as_str().unwrap_or_default(),
-                        input["title"].as_str().unwrap_or("Visualization"),
-                        &document,
-                        input["height"].as_f64().unwrap_or(360.),
-                    );
-                    // An ordinary window: forward only while Powermove is
-                    // active, otherwise behind the other apps (P-CHILD).
-                    gpui_macos::child_window::present(&viewer, true);
+                    #[cfg(target_os = "linux")]
+                    {
+                        let [background, foreground, ..] = pm_agents::visual::colours(dark);
+                        let reply = pm_compat_host::visual::Reply {
+                            id: input["id"].as_str().unwrap_or_default().into(),
+                            title: input["title"].as_str().unwrap_or("Visualization").into(),
+                            document,
+                            height: input["height"].as_f64().unwrap_or(360.),
+                            dark,
+                            background: background.into(),
+                            foreground: foreground.into(),
+                        };
+                        // Without a sandbox to show it in, it turns into its text.
+                        let runtime = runtime.clone();
+                        pm_compat_host::visual::show(pm_environment::BUNDLE_ID, &reply, move || {
+                            runtime.set_visual_viewer(false)
+                        });
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let parent = pm_shell::os_window(window)
+                            .unwrap_or_else(|| self.host.borrow().window.clone());
+                        let viewer = pm_compat_host::visual::show(
+                            Some(&parent),
+                            input["id"].as_str().unwrap_or_default(),
+                            input["title"].as_str().unwrap_or("Visualization"),
+                            &document,
+                            input["height"].as_f64().unwrap_or(360.),
+                        );
+                        // An ordinary window: forward only while Powermove is
+                        // active, otherwise behind the other apps (P-CHILD).
+                        gpui_macos::child_window::present(&viewer, true);
+                    }
                     Ok(Value::Null)
                 }
                 "agent.copy" => {

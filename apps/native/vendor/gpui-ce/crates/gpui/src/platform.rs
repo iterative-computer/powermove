@@ -3291,6 +3291,8 @@ pub struct PathPromptOptions {
     pub multiple: bool,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+    /// Powermove, Linux only: what the window is called.
+    pub title: Option<SharedString>,
     /// Powermove, Linux only: the folder to start in.
     pub start: Option<PathBuf>,
     /// Powermove, Linux only: the file extensions to offer, without a dot;

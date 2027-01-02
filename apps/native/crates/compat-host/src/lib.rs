@@ -30,7 +30,6 @@ mod panel_renderers;
 pub use panel_renderers::WARM_PANEL_LIMIT;
 #[cfg(target_os = "macos")]
 mod panel_slot;
-#[cfg(target_os = "macos")]
 pub mod visual;
 
 pub mod native_style;

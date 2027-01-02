@@ -208,6 +208,76 @@ impl Drop for Placeholder {
     }
 }
 
+/// What the status line says of playback while it runs, in the room left for
+/// it there: a layer of its own, so that no frame of the window is drawn.
+struct Rate {
+    layer: Retained<AnyObject>,
+    said: Option<(String, gpui::Bounds<Pixels>, Pixels, Hsla, [f64; 2])>,
+}
+impl Rate {
+    fn new(parent: &AnyObject) -> Self {
+        unsafe {
+            let layer: Retained<AnyObject> =
+                Retained::from_raw(msg_send![objc2::class!(CATextLayer), new]).unwrap();
+            let _: () = msg_send![parent, addSublayer: &*layer];
+            let _: () =
+                msg_send![&*layer, setAlignmentMode: objc2_quartz_core::kCAAlignmentRight];
+            let _: () = msg_send![&*layer, setHidden: true];
+            Self { layer, said: None }
+        }
+    }
+    fn hide(&mut self) {
+        if self.said.take().is_some() {
+            unsafe {
+                let _: () = msg_send![&*self.layer, setHidden: true];
+            }
+        }
+    }
+    /// Sets the layer only when something of it changed: about once a second.
+    fn place(&mut self, text: String, room: &pm_shell::integration::LiveText, height: f64, scale: f64) {
+        let colour = room.style.color;
+        let said = (text, room.bounds, room.size, colour, [height, scale]);
+        if self.said.as_ref() == Some(&said) {
+            return;
+        }
+        let size = f32::from(room.size);
+        // The window's text is smoothed, which makes it a little heavier; a
+        // layer's isn't, so it takes the next weight to look the same beside it.
+        let font = timecode_font(size, room.style.font_weight.0 + 100.);
+        let tall = font.ascender() - font.descender();
+        // Another text may be a little wider than the one the room is for.
+        let wide = f64::from(room.bounds.size.width) * 1.5;
+        let frame = NSRect::new(
+            NSPoint::new(
+                f64::from(room.bounds.right()) - wide,
+                // On a whole pixel, as the window's text is.
+                ((height - f64::from(room.bounds.center().y) - tall / 2.) * scale).ceil() / scale,
+            ),
+            NSSize::new(wide, tall),
+        );
+        let font_ref = Retained::as_ptr(&font) as *const std::ffi::c_void;
+        let string = objc2_foundation::NSString::from_str(&said.0);
+        let ink = crate::playhead::colour(crate::v4_view::ink_of(colour), f64::from(colour.alpha));
+        unsafe {
+            let _: () = msg_send![&*self.layer, setFont: font_ref];
+            let _: () = msg_send![&*self.layer, setFontSize: f64::from(size)];
+            let _: () = msg_send![&*self.layer, setForegroundColor: &*ink];
+            let _: () = msg_send![&*self.layer, setContentsScale: scale];
+            let _: () = msg_send![&*self.layer, setString: &*string];
+            let _: () = msg_send![&*self.layer, setFrame: frame];
+            let _: () = msg_send![&*self.layer, setHidden: false];
+        }
+        self.said = Some(said);
+    }
+}
+impl Drop for Rate {
+    fn drop(&mut self) {
+        unsafe {
+            let _: () = msg_send![&*self.layer, removeFromSuperlayer];
+        }
+    }
+}
+
 pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let layers = PlaybackLayers::new(MainThreadMarker::new().unwrap());
     // The viewer bar's time while playing: the timeline's timecode, again.
@@ -218,6 +288,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut skimmer = None;
     let mut easing_skim = None;
     let mut audio_meter = None;
+    let mut rate_text = None;
     let mut overlay = None;
     if let Some(parent) = host.borrow().gpui.layer() {
         let over = crate::playhead::Overlay::new(&parent);
@@ -246,6 +317,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                 layers.playhead.clone(),
             ));
             audio_meter = Some(crate::playhead::AudioMeter::new(parent));
+            rate_text = Some(Rate::new(parent));
         }
         overlay = Some(over);
     }
@@ -343,6 +415,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     unsafe {let _:()=msg_send![&*layers.timecode,setHidden:true];let _:()=msg_send![&*layers.playhead,setHidden:true];let _:()=msg_send![&*viewer_time,setHidden:true];}
                     if let Some(s)=&mut skimmer { s.hide(); }
                     if let Some(m)=&mut audio_meter { m.hide(); }
+                    if let Some(r)=&mut rate_text { r.hide(); }
                     return
                 };
                 let new_viewer = current.borrow().as_ref().map(|v|v.identity()) != Some(viewer.identity());
@@ -610,6 +683,12 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let top=b.y+(metrics.header-slot.h)/2.;
                             let _:()=msg_send![&*viewer_time,setFrame:NSRect::new(NSPoint::new((b.x+metrics.inset) as f64,height-(top+slot.h) as f64),NSSize::new(slot.w as f64,slot.h as f64))];
                         }
+                        if let Some(r)=&mut rate_text {
+                            match v.live_rate(status.moments.count) {
+                                Some((text,room))=>r.place(text,&room,height,scale),
+                                None=>r.hide(),
+                            }
+                        }
                         if geometry.is_none() && let Some(p)=&mut playhead { p.hide(); }
                         if let Some((r,y))=geometry {
                             // It runs to the panel's foot, short of it only where
@@ -667,12 +746,14 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     if let Some(p)=&mut playhead { p.hide(); }
                     if let Some(s)=&mut skimmer { s.hide(); }
                     if let Some(m)=&mut audio_meter { m.hide(); }
+                    if let Some(r)=&mut rate_text { r.hide(); }
                 }
             }).is_err(){break;}
         }
         drop(playhead);
         drop(skimmer);
         drop(audio_meter);
+        drop(rate_text);
         drop(overlay);
         unsafe {let _:()=msg_send![&*layers.timecode,removeFromSuperlayer];let _:()=msg_send![&*layers.playhead,removeFromSuperlayer];let _:()=msg_send![&*viewer_time,removeFromSuperlayer];}
     }).detach();

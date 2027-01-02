@@ -101,7 +101,7 @@ What the Metal renderer draws for a `gpui` primitive, the wgpu renderer has to d
 | P-WGPU-OBSERVE | P-FEEL-OBSERVE for wgpu (`gpui_wgpu::feel`): the app gets each frame's build time (from its start until it is encoded, without the wait for the surface, ms) and drag/scroll input kinds. Unset: one atomic load a frame. | Implemented for `pm-telemetry` frame summaries. Not proposed upstream. |
 | P-LINUX-SCREENS | `App::screens()`: how many screens there are and the largest scale among them. `displays()` has no scale, and on X11 it has one display for all monitors. | Implemented for `pm-telemetry`. |
 | P-LINUX-CAPTURE | `render_to_image` of Wayland and X11 windows with the feature `frame-capture`. | Implemented. |
-| P-LINUX-FILES | `PathPromptOptions` has a folder to start in and the extensions to offer (the Mac ignores both; the app has its own panels there), and a save dialog filters by its name's extension. Files and images go to and come from other programs' clipboards as themselves; upstream only had text out, text and images in. | Implemented; the list format has a unit test. Propose upstream. |
+| P-LINUX-FILES | `PathPromptOptions` has a title, a folder to start in and the extensions to offer (the Mac ignores them; the app has its own panels there), and a save dialog filters by its name's extension. Files and images go to and come from other programs' clipboards as themselves; upstream only had text out, text and images in. | Implemented; the list format has a unit test. Propose upstream. |
 
 Not carried over from Metal, because they only save memory or time: P-PACKED-PATHS and
 the release of idle targets. The example `gpui_linux/examples/window.rs` shows a window

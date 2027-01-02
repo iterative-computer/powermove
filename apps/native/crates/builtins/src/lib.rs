@@ -2394,6 +2394,16 @@ impl Builtins {
     pub fn set_agent_media_preview(&self, preview: std::sync::Arc<agent_media::Preview>) {
         self.broker.agent.files.shared().preview = Some(preview);
     }
+    /// Whether this system can show visual replies (it can, unless told). Where
+    /// it can't, the conversation has the text of their pages instead.
+    pub fn set_visual_viewer(&self, shows: bool) {
+        let link = &self.broker.agent;
+        let text = &link.visuals_as_text;
+        if text.swap(!shows, std::sync::atomic::Ordering::AcqRel) == shows {
+            link.touch();
+            link.publish_now();
+        }
+    }
     pub fn set_agent_original(&self, original: std::sync::Arc<agent_reader::Original>) {
         *self.broker.agent.original.shared() = Some(original);
     }

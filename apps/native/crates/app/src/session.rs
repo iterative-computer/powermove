@@ -769,6 +769,26 @@ mod window_host_tests {
     }
 }
 
+impl Controller {
+    /// Whether what is looked at plays (a watcher's video too), and what the
+    /// status line says of it. `shown` is its viewer's count.
+    fn playback_state(&self, shown: u64) -> (bool, String) {
+        let film = crate::review::flip::state(self);
+        let plays = film.map_or_else(|| self.playing(), |film| film.plays);
+        (plays, self.frame_facts.playback_state(plays, shown, std::time::Instant::now()))
+    }
+    /// The rate to write into the status line while playing, and its room
+    /// there. Nothing draws the window again for it.
+    pub(crate) fn live_rate(&self, shown: u64) -> Option<(String, std::cell::Ref<'_, pm_shell::integration::LiveText>)> {
+        let (plays, text) = self.playback_state(shown);
+        if !plays {
+            // The line says the whole of it again.
+            self.frame_facts.rate_room.take();
+        }
+        let room = std::cell::Ref::filter_map(self.frame_facts.rate_room.borrow(), Option::as_ref).ok()?;
+        Some((text, room))
+    }
+}
 pub struct Bridge(pub Entity<Controller>);
 impl pm_shell::integration::Integration for Bridge {
     fn ui_swapped(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
@@ -1302,17 +1322,22 @@ impl pm_shell::integration::Integration for Bridge {
             return String::new();
         }
         // Of what is looked at: a watcher's video too.
-        let film = crate::review::flip::state(c);
-        let presented = crate::review::flip::viewer(c).map_or(0, |v| v.status().presented);
-        let playing = film.as_ref().map_or_else(|| c.playing(), |film| film.plays);
-        let playback = c.frame_facts.playback_state(playing, presented, std::time::Instant::now());
-        let small = film.is_none() && c.media_mode != pm_engine_service::MediaMode::Originals
+        let shown = crate::review::flip::viewer(c).map_or(0, |v| c.frame_facts.shown(&v.status()));
+        let (_, playback) = c.playback_state(shown);
+        let small = !crate::review::flip::is_on(c) && c.media_mode != pm_engine_service::MediaMode::Originals
             && c.frame_facts.shows_small(c.published.as_ref(), &c.builtins.small, c.time());
         format!(
             "{playback}{} · {}",
             if small { " · Small Copy" } else { "" },
             panels::format_facts(c.dimensions, crate::review::flip::measures(c).1.to_f64())
         )
+    }
+    fn status_live(&self, cx: &App) -> Option<(String, pm_shell::integration::LiveSlot)> {
+        let c = self.0.read(cx);
+        c.published.as_ref()?;
+        let shown = crate::review::flip::viewer(c).map_or(0, |v| c.frame_facts.shown(&v.status()));
+        let (plays, text) = c.playback_state(shown);
+        plays.then(|| (text, c.frame_facts.rate_room.clone()))
     }
     fn status_alert(&self, cx: &App) -> String {
         let c = self.0.read(cx);
