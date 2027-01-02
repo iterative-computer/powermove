@@ -52,6 +52,9 @@ const MARGIN: f32 = 8.;
 /// How long a held button takes to fill, and to empty.
 const FILLS: f32 = 0.9;
 const EMPTIES: f32 = 0.2;
+/// It takes that long also where few frames are drawn. Only what is longer
+/// than this between two doesn't count, as nobody saw it fill.
+const STALL: f32 = 0.15;
 /// How long both are ringed that are to be chosen from.
 const RINGS: f32 = 0.9;
 
@@ -1151,13 +1154,14 @@ impl Render for Panel {
             return div().absolute();
         }
         let open = self.told.open.get();
-        let dt = self.clock.tick(Instant::now()).min(1. / 30.);
+        let passed = self.clock.tick(Instant::now());
+        let dt = passed.min(1. / 30.);
         let (anchor, [x, y], most) = self.stands_at(window, cx);
         if self.most != most {
             self.most = most;
             self.fit(true);
         }
-        let mut moves = self.there.step(dt) | self.into.step(dt) | self.tall.step(dt) | self.turned.step(dt) | self.holds(dt);
+        let mut moves = self.there.step(dt) | self.into.step(dt) | self.tall.step(dt) | self.turned.step(dt) | self.holds(passed.min(STALL));
         for one in &mut self.unfolds {
             moves |= one.step(dt);
         }
