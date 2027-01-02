@@ -1,12 +1,15 @@
 //! Exhaustive CPU-vs-GPU encoder-input parity harness (Wave 1a compact readback
 //! & Wave 1b zero-copy IOSurface `CVPixelBuffer` output).
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::sync::atomic::Ordering;
 
-use pm_export::convert::{Chroma, ConvertParams, PlaneData, WorkingFrame, convert_tagged};
+use pm_export::convert::{Chroma, PlaneData};
+#[cfg(target_os = "macos")]
+use pm_export::convert::{ConvertParams, WorkingFrame, convert_tagged};
 use pm_export::gpu_convert::{GpuConvertJob, GpuConverter};
+#[cfg(target_os = "macos")]
 use pm_export::mac::pixbuf::PoolHandle;
 use pm_export::{AlphaOutput, ColorTags, InputFormat, WorkingEncoding};
 
@@ -103,6 +106,7 @@ fn wait_done(device: &wgpu::Device, done: &std::sync::atomic::AtomicBool) {
 /// Each channel's frame-wide mean absolute difference (normalized samples),
 /// and the worst mean absolute alpha difference over 16 × 16 tiles: a
 /// frame-wide mean hides alpha lost over a small part of the picture.
+#[cfg(target_os = "macos")]
 fn decoded_difference(a: &pm_export::EncoderInput, b: &pm_export::EncoderInput) -> (f64, f64) {
     const TILE: usize = 16;
     let (w, h) = (a.width as usize, a.height as usize);
@@ -130,8 +134,10 @@ fn decoded_difference(a: &pm_export::EncoderInput, b: &pm_export::EncoderInput) 
 
 /// Decoded GPU and CPU frames may differ by codec noise, never by a tile
 /// whose alpha moved this much on average.
+#[cfg(target_os = "macos")]
 const MAX_TILE_ALPHA_DIFF: f64 = 0.02;
 
+#[cfg(target_os = "macos")]
 #[test]
 fn tile_alpha_check_catches_alpha_erased_over_two_percent_of_the_picture() {
     let (w, h) = (320u32, 180u32);
@@ -177,6 +183,7 @@ fn tile_alpha_check_catches_alpha_erased_over_two_percent_of_the_picture() {
     assert!(worst_tile > MAX_TILE_ALPHA_DIFF, "worst tile {worst_tile}");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn sdr_codable_cutoff_is_decided_by_the_cpu() {
     let gpu = pm_gpu::Gpu::new("codable cutoff").unwrap();
@@ -277,6 +284,7 @@ fn sdr_codable_cutoff_is_decided_by_the_cpu() {
     assert!(converter.decided_exactly(&gpu.device, &submitted).unwrap());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn export_reuse_redraws_a_follower_when_its_guide_moves() {
     use pm_export::render::{MediaPaths, Unrestricted, render_frame_reusing};
@@ -386,6 +394,7 @@ fn make_test_picture(w: u32, h: u32, include_nan: bool, hdr_range: bool) -> Vec<
     out
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn gpu_convert_matches_cpu_across_formats_and_modes() {
     let gpu = pm_gpu::Gpu::new("gpu convert parity").unwrap();
@@ -492,6 +501,7 @@ fn gpu_convert_matches_cpu_across_formats_and_modes() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn gpu_convert_exact_on_grid_values_and_neutral_chroma_with_dither() {
     let gpu = pm_gpu::Gpu::new("gpu convert grid exact").unwrap();
@@ -551,6 +561,7 @@ fn gpu_convert_exact_on_grid_values_and_neutral_chroma_with_dither() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn gpu_iosurface_supported_and_signature_matches_read() {
     let gpu = pm_gpu::Gpu::new("gpu iosurface parity").unwrap();
@@ -600,6 +611,7 @@ fn gpu_iosurface_supported_and_signature_matches_read() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn bench_document(w: u32, h: u32, dur: f64, hdr: bool) -> pm_model::Document {
     use serde_json::json;
     let mut layers = Vec::new();
@@ -654,6 +666,7 @@ fn bench_document(w: u32, h: u32, dur: f64, hdr: bool) -> pm_model::Document {
     pm_model::Document::new(Some(val), 1)
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn end_to_end_videotoolbox_exports_use_zero_copy_gpu_input() {
     use pm_export::render::{ExportJob, MediaPaths, Unrestricted, run_export};
@@ -744,6 +757,7 @@ fn end_to_end_videotoolbox_exports_use_zero_copy_gpu_input() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn exports_without_a_videotoolbox_pool_convert_on_the_cpu() {
     use pm_export::pipeline::test_sinks::MemorySink;
@@ -845,6 +859,7 @@ fn exports_without_a_videotoolbox_pool_convert_on_the_cpu() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn end_to_end_decoded_pixels_match_cpu_across_codecs_hdr_and_alpha() {
     use pm_export::mac::reader::decode_frames;
@@ -1211,6 +1226,7 @@ fn end_to_end_decoded_pixels_match_cpu_across_codecs_hdr_and_alpha() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn end_to_end_banded_export_converts_on_the_cpu_and_equals_the_cpu_reference() {
     use pm_export::convert::WorkingFrame;
@@ -1366,6 +1382,7 @@ fn end_to_end_banded_export_converts_on_the_cpu_and_equals_the_cpu_reference() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn end_to_end_gpu_cancellation_and_codable_boundary_canary() {
     use pm_export::render::{ExportJob, JobError, MediaPaths, Unrestricted, run_export};
@@ -1493,6 +1510,7 @@ fn end_to_end_gpu_cancellation_and_codable_boundary_canary() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "A/B benchmark: run in release with --ignored --nocapture"]
 fn bench_gpu_vs_cpu_export() {
@@ -1674,6 +1692,7 @@ fn bench_gpu_vs_cpu_export() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "macos")]
 fn reuse_test_document(w: u32, h: u32, dur: f64, static_bg: usize, animated_fg: usize, include_parent_expr: bool) -> pm_model::Document {
     use serde_json::json;
     let mut layers = Vec::new();
@@ -1817,6 +1836,7 @@ fn reuse_test_document(w: u32, h: u32, dur: f64, static_bg: usize, animated_fg: 
     pm_model::Document::new(Some(pm_model::json::parse(&doc.to_string()).unwrap()), 1)
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn export_reuse_equals_cold_export_bit_for_bit() {
     use pm_export::pipeline::test_sinks::MemorySink;
@@ -1956,6 +1976,7 @@ fn export_reuse_equals_cold_export_bit_for_bit() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Wave 2 reuse & VT pool A/B benchmark: run in release with --ignored --nocapture"]
 fn bench_wave2_reuse_export() {
@@ -2098,4 +2119,76 @@ fn bench_wave2_reuse_export() {
         let _ = std::fs::remove_file(&delivered.path);
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn compact_420_matches_cpu_with_padding_and_both_chroma_filters() {
+    let gpu = pm_gpu::Gpu::new("compact conversion").unwrap();
+    eprintln!("adapter {}", gpu.info.name);
+    let mut conv = GpuConverter::new(&gpu.device, &gpu.queue);
+    let (width, height) = (958, 538);
+    let pq = ColorTags::Rec2100Pq {
+        white_nits: 203,
+        metadata: None,
+    };
+    let hlg = ColorTags::Rec2100Hlg {
+        white_nits: 203,
+        peak_nits: 1000,
+        metadata: None,
+        dolby_vision: false,
+    };
+    let mut passed = true;
+    for (format, tags) in [
+        (InputFormat::V420, ColorTags::Rec709QuickTime),
+        (InputFormat::X420, ColorTags::Rec709Broadcast),
+        (InputFormat::X420, hlg),
+        (InputFormat::X420, pq),
+    ] {
+        let rgba = make_test_picture(width, height, false, tags.is_hdr());
+        let (texture, view) = upload_rgba32f(&gpu.device, &gpu.queue, width, height, &rgba);
+        for (slot, chroma) in [Chroma::Filtered, Chroma::Footage].into_iter().enumerate() {
+            let job = GpuConvertJob {
+                format,
+                width,
+                height,
+                tags,
+                chroma,
+                dither: true,
+                frame: 319,
+                working: if tags.is_hdr() {
+                    WorkingEncoding::Linear
+                } else {
+                    WorkingEncoding::Standard
+                },
+                alpha: AlphaOutput::None,
+            };
+            for (w, h) in [(width - 1, height), (width, height - 1)] {
+                let odd = GpuConvertJob {
+                    width: w,
+                    height: h,
+                    ..job
+                };
+                assert!(
+                    conv.submit_compact(&gpu.device, &gpu.queue, slot, &view, &odd, None)
+                        .is_err()
+                );
+            }
+            let sub = conv
+                .submit_compact(&gpu.device, &gpu.queue, slot, &view, &job, Some(96))
+                .unwrap();
+            wait_done(&gpu.device, &sub.done);
+            let (light, preview) = conv.finish_iosurface_aux(&gpu.device, &sub).unwrap();
+            assert_eq!(light.is_some(), tags.is_hdr());
+            assert!(preview.is_some());
+            let got = conv.finish_compact(&gpu.device, &sub, light).unwrap();
+            got.validate().unwrap();
+            let reference =
+                pm_export::gpu_convert::convert_on_cpu(&gpu.device, &gpu.queue, &texture, &job)
+                    .unwrap();
+            let (max, count, total) = max_diff(&got, &reference);
+            eprintln!("{format:?} {tags:?} {chroma:?}: {count}/{total} differ, worst {max}");
+            passed &= max <= 1 && count * 10000 < total;
+        }
+    }
+    assert!(passed);
 }

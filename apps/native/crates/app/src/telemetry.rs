@@ -144,17 +144,6 @@ fn install_local_panic_log(profile: &Path, app_version: &str, build: &str) {
 /// The bytes the app holds on the graphics card, where they can be asked for.
 pub type CardBytes = Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>;
 
-/// Which Powermove this is, as its package says: only the one that is given
-/// out has the file (`package.py --release`), as on the Mac only that bundle
-/// has the shipped identity. Anything built or packed otherwise has none, and
-/// sends nothing.
-#[cfg(target_os = "linux")]
-fn packaged() -> Option<String> {
-    let program = std::env::current_exe().ok()?;
-    let id = std::fs::read_to_string(program.parent()?.parent()?.join("share/powermove/id")).ok()?;
-    Some(id.trim().to_owned())
-}
-
 /// The mode telemetry runs in this session. `graphics`: the card and its
 /// driver, where the chip's name doesn't say them.
 pub fn init(
@@ -167,6 +156,12 @@ pub fn init(
     let marked = info_plist.is_some_and(|plist| {
         plist.contains("<key>PMRequireProfile</key>") || plist.contains("<key>PMLaneProfile</key>")
     });
+    // Only the Linux package that is given out names itself
+    // (`package.py --release`), as on the Mac only that bundle has the shipped
+    // identity. Anything built or packed otherwise sends nothing.
+    #[cfg(target_os = "linux")]
+    let plist_string = crate::updates::info_string;
+    #[cfg(target_os = "macos")]
     let plist_string = |key: &str| {
         let plist = info_plist?;
         let after = &plist[plist.find(&format!("<key>{key}</key>"))?..];
@@ -175,8 +170,6 @@ pub fn init(
         Some(after[start..start + end].trim().to_owned())
     };
     let bundle_id = plist_string("CFBundleIdentifier");
-    #[cfg(target_os = "linux")]
-    let bundle_id = bundle_id.or_else(packaged);
     // Known once there is a window (`install`).
     #[cfg(not(target_os = "macos"))]
     let displays = None;

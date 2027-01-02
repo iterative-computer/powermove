@@ -19,20 +19,41 @@ pub fn present(owner: &pm_shell::OsWindowRef, content: WhatsNewContent, tokens: 
     if layer::shown(owner) {
         return;
     }
-    let (tokens, id) = (tokens.clone(), Rc::new(Cell::new(0)));
+    let (url, id) = (content.releases_url.clone(), Rc::new(Cell::new(0)));
     let own = id.clone();
-    id.set(layer::stand(owner, true, || {}, move |window, cx| {
-        WhatsNew::new(content, tokens, move || layer::leave(own.get()), window, cx)
+    id.set(ask(owner, content, tokens, vec!["Release Notes ↗", "Continue"], true, move |chosen| match chosen {
+        Some(0) => {
+            crate::platform::open_url(&url);
+        }
+        Some(_) => layer::leave(own.get()),
+        None => {}
     }));
+}
+/// Stands the sheet over `owner` with buttons of the caller's: the first at
+/// the leading edge, the last the default one, and the second what Escape
+/// means. `choose` hears which was pressed and takes the sheet away; None, if
+/// it goes without an answer. With `notice` it asks nothing.
+pub fn ask(
+    owner: &pm_shell::OsWindowRef,
+    content: WhatsNewContent,
+    tokens: &Tokens,
+    labels: Vec<&'static str>,
+    notice: bool,
+    choose: impl Fn(Option<usize>) + 'static,
+) -> u64 {
+    let (tokens, choose) = (tokens.clone(), Rc::new(choose));
+    let gone = choose.clone();
+    layer::stand(owner, notice, move || gone(None), move |window, cx| {
+        WhatsNew::new(content, tokens, &labels, move |at| choose(Some(at)), window, cx)
+    })
 }
 
 struct WhatsNew {
     content: WhatsNewContent,
     cover: Option<Arc<Image>>,
     tokens: Tokens,
-    notes: Entity<NativeControl>,
-    proceed: Entity<NativeControl>,
-    leave: Rc<dyn Fn()>,
+    buttons: Vec<Entity<NativeControl>>,
+    choose: Rc<dyn Fn(usize)>,
     focus: FocusHandle,
     motion: Motion<u64>,
 }
@@ -40,12 +61,14 @@ impl WhatsNew {
     fn new(
         mut content: WhatsNewContent,
         tokens: Tokens,
-        leave: impl Fn() + 'static,
+        labels: &[&'static str],
+        choose: impl Fn(usize) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut button = |label: &'static str, default| {
-            cx.new(|cx| {
+        let buttons = labels.iter().enumerate().map(|(at, label)| {
+            let default = at + 1 == labels.len();
+            let button = cx.new(|cx| {
                 let spec = ControlSpec {
                     kind: Kind::Push,
                     label,
@@ -64,11 +87,11 @@ impl WhatsNew {
                     well: false,
                 };
                 NativeControl::new(spec, &tokens, window, cx)
-            })
-        };
-        let (notes, proceed) = (button("Release Notes ↗", false), button("Continue", true));
-        cx.subscribe(&notes, |this, _, _: &serde_json::Value, _| this.open_notes()).detach();
-        cx.subscribe(&proceed, |this, _, _: &serde_json::Value, _| (this.leave)()).detach();
+            });
+            cx.subscribe(&button, move |this: &mut Self, _, _: &serde_json::Value, _| (this.choose)(at)).detach();
+            button
+        });
+        let buttons = buttons.collect();
         let cover = content.cover_image.take().and_then(|bytes| {
             let format = match image::guess_format(&bytes).ok()? {
                 image::ImageFormat::Jpeg => ImageFormat::Jpeg,
@@ -81,15 +104,11 @@ impl WhatsNew {
             content,
             cover,
             tokens,
-            notes,
-            proceed,
-            leave: Rc::new(leave),
+            buttons,
+            choose: Rc::new(choose),
             focus: cx.focus_handle(),
             motion: Motion::default(),
         }
-    }
-    fn open_notes(&self) {
-        crate::platform::open_url(&self.content.releases_url);
     }
     /// The version, `over` the cover or beside the title.
     fn badge(&self, over: bool) -> Div {
@@ -192,18 +211,20 @@ impl Card for WhatsNew {
         &self.tokens
     }
     fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let on_notes = self.notes.focus_handle(cx).is_focused(window);
+        let (count, plain) = (self.buttons.len(), !key.modifiers.modified());
+        let focused = self.buttons.iter().position(|button| button.focus_handle(cx).is_focused(window));
         match key.key.as_str() {
-            "tab" if !key.modifiers.modified() || key.modifiers == Modifiers::shift() => {
-                let next = if on_notes || (!key.modifiers.shift && !self.proceed.focus_handle(cx).is_focused(window)) {
-                    &self.proceed
-                } else {
-                    &self.notes
+            "tab" if plain || key.modifiers == Modifiers::shift() => {
+                let next = match (focused, key.modifiers.shift) {
+                    (None, false) => 0,
+                    (None, true) => count - 1,
+                    (Some(at), false) => (at + 1) % count,
+                    (Some(at), true) => (at + count - 1) % count,
                 };
-                next.focus_handle(cx).focus(window, cx);
+                self.buttons[next].focus_handle(cx).focus(window, cx);
             }
-            "enter" if !key.modifiers.modified() && on_notes => self.open_notes(),
-            "enter" | "escape" if !key.modifiers.modified() => (self.leave)(),
+            "enter" if plain => (self.choose)(focused.unwrap_or(count - 1)),
+            "escape" if plain => (self.choose)(1),
             _ => return false,
         }
         true
@@ -302,12 +323,13 @@ impl Render for WhatsNew {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(t.space.md))
                     .pt(px(16.))
                     .px(px(SIDE_INSET as f32))
                     .pb(px(SIDE_INSET as f32))
-                    .child(self.notes.clone())
-                    .child(self.proceed.clone()),
+                    .child(self.buttons[0].clone())
+                    .child(div().flex_1())
+                    .children(self.buttons[1..].to_vec()),
             )
     }
 }

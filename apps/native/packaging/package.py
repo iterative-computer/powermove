@@ -20,6 +20,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
@@ -54,6 +55,11 @@ STAGING_FILLS = (
     ["extended-srgb:0.04706,0.36863,0.34118,1.00000", "extended-srgb:0.01961,0.19216,0.18039,1.00000"],
 )
 UTI = "com.zellzoi.powermove.project"
+# The Linux package: its released name, what it says about itself, and the
+# glibc it needs (linux/package.py checks every binary against that).
+LINUX_NAME = "Powermove-{version}-linux-x86_64.tar.xz"
+LINUX_INFO = "Powermove/share/powermove/info.json"
+GLIBC = "2.39"
 MACHO = {bytes.fromhex(m) for m in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca"
 )}
@@ -734,6 +740,29 @@ def feeds(archive, destination, version, build, tag, repo, sign_update, key_file
     return destination
 
 
+def linux_feed(archive, destination, version, tag, repo, sign_update, key_file, key,
+               notes=None, date=None, download_base=None):
+    """appcast-linux.xml, which the Linux app updates itself from, beside the
+    archive of its package under the name it is released with."""
+    archive = Path(archive).resolve(strict=True)
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or tag != "v" + version or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        raise ValueError("version must be x.y.z, tag v<version> and repo owner/name")
+    if download_base and urlsplit(download_base).hostname not in LOOPBACK:
+        raise ValueError("only a loopback proof may override the download location")
+    with tarfile.open(archive, "r:xz") as package:
+        if json.load(package.extractfile(LINUX_INFO))["CFBundleShortVersionString"] != version:
+            raise ValueError("the package is another version")
+    destination = new_destination(destination)
+    destination.mkdir(parents=True)
+    named = destination / LINUX_NAME.format(version=version)
+    shutil.copyfile(archive, named)
+    base = download_base or f"https://github.com/{repo}/releases/download/{tag}"
+    text = Path(notes).read_text() if notes else "Fixes and improvements."
+    appcast(destination, named, f"{base.rstrip('/')}/{named.name}", "Powermove", version, version, version, text,
+            sign_update, key_file, key, GLIBC, date or datetime.now(timezone.utc), file="appcast-linux.xml")
+    return destination
+
+
 def staging_feed(archive, destination, version, build, commit, feed, sign_update, key_file, key, minimum="26.0"):
     """Powermove Staging's one feed, beside its archive in the bucket its cloud serves."""
     archive = Path(archive).resolve(strict=True)
@@ -771,8 +800,9 @@ def public_key_of(key_file):
     return base64.b64encode(der[-32:]).decode()
 
 
-def appcast(destination, archive, url, name, version, build, shown, text, sign_update, key_file, key, minimum, date):
-    """appcast.xml for one signed archive; the feed is signed too."""
+def appcast(destination, archive, url, name, version, build, shown, text, sign_update, key_file, key, minimum, date,
+            file="appcast.xml"):
+    """The appcast for one signed archive; the feed is signed too."""
     signature = sparkle_sign(sign_update, key_file, archive, "-p")
     verify_ed25519(archive, signature, key)
     size = archive.stat().st_size
@@ -793,8 +823,8 @@ def appcast(destination, archive, url, name, version, build, shown, text, sign_u
   </channel>
 </rss>
 """
-    (destination / "appcast.xml").write_text(appcast)
-    sparkle_sign(sign_update, key_file, destination / "appcast.xml")  # embeds the feed signature
+    (destination / file).write_text(appcast)
+    sparkle_sign(sign_update, key_file, destination / file)  # embeds the feed signature
 
 
 POSTHOG_PROJECT = "766251"
@@ -894,6 +924,17 @@ def main():
     feed.add_argument("--public-key", required=True, help="SUPublicEDKey the app embeds")
     feed.add_argument("--notes", type=Path, help="Markdown release notes")
     feed.add_argument("--download-base", help="local proofs only: a loopback URL serving the ZIP")
+    linux = commands.add_parser("linux-feed")
+    linux.add_argument("--archive", required=True, type=Path, help="Powermove.tar.xz of linux/package.py")
+    linux.add_argument("--destination", required=True, type=Path)
+    linux.add_argument("--version", required=True)
+    linux.add_argument("--tag", required=True)
+    linux.add_argument("--repo", required=True)
+    linux.add_argument("--sign-update", required=True, type=Path)
+    linux.add_argument("--ed-key-file", required=True, type=Path)
+    linux.add_argument("--public-key", required=True, help="SUPublicEDKey the package holds")
+    linux.add_argument("--notes", type=Path)
+    linux.add_argument("--download-base", help="local proofs only: a loopback URL serving the archive")
     beside = commands.add_parser("staging-feed")
     beside.add_argument("--zip", required=True, type=Path)
     beside.add_argument("--destination", required=True, type=Path)
@@ -929,6 +970,9 @@ def main():
         feeds(args.zip, args.destination, args.version, args.build, args.tag, args.repo,
               args.sign_update, args.ed_key_file, args.public_key, notes=args.notes,
               download_base=args.download_base)
+    elif args.command == "linux-feed":
+        linux_feed(args.archive, args.destination, args.version, args.tag, args.repo, args.sign_update,
+                   args.ed_key_file, args.public_key, notes=args.notes, download_base=args.download_base)
     elif args.command == "staging-feed":
         staging_feed(args.zip, args.destination, args.version, args.build, args.commit, args.feed,
                      args.sign_update, args.ed_key_file, args.public_key)

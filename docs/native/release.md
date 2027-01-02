@@ -10,13 +10,14 @@ production releases alone. A release started before then compiles for itself.
 the prebuild. The app gets its version when it is bundled and signed. Only a
 manual publication creates a tag, updates the feeds and marks a release Latest.
 
-A release is one GitHub release `v<version>` marked **Latest**, with five assets:
+A release is one GitHub release `v<version>` marked **Latest**, with these assets:
 
 | Asset | Read by |
 | --- | --- |
 | `Powermove-<v>-mac-arm64.dmg` | people downloading V2 |
 | `Powermove-<v>-mac-arm64.zip` | both updaters (one signed, notarized, stapled app) |
 | `latest-mac.yml`, `beta-mac.yml` | V1's electron-updater 6.8.3 (stable and beta V1 users) |
+| `Powermove-<v>-linux-x86_64.tar.xz`, `appcast-linux.xml` | the Linux app, once it is given out ([Linux](#linux)) |
 | `appcast.xml` | V2's Sparkle 2.10.1, at `https://github.com/iterative-computer/powermove/releases/latest/download/appcast.xml` |
 
 The appcast lives on the GitHub release because the same publish step that ships the ZIP
@@ -109,6 +110,31 @@ A changed commit needs a new build. A signed app is retained for 14 days.
   Look at the cache steps and sccache statistics to distinguish a warm build
   from a full compile. Signing credentials stay out of these caches.
 
+## Linux
+
+The Linux app updates itself from `appcast-linux.xml` on the release that is
+**Latest**, signed with the same key as the Mac's feed. The workflow doesn't make
+it yet: no runner builds the Linux package. By hand, on Linux, make the package
+([packaging/linux/README.md](../../apps/native/packaging/linux/README.md)) with
+
+```sh
+python3 apps/native/packaging/linux/package.py --release --version "$PM_RELEASE_VERSION" \
+  --feed https://github.com/iterative-computer/powermove/releases/latest/download/appcast-linux.xml \
+  --key "$PM_SPARKLE_PUBLIC_KEY" <app> <compiler> <helper> out
+```
+
+and where the release's feeds are signed, with the same variables as for them,
+
+```sh
+apps/native/packaging/release.sh linux out/Powermove.tar.xz "$RUNNER_TEMP/linux"
+python3 apps/native/packaging/release_artifacts.py verify-linux
+```
+
+The first checks that the package holds the version and the key, and leaves the
+archive under its released name with its feed beside it. The second checks the
+identifier and the feed's address too. Both files go on the draft with the others.
+`PM_RELEASE_EPHEMERAL_KEY=1` signs with a throwaway key, for a dry run.
+
 ## Crash symbols
 
 The build job saves `powermove-native.dSYM` as the `symbols-<version>` artifact for
@@ -145,6 +171,9 @@ atos -arch arm64 -o symbols/powermove-native.dSYM/Contents/Resources/DWARF/power
 - V1's `release.yml` (on `main`) builds Electron for any pushed `v*` tag. This workflow tags
   through the GitHub API, which starts no workflow; never push a V2 tag by hand while `main`
   carries `release.yml`, and retire it when V2 lands on `main`.
+- The feeds are read from the release that is Latest. One without a new Linux
+  package must carry the `appcast-linux.xml` of the release before it, or the Linux
+  app finds no feed. Its links name the tagged release, so the file stays true.
 - Versions only go up: both updaters ignore an older or equal version.
 
 ## Local dry run

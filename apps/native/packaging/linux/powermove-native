@@ -1,5 +1,25 @@
 #!/bin/sh
 set -eu
+bin=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
+root=${bin%/*}
+# An update that was just put here (`updates/linux.rs`) has to show a window
+# once. If its first start ended without, the version before takes the place
+# back. An agent's tools may be started any time and say nothing about that.
+case " $* " in
+*" --powermove-mcp "*) ;;
+*)
+    if [ -e "$root/.trial" ]; then
+        first=$(cat "$root/.trial" 2>/dev/null || true)
+        before=${root%/*}/.${root##*/}-update/next/bin/powermove-native
+        if [ -z "$first" ]; then
+            echo $$ 2>/dev/null > "$root/.trial" || true
+        elif ! grep -aq powermove-native "/proc/$first/cmdline" 2>/dev/null && [ -x "$before" ]; then
+            exec "$before" --put-back "$@"
+        fi
+    fi
+    ;;
+esac
+
 libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
 version=${libc#glibc }
 if [ -n "$libc" ] && [ "$version" != "$libc" ]; then
@@ -13,7 +33,6 @@ fi
 
 # A minimal desktop may have neither a system font nor fonts.conf. Fontique
 # needs a generic family before the editor can register its embedded faces.
-bin=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
 if [ -z "${FONTCONFIG_FILE:-}" ] && [ ! -r /etc/fonts/fonts.conf ]; then
     export FONTCONFIG_FILE="$bin/../share/fontconfig/fonts.conf"
 fi

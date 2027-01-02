@@ -6,6 +6,10 @@
 
 #[cfg(feature = "generation")]
 mod generate;
+#[cfg(all(feature = "generation", target_os = "linux"))]
+mod linux;
+#[cfg(all(feature = "generation", target_os = "linux"))]
+pub use generate::generate_with_encoders;
 mod manifest;
 #[cfg(feature = "generation")]
 mod scale;
@@ -28,7 +32,7 @@ pub use manifest::{SequenceFrame, SequenceManifest, SequenceRate};
 #[cfg(feature = "test-hooks")]
 pub use store::set_test_disk_reserve;
 pub use store::{
-    ProxyKey, ProxyRecipe, ProxyStore, SEQUENCE_PIPELINE, StoredProxy, TEST_DISK_RESERVE_ENV,
+    Intra, ProxyKey, ProxyRecipe, ProxyStore, SEQUENCE_PIPELINE, StoredProxy, TEST_DISK_RESERVE_ENV,
     disk_guard_for_job, estimated_output_bytes, free_bytes, required_free_bytes,
 };
 

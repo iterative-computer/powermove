@@ -66,11 +66,33 @@ PM_BUILD_COMMIT=<commit> CARGO_PROFILE_DIST_STRIP=none CARGO_PROFILE_DIST_SPLIT_
 ```
 
 The package that is given out also needs `--features telemetry` in the app's
-build and `--release` for the packager, which then writes
-`share/powermove/id`. Only an app that has both sends usage and crash reports,
+build and `--release` for the packager, which then puts the app's identifier in
+`share/powermove/info.json`. Only an app that has both sends usage and crash reports,
 and only while the person shares them
 ([docs/telemetry.md](../../../../docs/telemetry.md)). A package for a test is
 made without `--release` and sends nothing, whatever its app was built with.
+
+`--version x.y.z` is the version the app shows and compares with its feed's.
+
+## Updates
+
+With `--feed` and `--key` (the public half) the app updates itself from that
+appcast, in the same format and with the same kind of signatures as the Mac's
+(`crates/updater`, `crates/app/src/updates/linux.rs`). A package with `--release`
+takes an HTTPS feed, any other only one on this computer. `release.sh linux`
+makes the feed ([docs/native/release.md](../../../../docs/native/release.md)).
+
+The next version waits in `.Powermove-update` beside the app's folder, and the
+two are exchanged in one step as the app quits, so the folder's path, which the
+desktop entry and the agent apps hold, never changes. The old version stays there
+until the new one has shown its window. If the new one ends before that, the
+launcher has the old one take its place back at the next start, and that version
+isn't offered again. The app replaces its folder only if the folder and the one it
+is in belong to the person, nothing else lies at its top, and the disk can exchange
+two folders in one step. Otherwise Check for Updates… says that there is a new
+version and opens the releases page. A package for a distribution leaves `--feed` out.
+
+## Symbols
 
 The packager takes line numbers out of every program and library it ships, and
 function names out of all but the app, whose hangs and panics name their calls

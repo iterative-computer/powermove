@@ -31,6 +31,7 @@ mod pipelines;
 pub mod preparing;
 pub mod studio;
 pub use pm_studio3d_engine::allowed::refusal as refusal_3d;
+pub use pm_studio3d_engine::memory::told as card_memory;
 pub mod surface;
 mod threads;
 mod window_card;

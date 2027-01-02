@@ -42,7 +42,7 @@ use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -67,8 +67,28 @@ const RELAUNCH_SETTLE: Duration = Duration::from_secs(10);
 pub fn current_version() -> String {
     info_string("CFBundleShortVersionString").unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
 }
-pub(crate) fn storage(profile: &Path) -> ServiceResult<ServiceStorage> {
-    ServiceStorage::open(profile.join("updates"))
+/// The profile's updates folder. It takes one writer at a time and turns a
+/// second one away, so within the app each waits for the one before it.
+pub(crate) fn storage(profile: &Path) -> ServiceResult<Storage> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(|stopped| stopped.into_inner());
+    Ok(Storage { store: ServiceStorage::open(profile.join("updates"))?, _turn: turn })
+}
+pub(crate) struct Storage {
+    // Dropped first: the folder is free before the next one's turn.
+    store: ServiceStorage,
+    _turn: MutexGuard<'static, ()>,
+}
+impl std::ops::Deref for Storage {
+    type Target = ServiceStorage;
+    fn deref(&self) -> &ServiceStorage {
+        &self.store
+    }
+}
+impl std::ops::DerefMut for Storage {
+    fn deref_mut(&mut self) -> &mut ServiceStorage {
+        &mut self.store
+    }
 }
 
 /// The first native beta is the shipped app too; staging has one id.
@@ -584,7 +604,7 @@ impl ReleaseHost for Prefetched {
 
 #[cfg(test)]
 mod tests {
-    use super::{Feed, Prefetched, current_version};
+    use super::{Feed, Prefetched, current_version, storage};
     use pm_services::surface_backing::maintenance::{ReleaseHost, WhatsNew};
     #[test]
     fn fixture_feeds_read_github_release_objects() {
@@ -596,6 +616,19 @@ mod tests {
         let releases = feed.releases();
         assert_eq!(releases.len(), 2);
         assert!(releases[1].prerelease);
+    }
+    #[test]
+    fn what_is_kept_at_once_is_all_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = &home.path().canonicalize().unwrap();
+        let keys = ["a", "b", "c", "d"];
+        std::thread::scope(|scope| {
+            for key in keys {
+                scope.spawn(move || storage(profile).unwrap().set(key, key.into()).unwrap());
+            }
+        });
+        let store = storage(profile).unwrap();
+        assert!(keys.iter().all(|key| store.setting(key).unwrap().is_some_and(|kept| kept == *key)));
     }
     #[cfg(feature = "staging")]
     #[test]

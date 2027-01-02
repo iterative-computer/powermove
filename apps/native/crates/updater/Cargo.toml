@@ -1,0 +1,23 @@
+[package]
+name = "pm-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Linux only: Sparkle does this on the Mac.
+[target.'cfg(target_os = "linux")'.dependencies]
+pm-environment = { path = "../environment" }
+base64 = "0.22"
+# `hazmat`: a signature over a file that is read piece by piece.
+ed25519-dalek = { version = "2.2", features = ["hazmat"] }
+libc = "0.2"
+liblzma = { version = "0.4", features = ["static"] }
+roxmltree = "0.21"
+serde_json = "1"
+tar = { version = "0.4", default-features = false }
+url = "2.5"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ed25519-dalek = "2.2"
+tempfile = "3"
