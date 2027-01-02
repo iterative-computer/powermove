@@ -195,6 +195,8 @@ impl Controller {
                     playing.held = false;
                     playing.plays &= action == "let-go";
                     playing.go();
+                    // What was on its way said that it plays still.
+                    self.host.borrow().film_moves(playing.stands.at, playing.plays);
                 }
             }
             "turn" => {

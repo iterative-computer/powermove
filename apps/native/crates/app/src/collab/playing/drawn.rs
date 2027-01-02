@@ -4,7 +4,7 @@
 use super::{Plan, Tick};
 use crate::session::Controller;
 use gpui::{Bounds, DevicePixels, Pixels, Window, px, size};
-use pm_engine_service::{FrameReport, Output, Viewer, ViewerConfig, screen::ScreenPicture, trace};
+use pm_engine_service::{FrameReport, Output, Viewer, ViewerConfig, memory, screen::ScreenPicture, trace};
 use pm_protocol::common::{TICKS_PER_SECOND, Ticks};
 use pm_shell::{FilmSides, Host};
 use std::{
@@ -103,10 +103,14 @@ fn output([width, height]: [u32; 2]) -> Output {
 pub(super) struct Link {
     sides: Rc<Sides>,
     host: Rc<RefCell<Host>>,
+    /// No memory is given back while it plays: that would cost it frames.
+    _busy: memory::Busy,
 }
 impl Drop for Link {
     fn drop(&mut self) {
         self.sides.runs.set(false);
+        // What two viewers had is given back once this is gone for a while.
+        memory::pressure_relief();
     }
 }
 impl Link {
@@ -139,7 +143,7 @@ impl Controller {
         let sides = Rc::new(Sides { sheets: sheets.map(Rc::clone), tick, wake, runs: Cell::default(), frame: Cell::default(), interval: Cell::new(1. / 60.) });
         let host = self.host.clone();
         let there = host.borrow().film_layers(sides.clone(), ratio);
-        there.then_some(Link { sides, host })
+        there.then_some(Link { sides, host, _busy: memory::busy() })
     }
     pub(super) fn film_config(&self, plan: Plan, sheet: &Sheet) -> Option<ViewerConfig> {
         Some(ViewerConfig {
