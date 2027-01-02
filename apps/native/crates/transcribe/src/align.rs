@@ -8,14 +8,14 @@
 //! found in a pause (the word starts at the letters that are together), and a
 //! word after a pause starts where the sound rises above that pause.
 //!
-//! The model runs on the CPU through Accelerate's matrix multiply, in 15 s
-//! windows with a second of context each side. Everything here blocks.
+//! The bundled ggml backend runs the network in 15 s windows with a
+//! second of context each side. Everything here blocks.
 use crate::pipeline::Word;
 use std::{
     collections::HashMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -38,130 +38,6 @@ const MAX_LETTER_GAP: f64 = 0.3;
 /// A word this long after the one before starts at the sound's rise.
 const SNAP_PAUSE: f64 = 0.12;
 
-#[cfg(target_os = "macos")]
-#[allow(non_snake_case)]
-mod blas {
-    #[link(name = "Accelerate", kind = "framework")]
-    unsafe extern "C" {
-        pub fn cblas_sgemm(
-            order: i32,
-            ta: i32,
-            tb: i32,
-            m: i32,
-            n: i32,
-            k: i32,
-            alpha: f32,
-            a: *const f32,
-            lda: i32,
-            b: *const f32,
-            ldb: i32,
-            beta: f32,
-            c: *mut f32,
-            ldc: i32,
-        );
-    }
-}
-/// Accelerate's call for the ways it is asked here: rows first, `a` as it is,
-/// `b` as it is (111) or turned (112).
-#[cfg(not(target_os = "macos"))]
-mod blas {
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn cblas_sgemm(
-        _order: i32,
-        _ta: i32,
-        tb: i32,
-        m: i32,
-        n: i32,
-        k: i32,
-        alpha: f32,
-        a: *const f32,
-        lda: i32,
-        b: *const f32,
-        ldb: i32,
-        beta: f32,
-        c: *mut f32,
-        ldc: i32,
-    ) {
-        let (down, across) = if tb == 112 { (1, ldb) } else { (ldb, 1) };
-        unsafe {
-            matrixmultiply::sgemm(
-                m as usize, k as usize, n as usize, alpha, a, lda as isize, 1, b, down as isize,
-                across as isize, beta, c, ldc as isize, 1,
-            );
-        }
-    }
-}
-// Accelerate schedules its own work. On Linux matrixmultiply selects
-// AVX-512 or AVX2/FMA at runtime but works on one thread. Share a bounded
-// pool across jobs, leaving cores for playback, the UI and recognition.
-#[cfg(target_os = "linux")]
-fn workers() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let n = std::thread::available_parallelism().ok()?.get().saturating_sub(2).min(8);
-        if n < 2 {
-            return None;
-        }
-        rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()
-    }).as_ref()
-}
-
-/// Disjoint rows, in consecutive blocks. The last can be short.
-fn blocks<T: Send>(out: &mut [T], width: usize, grain: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    #[cfg(target_os = "linux")]
-    if out.len() > width * grain && let Some(pool) = workers() {
-        use rayon::prelude::*;
-        let rows = (out.len() / width).div_ceil(pool.current_num_threads()).next_multiple_of(grain);
-        let work = &f;
-        pool.install(|| {
-            out.par_chunks_mut(rows * width).enumerate().for_each(|(i, part)| work(i * rows, part));
-        });
-        return;
-    }
-    let _ = (width, grain);
-    f(0, out);
-}
-
-/// `c[m×n] = a[m×k] · bᵀ` with `b` stored `[n×k]` (a PyTorch weight), row-major.
-fn matmul_t(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
-    debug_assert!(a.len() >= m * k && b.len() >= n * k && c.len() >= m * n);
-    if m == 0 {
-        return;
-    }
-    if cfg!(target_os = "linux") && m * n * k >= 32_000_000 {
-        blocks(&mut c[..m * n], n, 16, |start, rows| {
-            product(&a[start * k..], b, rows.len() / n, n, k, rows);
-        });
-    } else {
-        product(a, b, m, n, k, c);
-    }
-}
-fn product(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
-    // SAFETY: the slices hold the sizes asserted above; Accelerate reads a and
-    // b and writes c within them.
-    unsafe {
-        blas::cblas_sgemm(
-            101, 111, 112, m as i32, n as i32, k as i32, 1., a.as_ptr(), k as i32, b.as_ptr(),
-            k as i32, 0., c.as_mut_ptr(), n as i32,
-        );
-    }
-}
-/// `c[m×n] += a[m×n] · bᵀ` with `b` stored `[n×n]`, the rows of `a` and `c`
-/// `stride` apart.
-fn add_matmul_t(a: &[f32], b: &[f32], m: usize, n: usize, stride: usize, c: &mut [f32]) {
-    if m == 0 {
-        return;
-    }
-    let reach = (m - 1) * stride + n;
-    assert!(a.len() >= reach && b.len() >= n * n && c.len() >= reach);
-    // SAFETY: as in `matmul_t`, the last row ending at `reach`.
-    unsafe {
-        blas::cblas_sgemm(
-            101, 111, 112, m as i32, n as i32, n as i32, 1., a.as_ptr(), stride as i32, b.as_ptr(),
-            n as i32, 1., c.as_mut_ptr(), stride as i32,
-        );
-    }
-}
 /// A PyTorch convolution's weights `[out × channel × tap]` in the order the
 /// frames are read, `[out × tap × channel]`: a window is then one copy.
 fn as_read(w: &[f32], channels: usize, taps: usize) -> Vec<f32> {
@@ -175,183 +51,12 @@ fn as_read(w: &[f32], channels: usize, taps: usize) -> Vec<f32> {
     }
     out
 }
-/// `c[m×n] = a[m×k] · b[k×n]`, row-major.
-fn matmul(a: &[f32], b: &[f32], m: usize, n: usize, k: usize, c: &mut [f32]) {
-    debug_assert!(a.len() >= m * k && b.len() >= k * n && c.len() >= m * n);
-    if m == 0 {
-        return;
-    }
-    // SAFETY: as in `matmul_t`.
-    unsafe {
-        blas::cblas_sgemm(
-            101, 111, 111, m as i32, n as i32, k as i32, 1., a.as_ptr(), k as i32, b.as_ptr(),
-            n as i32, 0., c.as_mut_ptr(), n as i32,
-        );
-    }
-}
-// On baseline x86 each mul_add can be a call out to fmaf. Specialise the
-// whole loop, so its arithmetic can be vectorised without requiring AVX2
-// at startup. Apple silicon already has fused multiply-add.
-macro_rules! vector_loop {
-    ($name:ident, $body:ident($($arg:ident: $ty:ty),+)) => {
-        fn $name($($arg: $ty),+) {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            {
-                #[target_feature(enable = "avx2,fma")]
-                unsafe fn vector($($arg: $ty),+) {
-                    $body::<true>($($arg),+)
-                }
-                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                    // SAFETY: both features were detected on this processor.
-                    return unsafe { vector($($arg),+) };
-                }
-                $body::<false>($($arg),+)
-            }
-            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-            $body::<true>($($arg),+)
-        }
-    };
-}
-
-#[inline(always)]
-fn mad<const FUSED: bool>(x: f32, y: f32, z: f32) -> f32 {
-    if FUSED { x.mul_add(y, z) } else { x * y + z }
-}
-
-/// e^x on ±87. Split ln 2 so the reduction also works without an FMA.
-/// Relative error below 5e-7 (see the sweep in the tests).
-#[inline(always)]
-fn exp<const FUSED: bool>(x: f32) -> f32 {
-    const ROUND: f32 = 12_582_912.;
-    let x = x.clamp(-87., 87.);
-    let shifted = mad::<FUSED>(x, std::f32::consts::LOG2_E, ROUND);
-    let n = shifted - ROUND;
-    let r = mad::<FUSED>(n, -1.428_606_8e-6, mad::<FUSED>(n, -0.693_145_75, x));
-    let p = mad::<FUSED>(r, 1.388_888_9e-3, 8.333_334e-3);
-    let p = mad::<FUSED>(p, r, 4.166_666_8e-2);
-    let p = mad::<FUSED>(p, r, 1.666_666_7e-1);
-    let p = mad::<FUSED>(p, r, 0.5);
-    let p = mad::<FUSED>(p, r, 1.);
-    let p = mad::<FUSED>(p, r, 1.);
-    p * f32::from_bits(shifted.to_bits().wrapping_add(127) << 23)
-}
-vector_loop!(gelu, gelu_loop(x: &mut [f32]));
-/// x · Φ(x) via the erf approximation of Abramowitz and Stegun 7.1.26
-/// (maximum absolute error of the approximation 1.5e-7).
-#[inline(always)]
-fn gelu_loop<const FUSED: bool>(x: &mut [f32]) {
-    for v in x {
-        let z = v.abs() * std::f32::consts::FRAC_1_SQRT_2;
-        let t = 1. / mad::<FUSED>(z, 0.327_591_1, 1.);
-        let p = mad::<FUSED>(t, 1.061_405_4, -1.453_152);
-        let p = mad::<FUSED>(p, t, 1.421_413_7);
-        let p = mad::<FUSED>(p, t, -0.284_496_74);
-        let p = mad::<FUSED>(p, t, 0.254_829_6);
-        let tail = t * p * exp::<FUSED>(-z * z);
-        *v = 0.5 * (*v + v.abs() * (1. - tail));
-    }
-}
-/// The sum of `f` over `x`, in lanes a vector wide.
-#[inline(always)]
-fn sum(x: &[f32], f: impl Fn(f32) -> f32) -> f32 {
-    let mut lanes = [0f32; 16];
-    let (whole, rest) = x.as_chunks::<16>();
-    for part in whole {
-        for (lane, v) in lanes.iter_mut().zip(part) {
-            *lane += f(*v);
-        }
-    }
-    lanes.iter().sum::<f32>() + rest.iter().map(|v| f(*v)).sum::<f32>()
-}
-#[inline(always)]
-fn largest(x: &[f32]) -> f32 {
-    let mut lanes = [f32::NEG_INFINITY; 16];
-    let (whole, rest) = x.as_chunks::<16>();
-    for part in whole {
-        for (lane, v) in lanes.iter_mut().zip(part) {
-            *lane = lane.max(*v);
-        }
-    }
-    lanes.iter().chain(rest).copied().fold(f32::NEG_INFINITY, f32::max)
-}
-vector_loop!(softmax, softmax_loop(row: &mut [f32]));
-#[inline(always)]
-fn softmax_loop<const FUSED: bool>(row: &mut [f32]) {
-    let max = largest(row);
-    for s in row.iter_mut() {
-        *s = exp::<FUSED>(*s - max);
-    }
-    let inv = 1. / sum(row, |v| v);
-    for s in row.iter_mut() {
-        *s *= inv;
-    }
-}
-vector_loop!(layer_norm, layer_norm_loop(x: &mut [f32], width: usize, w: &[f32], b: &[f32]));
-#[inline(always)]
-fn layer_norm_loop<const FUSED: bool>(x: &mut [f32], width: usize, w: &[f32], b: &[f32]) {
-    for row in x.chunks_exact_mut(width) {
-        let mean = sum(row, |v| v) / width as f32;
-        let var = sum(row, |v| (v - mean) * (v - mean)) / width as f32;
-        let inv = 1. / (var + 1e-5).sqrt();
-        for ((v, w), b) in row.iter_mut().zip(w).zip(b) {
-            *v = (*v - mean) * inv * w + b;
-        }
-    }
-}
-// Each of the 512 channels over time (a group per channel).
-vector_loop!(group_norm, group_norm_loop(y: &mut [f32], w: &[f32], b: &[f32]));
-#[inline(always)]
-fn group_norm_loop<const FUSED: bool>(y: &mut [f32], w: &[f32], b: &[f32]) {
-    let over = (y.len() / 512) as f32;
-    let (mut mean, mut scale) = (vec![0f32; 512], vec![0f32; 512]);
-    for row in y.chunks_exact(512) {
-        for (m, v) in mean.iter_mut().zip(row) {
-            *m += v / over;
-        }
-    }
-    for row in y.chunks_exact(512) {
-        for ((s, v), m) in scale.iter_mut().zip(row).zip(&mean) {
-            *s += (v - m) * (v - m) / over;
-        }
-    }
-    for (s, w) in scale.iter_mut().zip(w) {
-        *s = w / (*s + 1e-5).sqrt();
-    }
-    for row in y.chunks_exact_mut(512) {
-        for (((v, m), s), b) in row.iter_mut().zip(&mean).zip(&scale).zip(b) {
-            *v = (*v - m) * s + b;
-        }
-    }
-}
-fn add_bias(x: &mut [f32], b: &[f32]) {
-    for row in x.chunks_exact_mut(b.len()) {
-        for (v, b) in row.iter_mut().zip(b) {
-            *v += b;
-        }
-    }
-}
-
-struct Layer {
-    q: (Vec<f32>, Vec<f32>),
-    k: (Vec<f32>, Vec<f32>),
-    v: (Vec<f32>, Vec<f32>),
-    out: (Vec<f32>, Vec<f32>),
-    norm: (Vec<f32>, Vec<f32>),
-    up: (Vec<f32>, Vec<f32>),
-    down: (Vec<f32>, Vec<f32>),
-    final_norm: (Vec<f32>, Vec<f32>),
-}
-/// The loaded model (about 380 MB of weights).
+mod graph;
+/// One network with resident weights. Rebuild on CPU if the device fails.
 pub struct Aligner {
-    conv: Vec<Vec<f32>>,
-    group_norm: (Vec<f32>, Vec<f32>),
-    projection_norm: (Vec<f32>, Vec<f32>),
-    projection: (Vec<f32>, Vec<f32>),
-    /// Weight-normalised, `[16 × 128 × 48 × 48]`: group, tap, out, in.
-    position: (Vec<f32>, Vec<f32>),
-    encoder_norm: (Vec<f32>, Vec<f32>),
-    layers: Vec<Layer>,
-    head: (Vec<f32>, Vec<f32>),
+    network: std::sync::Mutex<graph::Network>,
+    runtime: crate::runtime::Runtime,
+    file: PathBuf,
 }
 
 /// A safetensors file's F32 tensors, read one at a time.
@@ -394,6 +99,9 @@ impl Tensors {
         Ok(Self { file, data: 8 + len, index })
     }
     fn get(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
+        if crate::lifetime::closing() {
+            return Err("Speech is shutting down.".into());
+        }
         let (have, a, b) = self
             .index
             .get(name)
@@ -422,54 +130,29 @@ impl Tensors {
 
 impl Aligner {
     /// Loads `model.safetensors` of `facebook/wav2vec2-base-960h`.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let mut t = Tensors::open(path)?;
-        let fe = "wav2vec2.feature_extractor.conv_layers";
-        let mut conv = vec![];
-        for (i, (k, _)) in CONV.iter().enumerate() {
-            let cin = if i == 0 { 1 } else { 512 };
-            conv.push(as_read(&t.get(&format!("{fe}.{i}.conv.weight"), &[512, cin, *k])?, cin, *k));
-        }
-        let group_norm = t.pair(&format!("{fe}.0.layer_norm"), &[512])?;
-        let projection_norm = t.pair("wav2vec2.feature_projection.layer_norm", &[512])?;
-        let projection = t.pair("wav2vec2.feature_projection.projection", &[HIDDEN, 512])?;
-        let g = t.get("wav2vec2.encoder.pos_conv_embed.conv.weight_g", &[1, 1, 128])?;
-        let mut v = t.get("wav2vec2.encoder.pos_conv_embed.conv.weight_v", &[HIDDEN, 48, 128])?;
-        // weight_norm over dim 2: each kernel tap scaled by g over its norm.
-        for k in 0..128 {
-            let norm = (0..HIDDEN * 48).map(|i| v[i * 128 + k].powi(2)).sum::<f32>().sqrt();
-            for i in 0..HIDDEN * 48 {
-                v[i * 128 + k] *= g[k] / norm.max(1e-12);
-            }
-        }
-        // [group × tap × out × in], a tap's weights together.
-        let mut taps = vec![0f32; v.len()];
-        for (o, kernel) in v.chunks_exact(48 * 128).enumerate() {
-            let (group, out) = (o / 48, o % 48);
-            for (i, channel) in kernel.chunks_exact(128).enumerate() {
-                for (tap, w) in channel.iter().enumerate() {
-                    taps[((group * 128 + tap) * 48 + out) * 48 + i] = *w;
-                }
-            }
-        }
-        let position = (taps, t.get("wav2vec2.encoder.pos_conv_embed.conv.bias", &[HIDDEN])?);
-        let encoder_norm = t.pair("wav2vec2.encoder.layer_norm", &[HIDDEN])?;
-        let mut layers = vec![];
-        for i in 0..LAYERS {
-            let p = format!("wav2vec2.encoder.layers.{i}");
-            layers.push(Layer {
-                q: t.pair(&format!("{p}.attention.q_proj"), &[HIDDEN, HIDDEN])?,
-                k: t.pair(&format!("{p}.attention.k_proj"), &[HIDDEN, HIDDEN])?,
-                v: t.pair(&format!("{p}.attention.v_proj"), &[HIDDEN, HIDDEN])?,
-                out: t.pair(&format!("{p}.attention.out_proj"), &[HIDDEN, HIDDEN])?,
-                norm: t.pair(&format!("{p}.layer_norm"), &[HIDDEN])?,
-                up: t.pair(&format!("{p}.feed_forward.intermediate_dense"), &[3072, HIDDEN])?,
-                down: t.pair(&format!("{p}.feed_forward.output_dense"), &[HIDDEN, 3072])?,
-                final_norm: t.pair(&format!("{p}.final_layer_norm"), &[HIDDEN])?,
-            });
-        }
-        let head = t.pair("lm_head", &[CLASSES, HIDDEN])?;
-        Ok(Self { conv, group_norm, projection_norm, projection, position, encoder_norm, layers, head })
+    pub fn load(rt: &crate::runtime::Runtime, path: &Path, cpu: bool) -> Result<Self, String> {
+        let network = graph::Network::load(&rt.dir, path, cpu).or_else(|error| {
+            if cpu || crate::lifetime::closing() { Err(error) } else { graph::Network::load(&rt.dir, path, true) }
+        })?;
+        Ok(Self {
+            runtime: rt.clone(),
+            file: path.to_owned(),
+            network: std::sync::Mutex::new(network),
+        })
+    }
+
+    /// The device actually running the network.
+    pub fn backend(&self) -> String {
+        self.network.lock().unwrap().name()
+    }
+
+    /// Compile the graph on a short window while the editor is idle.
+    #[cfg(target_os = "linux")]
+    pub fn prepare(&self, cancel: &AtomicBool) -> bool {
+        self.backend().starts_with("Vulkan")
+            && !cancel.load(Ordering::Relaxed)
+            && !self.forward(&vec![0.; 64_000], cancel).is_empty()
+            && self.backend().starts_with("Vulkan")
     }
 
     /// Emissions and energy of all of `samples` (16 kHz mono).
@@ -486,7 +169,7 @@ impl Aligner {
     }
 
     pub(crate) fn stream_until<'a>(&'a self, cancel: &'a AtomicBool) -> Stream<'a> {
-        Stream { aligner: self, cancel, samples: vec![], base: 0, received: 0, ready: 0, out: Emissions::default() }
+        Stream { aligner: self, cancel, samples: vec![], base: 0, received: 0, failed: false, out: Emissions::default() }
     }
 
     /// One window through the network.
@@ -499,137 +182,27 @@ impl Aligner {
         let var = samples.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n;
         let inv = 1. / (var + 1e-7).sqrt();
         let x: Vec<f32> = samples.iter().map(|s| (s - mean) * inv).collect();
-        // Feature encoder, time-major [T × C].
-        let mut h = x;
-        let mut width = 1;
-        for (i, &(k, stride)) in CONV.iter().enumerate() {
-            let len = h.len() / width;
-            if len < k {
-                return vec![];
-            }
-            let frames = (len - k) / stride + 1;
-            let mut y = vec![0f32; frames * 512];
-            let cols = width * k;
-            let block = (1 << 22) / cols.max(1);
-            let mut col = vec![0f32; block.min(frames) * cols];
-            for start in (0..frames).step_by(block) {
-                if cancel.load(Ordering::Relaxed) {
-                    return vec![];
-                }
-                let rows = block.min(frames - start);
-                for (r, window) in col.chunks_exact_mut(cols).take(rows).enumerate() {
-                    let from = (start + r) * stride * width;
-                    window.copy_from_slice(&h[from..from + cols]);
-                }
-                matmul_t(&col, &self.conv[i], rows, 512, cols, &mut y[start * 512..]);
-            }
-            if i == 0 {
-                group_norm(&mut y, &self.group_norm.0, &self.group_norm.1);
-            }
-            blocks(&mut y, 512, 128, |_, rows| gelu(rows));
-            h = y;
-            width = 512;
+        let mut network = self.network.lock().unwrap();
+        if crate::lifetime::closing() || cancel.load(Ordering::Relaxed) {
+            return vec![];
         }
-        let t = h.len() / 512;
-        layer_norm(&mut h, 512, &self.projection_norm.0, &self.projection_norm.1);
-        let mut x = vec![0f32; t * HIDDEN];
-        matmul_t(&h, &self.projection.0, t, HIDDEN, 512, &mut x);
-        add_bias(&mut x, &self.projection.1);
-        drop(h);
-        // Convolutional position embedding: 16 groups of 48, kernel 128,
-        // padding 64; a tap at a time, straight from the padded frames.
-        let mut pos = vec![0f32; t * HIDDEN];
-        let mut padded = vec![0f32; (t + 128) * HIDDEN];
-        padded[64 * HIDDEN..(t + 64) * HIDDEN].copy_from_slice(&x);
-        blocks(&mut pos, HIDDEN, 16, |start, rows| {
-            for (g, group) in self.position.0.chunks_exact(128 * 48 * 48).enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                for (tap, weight) in group.chunks_exact(48 * 48).enumerate() {
-                    let input = &padded[(start + tap) * HIDDEN + g * 48..];
-                    add_matmul_t(input, weight, rows.len() / HIDDEN, 48, HIDDEN, &mut rows[g * 48..]);
-                }
+        let result = network.compute(&x, cancel).or_else(|error| {
+            if crate::lifetime::closing() || network.is_cpu() || cancel.load(Ordering::Relaxed) {
+                return Err(error);
             }
+            eprintln!("[transcription] {error} Retrying this window on CPU.");
+            *network = graph::Network::load(&self.runtime.dir, &self.file, true)?;
+            network.compute(&x, cancel)
         });
-        drop(padded);
-        add_bias(&mut pos, &self.position.1);
-        gelu(&mut pos);
-        for (a, b) in x.iter_mut().zip(&pos) {
-            *a += b;
-        }
-        drop(pos);
-        layer_norm(&mut x, HIDDEN, &self.encoder_norm.0, &self.encoder_norm.1);
-        let mut q = vec![0f32; t * HIDDEN];
-        let mut k = vec![0f32; t * HIDDEN];
-        let mut v = vec![0f32; t * HIDDEN];
-        let mut ctx = vec![0f32; t * HIDDEN];
-        // One scratch area for serial attention, one per independent head
-        // when the work is split across the pool. Reuse it in every layer.
-        let lanes = if cfg!(target_os = "linux") { HEADS } else { 1 };
-        let mut scratch = vec![vec![0f32; t * (t + 4 * 64)]; lanes];
-        let mut up = vec![0f32; t * 3072];
-        let mut tmp = vec![0f32; t * HIDDEN];
-        let scale = 1. / 8.; // head width 64
-        for layer in &self.layers {
-            if cancel.load(Ordering::Relaxed) {
+        let mut logits = match result {
+            Ok(logits) => logits,
+            Err(e) => {
+                if !crate::lifetime::closing() && !cancel.load(Ordering::Relaxed) {
+                    eprintln!("[transcription] Word timing unavailable: {e}");
+                }
                 return vec![];
             }
-            matmul_t(&x, &layer.q.0, t, HIDDEN, HIDDEN, &mut q);
-            add_bias(&mut q, &layer.q.1);
-            matmul_t(&x, &layer.k.0, t, HIDDEN, HIDDEN, &mut k);
-            add_bias(&mut k, &layer.k.1);
-            matmul_t(&x, &layer.v.0, t, HIDDEN, HIDDEN, &mut v);
-            add_bias(&mut v, &layer.v.1);
-            for first in (0..HEADS).step_by(lanes) {
-                blocks(&mut scratch, 1, 1, |start, group| {
-                    for (i, work) in group.iter_mut().enumerate() {
-                        let hd = first + start + i;
-                        let (head_o, work) = work.split_at_mut(t * 64);
-                        let (head_q, work) = work.split_at_mut(t * 64);
-                        let (head_k, work) = work.split_at_mut(t * 64);
-                        let (head_v, scores) = work.split_at_mut(t * 64);
-                        for r in 0..t {
-                            let at = r * HIDDEN + hd * 64;
-                            for c in 0..64 {
-                                head_q[r * 64 + c] = q[at + c] * scale;
-                            }
-                            head_k[r * 64..(r + 1) * 64].copy_from_slice(&k[at..at + 64]);
-                            head_v[r * 64..(r + 1) * 64].copy_from_slice(&v[at..at + 64]);
-                        }
-                        product(head_q, head_k, t, t, 64, scores);
-                        scores.chunks_exact_mut(t).for_each(softmax);
-                        matmul(scores, head_v, t, 64, t, head_o);
-                    }
-                });
-                for (i, work) in scratch.iter().enumerate() {
-                    for r in 0..t {
-                        let at = r * HIDDEN + (first + i) * 64;
-                        ctx[at..at + 64].copy_from_slice(&work[r * 64..(r + 1) * 64]);
-                    }
-                }
-            }
-            matmul_t(&ctx, &layer.out.0, t, HIDDEN, HIDDEN, &mut tmp);
-            add_bias(&mut tmp, &layer.out.1);
-            for (a, b) in x.iter_mut().zip(&tmp) {
-                *a += b;
-            }
-            layer_norm(&mut x, HIDDEN, &layer.norm.0, &layer.norm.1);
-            matmul_t(&x, &layer.up.0, t, 3072, HIDDEN, &mut up);
-            blocks(&mut up, 3072, 16, |_, rows| {
-                add_bias(rows, &layer.up.1);
-                gelu(rows);
-            });
-            matmul_t(&up, &layer.down.0, t, HIDDEN, 3072, &mut tmp);
-            add_bias(&mut tmp, &layer.down.1);
-            for (a, b) in x.iter_mut().zip(&tmp) {
-                *a += b;
-            }
-            layer_norm(&mut x, HIDDEN, &layer.final_norm.0, &layer.final_norm.1);
-        }
-        let mut logits = vec![0f32; t * CLASSES];
-        matmul_t(&x, &self.head.0, t, CLASSES, HIDDEN, &mut logits);
-        add_bias(&mut logits, &self.head.1);
+        };
         for row in logits.chunks_exact_mut(CLASSES) {
             let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let lse = max + row.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
@@ -639,7 +212,6 @@ impl Aligner {
         }
         logits
     }
-
 }
 
 /// What the aligner heard: log-probabilities `[frames × 32]` (frame `f` is
@@ -663,15 +235,9 @@ pub struct Stream<'a> {
     samples: Vec<f32>,
     base: usize,
     received: usize,
-    /// Cores whose audio is here, waiting to run together.
-    ready: usize,
+    failed: bool,
     out: Emissions,
 }
-/// Cores run at once: the network is on the CPU while the speech model is
-/// on the GPU, and one core at a time left most of the CPU idle.
-// Linux already divides each window over the pool. Start as soon as
-// its context arrives instead of holding a minute of decoded audio.
-const CORES_AT_ONCE: usize = if cfg!(target_os = "linux") { 1 } else { 4 };
 impl Stream<'_> {
     fn core() -> usize {
         (WINDOW_SECONDS * 16_000.) as usize / HOP * HOP
@@ -680,13 +246,12 @@ impl Stream<'_> {
         (CONTEXT_SECONDS * 16_000.) as usize / HOP * HOP
     }
     pub fn push(&mut self, more: &[f32]) {
+        if self.failed || crate::lifetime::closing() { return; }
         self.samples.extend_from_slice(more);
         self.received += more.len();
-        while self.received >= self.next_core() + (self.ready + 1) * Self::core() + Self::context() {
-            self.ready += 1;
-            if self.ready == CORES_AT_ONCE {
-                self.run_cores(&[false; CORES_AT_ONCE]);
-            }
+        while self.received >= self.next_core() + Self::core() + Self::context() {
+            self.run_core(false);
+            if self.failed { return; }
         }
         self.energy(false);
     }
@@ -694,49 +259,22 @@ impl Stream<'_> {
     fn next_core(&self) -> usize {
         self.out.frames() * HOP
     }
-    /// The next cores, one per flag (`true`: the audio's last), through the
-    /// network together, then their frames in order.
-    fn run_cores(&mut self, last: &[bool]) {
-        let start = self.next_core();
-        let spans: Vec<(usize, usize, usize)> = (0..last.len())
-            .map(|i| {
-                let at = start + i * Self::core();
-                let from = at.saturating_sub(Self::context());
-                (at, from, (at + Self::core() + Self::context()).min(self.received))
-            })
-            .collect();
-        let (aligner, samples, base, cancel) = (self.aligner, &self.samples, self.base, self.cancel);
-        let here = &crate::priority::here();
-        let rows: Vec<Vec<f32>> = std::thread::scope(|s| {
-            let runs: Vec<_> = spans
-                .iter()
-                .map(|&(_, from, to)| {
-                    s.spawn(move || {
-                        let _in = here.enter();
-                        aligner.forward(&samples[from - base..to - base], cancel)
-                    })
-                })
-                .collect();
-            runs.into_iter().map(|r| r.join().unwrap_or_default()).collect()
-        });
-        for ((&(at, from, _), rows), &last) in spans.iter().zip(rows).zip(last) {
-            let first = from / HOP;
-            let end = if last { frames_for(self.received) } else { (at + Self::core()) / HOP };
-            for f in at / HOP..end.max(at / HOP) {
-                let local = f - first;
-                let row = if local < rows.len() / CLASSES {
-                    rows[local * CLASSES..(local + 1) * CLASSES].to_vec()
-                } else if f > 0 {
-                    self.out.probs[(f - 1) * CLASSES..f * CLASSES].to_vec()
-                } else {
-                    let mut blank = vec![-20f32; CLASSES];
-                    blank[BLANK] = 0.;
-                    blank
-                };
-                self.out.probs.extend(row);
-            }
-        }
-        self.ready = 0;
+    /// Run one window on the shared graph, keeping only its central frames.
+    fn run_core(&mut self, last: bool) {
+        let at = self.next_core();
+        let from = at.saturating_sub(Self::context());
+        let to = (at + Self::core() + Self::context()).min(self.received);
+        let rows = self.aligner.forward(&self.samples[from - self.base..to - self.base], self.cancel);
+        let first = from / HOP;
+        let end = if last { frames_for(self.received) } else { ((at + Self::core()) / HOP).min(frames_for(self.received)) };
+        let start = at / HOP - first;
+        let Some(core) = rows.get(start * CLASSES..(end - first) * CLASSES) else {
+            // If neither backend could finish the window, preserve the
+            // recognizer's own times for the whole transcript.
+            self.failed = true;
+            return;
+        };
+        self.out.probs.extend_from_slice(core);
         self.trim();
     }
     /// 10 ms energy for every frame whose 25 ms window has arrived.
@@ -769,17 +307,11 @@ impl Stream<'_> {
         }
     }
     pub fn finish(mut self) -> Emissions {
-        // The cores left, as one at a time would run them: up to the one
-        // that reaches the end.
-        let mut last: Vec<bool> = vec![];
-        let mut at = self.next_core();
-        while at / HOP < frames_for(self.received) && last.last() != Some(&true) {
-            last.push(at + Self::core() >= self.received);
-            at += Self::core();
+        if crate::lifetime::closing() { return Emissions::default(); }
+        while !self.failed && self.out.frames() < frames_for(self.received) {
+            self.run_core(self.next_core() + Self::core() >= self.received);
         }
-        for batch in last.chunks(CORES_AT_ONCE) {
-            self.run_cores(batch);
-        }
+        if self.failed { return Emissions::default(); }
         self.energy(true);
         self.out
     }
@@ -792,6 +324,7 @@ const BLOCK_MARGIN: f64 = 0.6;
 /// blocks cut where the speech model heard a pause, each fitted to its own
 /// frames (plus a margin, never into the next block's).
 pub fn refine(emissions: &Emissions, words: &mut [Word]) {
+    if emissions.frames() == 0 { return; }
     let total = emissions.frames() as f64 * FRAME_SECONDS;
     let mut from = 0;
     while from < words.len() {
@@ -1173,71 +706,8 @@ fn fit(probs: &[f32], db: &[f32], first: usize, words: &mut [Word]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn both_ways_of_multiplying_give_the_plain_sum() {
-        let (m, n, k) = (3, 4, 5);
-        let a: Vec<f32> = (0..m * k).map(|i| i as f32 - 6.).collect();
-        let b: Vec<f32> = (0..k * n).map(|i| (i * i % 7) as f32 - 2.).collect();
-        let turned: Vec<f32> = (0..n * k).map(|i| b[i % k * n + i / k]).collect();
-        let sum = |i: usize| (0..k).map(|p| a[i / n * k + p] * b[p * n + i % n]).sum();
-        let plain: Vec<f32> = (0..m * n).map(sum).collect();
-        let mut c = vec![9.; m * n];
-        matmul(&a, &b, m, n, k, &mut c);
-        assert_eq!(c, plain);
-        c.fill(9.);
-        matmul_t(&a, &turned, m, n, k, &mut c);
-        assert_eq!(c, plain);
-        // Added to what is there, rows of a wider table, a square weight.
-        let (a, b) = (&a[..14], &b[..16]);
-        let sum = |i: usize| 1. + (0..4).map(|p| a[i / 4 * 5 + p] * b[i % 4 * 4 + p]).sum::<f32>();
-        let mut c = vec![1.; 14];
-        add_matmul_t(a, b, 3, 4, 5, &mut c);
-        for i in 0..12 {
-            assert_eq!(c[i / 4 * 5 + i % 4], sum(i));
-        }
-        assert_eq!((c[4], c[9]), (1., 1.));
-    }
-    #[test]
-    fn vector_loops_agree_with_portable_math_including_a_short_tail() {
-        let data: Vec<_> = (-4097..4098).map(|i| i as f32 / 512.).collect();
-        for (fast, plain) in [
-            (gelu as fn(&mut [f32]), gelu_loop::<false> as fn(&mut [f32])),
-            (softmax, softmax_loop::<false>),
-        ] {
-            let (mut a, mut b) = (data.clone(), data.clone());
-            fast(&mut a);
-            plain(&mut b);
-            assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-6));
-        }
-    }
     fn word(text: &str, start: f64, end: f64) -> Word {
         Word { text: text.into(), start, end, confidence: None }
-    }
-    /// The network's own arithmetic against the exact values.
-    #[test]
-    fn the_fast_functions_stay_on_the_exact_ones() {
-        for i in -8700..=880 {
-            let x = i as f32 / 100.;
-            let exact = f64::from(x).exp();
-            for approx in [exp::<false>(x), exp::<true>(x)] {
-                assert!((f64::from(approx) / exact - 1.).abs() < 5e-7, "e^{x}");
-            }
-        }
-        // x · Φ(x) at whole numbers, from a table of the normal curve.
-        let area = [0.5, 0.841_344_746, 0.977_249_868, 0.998_650_102, 0.999_968_329];
-        for (i, area) in area.iter().enumerate() {
-            let x = i as f32;
-            let mut both = [x, -x];
-            gelu(&mut both);
-            let exact = [x * *area as f32, -x * (1. - *area) as f32];
-            assert!(both.iter().zip(exact).all(|(a, b)| (a - b).abs() < 1e-6), "{both:?} {exact:?}");
-        }
-        let mut row: Vec<f32> = (0..37).map(|i| (i as f32 * 0.7).sin() * 9.).collect();
-        softmax(&mut row);
-        assert!((row.iter().sum::<f32>() - 1.).abs() < 1e-6);
-        let mut row: Vec<f32> = (0..37).map(|i| i as f32).collect();
-        layer_norm(&mut row, 37, &[1.; 37], &[0.; 37]);
-        assert!(row.iter().sum::<f32>().abs() < 1e-4 && (row.iter().map(|v| v * v).sum::<f32>() / 37. - 1.).abs() < 1e-4);
     }
     /// Emissions where `plan[f]` is the class frame `f` is sure of.
     fn sure(plan: &[usize]) -> Vec<f32> {

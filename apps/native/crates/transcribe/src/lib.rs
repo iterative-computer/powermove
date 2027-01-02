@@ -14,6 +14,7 @@ pub mod perception;
 pub mod pipeline;
 pub mod priority;
 pub mod runtime;
+pub mod lifetime;
 pub mod store;
 pub mod speakers;
 pub mod spoken;

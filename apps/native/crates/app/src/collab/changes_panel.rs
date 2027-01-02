@@ -127,7 +127,7 @@ fn first_first(people: &mut Vec<Person>, items: &[Item]) {
 fn clashing(by: &[Person], own: bool, n: usize) -> String {
     let what = if n == 1 { "this".to_owned() } else { format!("{n} things") };
     match by {
-        _ if own => format!("You changed {what} on both Macs"),
+        _ if own => format!("You changed {what} on both computers"),
         [] => format!("You and someone else both changed {what}"),
         [one] => format!("You and {} both changed {what}", one.name),
         more => format!("You and {} others changed {}", more.len(), if n == 1 { "this".into() } else { format!("the same {n} things") }),
@@ -143,7 +143,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
         let name = match part.by.as_slice() {
             _ if known.merges.is_some() => known.merges.iter().map(|[_, from]| from.clone()).collect(),
             [] if part.mine => "You".into(),
-            [] => "You, on another Mac".into(),
+            [] => "You, on another computer".into(),
             by => names(by.iter().map(String::as_str)),
         };
         let own = own_name.filter(|_| part.by.is_empty() && !part.mine);
@@ -194,7 +194,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
     match way {
         Way::Pull => Spec {
             people: if own { me() } else { known.by.clone() },
-            title: if own { "You, on another Mac".into() } else { who },
+            title: if own { "You, on another computer".into() } else { who },
             sides: known.two.sides("Now", "After", t),
             button: does(&all("Pull")),
             ..base
@@ -223,7 +223,7 @@ pub fn spec(way: Way, known: &Known, t: &Tokens) -> Spec {
             people: if asks { vec![] } else if own { me() } else { known.by.clone() },
             title: match known.by.as_slice() {
                 by if asks => clashing(by, own, clashes),
-                _ if own => "You, here and on another Mac".into(),
+                _ if own => "You, here and on another computer".into(),
                 [one, two] => format!("{}, {} and you", one.name, two.name),
                 [one, rest @ ..] if !rest.is_empty() => format!("{}, {} others and you", one.name, rest.len()),
                 _ => format!("{who} and you"),
@@ -520,14 +520,6 @@ impl Controller {
     /// does what the menu command does, unless it may `only` look: an agent
     /// pushes and pulls through its own calls.
     pub(crate) fn sync_looked(&mut self, only: bool, cx: &mut Context<Self>) {
-        // What would go or come isn't drawn off the Mac yet: the button does
-        // what the menu command does.
-        if cfg!(not(target_os = "macos")) {
-            if !only {
-                self.sync_clicked(cx);
-            }
-            return;
-        }
         if self.host.borrow().versions_open() {
             return self.host.borrow_mut().close_versions();
         }
@@ -569,9 +561,6 @@ impl Controller {
     }
     /// Has what the button would show ready, once nothing changed for a moment.
     pub(crate) fn warm_changes(&mut self, cx: &mut Context<Self>) {
-        if cfg!(not(target_os = "macos")) {
-            return;
-        }
         #[cfg(debug_assertions)]
         if super::fake_project::project().is_some() {
             return;
@@ -706,7 +695,7 @@ impl Controller {
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let Ok(has) = work.await else { return };
-            let _ = this.update(cx, |v, cx| {
+            let _ = this.update(cx, |v, _| {
                 let Some(panel) = v.sync.panel.as_mut().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
                 let with = |is: fn(Option<bool>) -> bool| has.iter().filter(|(who, newest)| Some(&who.id) != me.as_ref() && is(*newest)).count();
                 panel.known.others = with(|_| true);
@@ -871,10 +860,6 @@ impl Controller {
     /// where no picture would show any of it.
     pub(super) fn ask_in_panel(&mut self, ask: &Ask, asked: &Asked, told: Told, cx: &mut Context<Self>) -> Result<(), Told> {
         let Question::Conflicts(conflicts) = &asked.question else { return Err(told) };
-        // The panel isn't drawn off the Mac yet: nobody would see the question.
-        if cfg!(not(target_os = "macos")) {
-            return Err(told);
-        }
         #[cfg(debug_assertions)]
         let made_up = super::fake_project::project().is_some();
         #[cfg(not(debug_assertions))]
@@ -1092,10 +1077,10 @@ mod tests {
         // When stands with each, so the heading has nothing to add.
         assert_eq!((pull.title.as_str(), pull.note.as_str()), ("ana and sam", "4 changes"));
         let headings: Vec<_> = pull.groups.iter().filter_map(|group| group.heading.as_deref()).collect();
-        assert_eq!(headings, ["ana · 26 min ago", "sam · just now", "You, on another Mac"]);
+        assert_eq!(headings, ["ana · 26 min ago", "sam · just now", "You, on another computer"]);
         known.by.clear();
         known.two = two(vec![]);
-        assert_eq!(said(Way::Pull, &known).title, "You, on another Mac");
+        assert_eq!(said(Way::Pull, &known).title, "You, on another computer");
     }
     #[test]
     fn what_several_changed_stands_once_with_all_their_names() {

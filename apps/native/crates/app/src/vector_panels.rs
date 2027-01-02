@@ -84,8 +84,11 @@ impl Controller {
                         view.update(cx, |view, cx| view.key_vector_point_path(window, cx))
                     })
                 } else {
-                    timeline
-                        .is_some_and(|view| view.update(cx, |view, cx| view.key_focused_path(cx)))
+                    // The timeline's time delegate would read this controller mid-update.
+                    let time = self.time();
+                    timeline.is_some_and(|view| {
+                        view.update(cx, |view, cx| view.key_focused_path(time, cx))
+                    })
                 }
             }
             "vector.addAnimator"

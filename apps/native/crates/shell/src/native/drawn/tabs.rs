@@ -1543,7 +1543,7 @@ impl Chrome {
                 .children(self.ring(&focus, t.metrics.control_radius, &t, window))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, _| this.send("sync.branches", vec![])));
-            kit.wash(button, key(&id), t.metrics.control_radius)
+            self.placed(kit.wash(button, key(&id), t.metrics.control_radius), &id)
         });
         let said = shows_state.then(|| {
             used += after;

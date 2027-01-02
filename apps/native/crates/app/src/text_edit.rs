@@ -35,6 +35,10 @@ use std::{collections::VecDeque, rc::Rc};
 
 /// The native editor a session types into. The host makes it; tests fake it.
 pub trait TextInput {
+    #[cfg(not(target_os = "macos"))]
+    fn field(&self) -> Option<Entity<pm_shell::text::TextField>> {
+        None
+    }
     fn value(&self) -> String;
     fn selection(&self) -> (usize, usize);
     fn set_selection(&self, start: usize, end: usize);
@@ -636,6 +640,13 @@ impl TextSession {
 impl GizmoSurface {
     pub fn text_session(&self) -> Option<&TextSession> {
         self.text.as_ref().filter(|s| s.active())
+    }
+    pub(super) fn text_field(&self) -> Option<AnyElement> {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(field) = self.text_session()?.input.as_ref()?.field() {
+            return Some(div().absolute().inset_0().child(field).into_any_element());
+        }
+        None
     }
     pub fn text_selection(&self) -> Option<(&str, usize, usize)> {
         let s = self.text_session()?;
@@ -1361,7 +1372,7 @@ impl GizmoSurface {
                 )
             });
             input.stage_caret(caret.map(|c| (c, self.bounds)));
-            if start == end && !upright {
+            if start == end && (!upright || cfg!(not(target_os = "macos"))) {
                 let width = 1.5 * unit;
                 let rect = Rect {
                     x: c.x - width / 2.,
@@ -1928,7 +1939,7 @@ impl TextInput for NativeInput {
     }
 }
 #[cfg(target_os = "macos")]
-pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>> {
+pub fn native_input(initial: &str, window: &Window, _: &mut App) -> Option<Rc<dyn TextInput>> {
     let view = pm_shell::appkit::gpui_view(window)?;
     let slot = gpui_macos::native_text::NativeTextSlot::new(
         &view,
@@ -1939,9 +1950,10 @@ pub fn native_input(initial: &str, window: &Window) -> Option<Rc<dyn TextInput>>
     Some(Rc::new(NativeInput(slot)))
 }
 #[cfg(not(target_os = "macos"))]
-pub fn native_input(_: &str, _: &Window) -> Option<Rc<dyn TextInput>> {
-    None
-}
+#[path = "text_edit/drawn.rs"]
+mod drawn;
+#[cfg(not(target_os = "macos"))]
+pub use drawn::native_input;
 
 #[cfg(test)]
 mod tests {

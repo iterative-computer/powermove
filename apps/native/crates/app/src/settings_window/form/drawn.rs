@@ -11,6 +11,8 @@ use pm_shell::{
 use std::collections::HashMap;
 
 mod extensions;
+mod interfaces;
+mod previews;
 mod rows;
 
 #[derive(Default)]
@@ -28,6 +30,10 @@ pub(crate) struct Form {
     appearance: Option<(pm_design::Scheme, pm_design::Accessibility)>,
     /// The node shown: another one starts at its top.
     shown: Option<Id>,
+    /// The interfaces' pictures, by file and width.
+    pictures: interfaces::Pictures,
+    /// The running panels' pictures.
+    panels: previews::Panels,
 }
 
 impl Form {
@@ -108,8 +114,6 @@ impl Form {
         self.status = Some((message.into(), retry));
         cx.notify();
     }
-
-    pub(crate) fn refresh_panel_previews(&self, _: &Controller, _: &mut Context<Controller>) {}
 
     pub(crate) fn render(
         &mut self,

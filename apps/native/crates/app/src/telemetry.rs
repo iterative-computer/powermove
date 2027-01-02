@@ -257,7 +257,10 @@ pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
     })
     .detach();
     #[cfg(target_os = "linux")]
-    beat_the_queue(cx);
+    {
+        beat_the_queue(cx);
+        tell_once(cx);
+    }
     follow_activity(cx);
     let first_window_ms = pm_telemetry::since_process_start_ms();
     window.on_next_frame(move |window, _| {
@@ -307,6 +310,58 @@ fn force(failure: &str) {
         }
         _ => {}
     }
+}
+
+/// On the first start that sends, the person is told so before anything
+/// leaves, with the way to turn it off.
+#[cfg(target_os = "linux")]
+fn tell_once(cx: &mut gpui::App) {
+    let timer = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        while pm_telemetry::notice_waits() {
+            timer.timer(Duration::from_millis(250)).await;
+            if pm_telemetry::sharing() && cx.update(show_notice) {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// False while there is no window for it, or another toast is up there.
+#[cfg(target_os = "linux")]
+fn show_notice(cx: &mut gpui::App) -> bool {
+    use gpui::AppContext as _;
+    let Some((editor, window)) = crate::entry::editor_windows(cx).into_iter().next() else {
+        return false;
+    };
+    if editor.read(cx).action_toast.as_ref().is_some_and(|toast| toast.read(cx).live()) {
+        return false;
+    }
+    let settings = |cx: &mut gpui::App| cx.defer(|cx| crate::settings_window::show_page("privacy", cx));
+    window
+        .update(cx, |_, window, cx| {
+            let front = window.window_handle();
+            let toast = cx.new(|cx| {
+                crate::action_toast::ToastView::closable(
+                    pm_telemetry::NOTICE.into(),
+                    ("Open Settings", settings),
+                    |_| {},
+                    cx,
+                )
+                .lapsing(Duration::from_secs(20), front)
+            });
+            editor.update(cx, |v, cx| {
+                v.action_toast = Some(toast);
+                cx.notify();
+            });
+            // The frame after the one that drew it.
+            window.on_next_frame(|window, _| {
+                window.on_next_frame(|_, _| pm_telemetry::notice_shown());
+                window.refresh();
+            });
+        })
+        .is_ok()
 }
 
 /// The main thread's second heartbeat (`main_thread::post_queue_beats`): a

@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -263,6 +263,50 @@ pub fn pressure_relief() {
         }
         malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
     }
+    // Glibc keeps what was freed in each thread's heap for that thread.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if at_rest() {
+        // SAFETY: callable at any time from any thread.
+        unsafe { libc::malloc_trim(0) };
+    }
+}
+
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+/// Asked for while something was busy.
+static OWED: AtomicBool = AtomicBool::new(false);
+const REST: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Something plays or exports for as long as this lives. Glibc locks each
+/// heap for milliseconds while it gives memory back, enough to miss a frame:
+/// [`pressure_relief`] waits there until the last one is gone for a while.
+pub struct Busy(());
+
+pub fn busy() -> Busy {
+    BUSY.fetch_add(1, Ordering::AcqRel);
+    Busy(())
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if BUSY.fetch_sub(1, Ordering::AcqRel) == 1 && OWED.swap(false, Ordering::AcqRel) {
+            let _ = std::thread::Builder::new()
+                .name("pm-memory-rest".into())
+                .spawn(|| {
+                    std::thread::sleep(REST);
+                    pressure_relief();
+                });
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn at_rest() -> bool {
+    if BUSY.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    OWED.store(true, Ordering::Release);
+    // The last one may have gone between the two.
+    BUSY.load(Ordering::Acquire) == 0 && OWED.swap(false, Ordering::AcqRel)
 }
 
 #[cfg(target_os = "macos")]
@@ -383,5 +427,17 @@ mod tests {
         let reqs = g.rebalance();
         assert_eq!(viewer_grant.load(Ordering::Acquire), 224 * MIB);
         assert_eq!(reqs.len(), 13);
+    }
+    #[test]
+    fn memory_goes_back_only_when_nothing_plays_or_exports() {
+        assert!(at_rest());
+        let (playing, exporting) = (busy(), busy());
+        assert!(!at_rest());
+        drop(playing);
+        assert!(!at_rest());
+        assert!(OWED.load(Ordering::Acquire));
+        drop(exporting);
+        assert!(!OWED.load(Ordering::Acquire), "done once it rests");
+        assert!(at_rest());
     }
 }

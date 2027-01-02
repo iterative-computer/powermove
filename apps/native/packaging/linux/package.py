@@ -20,9 +20,11 @@ SYSTEM = re.compile(r"lib(c|m|mvec|dl|pthread|rt|util|resolv|anl)\.so\.|lib(nvid
 # What the graphics driver and the sound plugins load too. Theirs may need a
 # newer one than ours, and whichever is loaded first serves both: the system's
 # own goes first, ours only stands in for what it hasn't got (the launcher).
+# Fontconfig, with what it loads, reads the system's configuration: an older
+# one than that was written for complains about every line it doesn't know.
 SHARED = re.compile(
     r"lib(stdc\+\+|gcc_s|z|expat|ffi|drm|gbm|EGL|GLdispatch|vulkan|asound|X11|Xau|Xdmcp|Xext|xcb|bsd|md"
-    r"|wayland-(client|server|egl))\.so\.")
+    r"|fontconfig|freetype|png16|brotli(dec|common)|bz2|wayland-(client|server|egl))\.so\.")
 
 
 def command(*args, **kwargs):

@@ -4,11 +4,7 @@
 //! (`ring::Ring`). What else can be done with one (rename, an earlier
 //! version, delete) is its context menu, also behind the ••• that shows on
 //! its picture while the pointer is over it.
-//!
-//! A card is a group (`settingsLayout: "interface"`) of buttons: the first
-//! chooses it, the others are its menu, by their `menu` metadata (`action`,
-//! `version`, `delete`). Every press is that button's click.
-use super::{Kind, constraints, font, label, metadata, previews, regular, ring::Ring, row_inset, space, st, text_size};
+use super::{Kind, constraints, font, previews, regular, ring::Ring, row_inset, space, st, text_size};
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
@@ -17,6 +13,7 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use pm_design::{Colors, Scheme, Settings};
+use crate::settings_window::form::cards::{Card, Item};
 use pm_shell::appkit::native_color_alpha;
 use pm_surface::{Id, Node, Surface};
 use serde_json::Value;
@@ -55,45 +52,6 @@ fn frames(width: f64, count: usize) -> (f64, Vec<NSRect>) {
     );
     let frames: Vec<_> = (0..count).map(|i| NSRect::new(at(i), size)).collect();
     (frames.last().map_or(0., |last| last.origin.y + size.height + inset), frames)
-}
-
-/// What a card shows.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Card {
-    name: String,
-    detail: String,
-    picture: Option<String>,
-    on: bool,
-    disabled: bool,
-    choose: Id,
-    menu: Vec<Item>,
-}
-#[derive(Clone, Debug, PartialEq)]
-struct Item {
-    title: String,
-    kind: String,
-    press: Id,
-}
-impl Card {
-    fn read(surface: &Surface, node: &Node) -> Option<Self> {
-        let meta = metadata(node);
-        let mut buttons = node.children.iter().filter_map(|id| surface.node(*id));
-        let choose = buttons.next()?;
-        let menu = buttons.map(|button| Item {
-            title: label(button).to_owned(),
-            kind: metadata(button)["menu"].as_str().unwrap_or_default().to_owned(),
-            press: button.id,
-        });
-        Some(Self {
-            name: label(node).to_owned(),
-            detail: meta["detail"].as_str().unwrap_or_default().to_owned(),
-            picture: meta["picture"].as_str().map(str::to_owned),
-            on: meta["on"] == true,
-            disabled: super::disabled(choose),
-            choose: choose.id,
-            menu: menu.collect(),
-        })
-    }
 }
 
 pub(super) struct TileState {

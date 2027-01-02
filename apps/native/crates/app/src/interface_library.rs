@@ -9,8 +9,8 @@ use crate::{
     session::Controller,
     sheets::OpenSheet,
 };
-use gpui::{App, Context, Entity, WeakEntity};
-use pm_shell::interface_mod::{InterfaceShelf, PREVIOUS_LOOK, own_card, place};
+use gpui::{App, AsyncApp, Context, Entity, WeakEntity};
+use pm_shell::{interface_mod::{InterfaceShelf, PREVIOUS_LOOK, own_card, place}, window_capture::Picture};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
 
@@ -128,6 +128,30 @@ fn places(c: &Entity<Controller>, ids: &[String], cx: &App) -> BTreeSet<String> 
     places
 }
 
+/// The window as it is on screen, and which interface that shows.
+#[cfg(target_os = "macos")]
+fn interface_still(this: &WeakEntity<Controller>, cx: &mut AsyncApp) -> Option<(Picture, Value)> {
+    this.update(cx, |c, cx| c.interface_still(cx)).ok()?
+}
+/// No desktop here gives a window its picture: it is drawn once more for it,
+/// outside the controller's update, which that reads.
+#[cfg(not(target_os = "macos"))]
+fn interface_still(this: &WeakEntity<Controller>, cx: &mut AsyncApp) -> Option<(Picture, Value)> {
+    use gpui::AppContext as _;
+    let c = this.upgrade()?;
+    let (window, of) = this.read_with(cx, |c, cx| {
+        if c.home_shown() || c.session.is_none() {
+            return None;
+        }
+        Some((c.host.borrow().window.handle(), c.interface_shown(cx)?))
+    }).ok()??;
+    let image = cx.update_window(window, |root, window, cx| {
+        let editor = root.downcast::<pm_shell::view::Editor>().ok()?;
+        crate::panel_bridge::window_picture(&c, &editor, window, cx)
+    }).ok()??;
+    Some((Picture(image), of))
+}
+
 impl Controller {
     fn interface_shelf(&self) -> InterfaceShelf {
         InterfaceShelf::beside(&self.profile.join("session.json"))
@@ -193,7 +217,7 @@ impl Controller {
                     retries -= 1;
                     continue;
                 }
-                let Ok(Some(frame)) = this.update(cx, |c, cx| c.interface_still(cx)) else { return };
+                let Some(frame) = interface_still(&this, cx) else { return };
                 if Some(&frame.1) != now.as_ref() { return; }
                 break frame;
             };
@@ -209,14 +233,9 @@ impl Controller {
         #[cfg(not(target_os = "macos"))]
         true
     }
-    /// Nothing reads a window's picture back here: the card shows its glyph.
-    #[cfg(not(target_os = "macos"))]
-    fn interface_still(&self, _: &App) -> Option<(pm_shell::window_capture::Picture, Value)> {
-        None
-    }
     /// The window as it is on screen, and which interface that shows.
     #[cfg(target_os = "macos")]
-    fn interface_still(&self, cx: &App) -> Option<(pm_shell::window_capture::Picture, Value)> {
+    fn interface_still(&self, cx: &App) -> Option<(Picture, Value)> {
         if self.home_shown() || self.session.is_none() {
             return None;
         }

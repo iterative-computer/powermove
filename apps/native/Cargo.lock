@@ -4714,16 +4714,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "matrixmultiply"
-version = "0.3.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f607c237553f086e7043417a51df26b2eb899d3caff94e6a67592ff992fedc7"
-dependencies = [
- "autocfg",
- "rawpointer",
-]
-
-[[package]]
 name = "md-5"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7747,6 +7737,7 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-bidi",
  "vello_cpu",
+ "yeslogic-fontconfig-sys",
 ]
 
 [[package]]
@@ -7759,9 +7750,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libloading",
- "matrixmultiply",
  "pm-environment",
- "rayon",
  "realfft",
  "serde",
  "serde_json",
@@ -8262,12 +8251,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
 ]
-
-[[package]]
-name = "rawpointer"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
 
 [[package]]
 name = "rayon"

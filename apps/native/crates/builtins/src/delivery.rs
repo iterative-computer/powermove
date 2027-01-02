@@ -465,16 +465,14 @@ pub fn portable_with_extensions(
 ) -> Result<PathBuf, String> {
     use pm_kernel::{
         DocumentStore,
-        project_io::{MediaEntry, MediaSource, SaveOptions, SaveTarget},
+        project_io::{MediaEntry, MediaSource, MediaTable, SaveOptions, SaveTarget},
     };
     if cancel.load(Ordering::Acquire) {
         return Err("cancelled".into());
     }
-    let root = snapshot.root().ok_or("Project closed")?;
-    let mut store = DocumentStore::new_untitled(root.to_value());
-    if let Some(assets) = root.get("assets")
-        && let pm_model::NodeKind::Object(assets) = assets.kind()
-    {
+    let project = snapshot.root().ok_or("Project closed")?.to_value();
+    let mut media = MediaTable::default();
+    if let Some(assets) = project.get("assets").and_then(pm_model::Value::as_object) {
         for (id, record) in assets.iter() {
             if cancel.load(Ordering::Acquire) {
                 return Err("cancelled".into());
@@ -487,13 +485,21 @@ pub fn portable_with_extensions(
             if !metadata.is_file() {
                 return Err(format!("Original media is not a file: {key}"));
             }
-            let mime = record
-                .get("mimeType")
+            // Reopening verifies a retained original by MIME type as well as
+            // length and hash. An imported asset may only name its version.
+            let retained = pm_model::shared_tree::version_of(&project, &key).and_then(|version| {
+                project
+                    .get(pm_kernel::media_versions::FIELD)?
+                    .get("originals")?
+                    .get(version)?
+                    .get("mime")
+            });
+            let mime = retained
+                .or_else(|| record.get("mimeType"))
                 .or_else(|| record.get("mime"))
-                .map(|n| n.to_value())
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_else(|| "application/octet-stream".into());
-            store.media_mut().insert(MediaEntry {
+                .and_then(pm_model::Value::as_str)
+                .unwrap_or("application/octet-stream");
+            media.insert(MediaEntry {
                 id: id.clone(),
                 media_type: mime.into(),
                 revision: pm_kernel::new_id("media").into(),
@@ -507,6 +513,8 @@ pub fn portable_with_extensions(
             });
         }
     }
+    let mut store = DocumentStore::new_untitled(project);
+    *store.media_mut() = media;
     let mut plan = store
         .prepare_save(
             SaveTarget::SaveAs {
@@ -1024,6 +1032,44 @@ mod tests {
             .map(|e| std::fs::read(e.unwrap().path()).unwrap())
             .collect();
         assert_eq!(archived, vec![b"the last export".to_vec()]);
+    }
+    #[test]
+    fn portable_keeps_the_imported_original_online_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let source = dir.join("title.png");
+        let bytes = b"synthetic title";
+        std::fs::write(&source, bytes).unwrap();
+        let hash = pm_kernel::project_io::hash_file(&source).unwrap();
+        let mut project = fixture("").document.to_value().unwrap();
+        let fields = project.as_object_mut().unwrap();
+        fields.insert(
+            "assets",
+            pm_model::json::parse(
+                r#"{"a":{"name":"title.png","kind":"image","originalVersion":"v1"}}"#,
+            )
+            .unwrap(),
+        );
+        let manifest = json!({
+            "version": 1, "baselines": {}, "owners": {"a": ["v1"]},
+            "originals": {"v1": {"mime":"image/png", "length":bytes.len(), "sha256":hash}}
+        });
+        fields.insert(
+            pm_kernel::media_versions::FIELD,
+            pm_model::json::parse(&manifest.to_string()).unwrap(),
+        );
+        let snapshot = DocumentStore::new_untitled(project).snapshot();
+        let dest = dir.join("Film.pmv");
+        let originals = BTreeMap::from([("a".into(), source.clone())]);
+        portable(&snapshot, &originals, &dest, false, &AtomicBool::new(false)).unwrap();
+        std::fs::remove_file(source).unwrap();
+        let opened = pm_kernel::project_io::open_project(&dest, Default::default()).unwrap();
+        let reopened = DocumentStore::open(opened);
+        let asset = reopened.media().get("a").expect("the title is online");
+        assert_eq!(asset.media_type.as_str(), Some("image/png"));
+        let copy = dir.join("copy.png");
+        asset.copy_to(&copy).unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), bytes);
     }
     #[test]
     fn cancelled_portable_job_does_not_publish_a_file() {

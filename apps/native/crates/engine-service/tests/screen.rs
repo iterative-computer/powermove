@@ -125,7 +125,9 @@ fn viewer(service: &EngineService, project: &Value, size: Size, fps: u32) -> Vie
         .unwrap()
 }
 fn service() -> EngineService {
-    let gpu = pm_gpu::Gpu::new("engine").unwrap();
+    service_on(pm_gpu::Gpu::new("engine").unwrap())
+}
+fn service_on(gpu: pm_gpu::Gpu) -> EngineService {
     println!("engine on {}", gpu.info.name);
     EngineService::start(gpu).unwrap()
 }
@@ -211,7 +213,9 @@ struct Window {
 }
 impl Window {
     fn new() -> Self {
-        let gpu = pm_gpu::Gpu::new("window").unwrap();
+        Self::on(pm_gpu::Gpu::new("window").unwrap())
+    }
+    fn on(gpu: pm_gpu::Gpu) -> Self {
         println!("window on {}", gpu.info.name);
         let device = &gpu.device;
         // The picture, then forty sheets of an interface over all of it.
@@ -448,6 +452,65 @@ fn the_windows_picture_is_the_exports() {
         assert!(worst <= 1, "frame {frame}");
     }
 }
+/// What `future` has: wgpu's are done at once, off the web.
+fn ready<T>(future: impl Future<Output = T>) -> T {
+    let mut waits = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(future).poll(&mut waits) {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => unreachable!("wgpu waits"),
+    }
+}
+/// Whatever card the window is on, at first and later, the engine follows, and
+/// an export stays on its own. Needs two: `VK_DRIVER_FILES` with the card's
+/// driver and the software one's.
+#[test]
+fn the_engine_follows_the_window_to_another_card() {
+    let instance = wgpu::Instance::default();
+    let adapters = ready(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+    if adapters.len() < 2 {
+        return eprintln!("only one card here: nothing to follow");
+    }
+    let (size, fps) = (Size::new(640, 360), 30);
+    let (project, time) = (project(size, fps), ticks(37, fps));
+    let gpu = |at: usize| pm_gpu::Gpu::from_adapter(&adapters[at], "window").unwrap();
+    let export = exported(&project, size, fps, time);
+    for (first, then) in [(0, 1), (1, 0)] {
+        let service = service_on(gpu(first));
+        // As at the start of the app: the window opens on the other card.
+        let window = Window::on(gpu(then));
+        service.window_on(&window.gpu.device);
+        let viewer = viewer(&service, &project, size, fps);
+        let shows = |window: &Window, name: &str| {
+            let shown = window.read(&settled(&viewer, window, time));
+            keep(&format!("cards-{first}-{name}"), size, &shown);
+            assert_eq!(viewer.no_picture(), None);
+            let apart = shown.iter().zip(&export).map(|(a, b)| f64::from(a.abs_diff(*b)));
+            let mean = apart.sum::<f64>() / shown.len() as f64;
+            println!("on {}, {mean:.3} of 255 from the export's", window.gpu.info.name);
+            assert!(mean < 1., "{mean}");
+        };
+        shows(&window, "start");
+        // Later it moves to the engine's first card, and back.
+        shows(&Window::on(gpu(first)), "moved");
+        shows(&window, "back");
+    }
+}
+/// A window on a card that shares nothing gets a sentence, until it is on
+/// another.
+#[test]
+fn a_window_that_can_have_no_picture_says_so() {
+    let (size, fps) = (Size::new(640, 360), 30);
+    let project = project(size, fps);
+    let (service, window) = (service(), Window::new());
+    let viewer = viewer(&service, &project, size, fps);
+    settled(&viewer, &window, ticks(0, fps));
+    let adapter = ready(wgpu::Instance::default().request_adapter(&Default::default())).unwrap();
+    let (bare, _) = ready(adapter.request_device(&Default::default())).unwrap();
+    assert!(viewer.screen_picture(&bare).is_none());
+    assert!(viewer.no_picture().is_some());
+    settled(&viewer, &window, ticks(12, fps));
+    assert_eq!(viewer.no_picture(), None);
+}
 /// The popout's picture is the one a viewer of its size has, whatever the
 /// editor's shows of it. Left alone, it is no longer drawn for.
 #[test]
@@ -576,6 +639,43 @@ fn five_seconds_of_4k_play_without_a_frame_left_out() {
 #[test]
 fn five_seconds_play_in_two_windows_without_a_frame_left_out() {
     plays(Size::new(3840, 2160), 30, 60, true);
+}
+/// The popout's screen ticks a little faster than the viewer's, and not evenly:
+/// in five seconds their frames pass each other once. Only there a picture may
+/// be left out.
+#[test]
+fn a_second_screen_out_of_step_shows_every_picture() {
+    let (size, fps, last) = (Size::new(960, 540), 60, 300);
+    let (service, window) = (service(), Window::new());
+    let viewer = viewer(&service, &project(size, fps), size, fps);
+    let second = Second::default();
+    viewer.beside(Some(second.sized(output(size), OverlayGeometry::default()))).unwrap();
+    taking(&second, &window, || settled(&viewer, &window, Ticks::ZERO));
+    viewer.command(C::Play { rate: PlaybackRate::NORMAL }).unwrap();
+    let done = AtomicBool::new(false);
+    let (seen, mut beside) = std::thread::scope(|scope| {
+        let theirs = scope.spawn(|| {
+            let (start, mut times) = (now(), Vec::new());
+            for frame in 0.. {
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let uneven = f64::from(frame % 3 - 1) * 0.002;
+                let wait = start + f64::from(frame) / 60.2 + uneven - now();
+                std::thread::sleep(Duration::from_secs_f64(wait.max(0.)));
+                times.extend(second.picture(&window.gpu.device).map(|picture| picture.time));
+            }
+            times
+        });
+        let seen = look(&viewer, &window, 60, fps, |s| s.frames.last().is_some_and(|f| *f >= last));
+        done.store(true, Ordering::Relaxed);
+        (seen, theirs.join().unwrap())
+    });
+    beside.dedup();
+    println!("{} of {} pictures on the second screen", beside.len(), seen.frames.len());
+    assert!(seen.frames.len() > 290, "too slow here to tell");
+    assert!(beside.is_sorted());
+    assert!(beside.len() + 4 >= seen.frames.len());
 }
 
 /// By hand, alone on the card: what the window's frames take at 120 Hz while

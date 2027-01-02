@@ -35,7 +35,8 @@ pub const HOST: &str = "https://us.i.posthog.com";
 /// Settings › Privacy › What We Collect.
 pub const DOCS_URL: &str =
     "https://github.com/iterative-computer/powermove/blob/main/docs/telemetry.md";
-/// The onboarding's one quiet line about it (the welcome window, PM-703).
+/// The one quiet line about it. Linux shows it on the first start that sends
+/// ([`notice_waits`]).
 pub const NOTICE: &str = "Powermove shares anonymous usage and crash reports to get better. You can turn this off in Settings › Privacy.";
 
 /// The shipping bundles and their channel.
@@ -125,6 +126,10 @@ pub fn init(config: Config) -> Mode {
     );
     #[cfg(feature = "telemetry")]
     if !matches!(mode, Mode::Off(_)) {
+        #[cfg(target_os = "linux")]
+        {
+            *notice() = !prefs::load(&config.profile).noticed;
+        }
         live::start(config, mode);
     }
     #[cfg(not(feature = "telemetry"))]
@@ -145,14 +150,58 @@ pub fn sharing() -> bool {
 /// saved it. Off stops sending at once, drops what is waiting (in memory and
 /// on disk) and anything captured before; on resumes.
 pub fn set_sharing(on: bool) {
+    #[cfg(all(target_os = "linux", feature = "telemetry"))]
+    let mut notice = notice();
     let value = if on { 1 } else { 2 };
     let changed = SHARING.swap(value, std::sync::atomic::Ordering::Relaxed) != value;
+    #[cfg(all(target_os = "linux", feature = "telemetry"))]
+    if *notice {
+        if on {
+            return;
+        }
+        // Who turned it off knows of it: on again is their own choice.
+        *notice = false;
+        live::noticed();
+    }
     #[cfg(feature = "telemetry")]
     if changed {
         live::set_sharing(on);
     }
     #[cfg(not(feature = "telemetry"))]
     let _ = changed;
+}
+
+/// Whether [`NOTICE`] has yet to be shown. Sharing waits for it as for
+/// Settings: held, the lock keeps a choice made meanwhile from being undone.
+#[cfg(all(target_os = "linux", feature = "telemetry"))]
+fn notice() -> std::sync::MutexGuard<'static, bool> {
+    static WAITS: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    WAITS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// This app sends, and the person has not been told yet: nothing leaves, and
+/// no event is written, before [`notice_shown`].
+#[cfg(target_os = "linux")]
+pub fn notice_waits() -> bool {
+    #[cfg(feature = "telemetry")]
+    return *notice();
+    #[cfg(not(feature = "telemetry"))]
+    false
+}
+
+/// [`NOTICE`] is on screen: not shown again, and sharing follows Settings.
+#[cfg(target_os = "linux")]
+pub fn notice_shown() {
+    #[cfg(feature = "telemetry")]
+    {
+        let mut notice = notice();
+        if std::mem::take(&mut *notice) {
+            live::noticed();
+            if sharing() {
+                live::set_sharing(true);
+            }
+        }
+    }
 }
 
 /// Whether events are being taken (running, and Settings hasn't said off):

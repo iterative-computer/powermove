@@ -33,6 +33,7 @@ pub mod studio;
 pub use pm_studio3d_engine::allowed::refusal as refusal_3d;
 pub mod surface;
 mod threads;
+mod window_card;
 mod picker_sample;
 pub use surface::{SurfaceQueryKind, SurfaceReply};
 pub mod trace;
@@ -1129,6 +1130,9 @@ struct Shared {
     /// waiting for a still being read stops waiting.
     superseded: Arc<std::sync::atomic::AtomicU64>,
     interactive: jobs::Activity,
+    /// The card of the windows, which the worker's engine follows.
+    #[cfg(target_os = "linux")]
+    window: window_card::WindowCard,
     /// The worker engine's current Metal device; a GPU loss replaces it.
     #[cfg(target_os = "macos")]
     device: Mutex<metal::Device>,
@@ -1201,6 +1205,12 @@ impl Shared {
     }
     #[cfg(not(target_os = "macos"))]
     fn follow(&self, _: &render::Engine) {}
+    #[cfg(target_os = "linux")]
+    fn window_on(&self, device: &wgpu::Device) {
+        if self.window.say(device) {
+            self.wake.try_send(()).ok();
+        }
+    }
     fn supersede(&self) {
         self.superseded
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1231,10 +1241,14 @@ pub struct Viewer {
 }
 /// A view's end of [`Viewer::desired_playing`]: a view that goes stops.
 #[derive(Default)]
-struct Playing(Arc<std::sync::atomic::AtomicBool>);
+struct Playing(Arc<std::sync::atomic::AtomicBool>, Option<memory::Busy>);
 impl Playing {
-    fn follow(&self, rate: pm_protocol::common::PlaybackRate) {
-        self.0.store(rate.num != 0, std::sync::atomic::Ordering::Release);
+    fn follow(&mut self, rate: pm_protocol::common::PlaybackRate) {
+        let playing = rate.num != 0;
+        self.0.store(playing, std::sync::atomic::Ordering::Release);
+        if playing != self.1.is_some() {
+            self.1 = playing.then(memory::busy);
+        }
     }
 }
 impl Drop for Playing {
@@ -1819,7 +1833,19 @@ impl Viewer {
     /// waits for the worker or the card.
     #[cfg(target_os = "linux")]
     pub fn screen_picture(&self, device: &wgpu::Device) -> Option<screen::ScreenPicture> {
+        self.shared.window_on(device);
+        if self.shared.window.apart() {
+            return None;
+        }
         self.slot.picture(device)
+    }
+    /// Why no picture can come, for the person: the window draws on a card
+    /// the engine can't draw on too.
+    #[cfg(target_os = "linux")]
+    pub fn no_picture(&self) -> Option<&'static str> {
+        self.shared.window.apart().then_some(
+            "The graphics chip that draws this window can’t show Powermove’s pictures, but exports still work.",
+        )
     }
     /// A second window shows this viewer's pictures too ([`screen::Second`]),
     /// each drawn once, for the larger of the two.
@@ -2189,13 +2215,15 @@ impl EngineService {
         shader_cache: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         pm_studio3d_engine::allowed::ask_first();
-        let layer_rasters = compat::LayerRasters::start(Some(fonts.clone()))?;
+        let window = window_card::WindowCard::default();
+        let layer_rasters = compat::LayerRasters::following(Some(fonts.clone()), window.clone())?;
         // The first scene installs the pinned definitions it uses. Keep the
         // same shader cache for the viewer and its jobs (exports, cache fills).
         jobs::set_shader_cache(shader_cache.clone());
         // Its jobs' fonts are compared with the viewer's registry.
         jobs::set_font_broker(Some(fonts.broker.clone()));
         let mut engine = render::Engine::without_definitions(gpu, shader_cache)?;
+        engine.window = window;
         engine.set_fonts(fonts);
         // What most projects' video is read with, before one opens.
         #[cfg(not(target_os = "macos"))]
@@ -2248,6 +2276,8 @@ impl EngineService {
             },
             #[cfg(target_os = "macos")]
             device: Mutex::new(engine.display.metal.clone()),
+            #[cfg(target_os = "linux")]
+            window: engine.window.clone(),
             scopes: Mutex::new(None),
             disk: render_cache::DiskFrames::default(),
             traffic: Arc::default(),
@@ -2366,6 +2396,13 @@ impl EngineService {
             compat,
             layer_rasters: None,
         })
+    }
+    /// The app's windows draw with `device`: the engine draws on its card
+    /// from now on. Said as soon as there is a window; each viewer says it
+    /// again with the pictures it is asked for.
+    #[cfg(target_os = "linux")]
+    pub fn window_on(&self, device: &wgpu::Device) {
+        self.shared.window_on(device);
     }
     /// Call after the main-thread font broker's generation changes.
     pub fn fonts_changed(&self) {
@@ -3588,10 +3625,11 @@ fn skim_rate(seconds: f64, elapsed: f64) -> pm_protocol::common::PlaybackRate {
 /// the viewer reports what happened (its error line and the Error Log). Three
 /// panics within a minute stop it with that error showing.
 fn supervise(engine: render::Engine, shared: Arc<Shared>, wakes: std::sync::mpsc::Receiver<()>) {
-    let (fonts, compat, cache) = (
+    let (fonts, compat, cache, window) = (
         engine.fonts.clone(),
         engine.compat.clone(),
         engine.shader_cache.clone(),
+        engine.window.clone(),
     );
     let mut engine = Some(engine);
     let mut recent = VecDeque::<std::time::Instant>::new();
@@ -3614,7 +3652,8 @@ fn supervise(engine: render::Engine, shared: Arc<Shared>, wakes: std::sync::mpsc
         recent.push_back(now);
         let next = (recent.len() < 3)
             .then(|| {
-                pm_gpu::Gpu::new("pm-engine-service")
+                window
+                    .gpu("pm-engine-service")
                     .map_err(|e| anyhow::anyhow!("{e}"))
                     .and_then(|gpu| render::Engine::with_shader_cache(gpu, cache.clone()))
             })
@@ -3657,10 +3696,29 @@ fn supervise(engine: render::Engine, shared: Arc<Shared>, wakes: std::sync::mpsc
                 next.set_fonts(fonts.clone());
             }
             next.set_compat(compat.clone());
+            next.window = window.clone();
             shared.follow(&next);
             engine = Some(next);
         }
     }
+}
+
+/// `engine` is on another device than the one before it: it draws every view
+/// again. The next submission retargets a CAMetalLayer on the worker, just as
+/// after a GPU loss.
+fn renewed(shared: &Shared, engine: &render::Engine, runtime: &mut BTreeMap<u64, Runtime>) {
+    let mut state = shared.state.lock().unwrap();
+    shared.follow(engine);
+    for (id, view) in &mut state.views {
+        view.stamp.sequence += 1;
+        bump_site(line!(), "");
+        view.dirty = true;
+        if let Some(r) = runtime.get_mut(id) {
+            r.last = None;
+            (r.full_owed, r.settle_at, r.full_for) = (None, None, None);
+        }
+    }
+    state.notify();
 }
 
 /// What a restarted worker owes a view its old worker held: the transport
@@ -3883,6 +3941,10 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     }
                 }
                 Err(e) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(card) = engine.window.elsewhere(engine.device()) {
+                        engine.window.refuse(card);
+                    }
                     for v in state.views.values_mut() {
                         v.status.error = Some(format!("The GPU was lost and is not back yet: {e}"));
                     }
@@ -4450,6 +4512,34 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
             continue;
         }
         last_was_surface_query = false;
+        // The window draws on another card than this engine: it follows, once
+        // the frames under way are finished.
+        #[cfg(target_os = "linux")]
+        if let Some(card) = engine.window.elsewhere(engine.device()) {
+            drop(state);
+            if !flights.is_empty() {
+                let _ = wakes.recv_timeout(Duration::from_millis(4));
+                continue;
+            }
+            engine.release_project_memory();
+            settling = None;
+            match engine.rebuild() {
+                Ok(next) => {
+                    engine.let_go();
+                    window_card::keep(engine.device().clone());
+                    screen::keep_presenter();
+                    engine = next;
+                    project_gpu_peak = 0;
+                    renewed(&shared, &engine, &mut runtime);
+                }
+                Err(error) => {
+                    eprintln!("The viewer can’t draw on the window’s graphics card: {error:#}");
+                    engine.window.refuse(card);
+                    shared.state.lock().unwrap().notify();
+                }
+            }
+            continue;
+        }
         let retired: Vec<_> = runtime
             .keys()
             .filter(|id| !state.views.contains_key(id))
@@ -4501,20 +4591,7 @@ fn run(mut engine: render::Engine, shared: Arc<Shared>, wakes: &std::sync::mpsc:
                     }) {
                         Ok(()) => {
                             project_gpu_peak = 0;
-                            let mut state = shared.state.lock().unwrap();
-                            shared.follow(&engine);
-                            for (id, view) in &mut state.views {
-                                view.stamp.sequence += 1;
-                                bump_site(line!(), "");
-                                view.dirty = true;
-                                if let Some(r) = runtime.get_mut(id) {
-                                    r.last = None;
-                                    (r.full_owed, r.settle_at, r.full_for) = (None, None, None);
-                                }
-                            }
-                            // The next submission retargets CAMetalLayer on
-                            // this worker, just as after a GPU loss.
-                            state.notify();
+                            renewed(&shared, &engine, &mut runtime);
                             #[cfg(test)]
                             shared.project_device_renewals.fetch_add(1, std::sync::atomic::Ordering::Release);
                         }

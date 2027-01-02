@@ -1603,6 +1603,9 @@ fn unanswered(c: &Entity<Controller>, window: &Window, cx: &App) -> Result<()> {
     uncovered(c, cx)?;
     match pm_shell::menu_open(window) {
         true => Err(Error::invalid("A menu is open over the panel. It waits for the person; use run_command instead.")),
+        false if c.read(cx).host.borrow().versions_open() => Err(Error::invalid(
+            "What would be pushed or pulled, the branches or the project history is open. It waits for the person.",
+        )),
         false => Ok(()),
     }
 }
@@ -2312,6 +2315,22 @@ fn grab_window(
         viewport_h,
         scale,
     })
+}
+
+/// The window drawn once more, without the room for its shadow.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn window_picture(
+    c: &Entity<Controller>,
+    editor: &Entity<Editor>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<::image::RgbaImage> {
+    let full = grab_window(c, editor, window, cx).ok()?.image;
+    let scale = window.scale_factor();
+    let pixels = |v: Pixels| (f32::from(v) * scale).round() as u32;
+    let (margin, size) = (window.outer_margin(), window.viewport_size());
+    let (left, top) = (pixels(margin.left), pixels(margin.top));
+    Some(::image::imageops::crop_imm(&full, left, top, pixels(size.width), pixels(size.height)).to_image())
 }
 
 fn encode_window_capture(

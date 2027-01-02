@@ -5826,11 +5826,12 @@ impl Window {
         }
 
         // Splitting a border-only quad around its empty interior avoids shading
-        // every transparent pixel inside large outlines.
+        // every transparent pixel inside large outlines. Not under a fading
+        // clip: a fade runs from the clip's own edge, which a strip moves.
         let outer_bounds = quad.bounds;
         let inner_bounds = Self::largest_border_interior(&quad);
 
-        if inner_bounds.is_empty() {
+        if inner_bounds.is_empty() || quad.content_mask.fade_out != Edges::default() {
             self.next_frame.scene.insert_primitive(quad);
             return;
         }

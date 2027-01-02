@@ -12,7 +12,7 @@ use pm_kernel::error::local;
 /// Where a notice's button goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Go {
-    /// Settings › Approved Macs.
+    /// Settings › Approved Computers.
     Macs,
     Account,
     /// What someone asks to have rendered.
