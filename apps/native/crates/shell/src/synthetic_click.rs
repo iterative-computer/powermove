@@ -1,18 +1,22 @@
 //! A click on the window's native chrome (`computer_use_panel` on
-//! `"toolbar"`: an agent's or a tester's). The toolbar's buttons are AppKit
+//! `"toolbar"`: an agent's or a tester's). Where GPUI draws the bar the click
+//! is one of the window's own (`Host::click_toolbar`); what only the person
+//! presses is the same there. On the Mac the toolbar's buttons are AppKit
 //! controls, outside the panels' input, so the click finds the control under
 //! the point in AppKit's own view tree and fires it as a click does: a
 //! segment is chosen and its action sent; a button performs its click.
 //! Nothing goes through the system's input.
 use crate::Command;
-use objc2::runtime::AnyObject;
-use objc2::{ClassType, Message, msg_send};
-use objc2_app_kit::{
-    NSAccessibility, NSButton, NSControl, NSImageView, NSPopUpButton, NSTextField,
-    NSSegmentedControl, NSUserInterfaceItemIdentification, NSView, NSWindow,
-};
-use objc2_foundation::{NSObjectProtocol, NSPoint};
 use std::cell::Cell;
+#[cfg(target_os = "macos")]
+use {
+    objc2::{ClassType, Message, msg_send, runtime::AnyObject},
+    objc2_app_kit::{
+        NSAccessibility, NSButton, NSControl, NSImageView, NSPopUpButton, NSTextField,
+        NSSegmentedControl, NSUserInterfaceItemIdentification, NSView, NSWindow,
+    },
+    objc2_foundation::{NSObjectProtocol, NSPoint},
+};
 
 /// What a native click found and did.
 #[derive(Debug, PartialEq)]
@@ -56,7 +60,7 @@ pub(crate) fn refuses(command: &Command) -> bool {
     refused
 }
 /// Whether what `fire` did was refused.
-fn fired(fire: impl FnOnce()) -> bool {
+pub(crate) fn fired(fire: impl FnOnce()) -> bool {
     FIRING.set(Some(false));
     fire();
     FIRING.take() == Some(true)
@@ -64,6 +68,7 @@ fn fired(fire: impl FnOnce()) -> bool {
 
 /// A control's name as a person reads it: its tooltip, accessibility label,
 /// title or identifier, on it or the item view holding it.
+#[cfg(target_os = "macos")]
 fn name_of(view: &NSView) -> String {
     let mut at = Some(view.retain());
     for _ in 0..4 {
@@ -84,6 +89,7 @@ fn name_of(view: &NSView) -> String {
 
 /// Clicks the native control at `x`, `y`: window points from its top-left
 /// (as `capture_panel("toolbar")` reports them).
+#[cfg(target_os = "macos")]
 pub fn click(window: &NSWindow, x: f64, y: f64) -> Clicked {
     let Some(content) = window.contentView() else {
         return Clicked::Nothing;

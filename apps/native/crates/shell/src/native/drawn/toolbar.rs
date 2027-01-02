@@ -1,13 +1,16 @@
 //! The title bar's tools: what stands in it for the project, the window and
 //! the extensions at hand, in which part of the bar, and what goes into the
 //! menu at its end where the window is too narrow for all of it.
-use super::super::{shared::*, toolbar_items};
+use super::super::{shared::*, toolbar_items, toolbar_style::*};
 use crate::{
     agent_launcher::{Launcher, Tone, show_agent_button},
     control_plane::ToolbarOverride,
     menu,
 };
-use pm_design::is_protected_command;
+use pm_design::{
+    ControlMaterial, ControlShape, ControlStyle, ControlStyleRegistry, ResolvedControlStyle, Tokens, UiComponentMount, UiComponentSpec, UiMountMode,
+    is_protected_command,
+};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -41,6 +44,8 @@ pub(super) struct Button {
     pub enabled: bool,
     /// A dot that asks for a look.
     pub dot: bool,
+    /// It stands on the accent.
+    pub loud: bool,
     pub act: Act,
     /// Its menu: the whole of it (`Act::Open`), or variants of what it does,
     /// behind a chevron of their own.
@@ -58,6 +63,7 @@ impl Button {
             lit: false,
             enabled: true,
             dot: false,
+            loud: false,
             act: Act::Send(id.into(), vec![]),
             menu: vec![],
         }
@@ -86,9 +92,41 @@ pub(super) enum Item {
     /// The tabs, or the one project's name.
     Title,
     /// Buttons that belong together, side by side.
-    Group { id: String, buttons: Vec<Button> },
-    Words(String),
+    Group { id: String, buttons: Vec<Button>, style: ResolvedControlStyle },
+    Words { id: String, words: String, style: ResolvedControlStyle },
+    /// What somebody mounted at `target`, in the place of the item `id` or
+    /// beside it.
+    Mount { id: String, target: String, spec: Box<UiComponentSpec> },
     Space,
+}
+impl Item {
+    /// The toolbar item it is or belongs to.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Title => "title",
+            Self::Group { id, .. } | Self::Words { id, .. } | Self::Mount { id, .. } => id,
+            Self::Space => SPACE,
+        }
+    }
+    pub fn style(&self) -> Option<&ResolvedControlStyle> {
+        match self {
+            Self::Group { style, .. } | Self::Words { style, .. } => Some(style),
+            _ => None,
+        }
+    }
+}
+fn mounted(id: &str, mount: &UiComponentMount) -> Item {
+    Item::Mount { id: id.into(), target: mount.target.clone(), spec: Box::new(mount.component.clone()) }
+}
+/// `mounts` round `own`: one that replaces takes its place, the others stand
+/// before or after it.
+fn composed(id: &str, mounts: &[&UiComponentMount], own: Vec<Item>) -> Vec<Item> {
+    let of = |mode| mounts.iter().filter(move |m| m.mode == mode).map(|m| mounted(id, m));
+    let mut replaced: Vec<Item> = of(UiMountMode::Replace).collect();
+    if replaced.is_empty() {
+        replaced = own;
+    }
+    of(UiMountMode::Prepend).chain(replaced).chain(of(UiMountMode::Append)).collect()
 }
 /// The three parts of the bar.
 #[derive(Debug, Default, PartialEq)]
@@ -96,6 +134,11 @@ pub(super) struct Zones {
     pub leading: Vec<Item>,
     pub center: Vec<Item>,
     pub trailing: Vec<Item>,
+}
+impl Zones {
+    pub fn all(&self) -> impl Iterator<Item = &Item> {
+        self.leading.iter().chain(&self.center).chain(&self.trailing)
+    }
 }
 
 /// What the toolbar was told.
@@ -126,6 +169,9 @@ pub(super) struct Around<'a> {
     pub aside: bool,
     pub menu: Option<&'a MenuState>,
     pub now: u64,
+    pub tokens: &'a Tokens,
+    /// The styles and mounts, each control bound to a panel with its state.
+    pub controls: &'a ControlStyleRegistry,
 }
 
 impl Bar {
@@ -195,15 +241,15 @@ impl Bar {
             .iter()
             .map(|(strip, zone)| {
                 let theirs = self.items.iter().filter(|item| {
-                    let hidden = |id: &str| self.over.hidden.iter().any(|h| h.eq_ignore_ascii_case(id));
-                    self.over.hide_extension_items != Some(true) && !hidden(&item.id) && !hidden(strip)
+                    self.over.hide_extension_items != Some(true)
+                        && !extension_hidden(&self.over.hidden, strip, item)
                 });
                 let mut items: Vec<_> =
                     theirs.chain(&own_items).filter(|item| item.zone == *zone).collect();
                 items.sort_by_key(|item| item.order);
                 (*strip, items)
             })
-            .filter(|(_, items)| !items.is_empty())
+            .filter(|(strip, items)| !items.is_empty() || !self.strip_mounts(strip, around).is_empty())
             .collect();
         let present: Vec<String> = base
             .iter()
@@ -236,13 +282,11 @@ impl Bar {
             if !all && !matches!(id.as_str(), "title" | "settings") {
                 continue;
             }
-            let Some(item) = self.item(id, &mods, &extensions, around) else {
-                continue;
-            };
+            let items = self.items(id, &mods, &extensions, around);
             if centered.iter().any(|c| c == id) && id != "title" {
-                middle.push((parts.len() - 1, item));
+                middle.extend(items.into_iter().map(|item| (parts.len() - 1, item)));
             } else if let Some(part) = parts.last_mut() {
-                part.push(item);
+                part.extend(items);
             }
         }
         let trailing = if parts.len() > 1 { parts.pop().unwrap_or_default() } else { vec![] };
@@ -262,23 +306,81 @@ impl Bar {
         Zones { leading: tidy(leading), center: tidy(center), trailing: tidy(trailing) }
     }
 
-    fn item(
+    fn strip_mounts<'a>(&self, strip: &str, around: &Around<'a>) -> Vec<&'a UiComponentMount> {
+        let zone = EXT_TOOLBAR_ZONES.iter().find(|(id, _)| *id == strip);
+        zone.map_or_else(Vec::new, |(_, zone)| zone_component_mounts(around.controls, zone))
+    }
+    /// What stands for the item `id`: itself, styled, and what is mounted
+    /// there. A mount goes with its item where that has no place now.
+    fn items(
         &self,
         id: &str,
         mods: &[ExtensionToolbarMod],
         extensions: &[(&str, Vec<&ExtensionToolbarItem>)],
         around: &Around,
-    ) -> Option<Item> {
+    ) -> Vec<Item> {
         if id == SPACE {
-            return Some(Item::Space);
+            return vec![Item::Space];
         }
-        let patch = mods.iter().find(|m| m.target == id);
-        if id != "settings" && id != "title" && toolbar_hidden(mods, id) {
-            return None;
+        let (t, controls) = (around.tokens, around.controls);
+        if id != "settings" && toolbar_hidden(mods, id) {
+            return vec![];
         }
-        let own = |button: Button| {
-            Some(Item::Group { id: id.into(), buttons: vec![button.patched(patch)] })
+        if let Some((_, theirs)) = extensions.iter().find(|(strip, _)| *strip == id) {
+            let own = self.strip(id, theirs, around);
+            return composed(id, &self.strip_mounts(id, around), own);
+        }
+        let style = toolbar_style(t, controls, self.declaration.as_deref(), item_class(id), id);
+        if style.hidden || id == "title" && resolve_tab_style(t, controls).hidden {
+            return vec![];
+        }
+        let Some(mut own) = self.item(id, mods, around) else {
+            return vec![];
         };
+        if let Item::Group { style: own, .. } | Item::Words { style: own, .. } = &mut own {
+            *own = style;
+            // Only its glass is anybody's to take off Settings.
+            if id == "settings" && self.over.settings.as_ref().and_then(|s| s.glass) == Some(false) {
+                let bare = ControlStyle {
+                    material: Some(ControlMaterial::Transparent),
+                    shape: Some(ControlShape::Capsule),
+                    ..Default::default()
+                };
+                own.overlay(&bare, t);
+            }
+        }
+        let mount = controls.components.get(&format!("toolbar.{id}")).filter(|_| id != "settings");
+        composed(id, &mount.into_iter().collect::<Vec<_>>(), vec![own])
+    }
+    /// The extensions' items of one strip: those of a group side by side, the
+    /// others each on its own.
+    fn strip(&self, id: &str, items: &[&ExtensionToolbarItem], around: &Around) -> Vec<Item> {
+        let style = |class| toolbar_style(around.tokens, around.controls, self.declaration.as_deref(), class, "ext");
+        let mut out: Vec<(Option<&str>, Vec<Button>)> = vec![];
+        for item in items {
+            let group = item.group.as_deref().filter(|group| !group.is_empty());
+            match out.last_mut().filter(|(of, _)| group.is_some() && *of == group) {
+                Some((_, buttons)) => buttons.push(self.extension(item)),
+                None => out.push((group, vec![self.extension(item)])),
+            }
+        }
+        out.into_iter()
+            .map(|(group, buttons)| {
+                let style = style(if group.is_some() { "segmented" } else { "button" });
+                Item::Group { id: id.into(), buttons, style }
+            })
+            .filter(|item| item.style().is_none_or(|style| !style.hidden))
+            .collect()
+    }
+    /// One of the toolbar's own items or the declaration's, if it has
+    /// something to show now.
+    fn item(&self, id: &str, mods: &[ExtensionToolbarMod], around: &Around) -> Option<Item> {
+        let patch = mods.iter().find(|m| m.target == id);
+        let group = |buttons: Vec<Button>| {
+            let style = ResolvedControlStyle::unmodified(around.tokens);
+            Some(Item::Group { id: id.into(), buttons, style })
+        };
+        let own = |button: Button| group(vec![button.patched(patch)]);
         let stock = |name: &str| {
             TOOLBAR_BUTTONS
                 .iter()
@@ -297,7 +399,7 @@ impl Bar {
         };
         match id {
             "title" => Some(Item::Title),
-            "tools" if !around.aside => Some(Item::Group { id: id.into(), buttons: self.tools(mods) }),
+            "tools" if !around.aside => group(self.tools(mods)),
             "add" if !around.aside => own(worded(Button {
                 act: Act::Open,
                 menu: self.add_menu(around),
@@ -317,17 +419,14 @@ impl Bar {
                 if let Some((label, command)) = &task.cancel {
                     menu.extend([MenuEntry::separator(), MenuEntry::item(label, command)]);
                 }
-                Some(Item::Group {
-                    id: id.into(),
-                    buttons: vec![Button {
-                        lead: if task.finished { Lead::Glyph } else { Lead::Ring(task.progress) },
-                        words: task.pill(),
-                        tip: task.spoken(),
-                        act: Act::Open,
-                        menu,
-                        ..Button::new("tasks", "sync.done", &task.title)
-                    }],
-                })
+                group(vec![Button {
+                    lead: if task.finished { Lead::Glyph } else { Lead::Ring(task.progress) },
+                    words: task.pill(),
+                    tip: task.spoken(),
+                    act: Act::Open,
+                    menu,
+                    ..Button::new("tasks", "sync.done", &task.title)
+                }])
             }
             "sync" if !around.aside => {
                 let status = self.sync.as_ref()?;
@@ -359,24 +458,17 @@ impl Bar {
                 if named == Some("labelOnly") {
                     button.glyph = String::new();
                 }
-                let mut button = button.patched(patch);
+                let mut button = Button { loud: true, ..button.patched(patch) };
                 if let Some(activity) = self.export {
                     button.lead = Lead::Ring(activity.percent.map(|share| f32::from(share) / 100.));
                     button.words = activity.title();
                     button.tip = activity.tooltip();
                 }
-                Some(Item::Group { id: id.into(), buttons: vec![button] })
+                group(vec![button])
             }
             "panelLibrary" if !around.aside => own(worded(stock("panelLibrary")?)),
-            "settings" => Some(Item::Group { id: id.into(), buttons: vec![stock("settings")?] }),
-            _ => extensions
-                .iter()
-                .find(|(strip, _)| *strip == id)
-                .map(|(_, items)| Item::Group {
-                    id: id.into(),
-                    buttons: items.iter().map(|item| self.extension(item)).collect(),
-                })
-                .or_else(|| self.declared(id, around)),
+            "settings" => group(vec![stock("settings")?]),
+            _ => self.declared(id, around),
         }
     }
 
@@ -486,16 +578,12 @@ impl Bar {
             None => item.label.clone(),
         };
         let name = if item.label.is_empty() { &item.tooltip } else { &item.label };
-        let shown = item
-            .state_key
-            .as_deref()
-            .and_then(|key| key.strip_prefix("panels."))
-            .is_some_and(|panel| self.open_panels.contains(panel));
         Button {
             words,
             tip: if item.tooltip.is_empty() { name.clone() } else { item.tooltip.clone() },
-            lit: item.active || shown,
+            lit: extension_lit(item, &self.open_panels),
             enabled: !item.disabled,
+            loud: matches!(item.variant.as_str(), "accent" | "primary"),
             act: match item.menu.is_empty() {
                 false => Act::Open,
                 true if is_protected_command(&command).is_some() => Act::Nothing,
@@ -531,7 +619,10 @@ impl Bar {
             button
         };
         let buttons = match toolbar_items::text(desc, "kind").unwrap_or_default() {
-            "label" => return Some(Item::Words(text(desc, "label"))),
+            "label" => {
+                let style = ResolvedControlStyle::unmodified(around.tokens);
+                return Some(Item::Words { id: id.into(), words: text(desc, "label"), style });
+            }
             "menu" => {
                 let menu = rows()
                     .filter_map(|row| {
@@ -551,12 +642,12 @@ impl Bar {
                 .collect(),
             _ => vec![one(desc, id)],
         };
-        Some(Item::Group { id: id.into(), buttons })
+        Some(Item::Group { id: id.into(), buttons, style: ResolvedControlStyle::unmodified(around.tokens) })
     }
 }
 
 /// A command and its arguments as one menu row carries them.
-fn with_args(command: &Command) -> String {
+pub(super) fn with_args(command: &Command) -> String {
     if command.args.is_empty() {
         command.name.clone()
     } else {
@@ -650,12 +741,25 @@ pub(super) fn folded(items: &[(&str, f32)], room: f32, more: f32) -> Vec<bool> {
     }
     out
 }
-/// The rows of the items that were folded away.
-pub(super) fn rows<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<MenuEntry> {
+/// The rows of the items that were folded away, a mount's as `mounted` has
+/// them.
+pub(super) fn rows<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    mounted: impl Fn(&UiComponentSpec) -> Vec<MenuEntry>,
+) -> Vec<MenuEntry> {
     let mut rows = vec![];
     for item in items {
-        let Item::Group { buttons, .. } = item else {
-            continue;
+        let buttons = match item {
+            Item::Group { buttons, .. } => buttons,
+            Item::Mount { spec, .. } => {
+                let own = mounted(spec);
+                if !rows.is_empty() && own.len() > 1 {
+                    rows.push(MenuEntry::separator());
+                }
+                rows.extend(own);
+                continue;
+            }
+            _ => continue,
         };
         if !rows.is_empty() && buttons.len() > 1 {
             rows.push(MenuEntry::separator());
@@ -669,7 +773,7 @@ pub(super) fn rows<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<MenuEnt
                 ),
                 Act::Nothing => continue,
             };
-            row.enabled = button.enabled;
+            row.enabled = button.enabled && !item.style().is_some_and(|style| style.disabled);
             row.checked = button.lit;
             rows.push(row);
         }
@@ -680,19 +784,23 @@ pub(super) fn rows<'a>(items: impl IntoIterator<Item = &'a Item>) -> Vec<MenuEnt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_design::{Accessibility, Scheme};
     use serde_json::json;
+    use std::sync::LazyLock;
 
     fn around(aside: bool) -> Around<'static> {
-        Around { aside, menu: None, now: 0 }
+        static STOCK: LazyLock<(Tokens, ControlStyleRegistry)> = LazyLock::new(|| {
+            (Tokens::new(Scheme::Dark, Accessibility::default()), ControlStyleRegistry::default())
+        });
+        Around { aside, menu: None, now: 0, tokens: &STOCK.0, controls: &STOCK.1 }
     }
     fn ids(items: &[Item]) -> Vec<&str> {
         items
             .iter()
             .map(|item| match item {
-                Item::Title => "title",
-                Item::Group { id, .. } => id,
-                Item::Words(_) => "words",
+                Item::Mount { target, .. } => target,
                 Item::Space => " ",
+                _ => item.id(),
             })
             .collect()
     }
@@ -700,7 +808,7 @@ mod tests {
         items
             .iter()
             .find_map(|item| match item {
-                Item::Group { id, buttons } if id == group => Some(buttons.clone()),
+                Item::Group { id, buttons, .. } if id == group => Some(buttons.clone()),
                 _ => None,
             })
             .unwrap_or_default()
@@ -776,6 +884,39 @@ mod tests {
     }
 
     #[test]
+    fn mounts_stand_before_after_or_in_place_of_an_item() {
+        let mut controls = ControlStyleRegistry::default();
+        let mut mount = |target: &str, mode| {
+            let spec = serde_json::from_value(json!({"id": target, "kind": "label", "label": "A"})).unwrap();
+            controls.mount(target, mode, spec).unwrap();
+        };
+        mount("toolbar.tools", UiMountMode::Prepend);
+        mount("toolbar.add", UiMountMode::Replace);
+        mount("toolbar.trailing.a", UiMountMode::Append);
+        mount("toolbar.trailing.b", UiMountMode::Prepend);
+        mount("toolbar.sync", UiMountMode::Append);
+        let item = |id: &str, group: Option<&str>| ExtensionToolbarItem {
+            id: id.into(),
+            zone: "trailing".into(),
+            group: group.map(str::to_owned),
+            ..Default::default()
+        };
+        let mut bar = Bar {
+            items: vec![item("one", None), item("two", Some("g")), item("three", Some("g"))],
+            ..Default::default()
+        };
+        let zones = bar.zones(&Around { controls: &controls, ..around(false) });
+        assert_eq!(ids(&zones.center), ["toolbar.tools", "tools", "toolbar.add"]);
+        let strip = ["toolbar.trailing.b", "extToolbarTrailing", "extToolbarTrailing", "toolbar.trailing.a"];
+        assert!(ids(&zones.trailing).windows(4).any(|ids| ids == strip), "{:?}", ids(&zones.trailing));
+        assert!(!ids(&zones.trailing).contains(&"toolbar.sync"), "it goes with its item");
+        bar.over.hidden = vec!["extensions".into()];
+        let zones = bar.zones(&Around { controls: &controls, ..around(false) });
+        assert!(!ids(&zones.trailing).contains(&"extToolbarTrailing"), "only what is mounted is left");
+        assert!(ids(&zones.trailing).contains(&"toolbar.trailing.a"));
+    }
+
+    #[test]
     fn a_narrow_bar_folds_the_least_needed_first() {
         let items = [("tools", 160.), ("add", 28.), ("export", 80.), ("panelLibrary", 40.), ("settings", 28.)];
         assert_eq!(folded(&items, 336., 28.), [false; 5]);
@@ -787,7 +928,7 @@ mod tests {
     #[test]
     fn a_folded_group_is_rows_and_a_menu_a_submenu() {
         let zones = Bar::default().zones(&around(false));
-        let rows = rows(&zones.center);
+        let rows = rows(&zones.center, |_| vec![]);
         assert_eq!(rows.len(), STOCK_TOOLS + 1);
         assert_eq!(rows[STOCK_TOOLS].label, "Add");
         assert!(rows[STOCK_TOOLS].children.iter().any(|row| row.command == "import"));

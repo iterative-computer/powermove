@@ -5,6 +5,7 @@ use super::shared::*;
 use crate::{
     OsWindow, OsWindowRef,
     layout::Rect,
+    synthetic_click::{Clicked, fired, refuses},
     transient::Choice,
 };
 use gpui::{prelude::*, *};
@@ -16,9 +17,12 @@ use std::{
     rc::{Rc, Weak},
 };
 
+#[cfg(test)]
+mod bar_tests;
 mod changes;
 mod chooser;
 mod menu_bar;
+mod mounts;
 pub mod note_card;
 pub mod note_switch;
 mod palette;
@@ -590,10 +594,11 @@ impl Host {
     pub fn set_toolbar_declaration(&mut self, declaration: Option<Vec<serde_json::Value>>) {
         self.tell(|bar| bar.declaration = declaration);
     }
-    /// What of the toolbar shows after overrides, context and overflow.
+    /// What of the toolbar shows after overrides, context and overflow: its
+    /// own items, the declared ones and the strips of extensions and mounts.
     pub fn interface_toolbar_visibility(&self) -> BTreeMap<String, bool> {
-        let shown = self.interface_toolbar_bounds();
-        TOOLBAR.iter().map(|id| ((*id).to_owned(), shown.contains_key(*id))).collect()
+        let hidden = TOOLBAR.iter().map(|id| ((*id).to_owned(), false));
+        hidden.chain(self.interface_toolbar_bounds().into_keys().map(|id| (id, true))).collect()
     }
     /// Where the toolbar's items stand, in window points.
     pub fn interface_toolbar_bounds(&self) -> BTreeMap<String, serde_json::Value> {
@@ -604,6 +609,32 @@ impl Host {
                 (id, serde_json::json!({"x": x, "y": y, "w": w, "h": h}))
             }).collect()
         })
+    }
+    /// An agent's click on the bar at `x`, `y`, in window points. Called with
+    /// nobody holding this host: what it presses does what a person's press
+    /// does.
+    pub fn click_toolbar(host: &Rc<RefCell<Self>>, x: f32, y: f32, window: &mut Window, cx: &mut App) -> Clicked {
+        let at = point(px(x), px(y));
+        let chrome = host.borrow().chrome.clone();
+        let Some((name, opens)) = chrome.and_then(|chrome| chrome.read(cx).control_at(at)) else {
+            return Clicked::Nothing;
+        };
+        if opens {
+            return Clicked::Menu(name);
+        }
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        let refused = fired(|| {
+            let down = MouseDownEvent { button, position: at, modifiers, click_count: 1, first_mouse: false };
+            let up = MouseUpEvent { button, position: at, modifiers, click_count: 1 };
+            let over = MouseMoveEvent { position: at, pressed_button: None, modifiers };
+            window.dispatch_event(PlatformInput::MouseMove(over), cx);
+            window.dispatch_event(PlatformInput::MouseDown(down), cx);
+            window.dispatch_event(PlatformInput::MouseUp(up), cx);
+        });
+        match refused {
+            true => Clicked::Persons(name),
+            false => Clicked::Control { kind: "button", name, segment: None },
+        }
     }
     pub fn set_extension_toolbar(&mut self, items: &[ExtensionToolbarItem]) {
         self.tell(|bar| bar.items = items.to_vec());
@@ -812,7 +843,10 @@ impl Host {
     }
     /// Queues a command for this window's editor, as a menu row would.
     pub fn send_command(&self, name: &str, args: Vec<serde_json::Value>) {
-        let _ = self.sender.try_send(Command { name: name.into(), args, token: None });
+        let command = Command { name: name.into(), args, token: None };
+        if !refuses(&command) {
+            let _ = self.sender.try_send(command);
+        }
     }
     /// Carries out a command of the window's or the system's own. False when
     /// the editor has to.

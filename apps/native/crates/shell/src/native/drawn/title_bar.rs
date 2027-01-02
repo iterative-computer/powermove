@@ -1,22 +1,25 @@
 //! The one bar of the window: its buttons where the desktop has them, the
 //! menu, Home, the open projects, the tools, and what is left of it to move
 //! the window by.
-use super::super::{shared::*, tab_layout::TabLayout};
+use super::super::{shared::*, tab_layout::TabLayout, toolbar_style::*};
 use super::{
     Host,
+    mounts::{self, Mounts},
     tabs::{self, Inks, Press, wide},
     toolbar::{self, Act, Around, Button, Item, Lead, Zones, spelled},
 };
 use crate::{
-    kit::{Kit, ink, key},
+    kit::{Kit, apply_material, ink, key},
     motion::Motion,
     symbol::{Weight, symbol},
 };
 use gpui::{prelude::*, *};
-use pm_design::{Scheme, Tokens, is_protected_command, tab};
+use pm_design::{
+    ControlShape, ResolvedControlStyle, Scheme, Tokens, UiComponentSpec, is_protected_command, tab,
+};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     f32::consts::TAU,
     rc::{Rc, Weak},
     time::{Duration, Instant},
@@ -59,6 +62,13 @@ const GLYPH: f32 = 1.4;
 /// The least of the project's name that always shows.
 const TITLE_MIN: f32 = 132.;
 const RING: f32 = 13.;
+/// A flat button, as the Mac has it: no lower than this, its words this far
+/// from its ends and its glyph; its glyph alone with its chevron; two tools.
+const FLAT: f32 = 26.;
+const FLAT_PAD: f32 = 10.;
+const FLAT_GAP: f32 = 5.;
+const FLAT_OPENS: f32 = 10.;
+const FLAT_TOOLS: f32 = 2.;
 
 /// How large a toolbar item draws its glyph.
 fn points(glyph: &str, t: &Tokens) -> f32 {
@@ -88,6 +98,23 @@ fn capsule(d: Div, t: &Tokens) -> Div {
     })
 }
 
+/// The ground of a styled capsule `high`: glass, or its stock one.
+fn ground(d: Div, t: &Tokens, style: &ResolvedControlStyle, high: f32) -> Div {
+    let d = if style.material.is_glass() { apply_material(d, style) } else { capsule(d, t) };
+    edged(d.rounded(px(round(style, high))), style)
+}
+/// A capsule's corner, unless its style has one.
+fn round(style: &ResolvedControlStyle, high: f32) -> f32 {
+    match style.shape {
+        ControlShape::Capsule | ControlShape::Pill => high / 2.,
+        _ if style.explicit_radius => style.radius.min(high / 2.),
+        _ => high / 2.,
+    }
+}
+fn flat_height(style: &ResolvedControlStyle, t: &Tokens) -> f32 {
+    style.height.unwrap_or(t.metrics.control).round().clamp(FLAT, height(t))
+}
+
 /// How a button sits in the bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Seat {
@@ -97,21 +124,35 @@ pub(super) enum Seat {
     Row,
     /// One of a set of tools in theirs.
     Set,
+    /// It has no capsule, only what its style gives it.
+    Flat,
 }
 impl Seat {
-    fn height(self, t: &Tokens) -> f32 {
-        if self == Self::Alone { capsule_height(t) } else { t.metrics.control }
+    fn height(self, t: &Tokens, style: &ResolvedControlStyle) -> f32 {
+        match self {
+            Self::Alone => capsule_height(t),
+            Self::Flat => flat_height(style, t),
+            _ => t.metrics.control,
+        }
     }
 }
 /// Whether `item` is a single glyph, which shares a capsule with its like.
-fn plain(item: Option<&Item>) -> bool {
-    matches!(item, Some(Item::Group { buttons, .. })
-        if matches!(&buttons[..], [b] if b.words.is_empty() && b.menu.is_empty() && b.lead == Lead::Glyph))
+fn plain(item: &Item) -> bool {
+    matches!(item, Item::Group { buttons, style, .. }
+        if !style.wants_flat_native_replacement()
+            && matches!(&buttons[..], [b] if b.words.is_empty() && b.menu.is_empty() && !b.loud && b.lead == Lead::Glyph))
+}
+/// Whether the item at `at` shares a capsule with the one before it.
+fn joins(items: &[Item], at: usize) -> bool {
+    let both = at.checked_sub(1).and_then(|before| Some((items.get(before)?, items.get(at)?)));
+    both.is_some_and(|(a, b)| plain(a) && plain(b) && a.style() == b.style())
 }
 fn seat(items: &[Item], at: usize) -> Seat {
+    if items[at].style().is_some_and(ResolvedControlStyle::wants_flat_native_replacement) {
+        return Seat::Flat;
+    }
     let several = matches!(&items[at], Item::Group { buttons, .. } if buttons.len() > 1);
-    let beside = plain(items.get(at + 1)) || at > 0 && plain(items.get(at - 1));
-    match (several, plain(Some(&items[at])) && beside) {
+    match (several, joins(items, at) || joins(items, at + 1)) {
         (true, _) => Seat::Set,
         (_, true) => Seat::Row,
         _ => Seat::Alone,
@@ -121,7 +162,8 @@ fn seat(items: &[Item], at: usize) -> Seat {
 #[derive(Debug, Default, PartialEq)]
 struct Spread {
     at: Vec<f32>,
-    capsules: Vec<(f32, f32)>,
+    /// Where each starts, its width, and the item whose style it has.
+    capsules: Vec<(f32, f32, usize)>,
     width: f32,
 }
 fn spread(items: &[Item], widths: &[f32]) -> Spread {
@@ -133,19 +175,21 @@ fn spread(items: &[Item], widths: &[f32]) -> Spread {
             continue;
         }
         let seat = seat(items, i);
-        let joined = seat == Seat::Row && i > 0 && plain(items.get(i - 1));
+        let (joined, shares) = (joins(items, i), matches!(seat, Seat::Row | Seat::Set));
+        // What belongs to one item stands as near as what shares a capsule.
+        let near = joined || i > 0 && items[i - 1].id() == item.id();
         if !std::mem::take(&mut first) {
-            x += if joined { GAP } else { SPACE_GAP };
+            x += if near { GAP } else { SPACE_GAP };
         }
-        if seat != Seat::Alone && !joined {
+        if shares && !joined {
             from = x;
             x += INSET;
         }
         out.at.push(x);
         x += widths[i];
-        if seat == Seat::Set || seat == Seat::Row && !plain(items.get(i + 1)) {
+        if shares && !joins(items, i + 1) {
             x += INSET;
-            out.capsules.push((from, x - from));
+            out.capsules.push((from, x - from, i));
         }
     }
     out.width = x;
@@ -155,9 +199,42 @@ fn spread(items: &[Item], widths: &[f32]) -> Spread {
 /// A control the arrow keys reach, in the order they are drawn.
 struct Stop {
     id: SharedString,
+    /// What it is called, where its id doesn't say.
+    name: SharedString,
     focus: FocusHandle,
     /// The menu Down opens under it.
     menu: Vec<MenuEntry>,
+    is: Use,
+}
+/// What a control does besides being pressed.
+#[derive(Default)]
+pub(super) enum Use {
+    #[default]
+    Pressed,
+    /// It opens its menu.
+    Opens,
+    /// It is written in: the arrows are its own.
+    Writes,
+    /// Up and Down move it.
+    Slides(Box<UiComponentSpec>),
+    /// What is chosen in its menu stays shown.
+    Chooses(Box<UiComponentSpec>),
+}
+/// Where each control was drawn.
+pub(super) type Places = Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>;
+/// Remembers where what it stands in is drawn.
+pub(super) fn mark(places: Places, id: SharedString) -> impl IntoElement {
+    canvas(move |bounds, _, _| { places.borrow_mut().insert(id, bounds); }, |_, _, _, _| {}).absolute().inset_0()
+}
+/// The ring of the control the keyboard is on.
+pub(super) fn ring_of(radius: f32, t: &Tokens) -> Div {
+    div().absolute().inset_0().rounded(px(radius)).shadow(vec![BoxShadow {
+        color: ink(t.colors.text, 0.42).into(),
+        offset: Default::default(),
+        blur_radius: px(0.),
+        spread_radius: px(1.5),
+        inset: true,
+    }])
 }
 
 pub(super) struct Chrome {
@@ -169,11 +246,16 @@ pub(super) struct Chrome {
     last: Option<SharedString>,
     /// The control whose menu is open.
     open: Option<SharedString>,
-    places: Rc<RefCell<HashMap<SharedString, Bounds<Pixels>>>>,
+    places: Places,
     /// The same of the frame before, for who asks while this one is laid out.
     were: HashMap<SharedString, Bounds<Pixels>>,
     /// The toolbar's items and the controls each is made of.
     shown: Vec<(String, Vec<String>)>,
+    pub mounts: Mounts,
+    /// How wide each mount stands in this frame.
+    wide: HashMap<String, f32>,
+    /// The tabs' own style, if they have one.
+    pub tab_style: Option<ResolvedControlStyle>,
     /// The left button is down on the bar itself: moving, it takes the window.
     held: bool,
     /// Turns the rings whose share is unknown.
@@ -202,6 +284,9 @@ impl Chrome {
             places: Rc::default(),
             were: HashMap::new(),
             shown: vec![],
+            mounts: Mounts::default(),
+            wide: HashMap::new(),
+            tab_style: None,
             held: false,
             turning: None,
             turns: false,
@@ -224,7 +309,7 @@ impl Chrome {
         }
     }
     /// Runs a row of one of the bar's menus.
-    fn chosen(&self, row: &str) {
+    pub fn chosen(&self, row: &str) {
         let (name, args) = command_and_args(row);
         // An edit tool of the timeline is the Select tool with it in hand.
         if name.starts_with("timeline.tool:") {
@@ -240,16 +325,37 @@ impl Chrome {
     /// `id` is a control of the bar: Tab reaches one of them, the arrows the
     /// others.
     pub fn stop(&mut self, id: &SharedString, cx: &mut Context<Self>) -> FocusHandle {
+        let focus = self.handles.entry(id.clone()).or_insert_with(|| cx.focus_handle()).clone();
+        self.stop_at(id, focus, Use::Pressed)
+    }
+    /// The same with the focus of its own it has.
+    pub fn stop_at(&mut self, id: &SharedString, focus: FocusHandle, is: Use) -> FocusHandle {
         let first = self.stops.is_empty();
-        let focus = self
-            .handles
-            .entry(id.clone())
-            .or_insert_with(|| cx.focus_handle())
-            .clone()
-            .tab_index(0)
-            .tab_stop(self.last.as_ref().map_or(first, |last| last == id));
-        self.stops.push(Stop { id: id.clone(), focus: focus.clone(), menu: vec![] });
+        let focus = focus.tab_index(0).tab_stop(self.last.as_ref().map_or(first, |last| last == id));
+        self.stops.push(Stop { id: id.clone(), name: id.clone(), focus: focus.clone(), menu: vec![], is });
         focus
+    }
+    /// What the control just made a stop is called, opens and does.
+    pub fn says(&mut self, name: &str, menu: Vec<MenuEntry>, is: Use) {
+        if let Some(stop) = self.stops.last_mut() {
+            (stop.name, stop.menu, stop.is) = (name.to_owned().into(), menu, is);
+        }
+    }
+    /// The control at `at`, by its name, and whether a press there opens a
+    /// menu.
+    pub fn control_at(&self, at: Point<Pixels>) -> Option<(String, bool)> {
+        let (stop, place) = self.stops.iter().find_map(|stop| {
+            let place = self.place(&stop.id)?;
+            place.contains(&at).then_some((stop, place))
+        })?;
+        let menus = ["menu", "project", "tabs.all", "more"];
+        let own = stop.id.strip_prefix("shell.toolbar.").is_some_and(|id| menus.contains(&id));
+        let variants = !stop.menu.is_empty() && at.x > place.right() - px(CHEVRON + 2. * CHEVRON_END);
+        let opens = own || variants || matches!(stop.is, Use::Opens | Use::Chooses(_));
+        Some((stop.name.to_string(), opens))
+    }
+    pub fn places(&self) -> Places {
+        self.places.clone()
     }
     pub fn focused(&self, window: &Window) -> Option<usize> {
         self.stops.iter().position(|stop| stop.focus.is_focused(window))
@@ -288,6 +394,22 @@ impl Chrome {
             return false;
         }
         let count = self.stops.len();
+        match &self.stops[at].is {
+            Use::Writes if event.keystroke.key != "escape" => return false,
+            Use::Slides(spec) => {
+                let by = match event.keystroke.key.as_str() {
+                    "up" => 1.,
+                    "down" => -1.,
+                    _ => 0.,
+                };
+                if by != 0. {
+                    let spec = spec.clone();
+                    self.slide(&spec, by, cx);
+                    return true;
+                }
+            }
+            _ => {}
+        }
         match event.keystroke.key.as_str() {
             "left" => self.focus_at((at + count - 1) % count, window, cx),
             "right" => self.focus_at((at + 1) % count, window, cx),
@@ -312,7 +434,25 @@ impl Chrome {
         } else if id == "shell.toolbar.menu" {
             self.app_menu(window, cx);
         } else if !menu.is_empty() {
+            if let Use::Chooses(spec) = &self.stops[at].is {
+                let spec = spec.clone();
+                return self.choose_from(&id, menu, &spec, window, cx);
+            }
             self.menu(&id, menu, window, cx, |command, this, _| this.chosen(&command));
+        }
+    }
+    #[cfg(test)]
+    pub fn menu_of(&self, id: &str) -> Option<Vec<MenuEntry>> {
+        self.stops.iter().find(|stop| stop.id.as_ref() == id).map(|stop| stop.menu.clone())
+    }
+    #[cfg(test)]
+    pub fn focused_id(&self, window: &Window) -> Option<String> {
+        self.focused(window).map(|at| self.stops[at].id.to_string())
+    }
+    /// Opens the menu of the control `id`.
+    pub fn open_stop(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(at) = self.stops.iter().position(|stop| stop.id.as_ref() == id) {
+            self.open_at(at, window, cx);
         }
     }
 
@@ -338,24 +478,11 @@ impl Chrome {
     /// Remembers where `d` is drawn, for the menu under it and for whoever
     /// asks what stands where.
     pub fn placed(&self, d: Stateful<Div>, id: &SharedString) -> Stateful<Div> {
-        let (places, id) = (self.places.clone(), id.clone());
-        d.child(
-            canvas(move |bounds, _, _| { places.borrow_mut().insert(id, bounds); }, |_, _, _, _| {})
-                .absolute()
-                .inset_0(),
-        )
+        d.child(mark(self.places(), id.clone()))
     }
     /// The ring of the control the keyboard is on.
     pub fn ring(&self, focus: &FocusHandle, radius: f32, t: &Tokens, window: &Window) -> Option<Div> {
-        (focus.is_focused(window) && window.last_input_was_keyboard()).then(|| {
-            div().absolute().inset_0().rounded(px(radius)).shadow(vec![BoxShadow {
-                color: ink(t.colors.text, 0.42).into(),
-                offset: Default::default(),
-                blur_radius: px(0.),
-                spread_radius: px(1.5),
-                inset: true,
-            }])
-        })
+        (focus.is_focused(window) && window.last_input_was_keyboard()).then(|| ring_of(radius, t))
     }
     /// A menu under the control `id`, which stays lit while it is open.
     pub fn menu(
@@ -424,10 +551,15 @@ impl Chrome {
     fn width(&self, item: &Item, seat: Seat, t: &Tokens, window: &Window) -> f32 {
         match item {
             Item::Title | Item::Space => 0.,
-            Item::Words(words) => wide(words, t.typography.label, t.typography.regular_weight, window).ceil(),
-            Item::Group { buttons, .. } => {
-                buttons.iter().map(|b| button_width(b, seat, t, window)).sum::<f32>()
-                    + GROUP_GAP * buttons.len().saturating_sub(1) as f32
+            Item::Mount { target, .. } => self.wide.get(target).copied().unwrap_or(0.),
+            Item::Words { words, style, .. } => {
+                let (size, weight) = font_of(style, t, t.typography.regular_weight);
+                wide(words, size, weight, window).ceil() + 2. * words_pad(style, t)
+            }
+            Item::Group { buttons, style, .. } => {
+                let several = buttons.len() > 1;
+                buttons.iter().map(|b| button_width(b, seat, several, style, t, window)).sum::<f32>()
+                    + group_gap(seat, style) * buttons.len().saturating_sub(1) as f32
             }
         }
     }
@@ -450,25 +582,55 @@ impl Chrome {
         cx: &mut Context<Self>,
     ) {
         let spread = self.spread(items, t, window);
-        for (from, width) in spread.capsules {
-            row.push((x + from, capsule(div(), t).w(px(width)).h(px(capsule_height(t))).into_any_element()));
+        let high = capsule_height(t);
+        for (from, width, of) in spread.capsules {
+            let Some(style) = items[of].style() else { continue };
+            let under = ground(div(), t, style, high).w(px(width)).h(px(high)).opacity(style.opacity);
+            row.push((x + from, under.into_any_element()));
         }
         for (i, item) in items.iter().enumerate() {
             let element = match item {
                 Item::Title | Item::Space => continue,
-                Item::Words(words) => div()
-                    .whitespace_nowrap()
-                    .font_family(pm_design::TEXT_FONT)
-                    .text_size(px(t.typography.label))
-                    .text_color(rgb(inks.secondary))
-                    .child(SharedString::from(words.clone())),
-                Item::Group { id, buttons } => {
-                    let seat = seat(items, i);
-                    let mut group = div().flex().flex_none().items_center().gap(px(GROUP_GAP));
-                    for button in buttons {
-                        group = group.child(self.button(button, seat, id == "export", kit, inks, t, window, cx));
+                Item::Words { id, words, style } => {
+                    let (size, weight) = font_of(style, t, t.typography.regular_weight);
+                    let flat = seat(items, i) == Seat::Flat;
+                    let words = div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .px(px(words_pad(style, t)))
+                        .whitespace_nowrap()
+                        .font_family(pm_design::TEXT_FONT)
+                        .font_weight(FontWeight(weight))
+                        .text_size(px(size))
+                        .text_color(rgb(style.text_color.unwrap_or(inks.secondary)))
+                        .opacity(style.opacity)
+                        .child(SharedString::from(words.clone()))
+                        .child(mark(self.places(), words_id(id)));
+                    match () {
+                        _ if flat => flat_ground(words.h(px(flat_height(style, t))), t, style, style.flat_fill(None)),
+                        _ if style.material.is_glass() => ground(words.h(px(high)), t, style, high),
+                        _ => words,
                     }
-                    group
+                    .into_any_element()
+                }
+                Item::Mount { target, spec, .. } => div()
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .max_h(px(height(t)))
+                    .child(mark(self.places(), mount_id(target)))
+                    .child(self.mounted(spec, false, kit, window, cx))
+                    .into_any_element(),
+                Item::Group { buttons, style, .. } => {
+                    let seat = seat(items, i);
+                    let several = buttons.len() > 1;
+                    let mut group = div().flex().flex_none().items_center().gap(px(group_gap(seat, style)));
+                    for button in buttons {
+                        group = group.child(self.button(button, seat, several, style, kit, inks, t, window, cx));
+                    }
+                    group.into_any_element()
                 }
             };
             row.push((x + spread.at[i], element.into_any_element()));
@@ -479,7 +641,8 @@ impl Chrome {
         &mut self,
         b: &Button,
         seat: Seat,
-        loud: bool,
+        several: bool,
+        style: &ResolvedControlStyle,
         kit: &Kit,
         inks: &Inks,
         t: &Tokens,
@@ -488,26 +651,44 @@ impl Chrome {
     ) -> Stateful<Div> {
         let id = SharedString::from(b.id.clone());
         let focus = self.stop(&id, cx);
-        if let Some(stop) = self.stops.last_mut() {
-            stop.menu = b.menu.clone();
-        }
+        let is = if b.act == Act::Open { Use::Opens } else { Use::Pressed };
+        self.says(&b.name, if b.enabled { b.menu.clone() } else { vec![] }, is);
         let hover = key(&id);
-        let (high, points) = (seat.height(t), points(&b.glyph, t));
-        let radius = high / 2.;
+        let (high, points) = (seat.height(t, style), points(&b.glyph, t));
+        let flat = seat == Seat::Flat;
+        let radius = match seat {
+            Seat::Flat => style.radius.min(high / 2.),
+            Seat::Alone => round(style, high),
+            _ => (round(style, capsule_height(t)) - INSET).clamp(0., high / 2.),
+        };
         let front = window.is_window_active();
+        let enabled = b.enabled && !style.disabled;
         let lit = b.lit || self.open.as_ref() == Some(&id);
         // Over what it opened its tip would only be in the way.
         let asks = self.host.upgrade().is_some_and(|host| host.borrow().versions_open());
-        let over = if b.enabled { kit.hovered(hover) } else { 0. };
-        let color = match loud && front {
-            true => 0xffffff,
-            false if lit || over > 0.5 => inks.text,
-            false => inks.secondary,
+        let over = if enabled { kit.hovered(hover) } else { 0. };
+        // Glass with a tint of its own takes the accent's place.
+        let tinted = style.material.is_glass() && style.glass_tint.or(style.fill).is_some();
+        let loud = b.loud && !flat && !tinted;
+        let look = |pressed| {
+            let state = FlatState { enabled, selected: lit, pressed, hovered: over > 0.5, accent: b.loud };
+            flat_look(style, t, state)
         };
-        let fill = match (seat, loud) {
-            (Seat::Alone, true) if front => Some(rgb(t.colors.accent)),
-            (Seat::Alone, true) => Some(of_scheme(t, LOUD_BEHIND)),
-            _ => None,
+        let color = match loud && front {
+            _ if flat => look(false).text,
+            true => style.text_color.unwrap_or(0xffffff),
+            false if lit || over > 0.5 => style.selected_text().unwrap_or(inks.text),
+            false => style.text_color.unwrap_or(inks.secondary),
+        };
+        let fill = match loud {
+            true if front => Some(rgb(t.colors.accent)),
+            true => Some(of_scheme(t, LOUD_BEHIND)),
+            false => None,
+        };
+        let opacity = match enabled {
+            _ if flat => look(false).opacity as f32,
+            true => style.opacity,
+            false => style.opacity * 0.4,
         };
         let variants = !b.menu.is_empty() && b.act != Act::Open;
         let lead = match b.lead {
@@ -527,30 +708,45 @@ impl Chrome {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(words_gap(b)))
+            .gap(px(words_gap(b, seat)))
             .h(px(high))
-            .w(px(button_width(b, seat, t, window)))
+            .w(px(button_width(b, seat, several, style, t, window)))
             .rounded(px(radius))
             .role(gpui::Role::Button)
             .aria_label(b.name.clone())
             .when(b.lit, |d| d.aria_toggled(Toggled::True))
             .track_focus(&focus)
             .when(!asks, |d| d.tooltip(kit.tooltip(spelled(&b.tip))))
-            .children((seat == Seat::Alone && fill.is_none()).then(|| capsule(div(), t).absolute().inset_0()))
+            .children((seat == Seat::Alone && fill.is_none()).then(|| ground(div(), t, style, high).absolute().inset_0()))
             .children(fill.map(|fill| div().absolute().inset_0().rounded(px(radius)).bg(fill)))
-            .when(lit, |d| {
-                d.child(div().absolute().inset_0().rounded(px(radius)).bg(ink(tab::ink(t.scheme), CHOSEN)))
+            .when(lit && !flat, |d| {
+                let chosen = style.selected_fill.or(style.active_fill);
+                let chosen = chosen.map_or_else(|| ink(tab::ink(t.scheme), CHOSEN), rgb);
+                d.child(div().absolute().inset_0().rounded(px(radius)).bg(chosen))
             })
-            .when(!b.enabled, |d| d.opacity(0.4))
+            .when(opacity < 1., |d| d.opacity(opacity))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if flat {
+            d = flat_ground(d, t, style, look(false).fill);
+        }
         d = if b.words.is_empty() {
-            let room = glyph_width(seat, t) - if opens_under(b) { CHEVRON_END } else { 0. };
-            d.pl(px((room - points) / 2.))
+            let end = match seat {
+                Seat::Flat => button_width(b, seat, several, style, t, window) - flat_opens(b, several),
+                _ if opens_under(b) => glyph_width(seat, t, style) - CHEVRON_END,
+                _ => glyph_width(seat, t, style),
+            };
+            d.pl(px((end - points) / 2.))
         } else {
-            d.px(px(WORDS_PAD))
+            d.px(px(if flat { style.padding_x.unwrap_or(FLAT_PAD) } else { WORDS_PAD }))
         };
-        if b.enabled {
-            d = kit.wash(d, hover, radius).on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+        if enabled {
+            d = if flat {
+                let pressed = look(true).fill;
+                kit.track_hover(d, hover).when_some(pressed, |d, fill| d.active_style(move |s| s.bg(rgb(fill))))
+            } else {
+                kit.wash(d, hover, radius)
+            };
+            d = d.on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 match &act {
                     Act::Send(name, args) => {
                         let twice = matches!(e, ClickEvent::Mouse(_)) && e.click_count() == 2;
@@ -570,18 +766,19 @@ impl Chrome {
             }));
         }
         d = d.children(lead).when(!b.words.is_empty(), |d| {
+            let (size, weight) = font_of(style, t, t.typography.medium_weight);
             d.child(
                 div()
                     .whitespace_nowrap()
                     .font_family(pm_design::TEXT_FONT)
-                    .font_weight(FontWeight(t.typography.medium_weight))
+                    .font_weight(FontWeight(weight))
                     .font_features(crate::kit::tabular())
-                    .text_size(px(t.typography.label))
+                    .text_size(px(size))
                     .text_color(rgb(color))
                     .child(SharedString::from(b.words.clone())),
             )
         });
-        if opens_under(b) {
+        if opens_under(b) || flat && b.act == Act::Open {
             d = d.child(div().absolute().right(px(CHEVRON_END)).child(symbol(
                 "chevron.down",
                 CHEVRON,
@@ -601,7 +798,7 @@ impl Chrome {
                     .bg(rgb(t.colors.accent)),
             );
         }
-        if variants && b.enabled {
+        if variants && enabled {
             let (opener, menu) = (id.clone(), b.menu.clone());
             let chevron = SharedString::from(format!("{id}.variants"));
             let shade = if kit.hovered(key(&chevron)) > 0.5 { inks.text } else { inks.secondary };
@@ -715,30 +912,91 @@ pub(super) fn press_button(button: WindowButton, window: &Window) -> bool {
 fn opens_under(b: &Button) -> bool {
     b.act == Act::Open && b.words.is_empty()
 }
-fn words_gap(b: &Button) -> f32 {
-    if matches!(b.lead, Lead::Ring(_)) { WORDS_GAP } else { GLYPH_GAP }
+fn words_gap(b: &Button, seat: Seat) -> f32 {
+    match b.lead {
+        Lead::Ring(_) => WORDS_GAP,
+        _ if seat == Seat::Flat => FLAT_GAP,
+        Lead::Glyph => GLYPH_GAP,
+    }
+}
+/// The size and weight of an item's words.
+fn font_of(style: &ResolvedControlStyle, t: &Tokens, weight: f32) -> (f32, f32) {
+    (style.font_size.unwrap_or(t.typography.label), style.font_weight.unwrap_or(weight))
+}
+/// The air at both ends of words that stand on a ground.
+fn words_pad(style: &ResolvedControlStyle, t: &Tokens) -> f32 {
+    let bare = !style.material.is_glass() && !style.wants_flat_native_replacement();
+    if bare { 0. } else { style.padding_x.unwrap_or(t.space.sm) }
+}
+fn words_id(id: &str) -> SharedString {
+    format!("shell.toolbar.words.{id}").into()
+}
+fn mount_id(target: &str) -> SharedString {
+    format!("shell.toolbar.mount.{target}").into()
+}
+/// The ground of something flat: `fill`, its border, and a shadow only if its
+/// style asks for one.
+pub(super) fn flat_ground<E: Styled + FluentBuilder>(d: E, t: &Tokens, style: &ResolvedControlStyle, fill: Option<u32>) -> E {
+    let d = d
+        .rounded(px(style.radius))
+        .when_some(fill, |d, fill| d.bg(rgb(fill)))
+        .when(style.shadow == Some(true), |d| d.shadow(crate::kit::control_edge(t)));
+    edged(d, style)
+}
+/// `d` with its style's border, if it has one.
+fn edged<E: Styled>(d: E, style: &ResolvedControlStyle) -> E {
+    match (style.border_color, style.border_width > 0.) {
+        (Some(color), true) => d.border(px(style.border_width)).border_color(rgb(color)),
+        _ => d,
+    }
+}
+/// Between two buttons of one group.
+fn group_gap(seat: Seat, style: &ResolvedControlStyle) -> f32 {
+    if seat == Seat::Flat { style.gap.unwrap_or(FLAT_TOOLS) } else { GROUP_GAP }
+}
+/// What a menu adds to a flat button.
+fn flat_opens(b: &Button, several: bool) -> f32 {
+    match b.menu.is_empty() {
+        true => 0.,
+        false if several || !b.words.is_empty() => VARIANTS,
+        false => FLAT_OPENS,
+    }
 }
 /// The room of a button's glyph.
-fn glyph_width(seat: Seat, t: &Tokens) -> f32 {
-    if seat == Seat::Set { TOOL } else { seat.height(t) }
+fn glyph_width(seat: Seat, t: &Tokens, style: &ResolvedControlStyle) -> f32 {
+    if seat == Seat::Set { TOOL } else { seat.height(t, style) }
 }
-fn button_width(b: &Button, seat: Seat, t: &Tokens, window: &Window) -> f32 {
+fn button_width(
+    b: &Button,
+    seat: Seat,
+    several: bool,
+    style: &ResolvedControlStyle,
+    t: &Tokens,
+    window: &Window,
+) -> f32 {
+    let flat = seat == Seat::Flat;
     let variants = match b.menu.is_empty() {
+        _ if flat => flat_opens(b, several),
         true => 0.,
         false if b.act != Act::Open => VARIANTS,
         false if opens_under(b) => OPENS,
         false => 0.,
     };
     if b.words.is_empty() {
-        return glyph_width(seat, t) + variants;
+        let glyph = if flat && several { TOOL } else { glyph_width(seat, t, style) };
+        let pad = if flat { 2. * style.padding_x.unwrap_or(0.) } else { 0. };
+        return glyph + pad + variants;
     }
     let lead = match b.lead {
-        Lead::Ring(_) => RING + words_gap(b),
+        Lead::Ring(_) => RING + words_gap(b, seat),
         Lead::Glyph if b.glyph.is_empty() => 0.,
-        Lead::Glyph => points(&b.glyph, t) + words_gap(b),
+        Lead::Glyph => points(&b.glyph, t) + words_gap(b, seat),
     };
-    let words = wide(&b.words, t.typography.label, t.typography.medium_weight, window);
-    (2. * WORDS_PAD + lead + words).ceil() + variants
+    let (size, weight) = font_of(style, t, t.typography.medium_weight);
+    let words = wide(&b.words, size, weight, window);
+    let pad = if flat { style.padding_x.unwrap_or(FLAT_PAD) } else { WORDS_PAD };
+    let whole = (2. * pad + lead + words).ceil() + variants;
+    if flat { whole.max(flat_height(style, t)) } else { whole }
 }
 
 /// A share done as part of a ring; an arc going round while nobody knows it.
@@ -784,14 +1042,15 @@ pub(super) struct Layout {
     pub trailing: f32,
 }
 /// `from` and `to` are where the bar's own ends leave off, `after` the width
-/// of what follows the title. The middle part stands in the window's middle
-/// while the title and the trailing part leave it that.
-pub(super) fn layout(window: f32, from: f32, to: f32, after: f32, center: f32, trailing: f32) -> Layout {
+/// of what follows the title, `title` the least that has. The middle part
+/// stands in the window's middle while the title and the trailing part leave
+/// it that.
+pub(super) fn layout(window: f32, [from, to]: [f32; 2], title: f32, after: f32, center: f32, trailing: f32) -> Layout {
     let right = to - trailing;
     if center == 0. {
         return Layout { title: (right - CLEAR - after - from).max(0.), center: right, trailing: right };
     }
-    let least = from + TITLE_MIN + after + CLEAR;
+    let least = from + title + after + CLEAR;
     let at = ((window - center) / 2.).min(right - CLEAR - center).max(least).round();
     Layout { title: (at - CLEAR - after - from).max(0.), center: at, trailing: right }
 }
@@ -809,6 +1068,7 @@ impl Render for Chrome {
             .with_controls(&host.controls);
         self.stops.clear();
         self.turns = false;
+        self.mounts.keep(&host.controls);
         let places = self.places.take();
         if !places.is_empty() {
             self.were = places;
@@ -832,22 +1092,6 @@ impl Render for Chrome {
             .on_click(cx.listener(|this, _, window, cx| this.app_menu(window, cx)));
         row.push((x, menu.into_any_element()));
         x += control + GAP;
-        let home = host.bar.borrow().over.home.clone().unwrap_or_default();
-        if home.visible != Some(false) {
-            let command = home.command.clone().filter(|c| is_protected_command(c).is_none());
-            let tip = home.tooltip.as_deref().unwrap_or("Home");
-            let icon = home.icon.as_deref().unwrap_or("house");
-            let button = self
-                .glyph_button("shell.toolbar.home", icon, 14., tip, &kit, &inks, &t, window, cx)
-                .when(host.home.get(), |d| d.bg(ink(tab::ink(t.scheme), inks.fill)))
-                .on_click(cx.listener(move |this, _, _, _| match &command {
-                    Some(command) => this.chosen(command),
-                    None => this.send("projects", vec![]),
-                }));
-            row.push((x, button.into_any_element()));
-            x += control + GAP;
-        }
-
         // From the right: the desktop's buttons, or the last capsule as far in
         // as the panels under it.
         let count = self.window_buttons_on(&buttons.right, window) as f32;
@@ -858,16 +1102,31 @@ impl Render for Chrome {
         let zones = {
             let bar = host.bar.borrow();
             let state = host.menu_state.borrow();
-            bar.zones(&Around { aside: host.aside(), menu: state.as_ref(), now: super::now() })
+            let bound = bind_panel_state(&host.controls, &bar.open_panels);
+            let (menu, now) = (state.as_ref(), super::now());
+            bar.zones(&Around { aside: host.aside(), menu, now, tokens: &t, controls: &bound })
         };
-        let (zones, away) = self.fold(zones, to - x - TITLE_MIN - 2. * CLEAR, &t, window);
-        self.shown = [&zones.leading, &zones.center, &zones.trailing]
+        self.wide = self.measure(zones.all(), &kit, window, cx);
+        // Home and the title are one item: what its style and its place say
+        // goes for both.
+        let titled = zones.leading.contains(&Item::Title);
+        let home = host.bar.borrow().over.home.clone().unwrap_or_default();
+        let has_home = titled && home.visible != Some(false);
+        let least = if titled { TITLE_MIN } else { 0. };
+        let taken = if has_home { control + GAP } else { 0. };
+        let (zones, away) = self.fold(zones, to - x - taken - least - 2. * CLEAR, &t, window);
+        let mut shown: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for item in zones.all() {
+            let controls = match item {
+                Item::Group { buttons, .. } => buttons.iter().map(|b| b.id.clone()).collect(),
+                Item::Words { id, .. } => vec![words_id(id).to_string()],
+                Item::Mount { target, .. } => vec![mount_id(target).to_string()],
+                Item::Title | Item::Space => continue,
+            };
+            shown.entry(item.id().to_owned()).or_default().extend(controls);
+        }
+        self.shown = shown
             .into_iter()
-            .flatten()
-            .filter_map(|item| match item {
-                Item::Group { id, buttons } => Some((id.clone(), buttons.iter().map(|b| b.id.clone()).collect())),
-                _ => None,
-            })
             .chain([("home".to_owned(), vec!["shell.toolbar.home".to_owned()])])
             .chain([("title".to_owned(), vec![
                 "shell.toolbar.project".to_owned(),
@@ -888,14 +1147,69 @@ impl Render for Chrome {
             self.part(&before, x, &mut row, &kit, &inks, &t, window, cx);
             x += self.spread(&before, &t, window).width + SPACE_GAP;
         }
-        let at = layout(whole, x, to, after_width, center, trailing);
-        let (title, used) = self.title(&host, at.title, &kit, &inks, window, cx);
-        row.push((x, title));
-        self.part(&after, x + used + SPACE_GAP, &mut row, &kit, &inks, &t, window, cx);
+        // The tabs as they are styled, on glass if the title's style is that.
+        let tab_style = resolve_tab_style(&t, &host.controls);
+        self.tab_style = tab_style.wants_flat_native_replacement().then_some(tab_style);
+        let declared = host.bar.borrow().declaration.clone();
+        let glass = toolbar_style(&t, &host.controls, declared.as_deref(), "label", "title");
+        let glass = Some(glass).filter(|style| titled && style.material.is_glass());
+        let (from, place) = (x, row.len());
+        let inset = if glass.is_some() { INSET } else { 0. };
+        x += inset;
+        let plain = inks;
+        let inks = match &self.tab_style {
+            Some(style) => Inks {
+                text: tab_text(style, true).unwrap_or(plain.text),
+                secondary: tab_text(style, false).unwrap_or(plain.secondary),
+                ..plain
+            },
+            None => plain,
+        };
+        if has_home {
+            let command = home.command.clone().filter(|c| is_protected_command(c).is_none());
+            let tip = home.tooltip.as_deref().unwrap_or("Home");
+            let icon = home.icon.as_deref().unwrap_or("house");
+            let button = self
+                .glyph_button("shell.toolbar.home", icon, 14., tip, &kit, &inks, &t, window, cx)
+                .map(|d| match &self.tab_style {
+                    Some(style) => {
+                        let over = kit.hovered(key("shell.toolbar.home")) > 0.5;
+                        let fill = tab_fill(style, host.home.get(), over);
+                        flat_ground(d, &t, style, fill)
+                    }
+                    None => d.when(host.home.get(), |d| d.bg(ink(tab::ink(t.scheme), inks.fill))),
+                })
+                .on_click(cx.listener(move |this, _, _, _| match &command {
+                    Some(command) => this.chosen(command),
+                    None => this.send("projects", vec![]),
+                }));
+            row.push((x, button.into_any_element()));
+            x += control + GAP;
+        }
+
+        let at = layout(whole, [x, to - inset], least, after_width, center, trailing);
+        let used = if titled {
+            let (title, used) = self.title(&host, at.title, &kit, &inks, window, cx);
+            row.push((x, title));
+            used + inset
+        } else {
+            0.
+        };
+        if let Some(style) = &glass {
+            let under = ground(div(), &t, style, capsule_height(&t));
+            let under = under.w(px(x + used - from)).h(px(capsule_height(&t))).opacity(style.opacity);
+            row.insert(place, (from, under.into_any_element()));
+        }
+        let inks = plain;
+        let gap = if titled { SPACE_GAP } else { 0. };
+        self.part(&after, x + used + gap, &mut row, &kit, &inks, &t, window, cx);
         self.part(&zones.center, at.center, &mut row, &kit, &inks, &t, window, cx);
         self.part(&zones.trailing, at.trailing + more, &mut row, &kit, &inks, &t, window, cx);
         if !away.is_empty() {
-            let rows = toolbar::rows(&away);
+            let rows = {
+                let values = self.mounts.values.borrow();
+                toolbar::rows(&away, |spec| mounts::rows(spec, &kit, &values))
+            };
             let button = self
                 .glyph_button("shell.toolbar.more", "ellipsis", 14., "More", &kit, &inks, &t, window, cx)
                 .on_click(cx.listener({
@@ -906,9 +1220,7 @@ impl Render for Chrome {
                         });
                     }
                 }));
-            if let Some(stop) = self.stops.last_mut() {
-                stop.menu = rows;
-            }
+            self.says("More", rows, Use::Opens);
             row.push((at.trailing, button.into_any_element()));
         }
         let mut x = ends;
@@ -933,18 +1245,27 @@ impl Chrome {
     }
     /// What stays in the bar with `room` for it, and what goes into its menu.
     fn fold(&self, zones: Zones, room: f32, t: &Tokens, window: &Window) -> (Zones, Vec<Item>) {
-        let all: Vec<&Item> = zones.leading.iter().chain(&zones.center).chain(&zones.trailing).collect();
+        let all: Vec<&Item> = zones.all().collect();
         let widths: Vec<(&str, f32)> = all
             .iter()
             .map(|item| {
                 // As wide as it can come to stand, its capsule and gap with it.
                 match item {
-                    Item::Group { id, buttons } => {
+                    Item::Group { id, buttons, style } => {
                         // One button is its own capsule.
-                        let (seat, around) = if buttons.len() > 1 { (Seat::Set, 2. * INSET) } else { (Seat::Alone, 0.) };
+                        let (seat, around) = match buttons.len() > 1 {
+                            _ if style.wants_flat_native_replacement() => (Seat::Flat, 0.),
+                            true => (Seat::Set, 2. * INSET),
+                            false => (Seat::Alone, 0.),
+                        };
                         (id.as_str(), self.width(item, seat, t, window) + around + SPACE_GAP)
                     }
-                    Item::Words(_) => ("title", self.width(item, Seat::Alone, t, window) + SPACE_GAP),
+                    Item::Words { .. } => ("title", self.width(item, Seat::Alone, t, window) + SPACE_GAP),
+                    // What is mounted round the tabs isn't the tabs.
+                    Item::Mount { id, .. } => {
+                        let id = if id == "title" { "" } else { id.as_str() };
+                        (id, self.width(item, Seat::Alone, t, window) + SPACE_GAP)
+                    }
                     _ => ("title", 0.),
                 }
             })
@@ -1070,37 +1391,40 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn the_tools_stand_in_the_windows_middle_while_they_can() {
-        let wide = layout(1400., 80., 1300., 0., 200., 180.);
+        let wide = layout(1400., [80., 1300.], TITLE_MIN, 0., 200., 180.);
         assert_eq!(wide, Layout { title: 504., center: 600., trailing: 1120. });
         // The trailing part comes near: the tools make room on their left.
-        let near = layout(800., 60., 700., 0., 200., 260.);
+        let near = layout(800., [60., 700.], TITLE_MIN, 0., 200., 260.);
         assert_eq!(near.center, 440. - CLEAR - 200.);
         // The title keeps a name's width.
-        let tight = layout(600., 80., 500., 0., 200., 120.);
+        let tight = layout(600., [80., 500.], TITLE_MIN, 0., 200., 120.);
         assert_eq!((tight.center, tight.title), (80. + TITLE_MIN + CLEAR, TITLE_MIN));
     }
     #[::core::prelude::v1::test]
     fn single_glyphs_share_a_capsule_and_a_set_has_its_own() {
         let button = |words: &str| Button { words: words.into(), ..Button::new("one", "plus", "One") };
-        let group = |buttons: Vec<Button>| Item::Group { id: "one".into(), buttons };
+        let tokens = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+        let group = |id: &str, buttons: Vec<Button>| {
+            Item::Group { id: id.into(), buttons, style: ResolvedControlStyle::unmodified(&tokens) }
+        };
         let items = [
-            group(vec![button(""), button("")]),
-            group(vec![button("Export")]),
-            group(vec![button("")]),
-            group(vec![button("")]),
+            group("tools", vec![button(""), button("")]),
+            group("export", vec![button("Export")]),
+            group("sync", vec![button("")]),
+            group("library", vec![button("")]),
             Item::Space,
-            group(vec![button("")]),
+            group("settings", vec![button("")]),
         ];
         let seats: Vec<Seat> = (0..items.len()).map(|i| seat(&items, i)).collect();
         assert_eq!(seats, [Seat::Set, Seat::Alone, Seat::Row, Seat::Row, Seat::Alone, Seat::Alone]);
         let all = spread(&items, &[70., 80., 28., 28., 0., 36.]);
         // 78 of tools, 80 of words, 70 of two glyphs, and one alone.
         assert_eq!(all.at, [4., 86., 178., 212., 244., 252.]);
-        assert_eq!(all.capsules, [(0., 78.), (174., 70.)]);
+        assert_eq!(all.capsules, [(0., 78., 0), (174., 70., 3)]);
         assert_eq!(all.width, 288.);
     }
     #[::core::prelude::v1::test]
     fn without_tools_the_title_has_the_whole_room() {
-        assert_eq!(layout(1000., 80., 900., 0., 0., 60.).title, 840. - CLEAR - 80.);
+        assert_eq!(layout(1000., [80., 900.], TITLE_MIN, 0., 0., 60.).title, 840. - CLEAR - 80.);
     }
 }
