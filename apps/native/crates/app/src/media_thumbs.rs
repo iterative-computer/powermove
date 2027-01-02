@@ -731,8 +731,8 @@ fn svg_rgba(path: &Path, max_edge: u32) -> Option<(usize, usize, Vec<u8>)> {
     Some((w as usize, h as usize, rgba))
 }
 
-/// A still through resvg (SVG), ImageIO's thumbnail reader (every format the
-/// app reads there), else FFmpeg (DPX).
+/// A still through resvg (SVG), the preview reader (on the Mac ImageIO's, for
+/// every format the app reads there), else FFmpeg (DPX).
 fn still(path: &Path, ffmpeg: Option<&Path>) -> Option<Picture> {
     if let Some((w, h, rgba)) = svg_rgba(path, WIDTH) {
         return Some(fitted(w, h, &rgba));
@@ -743,68 +743,33 @@ fn still(path: &Path, ffmpeg: Option<&Path>) -> Option<Picture> {
     }
 }
 
+/// The most a still may take while it is read for its preview where only a
+/// JPEG has a smaller decode.
+#[cfg(not(target_os = "macos"))]
+const WHOLE_MOST: usize = 1 << 29;
+
 /// A still as RGBA8 pixels, no longer than `edge` on a side.
-#[cfg(target_os = "macos")]
 fn preview_rgba(path: &Path, edge: u32) -> Option<(usize, usize, Vec<u8>)> {
-    let pool = pm_media::pool::FramePool::new(0);
-    let still = pm_media::image::imageio::read_preview(path, &pool, edge).ok()?;
-    let unit = pm_media::image::rgba_unit(&still.frame).ok()?;
-    let rgba = unit.iter().map(|v| (v.clamp(0., 1.) * 255.).round() as u8).collect();
-    Some((still.frame.format.width, still.frame.format.height, rgba))
-}
-
-/// The most a still may take while it is read whole for its preview.
-#[cfg(not(target_os = "macos"))]
-const WHOLE_MOST: usize = 1 << 30;
-
-/// A still as RGBA8 pixels, no longer than `edge` on a side: no reader here
-/// makes a small one, so it is read whole and each pixel is the mean of those
-/// it stands for.
-#[cfg(not(target_os = "macos"))]
-fn preview_rgba(path: &Path, edge: u32) -> Option<(usize, usize, Vec<u8>)> {
-    use pm_media::frame::Layout;
-    use pm_protocol::color::{AlphaMode, Transfer};
+    #[cfg(not(target_os = "macos"))]
     if pm_media::image::imageio::decoded_bytes_estimate(path).ok()? > WHOLE_MOST {
         return None;
     }
     let pool = pm_media::pool::FramePool::new(0);
-    let still = pm_media::image::read(path, &pool).ok()?;
-    if still.frame.format.layout != Layout::Rgba {
-        return None;
-    }
-    let (w, h) = (still.frame.format.width, still.frame.format.height);
-    let unit = pm_media::image::rgba_unit(&still.frame).ok()?;
-    let straight = matches!(still.color.alpha, AlphaMode::Straight);
-    let linear = matches!(still.color.transfer, Transfer::Linear);
-    let scale = (f64::from(edge) / w.max(h) as f64).min(1.);
-    let small = |n: usize| ((n as f64 * scale).round() as usize).max(1);
-    let (sw, sh) = (small(w), small(h));
-    let mut rgba = Vec::with_capacity(sw * sh * 4);
-    for y in 0..sh {
-        for x in 0..sw {
-            let (mut sum, mut shown, mut count) = ([0f32; 3], 0f32, 0f32);
-            for row in y * h / sh..((y + 1) * h / sh).max(y * h / sh + 1) {
-                for column in x * w / sw..((x + 1) * w / sw).max(x * w / sw + 1) {
-                    let p = &unit[(row * w + column) * 4..][..4];
-                    let part = if straight { p[3] } else { 1. };
-                    (0..3).for_each(|c| sum[c] += p[c] * part);
-                    (shown, count) = (shown + p[3], count + 1.);
-                }
-            }
-            let over = if straight { shown } else { count };
-            for c in sum {
-                let v = if over > 0. { c / over } else { 0. };
-                let v = match v {
-                    v if !linear => v,
-                    v if v <= 0.003_130_8 => v * 12.92,
-                    v => 1.055 * v.powf(1. / 2.4) - 0.055,
-                };
-                rgba.push((v.clamp(0., 1.) * 255.).round() as u8);
-            }
-            rgba.push((shown / count * 255.).round() as u8);
+    let still = pm_media::image::imageio::read_preview(path, &pool, edge).ok()?;
+    let mut unit = pm_media::image::rgba_unit(&still.frame).ok()?;
+    // ImageIO's are encoded for a display already.
+    if cfg!(not(target_os = "macos"))
+        && still.color.transfer == pm_protocol::color::Transfer::Linear
+    {
+        for c in unit.chunks_exact_mut(4).flat_map(|px| &mut px[..3]) {
+            *c = match *c {
+                v if v <= 0.003_130_8 => v * 12.92,
+                v => 1.055 * v.powf(1. / 2.4) - 0.055,
+            };
         }
     }
-    Some((sw, sh, rgba))
+    let rgba = unit.iter().map(|v| (v.clamp(0., 1.) * 255.).round() as u8).collect();
+    Some((still.frame.format.width, still.frame.format.height, rgba))
 }
 
 /// A frame through FFmpeg, scaled to fit.

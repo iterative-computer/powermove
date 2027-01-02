@@ -32,6 +32,12 @@ pub fn forward_launch(profile: &std::path::Path, argument: Option<PathBuf>) -> b
     launch::start(profile, argument)
 }
 
+/// Whether there is a desktop to show windows on. `ZED_HEADLESS` asks GPUI
+/// for none.
+pub fn has_display() -> bool {
+    std::env::var_os("ZED_HEADLESS").is_some() || gpui::guess_compositor() != "Headless"
+}
+
 pub fn receive_launches(cx: &mut gpui::App) {
     let (tx, rx) = async_channel::bounded::<DesktopCall>(64);
     if DESKTOP.set(tx).is_err() {

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tarfile
@@ -109,6 +110,9 @@ class LinuxReleaseTests(unittest.TestCase):
                 linux.describe("2.1.0", *wrong)
 
 
+BOOT = Path("/proc/sys/kernel/random/boot_id")
+
+
 @unittest.skipUnless(sys.platform == "linux", "the launcher is the Linux package's")
 class LauncherTests(unittest.TestCase):
     """`powermove-native` on the first starts of an update."""
@@ -125,19 +129,39 @@ class LauncherTests(unittest.TestCase):
                 file.chmod(0o755)
         self.trial = self.root / ".trial"
 
-    def start(self, *args):
-        return subprocess.run([self.root / "bin/powermove-native", *args], check=True, capture_output=True, text=True).stdout.strip()
+    def start(self, *args, **screen):
+        env = {key: value for key, value in os.environ.items() if key not in ("DISPLAY", "WAYLAND_DISPLAY")}
+        return subprocess.run([self.root / "bin/powermove-native", *args], check=True, capture_output=True, text=True,
+                              env=env | (screen or {"DISPLAY": ":0"})).stdout.strip()
 
     def test_a_first_start_that_died_gives_the_place_back(self):
         self.assertEqual(self.start("a file.pmv"), "Power move: a file.pmv")
         self.trial.touch()
-        # An agent's tools say nothing about the app.
+        # An agent's tools say nothing about the app, and without a display none has a window.
         self.assertEqual(self.start("--powermove-mcp"), "Power move: --powermove-mcp")
+        self.assertEqual(self.start(WAYLAND_DISPLAY="wayland-0", XDG_RUNTIME_DIR=str(self.root)), "Power move:")
         self.assertEqual(self.trial.read_text(), "")
         self.assertEqual(self.start("a file.pmv"), "Power move: a file.pmv")
-        self.assertRegex(self.trial.read_text(), r"^\d+$")
+        self.assertEqual(self.trial.read_text().split(" ")[1], BOOT.read_text())
         self.assertEqual(self.start("a file.pmv"), "next: --put-back a file.pmv")
         self.assertEqual(self.start("--powermove-mcp"), "Power move: --powermove-mcp")
+        self.assertEqual(self.start(LANG="C"), "Power move:")
+
+    def test_a_start_that_a_restart_may_have_ended_is_tried_once_more(self):
+        cut = "999999999 another-boot\n"
+        self.trial.write_text(cut)
+        self.assertEqual(self.start(), "Power move:")
+        self.assertEqual(len(self.trial.read_text().splitlines()), 2)
+        self.assertEqual(self.start(), "next: --put-back")
+        self.trial.write_text(cut * 2)
+        self.assertEqual(self.start(), "next: --put-back")
+
+    def test_a_display_is_a_socket_that_is_there(self):
+        self.trial.touch()
+        with socket.socket(socket.AF_UNIX) as screen:
+            screen.bind(str(self.root / "wayland-0"))
+            self.start(WAYLAND_DISPLAY="wayland-0", XDG_RUNTIME_DIR=str(self.root))
+        self.assertEqual(len(self.trial.read_text().splitlines()), 1)
 
     def test_one_that_is_still_starting_is_left_alone(self):
         sleeper = subprocess.Popen(["bash", "-c", "exec -a powermove-native.bin sleep 30"])
@@ -145,11 +169,11 @@ class LauncherTests(unittest.TestCase):
         self.addCleanup(sleeper.kill)
         while b"powermove-native" not in Path(f"/proc/{sleeper.pid}/cmdline").read_bytes():
             pass
-        self.trial.write_text(f"{sleeper.pid}\n")
+        self.trial.write_text(f"{sleeper.pid} {BOOT.read_text()}")
         self.assertEqual(self.start(), "Power move:")
 
     def test_without_the_version_before_it_just_starts(self):
-        self.trial.write_text("999999999\n")
+        self.trial.write_text(f"999999999 {BOOT.read_text()}")
         (self.root.parent / ".Power move-update").rename(self.root.parent / "gone")
         self.assertEqual(self.start(), "Power move:")
 

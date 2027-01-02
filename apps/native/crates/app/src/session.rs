@@ -1020,43 +1020,7 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.read(cx).write_workspace(write);
     }
     fn contributed_panels(&self, cx: &App) -> Vec<(String, String)> {
-        let v = self.0.read(cx);
-        let mut panels = v.extensions.contributed.clone();
-        panels.extend(
-            v.agent_panel_builds
-                .iter()
-                .map(|(id, b)| (id.clone(), b.title.clone())),
-        );
-        // Titles are profile registry metadata, available even while this
-        // recovered window's own callbacks and panel runtime are loading.
-        for entry in v.kernel.state().registries.get("panels").into_iter().flatten().rev() {
-            if !panels.iter().any(|(id, _)| id == &entry.id) {
-                if let Some(title) = entry.definition.get("title").and_then(pm_model::Value::as_str) {
-                    panels.push((entry.id.clone(), title.to_owned()));
-                }
-            }
-        }
-        if let Some(host) = &v.extensions.host {
-            // Asked several times a frame: the records are read in place.
-            host.read_records(|records| {
-                for surface in records.filter(|record| {
-                    record["surface"] == true
-                        && record["hasPanel"] == true
-                        && record["enabled"] == true
-                        && record["health"]["state"] == "ok"
-                        && crate::extension_authoring::replaced_panel(&record["manifest"]).is_none()
-                }) {
-                    if let (Some(id), Some(title)) =
-                        (surface["id"].as_str(), surface["manifest"]["name"].as_str())
-                    {
-                        if !panels.iter().any(|(known, _)| known == id) {
-                            panels.push((id.to_owned(), title.to_owned()));
-                        }
-                    }
-                }
-            });
-        }
-        panels
+        self.0.read(cx).contributed_panels()
     }
     fn window_panel_ready(&self, id: &str, cx: &App) -> bool {
         let panels = &self.0.read(cx).builtins;
@@ -2403,8 +2367,13 @@ impl Controller {
             // Tabs mode: the project shown stays as it is and the other
             // opens as a new tab of this window.
             crate::lifecycle::OpenPlan::AfterClose if pm_shell::tabs_mode() => {
-                let leader = self.shell_window_id(cx);
-                crate::entry::open_in_new_tab(next, leader, cx);
+                // The shell may be running the command that opens it, so it
+                // says its window after that.
+                let this = cx.entity();
+                cx.defer(move |cx| {
+                    let leader = this.read(cx).shell_window_id(cx);
+                    crate::entry::open_in_new_tab(next, leader, cx);
+                });
                 return;
             }
             crate::lifecycle::OpenPlan::AfterClose => {}
@@ -5754,6 +5723,46 @@ impl Controller {
         self.open_agent_from_launcher(window, cx);
     }
 
+    /// Every panel an extension or an agent adds, with its title. The shell
+    /// asks for them through `Bridge`, so an update of this asks here.
+    pub(crate) fn contributed_panels(&self) -> Vec<(String, String)> {
+        let mut panels = self.extensions.contributed.clone();
+        panels.extend(
+            self.agent_panel_builds
+                .iter()
+                .map(|(id, b)| (id.clone(), b.title.clone())),
+        );
+        // Titles are profile registry metadata, available even while this
+        // recovered window's own callbacks and panel runtime are loading.
+        for entry in self.kernel.state().registries.get("panels").into_iter().flatten().rev() {
+            if !panels.iter().any(|(id, _)| id == &entry.id) {
+                if let Some(title) = entry.definition.get("title").and_then(pm_model::Value::as_str) {
+                    panels.push((entry.id.clone(), title.to_owned()));
+                }
+            }
+        }
+        if let Some(host) = &self.extensions.host {
+            // Asked several times a frame: the records are read in place.
+            host.read_records(|records| {
+                for surface in records.filter(|record| {
+                    record["surface"] == true
+                        && record["hasPanel"] == true
+                        && record["enabled"] == true
+                        && record["health"]["state"] == "ok"
+                        && crate::extension_authoring::replaced_panel(&record["manifest"]).is_none()
+                }) {
+                    if let (Some(id), Some(title)) =
+                        (surface["id"].as_str(), surface["manifest"]["name"].as_str())
+                    {
+                        if !panels.iter().any(|(known, _)| known == id) {
+                            panels.push((id.to_owned(), title.to_owned()));
+                        }
+                    }
+                }
+            });
+        }
+        panels
+    }
     pub fn command(
         &mut self,
         cmd: &ShellCommand,

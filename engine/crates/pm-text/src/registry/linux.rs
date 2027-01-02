@@ -162,11 +162,13 @@ impl Source {
         match self {
             Self::Bundle(i) => Some(FontBytes::from_shared(Arc::new(BUNDLED_FONTS[*i]))),
             Self::File(path, version) => {
+                // Also when it's another file by now: that is how anyone
+                // hears that the fonts changed.
+                system_fonts::note_read(path, *version);
                 let data = std::fs::read(path).ok()?;
                 if FileVersion::of(path)? != *version {
                     return None;
                 }
-                system_fonts::note_read(path, *version);
                 Some(FontBytes::new(data))
             }
         }

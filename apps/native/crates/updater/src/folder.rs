@@ -12,8 +12,8 @@
 //! nothing, and then nothing could start to mend it.
 //!
 //! A version put in place has [`TRIAL`] in it until it has shown a window. The
-//! launcher (`packaging/linux/powermove-native`) writes its process there, and
-//! when it finds a start that died, has the version before take its place back.
+//! launcher (`packaging/linux/powermove-native`) writes its starts there, and
+//! when it finds one that died, has the version before take its place back.
 use crate::{Error, Result, feed::Offer, number, package};
 use std::{
     ffi::{CString, OsString},
@@ -32,8 +32,10 @@ const TRIAL: &str = ".trial";
 pub const PUT_BACK: &str = "--put-back";
 const LAUNCHER: &str = "bin/powermove-native";
 /// What the app's program is started with when it isn't the app: an agent's
-/// tools, and a request's drawing.
-const HELPERS: [&[u8]; 2] = [b"--powermove-mcp", b"--draw-request"];
+/// tools, a request's drawing, tools over a socket, and a job (an export, or
+/// the one kept ready for the next look) of an app or one of these. The
+/// launcher has the same list.
+const HELPERS: [&str; 4] = ["--powermove-mcp", "--draw-request", "--listen", "--engine-job"];
 
 /// Why this folder can't be replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,15 +213,15 @@ impl Claim {
     }
 }
 impl Folder {
-    /// Whether another app runs from here. The helpers of an agent app don't
-    /// count: they keep what they have open.
+    /// Whether another app runs from here. Helpers don't count: an agent's
+    /// keep what they have open, and a job ends with the app it belongs to.
     fn others(&self) -> bool {
         let (app, me) = (self.root.join(format!("{LAUNCHER}.bin")), std::process::id().to_string());
         processes().any(|process| {
             process.file_name().is_some_and(|pid| *pid != *me)
                 && fs::read_link(process.join("exe")).is_ok_and(|exe| exe == app)
                 && fs::read(process.join("cmdline"))
-                    .is_ok_and(|line| !line.split(|byte| *byte == 0).any(|arg| HELPERS.contains(&arg)))
+                    .is_ok_and(|line| !line.split(|byte| *byte == 0).any(|arg| HELPERS.iter().any(|helper| helper.as_bytes() == arg)))
         })
     }
     fn exchange(&self) -> io::Result<()> {
@@ -292,6 +294,13 @@ fn processes() -> impl Iterator<Item = PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_launcher_knows_the_same_helpers() {
+        let launcher = include_str!("../../../packaging/linux/powermove-native");
+        let line = launcher.lines().find(|line| line.contains(HELPERS[0])).unwrap();
+        assert!(HELPERS.iter().all(|helper| line.contains(&format!("\" {helper} \""))));
+        assert_eq!(line.matches(" --").count(), HELPERS.len());
+    }
     #[test]
     fn a_process_is_seen_once() {
         let me = std::env::current_exe().unwrap();

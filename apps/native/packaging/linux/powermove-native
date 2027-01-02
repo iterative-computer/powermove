@@ -3,22 +3,39 @@ set -eu
 bin=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
 root=${bin%/*}
 # An update that was just put here (`updates/linux.rs`) has to show a window
-# once. If its first start ended without, the version before takes the place
-# back. An agent's tools may be started any time and say nothing about that.
-case " $* " in
-*" --powermove-mcp "*) ;;
-*)
-    if [ -e "$root/.trial" ]; then
-        first=$(cat "$root/.trial" 2>/dev/null || true)
-        before=${root%/*}/.${root##*/}-update/next/bin/powermove-native
-        if [ -z "$first" ]; then
-            echo $$ 2>/dev/null > "$root/.trial" || true
-        elif ! grep -aq powermove-native "/proc/$first/cmdline" 2>/dev/null && [ -x "$before" ]; then
+# once. `.trial` has a line for each start that hasn't: its process, and the
+# boot it was in. One that died gives the place back to the version before. If
+# the computer restarted since, that may have ended it, and it gets a second
+# try. A start without a display shows no window whatever the version, and
+# these helpers (`HELPERS` in updater/src/folder.rs) never show one.
+trial=$root/.trial
+windows() {
+    case " $* " in
+    *" --powermove-mcp "* | *" --draw-request "* | *" --listen "* | *" --engine-job "*) return 1 ;;
+    esac
+    [ -n "${DISPLAY:-}" ] || [ -S "${WAYLAND_DISPLAY:-}" ] || [ -S "${XDG_RUNTIME_DIR:-}/${WAYLAND_DISPLAY:-}" ]
+}
+if [ -e "$trial" ] && windows "$@"; then
+    boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+    before=${root%/*}/.${root##*/}-update/next/bin/powermove-native
+    starts=0 runs= died=
+    while read -r pid then; do
+        starts=$((starts + 1))
+        if [ "$then" != "$boot" ]; then
+            [ "$starts" -lt 2 ] || died=1
+        elif grep -aq powermove-native "/proc/$pid/cmdline" 2>/dev/null; then
+            runs=1
+        else
+            died=1
+        fi
+    done < "$trial"
+    if [ -z "$runs" ]; then
+        if [ -n "$died" ] && [ -x "$before" ]; then
             exec "$before" --put-back "$@"
         fi
+        { echo "$$ $boot" >> "$trial"; } 2>/dev/null || true
     fi
-    ;;
-esac
+fi
 
 libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
 version=${libc#glibc }

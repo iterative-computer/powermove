@@ -115,6 +115,8 @@ mod see_changes;
 mod transcript_panel;
 #[cfg(test)]
 mod gizmo_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+mod lease_tests;
 mod layer_commands;
 mod looks;
 mod frame_facts;
@@ -735,6 +737,13 @@ fn run_app() -> Result<()> {
     if platform::forward_launch(&profile, launch.take()) {
         return Ok(());
     }
+    // GPUI would run on without a window, and every later start would hand
+    // itself over to that.
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        platform::has_display(),
+        "Powermove needs a desktop to open its window on: neither WAYLAND_DISPLAY nor DISPLAY is set"
+    );
     // A locked keyring's question waits for the window (`cloud::init`).
     #[cfg(target_os = "linux")]
     pm_cloud_client::keyring::starting();
@@ -845,6 +854,7 @@ fn run_app() -> Result<()> {
     let electron = plan.electron();
     let gate = first_run::gate(plan, handle.clone(), tools, server.clone());
     let settings = handle.clone();
+    let library = profile.clone();
     let gate: pm_shell::Gate = Box::new(move |finish, cx| {
         // The interface's own faces, before a window draws a word.
         #[cfg(target_os = "linux")]
@@ -861,7 +871,9 @@ fn run_app() -> Result<()> {
         // before any window is restored. The setting is there only now that
         // the library is open.
         let settings = settings.clone();
+        let library = library.clone();
         let finish: pm_shell::Finish = Rc::new(move |cx| {
+            project_library::show_hidden_work(settings.clone(), library.clone(), cx);
             pm_shell::set_tabs_mode(tabs::setting(&settings));
             finish(cx)
         });

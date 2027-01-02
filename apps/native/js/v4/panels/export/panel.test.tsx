@@ -1517,6 +1517,22 @@ test("off the Mac nothing speaks of a Mac", async () => {
   await f.root.dispose();
 });
 
+test("Dolby Vision is a switch on a Mac alone", async () => {
+  const offered = async (system?: "linux") => {
+    const seed = initial();
+    seed.project!.hdr = true;
+    Object.assign(seed.options, { format: "mp4", dynamicRange: "hlg" });
+    const f = await mounted({ ...seed, system });
+    f.model.showMore(true);
+    await f.root.flush();
+    const ids = [...f.root.host.nodes.values()].map((n) => n.props.id);
+    await f.root.dispose();
+    return ids.includes("export.dolbyVision");
+  };
+  expect(await offered()).toBe(true);
+  expect(await offered("linux")).toBe(false);
+});
+
 test("a small 4K processor target warns about file size beside Quality", async () => {
   const s = initial();
   s.options.quality = "draft";
