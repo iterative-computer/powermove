@@ -226,7 +226,7 @@ fn open_editor_window(
                 let h = host.borrow();
                 h.set_window_id(window_id);
                 match &restore {
-                    Some(s) => h.apply_frame(s.frame, s.fullscreen),
+                    Some(s) => h.apply_frame(s.frame, s.fullscreen, s.maximized),
                     None if tab_leader.is_none() => {
                         if let Some(from) = cascade {
                             h.cascade_from(from);

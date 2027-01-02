@@ -189,7 +189,10 @@ pub struct Host {
     active: Rc<Cell<bool>>,
     /// The window as GPUI last had it (`follow`).
     bounds: Cell<Bounds<Pixels>>,
+    /// Where it stood before it was made to fill the screen, or stands now.
+    plain: Cell<Bounds<Pixels>>,
     fullscreen: Cell<bool>,
+    maximized: Cell<bool>,
     scale: Cell<f32>,
     pointer: Cell<Point<Pixels>>,
 }
@@ -261,6 +264,8 @@ impl Host {
             id: id.clone(),
             active: active.clone(),
             bounds: Cell::default(),
+            plain: Cell::default(),
+            maximized: Cell::default(),
             fullscreen: Cell::default(),
             scale: Cell::new(1.),
             pointer: Cell::default(),
@@ -288,6 +293,10 @@ impl Host {
     fn follow(&self, window: &Window) {
         self.bounds.set(window.bounds());
         self.fullscreen.set(window.is_fullscreen());
+        self.maximized.set(window.is_maximized());
+        if !self.fullscreen.get() && !self.maximized.get() {
+            self.plain.set(window.bounds());
+        }
         self.scale.set(window.scale_factor());
         self.active.set(window.is_window_active());
         self.pointer.set(window.mouse_position());
@@ -786,9 +795,10 @@ impl Host {
         self.changed();
         self.later(|window, _| window.refresh());
     }
-    /// Where the window stands: left, top, width and height, in points.
+    /// Where the window stands when it doesn't fill the screen: left, top,
+    /// width and height, in points.
     pub fn frame(&self) -> [f64; 4] {
-        let Bounds { origin, size } = self.bounds.get();
+        let Bounds { origin, size } = self.plain.get();
         [origin.x, origin.y, size.width, size.height].map(|side| f64::from(f32::from(side)))
     }
     pub fn persist_other_tabs(&self) {
@@ -799,6 +809,9 @@ impl Host {
     }
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen.get()
+    }
+    pub fn is_maximized(&self) -> bool {
+        self.maximized.get()
     }
     pub fn is_key(&self) -> bool {
         in_front(self.window.handle(), &self.active)
@@ -820,10 +833,13 @@ impl Host {
     }
     /// The window's size when the app last ran. Where it stood is the
     /// desktop's to say.
-    pub fn apply_frame(&self, frame: [f64; 4], fullscreen: bool) {
+    pub fn apply_frame(&self, frame: [f64; 4], fullscreen: bool, maximized: bool) {
         let [_, _, w, h] = crate::session::sane_frame(frame);
         self.later(move |window, _| {
             window.resize(size(px(w as f32), px(h as f32)));
+            if maximized && !window.is_maximized() {
+                window.zoom_window();
+            }
             if fullscreen && !window.is_fullscreen() {
                 window.toggle_fullscreen();
             }

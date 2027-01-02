@@ -92,6 +92,10 @@ pub struct WindowState {
     pub pages: Vec<String>,
     #[serde(default)]
     pub fullscreen: bool,
+    /// Linux: it filled the screen beside the desktop's bars. `frame` is the
+    /// one it goes back to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximized: bool,
     /// Its project's name as the window showed it: a relaunch shows the tab
     /// and its opening project by name from the first frame, before the
     /// library is read (PM-384).
@@ -501,6 +505,7 @@ mod writer_tests {
             tab_index: 0,
             pages: Vec::new(),
             fullscreen: false,
+            maximized: false,
             name: None,
         }
     }
@@ -565,6 +570,7 @@ mod upgrade_tests {
             tab_index: 0,
             pages: Vec::new(),
             fullscreen: false,
+            maximized: false,
             name: None,
         }
     }
@@ -675,6 +681,7 @@ mod order_tests {
             tab_index: index,
             pages: Vec::new(),
             fullscreen: false,
+            maximized: false,
             name: None,
         };
         // Opened 1, 2, 3, 4; the strip was then reordered to 1, 4, 2, 3.
@@ -701,6 +708,7 @@ mod bound_tests {
             tab_index: 0,
             pages: Vec::new(),
             fullscreen: false,
+            maximized: false,
             name: None,
         }
     }
@@ -770,6 +778,7 @@ mod quit_front_tests {
             tab_index: id as usize - 1,
             pages: Vec::new(),
             fullscreen: false,
+            maximized: false,
             name: None,
         };
         for id in 1..=3 {

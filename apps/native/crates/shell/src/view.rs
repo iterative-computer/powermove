@@ -2118,6 +2118,7 @@ impl Editor {
             tab_index: host.tab_index(),
             pages: host.page_ids(),
             fullscreen: host.is_fullscreen(),
+            maximized: host.is_maximized(),
             name: (!self.project.is_empty()).then(|| host.shown_project_name()).flatten(),
         })
     }
@@ -10301,6 +10302,7 @@ mod tests {
                 tab_index: 0,
                 pages: vec![],
                 fullscreen: false,
+                maximized: false,
                 name: None,
             });
             e
@@ -10343,6 +10345,7 @@ mod tests {
                 tab_index: 0,
                 pages: vec![],
                 fullscreen: false,
+                maximized: false,
                 name: None,
             });
             e

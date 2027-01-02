@@ -11005,6 +11005,10 @@ impl Host {
             .styleMask()
             .contains(NSWindowStyleMask::FullScreen)
     }
+    /// A zoomed window is its frame, no more.
+    pub fn is_maximized(&self) -> bool {
+        false
+    }
     pub fn is_key(&self) -> bool {
         self.window.isKeyWindow()
     }
@@ -11038,7 +11042,7 @@ impl Host {
         WINDOW_IDS.with(|m| m.borrow().get(&first.windowNumber()).copied())
     }
     /// Restores a saved frame, kept on screen.
-    pub fn apply_frame(&self, frame: [f64; 4], fullscreen: bool) {
+    pub fn apply_frame(&self, frame: [f64; 4], fullscreen: bool, _maximized: bool) {
         let mtm = MainThreadMarker::new().unwrap();
         let screens: Vec<[f64; 4]> = NSScreen::screens(mtm)
             .to_vec()
