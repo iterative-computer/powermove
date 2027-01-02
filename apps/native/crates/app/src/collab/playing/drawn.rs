@@ -1,24 +1,28 @@
-//! A comparison's film plays in the Mac's own layers. Elsewhere a page keeps
-//! its pictures, and the bar over them has nothing to play.
-use super::compared::{Place, Plays};
+//! Where the interface is drawn by GPUI a page keeps its pictures: the bar that
+//! would play them isn't drawn yet, so nobody asks for a film.
+use super::{Plan, Tick};
 use crate::session::Controller;
-use gpui::Context;
+use pm_engine_service::{Viewer, ViewerConfig};
 
-pub enum Playing {}
-impl Playing {
-    pub(super) fn is_of(&self, _: Place) -> bool {
-        match *self {}
-    }
-    pub(super) fn moves(&mut self, _: Place, _: Place) {
-        match *self {}
-    }
-    pub(super) fn plays(&self) -> Plays {
+pub(super) type Sheet = ();
+pub(super) type Placed = ();
+pub(super) enum Link {}
+impl Link {
+    pub(super) fn runs(&self, _: bool) {
         match *self {}
     }
 }
 impl Controller {
-    pub(crate) fn film_pressed(&mut self, _: &str, args: &[serde_json::Value], _: &mut Context<Self>) -> bool {
-        matches!(args.first().and_then(|action| action.as_str()), Some("play" | "scrub" | "pause" | "let-go" | "turn"))
+    pub(super) fn film_sheets(&self) -> [Sheet; 2] {
+        [(); 2]
     }
-    pub(crate) fn film_published(&mut self, _: &pm_kernel::Published) {}
+    pub(super) fn film_link(&self, _: [&Sheet; 2], _: f64, _: Tick, _: async_channel::Sender<()>) -> Option<Link> {
+        None
+    }
+    pub(super) fn film_config(&self, _: Plan, _: &Sheet) -> Option<ViewerConfig> {
+        None
+    }
+    pub(super) fn film_placed(&self, _: &Viewer, _: Sheet) -> Option<Placed> {
+        None
+    }
 }
