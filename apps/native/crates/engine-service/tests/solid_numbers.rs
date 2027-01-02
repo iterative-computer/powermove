@@ -62,8 +62,8 @@ const DRAWN: [[f32; 3]; COUNT] = [
 #[cfg_attr(target_os = "macos", ignore = "a Mac has not drawn it yet")]
 fn a_scene_comes_to_the_numbers_it_was_compared_with() {
     let mut renderer = Renderer::headless().unwrap();
-    if !cfg!(target_os = "macos") && !pm_studio3d_engine::allowed::traces(renderer.device()) {
-        println!("ignored: no card that traces rays");
+    if let Err(why) = pm_studio3d_engine::allowed::card(renderer.device()) {
+        println!("ignored: {why}");
         return;
     }
     let project = pm_model::json::parse(&scene().to_string()).unwrap();

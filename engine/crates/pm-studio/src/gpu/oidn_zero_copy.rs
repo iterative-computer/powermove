@@ -1250,7 +1250,7 @@ impl ZeroCopyOidn {
             });
             let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("oidn-motion"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/oidn-motion.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(super::rays_for(&r.device, include_str!("../shaders/oidn-motion.wgsl").into())),
             });
             let pl = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("oidn motion layout"),

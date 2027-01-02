@@ -458,8 +458,9 @@ impl Intent {
                 self.options.format,
                 Format::Prores | Format::Mp4 | Format::Webm | Format::Png
             );
-        // HLG HEVC only: macOS adds Dolby Vision 8.4 there.
-        planned.delivery.without_dolby_vision = !self.options.dolby_vision
+        // HLG HEVC only: macOS adds Dolby Vision 8.4 there, and nothing else can.
+        planned.delivery.without_dolby_vision = (!self.options.dolby_vision
+            || cfg!(not(target_os = "macos")))
             && self.options.format == Format::Mp4
             && self.dynamic_range == DynamicRange::Hlg;
         planned.delivery.timecode = self.timecode.clone();

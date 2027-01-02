@@ -1760,22 +1760,13 @@ fn cube_request(destination: std::path::PathBuf, seconds: i32) -> ExportRequest 
     request_for(&root.to_string(), destination, seconds)
 }
 
-/// Off a Mac a card that doesn't trace rays draws no 3D, and software Vulkan
-/// counts as one; nor does another maker's than NVIDIA yet, unless asked to.
-/// An export says so in a sentence.
+/// Off a Mac not every card draws 3D. An export on one that doesn't says why,
+/// in the app's own sentence.
 #[cfg(feature = "kernel")]
 fn refuses_3d() -> bool {
     let renderer = pm_render::Renderer::headless().unwrap();
-    let traces = pm_studio3d_engine::allowed::traces(renderer.device());
-    let tried = renderer.device().adapter_info().vendor == pm_studio3d_engine::NVIDIA
-        || std::env::var_os("PM_3D_ANY_CARD").is_some_and(|v| v == "1");
-    if cfg!(target_os = "macos") || (traces && tried) {
+    let Err(why) = pm_studio3d_engine::allowed::card(renderer.device()) else {
         return false;
-    }
-    let why = if traces {
-        "3D isn’t available on AMD and Intel graphics cards yet."
-    } else {
-        "3D needs a graphics card with hardware ray tracing, and Powermove found none."
     };
     let dir = tempfile::tempdir().unwrap();
     let child = ExportHandle::start(
@@ -1785,8 +1776,7 @@ fn refuses_3d() -> bool {
     .unwrap();
     let status = child.wait().unwrap();
     assert_eq!(status.state, JobState::Failed, "{status:?}");
-    let error = status.error.unwrap().message;
-    assert_eq!(error, why);
+    assert_eq!(status.error.unwrap().message, format!("{why}."));
     true
 }
 
