@@ -22,13 +22,37 @@ pub fn traces(device: &wgpu::Device) -> bool {
 
 const AMD: u32 = 0x1002;
 
-/// Whose cards 3D draws on: NVIDIA's. Mesa's driver for AMD's drew the same
-/// pictures from 26.0.3 on, and then a card stopped while it drew 3D. Who
-/// tries another sets `PM_3D_ANY_CARD=1`.
-fn tried(card: &wgpu::AdapterInfo) -> Result<(), String> {
+/// Whether 3D draws on AMD's cards. Mesa's driver for them drew the same
+/// pictures from [`RAYS_FROM`] on, and then a card stopped while it drew 3D.
+const AMD_DRAWS: bool = false;
+
+/// The first Mesa that draws our rays right on AMD's cards. Before 25.3.4 its
+/// compiler ends the whole program on them, and up to 26.0.2 the rays of one
+/// shader write over each other.
+const RAYS_FROM: (u32, u32, u32) = (26, 0, 3);
+
+/// Mesa's version from what its driver says of itself, such as
+/// “Mesa 25.2.8-0ubuntu0.24.04.5”. Other drivers have none.
+fn mesa(driver_info: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = driver_info.strip_prefix("Mesa ")?.splitn(3, '.');
+    let mut number = || {
+        let part = parts.next()?;
+        part[..part.find(|c: char| !c.is_ascii_digit()).unwrap_or(part.len())].parse().ok()
+    };
+    Some((number()?, number()?, number()?))
+}
+
+/// Whose cards 3D draws on: NVIDIA's. Who tries another sets
+/// `PM_3D_ANY_CARD=1`.
+fn tried(card: &wgpu::AdapterInfo, amd_draws: bool) -> Result<(), String> {
     match card.vendor {
         crate::NVIDIA => Ok(()),
-        AMD => Err("3D doesn’t work on AMD graphics cards yet, but everything else does".into()),
+        AMD if !amd_draws => Err("3D doesn’t work on AMD graphics cards yet, but everything else does".into()),
+        AMD if mesa(&card.driver_info).is_none_or(|version| version < RAYS_FROM) => {
+            let (year, quarter, fix) = RAYS_FROM;
+            Err(format!("3D needs Mesa {year}.{quarter}.{fix} or newer on AMD graphics cards"))
+        }
+        AMD => Ok(()),
         _ => Err("3D isn’t available on this maker’s graphics cards yet".into()),
     }
 }
@@ -44,7 +68,7 @@ pub fn card(device: &wgpu::Device) -> Result<(), String> {
     if !traces(device) && (any || info.vendor != AMD) {
         return Err("3D needs a graphics card with hardware ray tracing, and Powermove found none".into());
     }
-    if any { Ok(()) } else { tried(&info) }
+    if any { Ok(()) } else { tried(&info, AMD_DRAWS) }
 }
 
 /// The sentence of [`may_draw`] at the end of a failure that names the layer.
@@ -184,7 +208,7 @@ mod tests {
         let answer = |vendor, driver: &str, version: &str| {
             let mut card = pm_gpu::Gpu::new("3D tried").unwrap().device.adapter_info();
             (card.vendor, card.driver, card.driver_info) = (vendor, driver.into(), version.into());
-            tried(&card).map_err(|why| format!("layer cube in c: {why}"))
+            tried(&card, AMD_DRAWS).map_err(|why| format!("layer cube in c: {why}"))
         };
         assert!(answer(crate::NVIDIA, "NVIDIA", "595.112").is_ok());
         for (driver, version) in [("radv", "Mesa 25.2.8-0ubuntu0.24.04.5"), ("radv", "Mesa 26.3.3"), ("AMD proprietary driver", "25.10")] {
@@ -193,6 +217,31 @@ mod tests {
         }
         let why = answer(0x8086, "Intel open-source Mesa driver", "Mesa 26.3.3").unwrap_err();
         assert_eq!(refusal(&why), Some("3D isn’t available on this maker’s graphics cards yet"));
+    }
+
+    /// Once 3D draws on AMD's cards, an older Mesa is still refused: its
+    /// compiler ends the program on our rays, or the picture is wrong.
+    #[test]
+    fn amds_cards_will_need_a_mesa_that_draws_our_rays() {
+        assert_eq!(mesa("Mesa 25.2.8-0ubuntu0.24.04.5"), Some((25, 2, 8)));
+        assert_eq!(mesa("Mesa 26.3.3 - kisak-mesa PPA"), Some((26, 3, 3)));
+        assert_eq!(mesa("Mesa 26.1.0-rc2"), Some((26, 1, 0)));
+        for other in ["", "Mesa", "Mesa ", "Mesa 26.3", "Mesa git-1234", "25.10 (LLPC)"] {
+            assert_eq!(mesa(other), None, "{other}");
+        }
+        let mut card = pm_gpu::Gpu::new("3D Mesa").unwrap().device.adapter_info();
+        card.vendor = AMD;
+        let mut answer = |version: &str| {
+            card.driver_info = version.into();
+            tried(&card, true)
+        };
+        for enough in ["Mesa 26.0.3", "Mesa 26.3.3 - kisak-mesa PPA", "Mesa 27.0.0"] {
+            assert_eq!(answer(enough), Ok(()), "{enough}");
+        }
+        for old in ["Mesa 25.2.8-0ubuntu0.24.04.5", "Mesa 25.3.4", "Mesa 26.0.2", "25.10 (LLPC)"] {
+            let why = answer(old).unwrap_err();
+            assert_eq!(refusal(&why), Some("3D needs Mesa 26.0.3 or newer on AMD graphics cards"), "{old}");
+        }
     }
 
     #[test]
