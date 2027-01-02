@@ -18,6 +18,17 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+#[path = "plan_line.rs"]
+mod plan_line;
+
+/// A layer plan that is with the kernel, and what to say once it is done.
+struct SentPlan {
+    project: String,
+    document: u64,
+    transitions: Vec<(String, f64)>,
+    counted: Option<(usize, Vec<String>)>,
+    svg: Option<pm_builtins::svg_import::ImportedSvg>,
+}
 
 pub(crate) fn defer_studio_view(
     gizmos: Entity<crate::gizmo::GizmoSurface>,
@@ -486,9 +497,9 @@ pub struct Controller {
     /// The outline's layers, shown with the picture of the revision they
     /// show (`gizmo_layer::Lock`).
     pub gizmo_lock: crate::gizmo_layer::Lock,
-    /// The last seek: from where, and to where. The viewer's clock gets there
-    /// a moment later.
-    sought: Option<(f64, f64)>,
+    /// The last seek or frame step: from where, and to where. The viewer's
+    /// clock gets there a moment later, several steps one by one.
+    pub(crate) sought: Option<(f64, f64)>,
     /// The document revision the gizmo's next lines show (`set_gizmos`).
     pub gizmo_depicts: crate::gizmo_layer::Depicts,
     /// Where the playhead stood for them.
@@ -541,14 +552,8 @@ pub struct Controller {
     pub(crate) keymap_revision: Option<u64>,
     pub(crate) keymap_seen: Option<pm_model::Value>,
     pub(crate) shortcuts_page: serde_json::Value,
-    /// Arrow-key nudges less than [`NUDGE_IDLE`] apart are one undo step
-    /// (keymap.ts): the history mark taken before the first, and the timer
-    /// that squashes the burst once the keys rest.
-    nudge_mark: Option<ActorHistoryMark>,
-    nudge_idle: Option<gpui::Task<()>>,
+    line: plan_line::Line,
 }
-/// How long arrow keys rest before a run of nudges becomes its undo step.
-const NUDGE_IDLE: std::time::Duration = std::time::Duration::from_millis(180);
 /// How many tenths of a second a restored window waits for the front one's
 /// first frame (a Recover question there can hold it) before it opens its
 /// own project anyway (PM-384).
@@ -2195,8 +2200,7 @@ impl Controller {
             keymap_revision: None,
             keymap_seen: None,
             shortcuts_page: serde_json::Value::Null,
-            nudge_mark: None,
-            nudge_idle: None,
+            line: Default::default(),
         }
     }
     pub(crate) fn sync_export_toolbar(&self) {
@@ -3085,92 +3089,15 @@ impl Controller {
         })
         .detach();
     }
-    /// Plans off the main thread: nudging reads layer matrices. Whether a plan
-    /// exists is known only there, after the key is spent, so an empty one says so.
+    /// Planned off the main thread: nudging reads layer matrices.
     fn run_plan(&mut self, name: &str, args: &[serde_json::Value], cx: &mut Context<Self>) -> bool {
-        let Some(published) = self.published.clone() else {
-            return false;
-        };
         if name == "palette.selectLayer"
+            && let Some(published) = self.published.clone()
             && let Some(timeline) = self.builtins.timeline.as_ref()
         {
             return timeline.update(cx, |t, cx| t.palette_select_layer(&published, args, cx));
         }
-        if name == "nudgeSelection" {
-            self.extend_nudge_burst(cx);
-        }
-        let (name, args, time) = (name.to_owned(), args.to_vec(), self.time());
-        cx.spawn(async move |this, cx| {
-            let (plan, reason) = cx
-                .background_executor()
-                .spawn(async move {
-                    let plan = crate::layer_commands::command_plan(&name, &args, &published, time);
-                    let reason = plan
-                        .is_none()
-                        .then(|| crate::layer_commands::nothing_reason(&name, &published))
-                        .flatten();
-                    (plan, reason)
-                })
-                .await;
-            let _ = this.update(cx, |v, cx| match plan {
-                Some(plan) => v.run_layer_plan(plan, cx),
-                None => {
-                    v.message = reason.unwrap_or("Nothing to change").into();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        true
-    }
-    /// The first nudge of a burst marks history before its own write reaches
-    /// the kernel (calls run in order); every nudge restarts the rest timer.
-    fn extend_nudge_burst(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = &self.session else { return };
-        if self.nudge_idle.is_none() {
-            self.nudge_mark = None;
-            let mark = self.kernel.call(
-                &session.project,
-                Request::new(Caller::native(), HistoryCall::Mark),
-            );
-            cx.spawn(async move |this, cx| {
-                if let Some(Ok(Ack {
-                    reply: Reply::Mark(mark),
-                    ..
-                })) = mark.await
-                {
-                    let _ = this.update(cx, |v, _| v.nudge_mark = Some(mark));
-                }
-            })
-            .detach();
-        }
-        self.nudge_idle = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NUDGE_IDLE).await;
-            let _ = this.update(cx, |v, cx| v.close_nudge_burst(cx));
-        }));
-    }
-    /// Squashes the burst into one "Nudge Selection" step. The kernel refuses
-    /// when anything else wrote since the mark; the nudges then stay separate.
-    fn close_nudge_burst(&mut self, cx: &mut Context<Self>) {
-        self.nudge_idle = None;
-        let (Some(mark), Some(session)) = (self.nudge_mark.take(), &self.session) else {
-            return;
-        };
-        let (kernel, project) = (self.kernel.clone(), session.project.clone());
-        cx.background_spawn(async move {
-            let Some(published) = kernel.published(&project) else {
-                return;
-            };
-            let squash = HistoryCall::Squash {
-                mark,
-                label: "Nudge Selection".into(),
-                expected_revision: published.revision(),
-            };
-            let _ = kernel
-                .call(&project, Request::new(Caller::native(), squash))
-                .await;
-        })
-        .detach();
+        self.plan_in_line(name, args, cx)
     }
     /// Selected keyframes take precedence over their layers, as Delete does.
     fn copy_selection(&mut self, cut: bool, pressed: Option<&str>, cx: &mut Context<Self>) -> bool {
@@ -3208,16 +3135,16 @@ impl Controller {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         if cut {
             if let Some(layer_ids) = cut_layers {
-                let time = self.time();
-                self.run_layer_plan(layer_commands::Plan {
+                let time = self.sought();
+                self.made_in_line(move |_| Some(layer_commands::Plan {
                     label: "Cut".into(),
-                    commands: vec![pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into()],
+                    commands: vec![pm_kernel::LayerCommand::DeleteAt { layer_ids: layer_ids.clone(), time }.into()],
                     select: Some(Vec::new()),
                     count_keys: None,
-                }, cx);
+                }), cx);
             } else if let Some(timeline) = self.builtins.timeline.clone() {
-                let time = self.time();
-                timeline.update(cx, |t, cx| t.command("delete", time, None, false, cx));
+                let time = self.sought();
+                self.timeline_in_line(timeline, move |t, cx| t.command("delete", time, None, false, cx), cx);
             }
         }
         true
@@ -3233,33 +3160,38 @@ impl Controller {
         if self.paste_media(cx) {
             return true;
         }
-        let time = self.time();
+        let time = self.sought();
         match crate::layer_commands::shared_clipboard() {
             Clipboard::Empty => false,
             Clipboard::Keys(tracks) => {
                 let Some(timeline) = self.builtins.timeline.clone() else {
                     return false;
                 };
-                timeline.update(cx, |t, cx| t.paste_keys(tracks, time, cx));
+                self.timeline_in_line(timeline, move |t, cx| t.paste_keys(tracks, time, cx), cx);
                 true
             }
-            Clipboard::Layers(layers) => {
-                if self.paste_shape_as_morph(&layers.layers, cx) {
-                    return true;
-                }
-                let Some(plan) = self.published.as_ref().and_then(|p| layers.paste(p, time)) else {
-                    return false;
-                };
-                if let Some(target) = &self.published
-                    && let Some((from, sources)) = layers.sources(target)
-                    && let Some((files, to)) = self.kernel.project_files().zip(target.kept_as())
-                {
-                    files.0.copied(from, to, &sources);
-                }
-                self.run_layer_plan(plan, cx);
-                true
-            }
+            Clipboard::Layers(layers) => self.paste_layers(layers, time, cx),
         }
+    }
+    pub(crate) fn paste_layers(
+        &mut self,
+        layers: Arc<crate::layer_commands::CopiedLayers>,
+        time: f64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.paste_shape_as_morph(&layers.layers, cx) {
+            return true;
+        }
+        if self.published.as_ref().is_none_or(|p| p.snapshot.root().is_none()) {
+            return false;
+        }
+        if let Some(target) = &self.published
+            && let Some((from, sources)) = layers.sources(target)
+            && let Some((files, to)) = self.kernel.project_files().zip(target.kept_as())
+        {
+            files.0.copied(from, to, &sources);
+        }
+        self.made_in_line(move |target| layers.paste(target, time), cx)
     }
     /// Menus, palette and toolbar enablement for the current document state.
     pub fn update_disabled(&mut self) {
@@ -3296,7 +3228,7 @@ impl Controller {
             return;
         };
         let still = self.pro_media.preferences().placing();
-        match pm_builtins::media_import::place_items(published, assets, comps, self.time(), None, still) {
+        match pm_builtins::media_import::place_items(published, assets, comps, self.sought(), None, still) {
             Ok((layers, commands)) if !commands.is_empty() => self.run_layer_plan(
                 crate::layer_commands::Plan {
                     label: "Add to Timeline".into(),
@@ -3330,7 +3262,7 @@ impl Controller {
         };
         let append = command == "timeline.appendClip";
         let insert = command != "timeline.overwriteClip";
-        let time = if append { timeline.read(cx).model().storyline_end() } else { self.time() };
+        let time = if append { timeline.read(cx).model().storyline_end() } else { self.sought() };
         let still = self.pro_media.preferences().placing();
         let (layers, mut adds) =
             match pm_builtins::media_import::place_items(published, assets, &[], time, None, still) {
@@ -3548,6 +3480,24 @@ impl Controller {
         svg: Option<pm_builtins::svg_import::ImportedSvg>,
         cx: &mut Context<Self>,
     ) {
+        let Some(on) = self.published.clone() else { return };
+        let Some((mut sent, pending)) = self.send_plan(plan, revision, &on, cx) else { return };
+        sent.svg = svg;
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update(cx, |v, cx| v.plan_ended(sent, result, cx));
+        })
+        .detach();
+    }
+    /// `on`: what the plan was made from. `None` once a plan that only selects
+    /// is with the kernel.
+    fn send_plan(
+        &mut self,
+        plan: crate::layer_commands::Plan,
+        revision: Option<u64>,
+        on: &Published,
+        cx: &mut Context<Self>,
+    ) -> Option<(SentPlan, Pending<Result<Ack, KernelFailure>>)> {
         let Some(call) = crate::layer_commands::transaction(&plan, revision) else {
             if let Some(ids) = plan.select {
                 self.call(
@@ -3555,60 +3505,57 @@ impl Controller {
                     cx,
                 );
             }
-            return;
+            return None;
         };
         let transitions = crate::layer_commands::transition_requests(&plan);
-        let Some(session) = &self.session else { return };
-        let counted = plan
-            .count_keys
-            .zip(self.published.clone())
-            .map(|(ids, p)| (crate::layer_commands::key_count(&p, &ids), ids));
-        let project = session.project.clone();
-        let document = self.published.as_ref().map(|p| p.snapshot.doc_id);
-        let pending = self
-            .kernel
-            .call(&session.project, Request::new(Caller::native(), call));
-        cx.spawn(async move |this, cx| {
-            let result = pending.await;
-            let _ = this.update(cx, |v, cx| match result {
-                Some(Ok(ack)) => {
-                    if let Reply::Throw(e) = ack.reply {
-                        let msg = e.to_string();
-                        if msg.to_ascii_lowercase().contains("locked") {
-                            v.show_locked_status_toast(msg, cx);
-                        } else {
-                            v.message = msg;
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    if let Some(published) = v.kernel.published(&project)
-                        && let Some(message) =
-                            crate::layer_commands::transition_notice(&published, &transitions)
-                    {
-                        v.note(message, cx);
-                    }
-                    if let (Some(svg), Some(document)) = (&svg, document) {
-                        v.show_svg_import_toast(svg, document, cx);
-                    }
-                    // Simplify Keyframes says what it did, as the shipped app.
-                    if let Some((before, ids)) = counted
-                        && let Some(after) = v.kernel.published(&project)
-                    {
-                        let after = crate::layer_commands::key_count(&after, &ids);
-                        v.note(format!("{before} → {after} keyframes"), cx);
-                    }
-                }
-                other => v.edit_failed(other.and_then(Result::err)),
-            });
-        })
-        .detach();
+        let project = self.session.as_ref()?.project.clone();
+        let counted = plan.count_keys.map(|ids| (crate::layer_commands::key_count(on, &ids), ids));
+        let request = Request::new(Caller::native(), call);
+        let pending = self.kernel.call(&project, request);
+        Some((SentPlan { project, document: on.snapshot.doc_id, transitions, counted, svg: None }, pending))
+    }
+    fn plan_ended(
+        &mut self,
+        sent: SentPlan,
+        result: Option<Result<Ack, KernelFailure>>,
+        cx: &mut Context<Self>,
+    ) {
+        let ack = match result {
+            Some(Ok(ack)) => ack,
+            other => return self.edit_failed(other.and_then(Result::err)),
+        };
+        if let Reply::Throw(e) = ack.reply {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("locked") {
+                self.show_locked_status_toast(msg, cx);
+            } else {
+                self.message = msg;
+                cx.notify();
+            }
+            return;
+        }
+        let published = self.kernel.published(&sent.project);
+        if let Some(published) = &published
+            && let Some(message) = crate::layer_commands::transition_notice(published, &sent.transitions)
+        {
+            self.note(message, cx);
+        }
+        if let Some(svg) = &sent.svg {
+            self.show_svg_import_toast(svg, sent.document, cx);
+        }
+        // Simplify Keyframes says what it did, as the shipped app.
+        if let Some((before, ids)) = sent.counted
+            && let Some(after) = published
+        {
+            let after = crate::layer_commands::key_count(&after, &ids);
+            self.note(format!("{before} → {after} keyframes"), cx);
+        }
     }
     /// The time the viewer is on its way to, or else where it stands.
     pub(crate) fn sought(&self) -> f64 {
         let now = self.time();
         match self.sought {
-            Some((from, to)) if from == now && !self.playing() => to,
+            Some((from, to)) if !self.playing() && (from == now || (from.min(to) < now && now < from.max(to))) => to,
             _ => now,
         }
     }
@@ -5879,7 +5826,7 @@ impl Controller {
                     .into_iter()
                     .find(|(key, _)| key == &id)
                 {
-                    let time = self.time();
+                    let time = self.sought();
                     let revision = published.revision();
                     cx.spawn(async move |this, cx| {
                         let plan = cx
@@ -6209,7 +6156,7 @@ impl Controller {
                 let value = cmd.args.get(1).cloned().unwrap_or_default();
                 match pm_panel_studio3d::properties::command(
                     &p,
-                    self.time(),
+                    self.sought(),
                     &format!("light.adjust.{key}"),
                     value,
                 ) {
@@ -6334,8 +6281,14 @@ impl Controller {
                 {
                     return false;
                 }
-                let time = self.time();
-                timeline.update(cx, |t, cx| t.command(&cmd.name, time, frames, shift, cx));
+                let time = self.sought();
+                // What changes only the view waits for nothing.
+                if ["timeline.zoom", "timeline.fit", "timeline.tool:"].iter().any(|n| cmd.name.starts_with(n)) {
+                    timeline.update(cx, |t, cx| t.command(&cmd.name, time, frames, shift, cx));
+                    return true;
+                }
+                let name = cmd.name.clone();
+                self.timeline_in_line(timeline, move |t, cx| t.command(&name, time, frames, shift, cx), cx);
                 return true;
             }
             None => {}
@@ -6738,12 +6691,9 @@ impl Controller {
             "export" => self.show_builtin("export", window, cx),
             "undo" | "contextUndo" => {
                 let seal_left_open = self.not_editing(cx);
-                self.call(
-                    Call::History(HistoryCall::EditorUndo { seal_left_open }),
-                    cx,
-                );
+                self.history_in_line(HistoryCall::EditorUndo { seal_left_open }, cx);
             }
-            "redo" | "contextRedo" => self.call(Call::History(HistoryCall::Redo), cx),
+            "redo" | "contextRedo" => self.history_in_line(HistoryCall::Redo, cx),
             "precompose" => {
                 let Some(published) = self.published.clone() else {
                     return false;
@@ -6751,7 +6701,7 @@ impl Controller {
                 let Some(draft) = crate::layer_commands::precompose_draft(&published) else {
                     return false;
                 };
-                let time = self.time();
+                let time = self.sought();
                 let sheet = crate::dialogs::appkit::precompose_sheet(
                     &self.host.borrow().window,
                     &draft,
@@ -6996,7 +6946,7 @@ impl Controller {
                     return false;
                 };
                 let Some(plan) =
-                    crate::agent_commands::plan(&cmd.name, &cmd.args, &published, self.time())
+                    crate::agent_commands::plan(&cmd.name, &cmd.args, &published, self.sought())
                 else {
                     return false;
                 };
@@ -7277,14 +7227,21 @@ impl Controller {
                 if let TransportCommand::Step { frames } = command {
                     let frame = 1. / self.rate.to_f64();
                     let last = (self.duration() - frame).max(0.);
-                    let target = self.time() + f64::from(frames) * frame;
+                    let from = self.time();
+                    let target = self.sought() + f64::from(frames) * frame;
                     if target < -frame / 2. || target > last + frame / 2. {
                         self.end_run();
                         self.seek(target.clamp(0., last));
                         return true;
                     }
+                    if self.transport(command) {
+                        // An edit made right after belongs to the new frame.
+                        self.sought = frame_start_at(self.rate, target)
+                            .map(|to| (from, to as f64 / TICKS_PER_SECOND as f64));
+                    }
+                } else {
+                    self.transport(command);
                 }
-                self.transport(command);
                 self.tick_builtins(cx);
             }
             name => return self.surface_command(name, cx),

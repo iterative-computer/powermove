@@ -356,6 +356,8 @@ enum Job {
         shift: bool,
     },
     PasteKeys(Vec<pm_panel_timeline::ClipboardTrack>, f64),
+    /// Dropped once the jobs before it are done ([`TimelineSurface::reached`]).
+    Reached(async_channel::Sender<()>),
     Menu {
         context: MenuContext,
         action: String,
@@ -2221,6 +2223,19 @@ impl TimelineSurface {
     pub(crate) fn agent_drag_holding(&self) -> bool {
         self.agent_drag_touch.is_some()
     }
+    pub(crate) fn rests(&self) -> bool {
+        !self.busy && self.queue.is_empty()
+    }
+    /// Closes once what the timeline was asked so far is done; `None` when
+    /// nothing is left to do.
+    pub(crate) fn reached(&mut self) -> Option<async_channel::Receiver<()>> {
+        if self.rests() {
+            return None;
+        }
+        let (sender, receiver) = async_channel::bounded(1);
+        self.queue.push_back(Job::Reached(sender));
+        Some(receiver)
+    }
     fn pump(&mut self, cx: &mut Context<Self>) {
         if matches!(self.gesture, Gesture::Idle) && !self.busy && self.queue.is_empty() {
             if let Some(id) = self.agent_drag_touch.take() {
@@ -2232,6 +2247,9 @@ impl TimelineSurface {
         }
         if self.busy {
             return;
+        }
+        while matches!(self.queue.front(), Some(Job::Reached(_))) {
+            self.queue.pop_front();
         }
         let Some(mut job) = self.queue.pop_front() else {
             return;
@@ -7528,6 +7546,7 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
             client.model.graph_focus = Some((layer, channel));
             Ok(vec![])
         }
+        Job::Reached(_) => Ok(vec![]),
         Job::Persist(view) => {
             use pm_kernel::state::{StateOp, StateTransaction};
             let ui = |timeline| pm_kernel::state::UiState {

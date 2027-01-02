@@ -154,7 +154,7 @@ impl Controller {
                         if v.session.is_none() {
                             return;
                         }
-                        let place_at = (place && v.places_imports()).then(|| v.time());
+                        let place_at = (place && v.places_imports()).then(|| v.sought());
                         let mut plan = plan;
                         if place && place_at.is_none() {
                             v.place_svg_files(&mut plan.files, cx);
@@ -228,7 +228,7 @@ impl Controller {
             .into_iter()
             .map(|a| (a, pm_kernel::new_id("L")))
             .collect();
-        match pm_panel_studio3d::properties::add_models(&published, self.time(), &pairs) {
+        match pm_panel_studio3d::properties::add_models(&published, self.sought(), &pairs) {
             Ok((label, commands, select)) => self.run_layer_plan_at(
                 crate::layer_commands::Plan {
                     label,
@@ -288,7 +288,7 @@ impl Controller {
         };
         let document = published.snapshot.doc_id;
         let comp = published.snapshot.open_comp();
-        let place_at = Some(self.time());
+        let place_at = Some(self.sought());
         cx.spawn(async move |this, cx| {
             let staged = cx
                 .background_executor()
@@ -330,7 +330,7 @@ impl Controller {
         if self.session.is_none() {
             return false;
         }
-        let place_at = self.places_imports().then(|| self.time());
+        let place_at = self.places_imports().then(|| self.sought());
         match media {
             platform::PastedMedia::Files(mut paths) => {
                 // Files that are no media (a copied document) are not a
@@ -391,7 +391,7 @@ impl Controller {
             self.import(
                 ImportRequest {
                     paths: svg,
-                    place_at: Some(self.time()),
+                    place_at: Some(self.sought()),
                     ..Default::default()
                 },
                 cx,
@@ -405,7 +405,7 @@ impl Controller {
         if self.home_shown() {
             return self.drop_on_home(paths, cx);
         }
-        let place = self.places_imports().then(|| (self.time(), None));
+        let place = self.places_imports().then(|| (self.sought(), None));
         self.import_drop(paths, false, place, None, SvgPlacement::default(), cx);
     }
     /// Settings › Media › Add Imported Media to the Timeline.
@@ -458,7 +458,7 @@ impl Controller {
         center: Option<(f64, f64)>,
         cx: &mut Context<Self>,
     ) {
-        let at = self.time();
+        let at = self.sought();
         let svg = svg_drop_placement(alt, center, None);
         self.import_drop(paths, alt, Some((at, Some(0))), None, svg, cx);
     }
@@ -482,7 +482,7 @@ impl Controller {
         use crate::timeline_surface::Dropped;
         match drop.what {
             Dropped::Files { paths, alt } => {
-                let svg = svg_drop_placement(alt, None, Some(self.time()));
+                let svg = svg_drop_placement(alt, None, Some(self.sought()));
                 self.import_drop_on_track(
                     paths,
                     alt,
@@ -501,7 +501,7 @@ impl Controller {
                     svg_drop_placement(
                         matches!(drop.what, Dropped::ProjectItemsAsImage),
                         None,
-                        Some(self.time()),
+                        Some(self.sought()),
                     ),
                     cx,
                 )
@@ -562,7 +562,7 @@ impl Controller {
             self.message = "The Effects panel closed.".into();
             return cx.notify();
         };
-        let time = drop.at.unwrap_or_else(|| self.time());
+        let time = drop.at.unwrap_or_else(|| self.sought());
         let revision = self.published.as_ref().map(|p| p.revision());
         let panel = drop.panel;
         let definition = drop.definition;
@@ -783,7 +783,7 @@ impl Controller {
                 incoming,
                 id,
                 0.5,
-                self.time(),
+                self.sought(),
                 wrap,
             );
         }
@@ -798,7 +798,7 @@ impl Controller {
             pm_kernel::ContentCommand::Set {
                 layer_id: layer.to_owned(),
                 patch,
-                time: self.time(),
+                time: self.sought(),
             }
             .into()
         } else {
@@ -1068,7 +1068,7 @@ impl Controller {
         let Some(document) = self.published.as_ref().map(|p| p.snapshot.doc_id) else {
             return reply(Err("Open a project before importing media".into()));
         };
-        let at = place.then(|| self.time());
+        let at = place.then(|| self.sought());
         let scan = cx.background_executor().spawn(async move {
             let (found, gone): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.exists());
             let (captions, media): (Vec<_>, Vec<_>) =

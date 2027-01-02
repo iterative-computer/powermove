@@ -264,3 +264,172 @@ fn space_let_go_over_the_viewer_draws_it(cx: &mut TestAppContext) {
     gizmos.update(&mut desk.vcx, |g, cx| g.arm_space(cx));
     desk.command("viewer.spaceUp", vec![]);
 }
+
+impl Desk {
+    /// Presses in one go: the window has shown none of them when the next comes,
+    /// as in a project that is slow to draw.
+    fn press(&mut self, presses: &[(&str, Value)]) {
+        self.vcx.update(|window, cx| {
+            self.editor.update(cx, |e, cx| {
+                for (name, args) in presses {
+                    let args = args.as_array().cloned().unwrap_or_default();
+                    e.command(Command { name: (*name).into(), args, token: None }, window, cx);
+                }
+            })
+        });
+    }
+    fn kernel(&self) -> pm_kernel::KernelHandle {
+        self.actor.as_ref().unwrap().handle()
+    }
+    /// Each layer's id and where it stands, as the kernel has them.
+    fn stands(&self) -> Vec<(String, f64)> {
+        let p = self.kernel().published("film").unwrap();
+        let mut mirror = pm_kernel::QueryMirror::new(&p);
+        let root = p.snapshot.root().unwrap();
+        let comp = pm_kernel::model::comp_node(root, p.snapshot.open_comp().as_deref()).unwrap();
+        let ids = pm_kernel::model::layers_of(comp).map(|l| l.get("id").unwrap().to_value().as_str().unwrap().to_owned());
+        ids.map(|id| {
+            let x = mirror.queries().evaluate(None, &id, "position.x", 0.).unwrap();
+            (id, x.as_f64().unwrap())
+        })
+        .collect()
+    }
+    /// Waits for what was pressed to have run, whatever it came to.
+    fn rest(&mut self) -> Vec<(String, f64)> {
+        self.settle();
+        // The arrow keys have rested too.
+        self.vcx.executor().advance_clock(Duration::from_millis(200));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.controller.read_with(&self.vcx, |c, cx| c.line_rests(cx)) {
+            assert!(Instant::now() < deadline, "the keys are still running");
+            std::thread::sleep(Duration::from_millis(5));
+            self.settle();
+        }
+        self.stands()
+    }
+    fn select(&mut self, id: &str) {
+        let ids = vec![id.to_owned()];
+        let call = pm_kernel::SelectionCall::User(Box::new(pm_kernel::SelectionCall::Layers { ids, add: false }));
+        self.controller.update(&mut self.vcx, |c, cx| c.call(call.into(), cx));
+        self.until("the selection", |c| c.published.as_ref().unwrap().selection.layers() == [id.to_owned()]);
+    }
+    fn message(&self) -> String {
+        self.controller.read_with(&self.vcx, |c, _| c.message.clone())
+    }
+}
+
+/// Each arrow key moves the layer, however fast they come, and the whole run
+/// is one Undo step.
+#[gpui::test]
+fn quick_arrow_keys_all_count(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.select("plate");
+    desk.press(&[("nudgeSelection", json!([1, 0])), ("nudgeSelection", json!([1, 0])), ("nudgeSelection", json!([10, 0]))]);
+    assert_eq!(desk.rest()[0].1, 12., "{}", desk.message());
+    desk.command("undo", vec![]);
+    assert_eq!(desk.rest()[0].1, 0., "the run is one step");
+}
+/// Undo and Redo keep their place among the other keys.
+#[gpui::test]
+fn undo_keeps_its_place_among_quick_keys(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.select("plate");
+    desk.press(&[("duplicate", json!([])), ("undo", json!([])), ("nudgeSelection", json!([1, 0]))]);
+    assert_eq!(desk.rest(), [("plate".to_owned(), 1.)], "{}", desk.message());
+}
+/// Duplicate selects what it made, and the keys after it act on that.
+#[gpui::test]
+fn quick_keys_act_on_what_the_one_before_made(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.select("plate");
+    desk.press(&[("duplicate", json!([])), ("duplicate", json!([])), ("nudgeSelection", json!([5, 0]))]);
+    let stands = desk.rest();
+    assert_eq!(stands.len(), 3, "{}", desk.message());
+    assert_eq!(stands.iter().filter(|(_, x)| *x == 5.).count(), 1, "{stands:?}");
+    assert_eq!(stands.iter().find(|(id, _)| id == "plate").unwrap().1, 0., "the newest copy moves");
+}
+/// A key that waits acts on what was selected as it was pressed.
+#[gpui::test]
+fn a_waiting_key_keeps_the_selection_it_was_pressed_with(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.command("duplicate", vec![]);
+    desk.select("plate");
+    desk.command("duplicate", vec![]);
+    desk.rest();
+    desk.select("plate");
+    let other = desk.stands().into_iter().map(|(id, _)| id).find(|id| id != "plate").unwrap();
+    desk.press(&[("nudgeSelection", json!([1, 0])), ("nudgeSelection", json!([1, 0]))]);
+    let call = pm_kernel::SelectionCall::User(Box::new(pm_kernel::SelectionCall::Layers { ids: vec![other.clone()], add: false }));
+    desk.controller.update(&mut desk.vcx, |c, cx| c.call(call.into(), cx));
+    desk.press(&[("nudgeSelection", json!([7, 0]))]);
+    let stands = desk.rest();
+    let x = |id: &str| stands.iter().find(|(l, _)| l == id).unwrap().1;
+    assert_eq!((x("plate"), x(&other)), (2., 7.), "{}", desk.message());
+}
+/// Copied layers pasted twice are there twice.
+#[gpui::test]
+fn two_quick_pastes_are_two(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.select("plate");
+    // The test's window has no desktop clipboard to paste from.
+    desk.controller.update(&mut desk.vcx, |c, cx| {
+        let published = c.published.clone().unwrap();
+        let (copied, _) = layer_commands::copy_layers(&published, None, false, &c.media.originals).unwrap();
+        let copied = Arc::new(copied);
+        for _ in 0..2 {
+            assert!(c.paste_layers(copied.clone(), 0., cx));
+        }
+    });
+    assert_eq!(desk.rest().len(), 3, "{}", desk.message());
+}
+/// An agent's edit the window hasn't shown yet is a real conflict: the key is
+/// refused and says so.
+#[gpui::test]
+fn a_key_is_refused_when_an_agent_wrote_meanwhile(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.select("plate");
+    let handle = desk.kernel();
+    let agent = pm_kernel::Caller::realm(7, 1, pm_kernel::Origin::Mcp);
+    let name = pm_kernel::Command::SetLayerName { layer_id: "plate".into(), name: "Agent's".into() };
+    let call = pm_kernel::Call::Transact {
+        label: Some("Rename".into()),
+        body: pm_kernel::WriteBody::Commands(vec![name]),
+        expected_revision: None,
+    };
+    handle.call_blocking("film", pm_kernel::Request::new(agent, call)).unwrap();
+    desk.press(&[("nudgeSelection", json!([1, 0]))]);
+    assert_eq!(desk.rest()[0].1, 0.);
+    assert!(desk.message().contains("project changed"), "{}", desk.message());
+    // Shown by now, so the next one is the person's answer to it.
+    desk.press(&[("nudgeSelection", json!([1, 0]))]);
+    assert_eq!(desk.rest()[0].1, 1., "{}", desk.message());
+}
+/// An edit right after a frame step is made on the frame stepped to, though
+/// the viewer's clock gets there later.
+#[gpui::test]
+fn an_edit_right_after_a_step_is_on_the_new_frame(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.until("the viewer", |c| c.viewer.as_ref().is_some_and(|v| v.status().clock.is_some()));
+    desk.select("plate");
+    desk.press(&[("nextFrame", json!([])), ("nextFrame", json!([])), ("nextFrame", json!([])), ("prevFrame", json!([])), ("split", json!([]))]);
+    desk.rest();
+    let p = desk.kernel().published("film").unwrap();
+    let comp = pm_kernel::model::comp_node(p.snapshot.root().unwrap(), p.snapshot.open_comp().as_deref()).unwrap();
+    let mut starts: Vec<f64> =
+        pm_kernel::model::layers_of(comp).map(|l| l.get("from").unwrap().to_value().as_f64().unwrap()).collect();
+    starts.sort_by(f64::total_cmp);
+    assert_eq!(starts.len(), 2, "{}", desk.message());
+    assert!((starts[1] - 2. / 30.).abs() < 1e-6, "{starts:?}");
+}
+/// The timeline's keys have a queue of their own: Undo, and the keys around
+/// them, still run in the order they were pressed.
+#[gpui::test]
+fn timeline_keys_keep_their_place_too(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.until("the timeline", |c| c.builtins.timeline.is_some());
+    desk.select("plate");
+    desk.press(&[("nudgeSelection", json!([1, 0])), ("delete", json!([])), ("undo", json!([])), ("nudgeSelection", json!([1, 0]))]);
+    assert_eq!(desk.rest(), [("plate".to_owned(), 2.)], "{}", desk.message());
+    desk.press(&[("undo", json!([])), ("undo", json!([]))]);
+    assert_eq!(desk.rest()[0].1, 0., "each run is a step of its own");
+}

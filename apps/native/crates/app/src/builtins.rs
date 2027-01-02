@@ -1420,6 +1420,7 @@ impl Controller {
     }
 
     pub(crate) fn tick_builtins_at(&mut self, playing: bool, time: f64, cx: &mut Context<Self>) {
+        self.sought = self.sought.filter(|(_, to)| *to != time);
         // Extensions follow playback themselves; the host coalesces the updates.
         if let Some(host) = &self.extensions.host {
             let quantized = if playing {

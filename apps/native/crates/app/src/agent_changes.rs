@@ -363,7 +363,7 @@ pub(crate) fn ended(before: &BTreeSet<String>, now: &BTreeSet<String>) -> Vec<St
 /// admission leave it.
 pub(crate) fn ends_preview(call: &Call) -> bool {
     match call {
-        Call::History(HistoryCall::TurnBefore { .. } | HistoryCall::TurnHolds { .. }) => false,
+        Call::History(HistoryCall::TurnBefore { .. } | HistoryCall::TurnHolds { .. } | HistoryCall::Selected) => false,
         Call::History(_)
         | Call::Edit(_)
         | Call::Gesture(_)

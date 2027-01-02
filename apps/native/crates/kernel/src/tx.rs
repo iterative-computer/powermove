@@ -310,7 +310,10 @@ impl Call {
         matches!(
             self,
             Call::History(
-                HistoryCall::Mark | HistoryCall::TurnBefore { .. } | HistoryCall::TurnHolds { .. }
+                HistoryCall::Mark
+                    | HistoryCall::TurnBefore { .. }
+                    | HistoryCall::TurnHolds { .. }
+                    | HistoryCall::Selected
             )
         )
     }
@@ -464,6 +467,9 @@ pub enum HistoryCall {
     TurnHolds {
         writers: Vec<Writer>,
     },
+    /// What is selected once every call before this one is done
+    /// ([`Reply::Selection`]). Reads only.
+    Selected,
     /// Group this writer's segments without crossing another writer's entry.
     SquashSegments {
         mark: ActorHistoryMark,
@@ -2161,6 +2167,7 @@ impl Project {
                 }
             }
             HistoryCall::TurnBefore { writers } => self.turn_before(&writers),
+            HistoryCall::Selected => Reply::Selection(self.store.selection().clone()),
             HistoryCall::TurnHolds { writers } => {
                 let history = self.store.history();
                 let applied = &history.records()[..history.applied()];

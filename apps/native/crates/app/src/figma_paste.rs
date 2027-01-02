@@ -57,7 +57,7 @@ impl Controller {
             dur: number("dur", 10.),
         };
         let source = (published.snapshot.doc_id, open);
-        let at = self.time();
+        let at = self.sought();
         let fonts = crate::colour_panel::font_families();
         // Private-format bytes from another app: never on the main thread.
         let work = cx.background_executor().spawn(async move {
@@ -102,7 +102,7 @@ impl Controller {
             layers: plan.layers,
         })];
         let published = self.published.as_deref();
-        commands.extend(published.and_then(|p| pm_panel_timeline::into_open_group(p, &plan.roots, self.time())));
+        commands.extend(published.and_then(|p| pm_panel_timeline::into_open_group(p, &plan.roots, self.sought())));
         self.run_layer_plan(
             Plan {
                 label: "Paste Figma layers".into(),

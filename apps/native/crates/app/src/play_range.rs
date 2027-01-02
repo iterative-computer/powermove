@@ -253,6 +253,9 @@ impl Controller {
                 false
             }
         };
+        if accepted && command != TransportCommand::Pause {
+            self.sought = None;
+        }
         // Pause/step must sample the running clock before removing its loop.
         // SetLoop re-anchors to wrapped media time; after a wrap that time can
         // precede run_start and picture_at would mistake it for pre-roll.
