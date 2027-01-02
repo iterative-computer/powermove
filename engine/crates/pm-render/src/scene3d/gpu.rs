@@ -1986,6 +1986,21 @@ impl Scene3dRenderer {
         })
     }
 
+    /// See [`super::provider::Backend::divided`]: `kind` is what a moment of
+    /// the exposure renders.
+    pub(crate) fn divided_studio_pictures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pictures: &[Vec<&str>],
+        kind: &super::Render3d,
+    ) -> Option<Vec<bool>> {
+        let super::Render3d::Studio { request, settings, final_output, shutter_samples } = kind else {
+            return None;
+        };
+        self.provider.as_mut()?.divided(device, queue, pictures, request, *settings, *final_output, *shutter_samples)
+    }
+
     /// An exposed stack traced into one film, or `None` to draw its samples.
     pub(crate) fn render_exposed_studio(
         &mut self,

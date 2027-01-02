@@ -569,6 +569,19 @@ impl Exec<'_> {
         target
     }
 
+    /// `part` of an exposure as it is behind what `above` adds up to.
+    pub(crate) fn uncover(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        part: &Target,
+        above: &Target,
+        target: &Target,
+        full: (u32, u32),
+    ) {
+        let u = self.op_uniform(full);
+        self.run_op(encoder, Op::Uncover, &u, part, Some(above), target, Region::full(full.0, full.1), full);
+    }
+
     /// Renders a plan with nodes into `target` (the region's size when
     /// `region` is set). Returns the top-level draws for the depth and id
     /// surface (layer nodes as their finished layer image).
@@ -584,6 +597,10 @@ impl Exec<'_> {
         )>,
     ) -> (Vec<Resolved>, Vec<String>) {
         let full = (plan.width, plan.height);
+        let outer_pictures = self.exposed.len();
+        self.expose_shares(encoder, plan);
+        // What is drawn first may then hold a layer that moves.
+        let prefix = prefix.filter(|_| self.exposed.len() == outer_pictures);
         let want = region.unwrap_or(Region::full(full.0, full.1));
         let padding = plan
             .draws
@@ -911,6 +928,9 @@ impl Exec<'_> {
         }
         if owned {
             self.release(acc);
+        }
+        for picture in self.exposed.split_off(outer_pictures) {
+            self.release(picture.target);
         }
         (ids, legend)
     }

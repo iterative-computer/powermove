@@ -836,6 +836,33 @@ impl Pass {
             above: order[..first].to_vec(),
         })
     }
+    /// See [`Backend::divided`]: what the service makes of [`Self::apart`].
+    fn divided_pictures(&mut self, pictures: &[Vec<&str>], request: &SceneRequest, tier: Tier) -> Result<Vec<bool>, String> {
+        let request = &self.traced(request, tier)?;
+        let apart: Vec<_> = pictures.iter().map(|layers| self.apart(request, tier, layers)).collect();
+        let divided = vec![true; pictures.len()];
+        let strict = self.source.final_quality(request)?
+            .is_some_and(|q| q.strict_custom() || (q.custom && !self.source.is_video_sequence()));
+        if strict || apart.iter().all(Option::is_none) {
+            return Ok(divided);
+        }
+        self.prepare(request, tier)?;
+        if !self.source.layer_failures(request)?.is_empty() {
+            return Ok(divided);
+        }
+        let input = self.source.scene(request)?;
+        let mut objects: Vec<String> = Vec::new();
+        for instance in &input.instances {
+            if !objects.contains(&instance.layer) {
+                objects.push(instance.layer.clone());
+            }
+        }
+        let outputs = crate::service::outputs(&objects, &self.source.auxiliary_layers(request)?)?;
+        Ok(apart
+            .iter()
+            .map(|apart| apart.as_ref().and_then(|a| a.of(&outputs, objects.len(), &input.scene)).is_none())
+            .collect())
+    }
     /// Trace the scene once for every layer, or with `group` joined in one picture.
     fn trace(&mut self, request: &SceneRequest, tier: Tier, group: &[&str]) -> Result<usize, String> {
         // Another request's scene from an earlier frame was not checked.
@@ -1400,6 +1427,10 @@ impl Backend for Pass {
                 .source
                 .splat_layers(request)
                 .is_ok_and(|splats| !splats.iter().any(|s| layers.contains(&s.id.as_str())))
+    }
+    fn divided(&mut self, pictures: &[Vec<&str>], request: &SceneRequest, tier: Tier) -> Vec<bool> {
+        // What fails here is reported where the scene is drawn.
+        self.divided_pictures(pictures, request, tier).unwrap_or_else(|_| vec![false; pictures.len()])
     }
 }
 /// Freeze a document source onto the generic compositor seam.

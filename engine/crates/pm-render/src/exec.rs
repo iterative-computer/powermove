@@ -277,6 +277,16 @@ pub(crate) struct Exec<'a> {
     /// motion-blur sample drawing it ([`Exec::render_accumulation`]).
     pub comps: Vec<RenderedComp>,
     pub groups: Option<&'a mut crate::frame_prefix::GroupCache>,
+    /// Pictures of the levels being drawn that are ready before their turn
+    /// ([`Exec::expose_shares`]).
+    pub exposed: Vec<ExposedPicture>,
+}
+
+/// What `covered` draws from the one at this address on draw together.
+pub(crate) struct ExposedPicture {
+    pub first: usize,
+    pub covered: usize,
+    pub target: Target,
 }
 
 /// Painted items (mostly glyphs) whose geometry waits for its layers' draws
@@ -600,6 +610,12 @@ impl Exec<'_> {
                 crate::slices::Class::Draw,
             ) {
                 break;
+            }
+            let address = std::ptr::from_ref(draw) as usize;
+            if let Some(picture) = self.exposed.iter().find(|p| p.first == address) {
+                out.push(self.full_picture(draw, &picture.target));
+                idx += picture.covered;
+                continue;
             }
             // A stack of Studio layers where some have motion blur is exposed
             // as a whole, instead of rendering the scene for every layer.
@@ -1494,15 +1510,152 @@ impl Exec<'_> {
                     .any(|c| c.texture == t.texture)
             });
             held = kept;
-            for t in done {
-                // Kept for the next sample past the free budget, which
-                // would destroy a full-frame target as soon as it is given.
-                if self.recycle {
-                    self.pool.recycle(t);
-                } else {
-                    self.pool.give(t);
+            self.give_back(done);
+        }
+    }
+
+    /// Gives back what one sample took.
+    fn give_back(&mut self, done: Vec<Target>) {
+        for t in done {
+            // Kept for the next sample past the free budget, which
+            // would destroy a full-frame target as soon as it is given.
+            if self.recycle {
+                self.pool.recycle(t);
+            } else {
+                self.pool.give(t);
+            }
+        }
+    }
+
+    /// Where the Studio layers of a level cannot be one picture and some have
+    /// motion blur, exposes them together all the same, every moment traced
+    /// once, and keeps the part each has of it for its turn ([`Self::exposed`]).
+    /// The layers then hide one another as in one picture.
+    pub(crate) fn expose_shares(&mut self, encoder: &mut wgpu::CommandEncoder, plan: &CompPlan) {
+        if self.depth_id {
+            return;
+        }
+        let Some(shares) = crate::scene3d::exposure::shares(&plan.draws) else {
+            return;
+        };
+        let object = |draw: &Draw| match &draw.content {
+            Content::Texture { source: Source::Object3d(object), .. } => Some(object.clone()),
+            _ => None,
+        };
+        let Some(objects) = shares.moments[0].iter().map(object).collect::<Option<Vec<_>>>() else {
+            return;
+        };
+        let pictures: Vec<Vec<&str>> = shares
+            .pictures
+            .iter()
+            .map(|(_, _, held)| objects[held.clone()].iter().map(|o| o.layer.as_str()).collect())
+            .collect();
+        let Some(divided) =
+            self.scene3d.divided_studio_pictures(self.device, self.queue, &pictures, &objects[0].kind)
+        else {
+            return;
+        };
+        if !divided.contains(&true) {
+            return;
+        }
+        let shell = &shares.shell;
+        let full = (shell.width, shell.height);
+        let take = |exec: &mut Self| exec.pool.take_working(exec.device, full.0, full.1, exec.precision);
+        let mut parts: Vec<Option<Target>> = divided.iter().map(|d| d.then(|| take(self))).collect();
+        let reported = (self.failures.len(), self.unsupported.len());
+        for (moment, layers) in shares.moments.iter().enumerate() {
+            let mark = self.taken.len();
+            for ((_, _, held), part) in shares.pictures.iter().zip(&parts) {
+                if let Some(part) = part {
+                    self.render_draws(encoder, shell, &layers[held.clone()], None, part, PassBlend::Additive, moment == 0);
                 }
             }
+            let done = self.taken.drain(mark..).collect();
+            self.give_back(done);
+        }
+        // Each layer then reports for itself.
+        if reported != (self.failures.len(), self.unsupported.len()) {
+            self.failures.truncate(reported.0);
+            self.unsupported.truncate(reported.1);
+            for part in parts.into_iter().flatten() {
+                self.release(part);
+            }
+            return;
+        }
+        // From the top: each is hidden again by the parts above it.
+        let mut above: Option<Target> = None;
+        for at in (0..parts.len()).rev() {
+            let draws = shares.draws(&plan.draws, at);
+            let part = match (parts[at].take(), &above) {
+                (Some(part), _) => part,
+                (None, None) => continue,
+                (None, Some(_)) => {
+                    let whole = take(self);
+                    self.render_draws(encoder, shell, draws, None, &whole, PassBlend::Over, true);
+                    whole
+                }
+            };
+            let target = match &above {
+                None => part.clone(),
+                Some(above) => {
+                    let target = take(self);
+                    self.uncover(encoder, &part, above, &target, full);
+                    target
+                }
+            };
+            self.exposed.push(ExposedPicture {
+                first: std::ptr::from_ref(&draws[0]) as usize,
+                covered: draws.len(),
+                target,
+            });
+            if divided[at] {
+                let sum = match &above {
+                    Some(above) if at > 0 => {
+                        let sum = take(self);
+                        let added = [above, &part].map(|t| self.full_picture(&draws[0], t));
+                        self.draw_pass_with(encoder, shell, &added, None, &sum, true, PassBlend::Additive);
+                        sum
+                    }
+                    _ => part.clone(),
+                };
+                if let Some(old) = above.replace(sum) {
+                    self.release_unexposed(old);
+                }
+            }
+            if above.as_ref().is_none_or(|t| t.texture != part.texture) {
+                self.release_unexposed(part);
+            }
+        }
+        if let Some(above) = above {
+            self.release_unexposed(above);
+        }
+    }
+
+    fn release_unexposed(&mut self, target: Target) {
+        if self.exposed.iter().all(|p| p.target.texture != target.texture) {
+            self.release(target);
+        }
+    }
+
+    /// A target of the whole frame, drawn as `draw` is.
+    fn full_picture(&self, draw: &Draw, target: &Target) -> Resolved {
+        Resolved {
+            transient_source: self.pool.playback_retention(),
+            sample_bounds: None,
+            matrix: draw.matrix,
+            view: Some(target.view.clone()),
+            depth: None,
+            alpha: 1.0,
+            opaque: false,
+            solid: None,
+            from_fbo: true,
+            encoded: false,
+            scene: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            layer: draw.layer.clone(),
+            plane: None,
+            level2: None,
+            pyramid: None,
         }
     }
 

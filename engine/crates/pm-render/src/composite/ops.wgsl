@@ -341,3 +341,15 @@ fn fs_dof_value(in: VsOut) -> vec4<f32> {
 
 @fragment fn fs_dof(in: VsOut) -> @location(0) vec4<f32> { return fs_dof_value(in); }
 @fragment fn fs_dof_half(in: VsOut) -> @location(0) vec4<f32> { return pm_scene_half_color(fs_dof_value(in)); }
+
+// A layer seen for a part of the exposure (`ta`), behind others seen for the
+// rest (`tb`, added up). Drawn over it they hide that part of it again, so it
+// gets as much more light where they are.
+fn fs_uncover_value(in: VsOut) -> vec4<f32> {
+    let c = load_a(in.pos);
+    let left = max(1.0 - load_b(in.pos).a, c.a);
+    return select(vec4<f32>(0.0), c / left, left > 0.0);
+}
+
+@fragment fn fs_uncover(in: VsOut) -> @location(0) vec4<f32> { return fs_uncover_value(in); }
+@fragment fn fs_uncover_half(in: VsOut) -> @location(0) vec4<f32> { return pm_scene_half_color(fs_uncover_value(in)); }

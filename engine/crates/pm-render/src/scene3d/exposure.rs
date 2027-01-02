@@ -11,10 +11,12 @@
 //! motion blur stay where they are at the frame's own time
 //! ([`super::provider::Still`]).
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::Render3d;
 use super::provider::{SceneRequest, Still};
+use crate::composite::{LayerNode, Node};
 use crate::plan::{Background, CompPlan, Content, Draw, Source};
 
 /// A Studio layer drawn as it is over the full output at `alpha`.
@@ -161,6 +163,101 @@ pub(crate) fn expose(draws: &[Draw]) -> Option<(usize, Draw)> {
     ))
 }
 
+/// A level whose Studio layers are pictures of their own, as one exposure.
+pub(crate) struct Shares {
+    /// From the bottom: where the draws of each picture start and how many they
+    /// are, and which of a moment's draws it holds.
+    pub pictures: Vec<(usize, usize, Range<usize>)>,
+    /// Every layer at every moment, at its part of the exposure.
+    pub moments: Vec<Vec<Draw>>,
+    /// The plan they are of, without them.
+    pub shell: CompPlan,
+}
+
+impl Shares {
+    /// What draws a picture, out of its node if it has one.
+    pub fn draws<'d>(&self, draws: &'d [Draw], picture: usize) -> &'d [Draw] {
+        let (first, covered, _) = self.pictures[picture];
+        alone(&draws[first]).map_or(&draws[first..first + covered], std::slice::from_ref)
+    }
+}
+
+/// The one draw of a layer that has a target of its own.
+fn alone(draw: &Draw) -> Option<&Draw> {
+    match &draw.content {
+        Content::Composite(node) => match &**node {
+            Node::Layer(LayerNode { content, .. }) => content.first().filter(|_| content.len() == 1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An effect keeps the Studio layers of `draws` from being one picture, and
+/// some have motion blur: where a layer was seen for half of the exposure, the
+/// one behind it has the other half, and drawn over one another they lose light.
+/// `None` for every other level, and where a layer fades.
+pub(crate) fn shares(draws: &[Draw]) -> Option<Shares> {
+    fn traced(draw: &Draw) -> bool {
+        match &draw.content {
+            Content::Texture { source: Source::Object3d(object), .. } => matches!(object.kind, Render3d::Studio { .. }),
+            Content::Texture { source: Source::Accumulate(plan), .. } => plan.draws.first().is_some_and(traced),
+            _ => false,
+        }
+    }
+    let has_effects = |draw: &Draw| {
+        matches!(&draw.content, Content::Composite(node)
+            if matches!(&**node, Node::Layer(n) if n.effects.is_some() && n.content.iter().any(traced)))
+    };
+    if !draws.iter().any(has_effects) {
+        return None;
+    }
+    let mut layers = Vec::new();
+    let mut pictures: Vec<(usize, usize, Range<usize>)> = Vec::new();
+    let mut plain = false;
+    for (at, draw) in draws.iter().enumerate() {
+        let inner = alone(draw);
+        if !traced(inner.unwrap_or(draw)) {
+            plain = false;
+            continue;
+        }
+        layers.push(inner.unwrap_or(draw).clone());
+        match pictures.last_mut().filter(|_| plain && inner.is_none()) {
+            Some((_, covered, held)) => {
+                *covered += 1;
+                held.end += 1;
+            }
+            None => pictures.push((at, 1, layers.len() - 1..layers.len())),
+        }
+        plain = inner.is_none();
+    }
+    let (covered, exposed) = expose(&layers)?;
+    if covered < layers.len() || pictures.len() < 2 {
+        return None;
+    }
+    let Content::Texture { source: Source::Accumulate(plan), .. } = exposed.content else {
+        return None;
+    };
+    let share = 1.0 / plan.draws.len() as f64;
+    let moments = plan
+        .draws
+        .iter()
+        .map(|moment| match &moment.content {
+            Content::Texture { source: Source::Comp(stack), .. } => {
+                let mut draws = stack.draws.clone();
+                for draw in &mut draws {
+                    if let Content::Texture { alpha, .. } = &mut draw.content {
+                        *alpha = share;
+                    }
+                }
+                Some(draws)
+            }
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    Some(Shares { pictures, moments, shell: CompPlan { draws: Vec::new(), ..(*plan).clone() } })
+}
+
 /// The layers of an [`expose`]d draw, and what each of its samples renders.
 pub(crate) fn samples(draw: &Draw) -> Option<(Vec<&str>, Vec<&Render3d>)> {
     fn object(draw: &Draw) -> Option<&super::Object3dPlan> {
@@ -291,6 +388,76 @@ mod tests {
         assert_eq!(taken[0].still, None);
         let still = taken[1].still.as_ref().unwrap();
         assert_eq!((still.ticks, still.moving.as_slice()), (100, &["b".to_owned()][..]));
+    }
+
+    /// `content` in a target of its own, with an effect or without.
+    fn apart(content: Draw, effect: bool) -> Draw {
+        struct Nothing;
+        impl crate::composite::EffectPasses for Nothing {
+            fn key(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn record(
+                &self,
+                _: &mut crate::composite::effects::EffectContext<'_>,
+                _: crate::composite::effects::Covered<'_>,
+                _: Option<crate::composite::effects::Covered<'_>>,
+            ) -> Result<Option<pm_gpu::Target>, String> {
+                Ok(None)
+            }
+        }
+        let effects = effect.then(|| crate::composite::PreparedEffects {
+            padding: crate::composite::Padding::NONE,
+            backdrop: false,
+            passes: Arc::new(Nothing),
+        });
+        let node = LayerNode {
+            layer: content.layer.clone(),
+            content: vec![content],
+            masks: None,
+            effects,
+            matte: None,
+            blend: pm_protocol::color::BlendMode::Normal,
+            alpha: 1.,
+            transition: None,
+            dof: None,
+        };
+        Draw { layer: node.layer.clone(), matrix: FULL, content: Content::Composite(Box::new(Node::Layer(node))) }
+    }
+
+    #[test]
+    fn layers_an_effect_keeps_apart_are_exposed_together() {
+        let draws = [
+            layer("sky", 100, 1.),
+            layer("floor", 100, 1.),
+            apart(blur("ball", &[90, 110]), true),
+            layer("wall", 100, 1.),
+        ];
+        let shares = shares(&draws).unwrap();
+        assert_eq!(shares.pictures, [(0, 2, 0..2), (2, 1, 2..3), (3, 1, 3..4)]);
+        assert_eq!(shares.draws(&draws, 1)[0].layer, "ball");
+        assert!(matches!(shares.draws(&draws, 1)[0].content, Content::Texture { .. }));
+        assert_eq!(shares.moments.len(), 2);
+        for (moment, ticks) in shares.moments.iter().zip([90, 110]) {
+            assert_eq!(moment.iter().map(|d| d.layer.as_str()).collect::<Vec<_>>(), ["sky", "floor", "ball", "wall"]);
+            for draw in moment {
+                let Content::Texture { source: Source::Object3d(object), alpha, .. } = &draw.content else { unreachable!() };
+                let Render3d::Studio { request, .. } = &object.kind else { unreachable!() };
+                assert_eq!((*alpha, request.ticks), (0.5, ticks));
+                assert_eq!(request.still.as_ref().unwrap().ticks, 100);
+            }
+        }
+    }
+
+    #[test]
+    fn only_blur_beside_an_effect_needs_shares() {
+        let (ball, wall) = (|| blur("ball", &[90, 110]), || layer("wall", 100, 1.));
+        assert!(shares(&[ball(), wall()]).is_none());
+        assert!(shares(&[apart(ball(), false), wall()]).is_none());
+        assert!(shares(&[apart(layer("ball", 100, 1.), true), wall()]).is_none());
+        assert!(shares(&[apart(ball(), true)]).is_none());
+        assert!(shares(&[apart(ball(), true), layer("wall", 100, 0.5)]).is_none());
+        assert!(shares(&[ball(), apart(wall(), true)]).is_some());
     }
 
     #[test]

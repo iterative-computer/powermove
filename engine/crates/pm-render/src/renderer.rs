@@ -2790,6 +2790,7 @@ impl Renderer {
                 twins: crate::exec::comp_twins(&plan),
                 comps: Vec::new(),
                 groups: prefix.then_some(&mut self.groups),
+                exposed: Vec::new(),
             };
             // Generic renders flip GL rows into the caller's top-down target.
             // Standard snapshots draw directly into their readback target.

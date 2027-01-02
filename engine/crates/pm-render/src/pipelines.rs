@@ -936,10 +936,10 @@ mod tests {
         times.extend(pipelines.ops.path_masks.probe_all());
         times.extend(pipelines.resample.probe_all());
         times.extend(text.probe_all());
-        // 24 2D, 24 composite (8 ops, including 2.5D DOF), 6 resample draws
+        // 24 2D, 27 composite (9 ops, including 2.5D DOF), 6 resample draws
         // and nine mip writers (four batch sizes for each float format,
         // one for RGBA8), plus path masks and six text pipelines.
-        assert_eq!(times.len(), 82);
+        assert_eq!(times.len(), 85);
         assert_eq!(built(), times.len());
         for (name, duration) in times {
             eprintln!("lazy pipeline first use: {name}={duration:?}");

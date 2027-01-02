@@ -45,6 +45,8 @@ pub(crate) enum Op {
     EncodeFlip,
     /// 2.5D depth-of-field bokeh pass.
     Dof,
+    /// A share of an exposure as it is behind the shares drawn over it.
+    Uncover,
 }
 
 const FORMATS: [wgpu::TextureFormat; 3] = [
@@ -148,6 +150,7 @@ impl OpPipelines {
             Op::SceneOutput,
             Op::EncodeFlip,
             Op::Dof,
+            Op::Uncover,
         ] {
             let entry = match op {
                 Op::Layer => "fs_layer",
@@ -158,6 +161,7 @@ impl OpPipelines {
                 Op::DecodeSource => "fs_decode_source",
                 Op::EncodeFlip => "fs_encode_flip",
                 Op::Dof => "fs_dof",
+                Op::Uncover => "fs_uncover",
             };
             for format in FORMATS {
                 let device = device.clone();

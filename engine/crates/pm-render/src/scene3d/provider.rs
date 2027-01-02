@@ -139,6 +139,12 @@ pub trait Backend: Send {
     fn joins(&mut self, _layers: &[&str], _request: &SceneRequest, _tier: Tier) -> bool {
         false
     }
+    /// Which of `pictures`, each of these layers, are divided between them: a
+    /// pixel is in the one whose layer it shows. The others are whole, with what
+    /// lies behind another layer.
+    fn divided(&mut self, pictures: &[Vec<&str>], _request: &SceneRequest, _tier: Tier) -> Vec<bool> {
+        vec![true; pictures.len()]
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
@@ -327,6 +333,22 @@ impl Pass {
         };
         self.backend(device, queue, request)
             .is_ok_and(|backend| backend.joins(layers, request, tier))
+    }
+    /// See [`Backend::divided`]. `None` where the layers do not join.
+    #[allow(clippy::too_many_arguments)]
+    pub fn divided(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pictures: &[Vec<&str>],
+        request: &SceneRequest,
+        settings: Settings,
+        final_output: bool,
+        shutters: u32,
+    ) -> Option<Vec<bool>> {
+        let tier = self.tier(request, settings, final_output, shutters).ok()?;
+        let backend = self.backend(device, queue, request).ok()?;
+        backend.joins(&pictures.concat(), request, tier).then(|| backend.divided(pictures, request, tier))
     }
     /// The picture of an exposure of delivered output. See [`Backend::render_exposure`].
     #[allow(clippy::too_many_arguments)]

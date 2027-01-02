@@ -563,7 +563,7 @@ pub(crate) struct LayersApart {
 impl LayersApart {
     /// What the renderer is to leave out, or `None` where this is no picture of
     /// its own.
-    fn of(
+    pub(crate) fn of(
         &self,
         outputs: &[(String, u32, bool)],
         objects: usize,
@@ -574,6 +574,8 @@ impl LayersApart {
         let shared = scene.shadow_catcher || !scene.world.volumes.is_empty() || scene.world.atmosphere.density > 0.;
         if shared
             || objects > pm_studio::gpu::Apart::LAYERS
+            // The models and what is behind them come out of one picture.
+            || (outputs.len() == 2 && outputs[1].1 as usize == objects)
             || outputs.iter().all(|(id, ..)| shown(id))
             || !outputs.iter().any(|(id, ..)| shown(id))
         {
@@ -590,6 +592,28 @@ impl LayersApart {
         // Its sky would hide what lies under it.
         (apart.without_sky || apart.below == 0).then_some(apart)
     }
+}
+
+/// Every layer that has a picture: its id, its place among the `objects` with
+/// geometry or their number, and whether what is behind everything is its own.
+pub(crate) fn outputs(objects: &[String], auxiliary: &[crate::extract::AuxiliaryLayer]) -> Result<Vec<(String, u32, bool)>, String> {
+    let mut outputs: Vec<_> = objects
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.clone(), index as u32, false))
+        .collect();
+    let mut auxiliary_ids = std::collections::HashSet::new();
+    for layer in auxiliary {
+        if layer.id.is_empty() || !auxiliary_ids.insert(layer.id.clone()) {
+            return Err("Duplicate or empty Studio output layer".into());
+        }
+        // An empty procedural layer still owes the compositor a transparent
+        // answer. When it has geometry, its ordinary mask already owns it.
+        if let Some(output)=outputs.iter_mut().find(|(id,_,_)|*id==layer.id){output.2|=layer.include_void;continue;}
+        outputs.push((layer.id.clone(), objects.len() as u32, layer.include_void));
+    }
+    if outputs.iter().filter(|(_,_,void)|*void).count()>1{return Err("Studio backdrop has multiple output owners".into());}
+    Ok(outputs)
 }
 
 impl StudioService {
@@ -1089,28 +1113,10 @@ impl StudioService {
             (false, false)
         };
         let texture_epoch = self.texture_uploads + u64::from(textures_changed);
-        let mut outputs: Vec<_> = extracted
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(index, id)| (id.clone(), index as u32, false))
-            .collect();
-        let mut auxiliary_ids = std::collections::HashSet::new();
-        for layer in &auxiliary {
-            if layer.id.is_empty() || !auxiliary_ids.insert(layer.id.clone()) {
-                return Err("Duplicate or empty Studio output layer".into());
-            }
-            // An empty procedural layer still owes the compositor a transparent
-            // answer. When it has geometry, its ordinary mask already owns it.
-            if let Some(output)=outputs.iter_mut().find(|(id,_,_)|*id==layer.id){output.2|=layer.include_void;continue;}
-            outputs.push((layer.id.clone(), extracted.layers.len() as u32, layer.include_void));
-        }
-        if outputs.iter().filter(|(_,_,void)|*void).count()>1{return Err("Studio backdrop has multiple output owners".into());}
+        let mut outputs = outputs(&extracted.layers, &auxiliary)?;
         let apart = self.apart.as_ref()
             .filter(|_| instant_cycles && !strict_sampling && failures.is_empty()
                 && quality.is_some_and(|q| q.high || source.is_video_sequence()))
-            // The models and what is behind them come out of one picture.
-            .filter(|_| outputs.len() != 2 || outputs[1].1 as usize != extracted.layers.len())
             .and_then(|apart| {
                 let parts = apart.of(&outputs, extracted.layers.len(), &input.scene)?;
                 outputs.retain(|(id, ..)| apart.shown.contains(id));
