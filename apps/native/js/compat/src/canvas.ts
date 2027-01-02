@@ -311,6 +311,21 @@ export class RecorderCanvas {
     this.live();
     return this.host.read(this.surface, "toDataURL", [type, quality]);
   }
+  /** The picture as it is now; the callback gets its file later, or null when it has no pixels. */
+  toBlob(
+    callback: (blob: Blob | null) => void,
+    type?: string,
+    quality?: number,
+  ): void {
+    if (typeof callback !== "function")
+      throw new TypeError("toBlob: the callback is not a function");
+    const url = this.toDataURL(type, quality);
+    const file =
+      url === "data:,"
+        ? Promise.resolve(null)
+        : fetch(url).then((r) => r.blob());
+    void file.then(callback);
+  }
   private releasePins(): void {
     for (const version of this.pins) this.host.releaseVersion(version);
     this.pins = [];

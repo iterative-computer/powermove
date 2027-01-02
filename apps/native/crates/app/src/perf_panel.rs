@@ -141,12 +141,12 @@ fn sample(v: &mut Controller) -> PerformanceSample {
             .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Playing)
     });
     let mut metrics = BTreeMap::new();
-    let presented = status.as_ref().map_or(0, |s| s.presented);
+    let shown = status.as_ref().map_or(0, |s| v.frame_facts.shown(s));
     if playing {
         if let Some((at, before)) = v.perf.last {
             let seconds = now.duration_since(at).as_secs_f64();
             if seconds > 0. {
-                let rate = presented.saturating_sub(before) as f64 / seconds;
+                let rate = shown.saturating_sub(before) as f64 / seconds;
                 metrics.insert("frame_rate".into(), Metric::PerSecond(rate));
             }
         }
@@ -159,7 +159,7 @@ fn sample(v: &mut Controller) -> PerformanceSample {
             metrics.insert("frame_time".into(), Metric::Milliseconds(ms));
         }
     }
-    v.perf.last = Some((now, presented));
+    v.perf.last = Some((now, shown));
     for key in [
         "draw_calls",
         "effect_passes",

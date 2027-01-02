@@ -20,8 +20,11 @@
 # and ffprobe over the same libraries, for a video's picture, its filmstrip,
 # what an agent sees and hears of a file, and proxies (pm-proxy), which zimg
 # scales. They encode pictures, raw frames and PCM. zimg takes autoconf, automake
-# and libtool, which the app's image has. Both together add what the tests make
-# their clips with.
+# and libtool, which the app's image has. Both together add what the app's walk
+# makes its clips with.
+# PM_TESTS=1 gives the tests what the Mac's have: beside the libraries above,
+# an ffmpeg and ffprobe with everything FFmpeg itself has, to make their clips
+# and to compare with. They stand in the place of PM_PROGRAMS'. Never ship them.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,10 +37,11 @@ MEDIA_LOCK="$ENGINE/crates/pm-media/native/sources.lock"
 LINUX_LOCK="$HERE/sources.lock"
 OIDN=("oidn-$ARCH")
 [[ "$ARCH" == x86_64 ]] || OIDN+=("ispc-$ARCH")
+ZIMG="${PM_PROGRAMS:-}${PM_TESTS:-}"
 COMPONENTS="$ENGINE/third_party/ffmpeg/required-components.tsv"
 
 [[ "$(uname -s)" == Linux ]] || { echo "builds on Linux only" >&2; exit 1; }
-STAMP="$( { cat "$FFMPEG_LOCK" "$MEDIA_LOCK" "$LINUX_LOCK" "$COMPONENTS" "$HERE/openh264.c" "${BASH_SOURCE[0]}"; echo "$ARCH ${PM_LOSSLESS:-}${PM_PROGRAMS:+ programs}"; } | sha256sum | cut -d' ' -f1)"
+STAMP="$( { cat "$FFMPEG_LOCK" "$MEDIA_LOCK" "$LINUX_LOCK" "$COMPONENTS" "$HERE/openh264.c" "${BASH_SOURCE[0]}"; echo "$ARCH ${PM_LOSSLESS:-}${PM_PROGRAMS:+ programs}${PM_TESTS:+ tests}"; } | sha256sum | cut -d' ' -f1)"
 if [[ "$(cat "$OUT/stamp" 2>/dev/null)" == "$STAMP" ]]; then exit 0; fi
 
 rm -rf "$WORK/src" "$WORK/build" "$WORK/prefix" "$WORK/log" "$OUT"
@@ -189,6 +193,17 @@ build_ffmpeg() {
   make install
   readelf -d "$OUT/ffmpeg/lib/libavformat.so" | grep -qF '[$ORIGIN]' || { echo "the libraries don't look beside them" >&2; exit 1; }
 }
+build_ffmpeg_tests() {
+  cd "$WORK/src/ffmpeg"
+  make distclean
+  ./configure --prefix="$WORK/tests" --cc=clang --cxx=clang++ --enable-static --disable-shared \
+    --disable-autodetect --enable-pthreads --disable-ffplay --disable-doc --disable-debug --disable-network \
+    --disable-encoder=prores,prores_aw,prores_ks --disable-decoder=prores_raw \
+    --enable-zlib --enable-libvpx --enable-libopus --enable-libdav1d --enable-libzimg --pkg-config-flags=--static
+  make -j"$JOBS" ffmpeg ffprobe
+  mkdir -p "$OUT/ffmpeg/bin"
+  cp ffmpeg ffprobe "$OUT/ffmpeg/bin/"
+}
 # The processor's part, the one for NVIDIA cards where there is one, and TBB,
 # which both take from beside them.
 build_oidn() {
@@ -210,7 +225,7 @@ build_oidn() {
   cp -R "$from/include" "$OUT/oidn/"
 }
 
-for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo nv-codec-headers vulkan-headers openh264 ffmpeg ${PM_PROGRAMS:+zimg} "${OIDN[@]}"; do source_of "$name" & pids+=($!); done
+for name in zlib libvpx opus dav1d meson openexr imath libjpeg-turbo nv-codec-headers vulkan-headers openh264 ffmpeg ${ZIMG:+zimg} "${OIDN[@]}"; do source_of "$name" & pids+=($!); done
 for pid in "${pids[@]}"; do wait "$pid"; done
 
 # Ends at the first command that fails, which `build_x || …` would not.
@@ -220,12 +235,13 @@ build() {
 }
 # The small ones beside each other, then FFmpeg over them.
 pids=()
-for name in zlib libvpx opus dav1d openexr jpeg oidn openh264 ${PM_PROGRAMS:+zimg}; do
+for name in zlib libvpx opus dav1d openexr jpeg oidn openh264 ${ZIMG:+zimg}; do
   build "$name" &
   pids+=($!)
 done
 for pid in "${pids[@]}"; do wait "$pid"; done
 build ffmpeg
+[[ -z "${PM_TESTS:-}" ]] || build ffmpeg_tests
 
 M="$OUT/media"
 mkdir -p "$M/lib" "$M/include/openexr/Imath" "$M/include/turbojpeg"

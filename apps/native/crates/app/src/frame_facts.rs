@@ -24,9 +24,14 @@ pub(crate) struct FrameFacts {
     offline: RefCell<Option<((Publication, u64), usize)>>,
     /// When the open composition shows footage of the set: from, to.
     small: RefCell<Option<((Publication, Assets), Vec<(f64, f64)>)>>,
-    /// The preview rate measured while playing: since when, the frames
-    /// presented then, and the last second's rate.
+    /// The preview rate measured while playing: since when, the pictures
+    /// shown then, and the last second's rate.
     preview: RefCell<Option<(std::time::Instant, u64, Option<u32>)>>,
+    /// What a window that draws the viewer's pictures itself (not on a Mac)
+    /// has shown: the engine's count has those it passed over too.
+    pub drawn: std::cell::Cell<pm_engine_service::ShownMoments>,
+    /// Where the status line has room for the rate while playing.
+    pub rate_room: pm_shell::integration::LiveSlot,
 }
 
 impl FrameFacts {
@@ -58,22 +63,33 @@ impl FrameFacts {
         *kept = Some((state.registries.clone(), names.clone()));
         names
     }
+    /// The window has drawn the viewer's picture of `time`.
+    #[cfg(not(target_os = "macos"))]
+    pub fn drew(&self, time: pm_protocol::common::Ticks) {
+        let mut drawn = self.drawn.get();
+        drawn.show(time);
+        self.drawn.set(drawn);
+    }
+    /// How many pictures of a new moment the viewer has shown.
+    pub fn shown(&self, status: &pm_engine_service::ViewerStatus) -> u64 {
+        if cfg!(target_os = "macos") { status.moments.count } else { self.drawn.get().count }
+    }
     /// v1's playback state in the status line: "Playback paused", or while
-    /// playing the frames presented in the last second ("Preview 24 fps"),
-    /// "Measuring FPS…" until a second has passed. `presented` is the
-    /// viewer's count of frames it presented.
-    pub fn playback_state(&self, playing: bool, presented: u64, now: std::time::Instant) -> String {
+    /// playing the pictures shown in the last second ("Preview 24 fps"),
+    /// "Measuring FPS…" until a second has passed. `shown` is
+    /// [`Self::shown`].
+    pub fn playback_state(&self, playing: bool, shown: u64, now: std::time::Instant) -> String {
         let mut kept = self.preview.borrow_mut();
         if !playing {
             *kept = None;
             return "Playback paused".into();
         }
-        let (since, at, rate) = kept.get_or_insert((now, presented, None));
+        let (since, at, rate) = kept.get_or_insert((now, shown, None));
         let elapsed = now.saturating_duration_since(*since);
         if elapsed >= std::time::Duration::from_secs(1) {
-            let frames = presented.saturating_sub(*at) as f64;
+            let frames = shown.saturating_sub(*at) as f64;
             *rate = Some((frames / elapsed.as_secs_f64()).round() as u32);
-            (*since, *at) = (now, presented);
+            (*since, *at) = (now, shown);
         }
         match rate {
             Some(fps) if *fps > 0 => format!("Preview {fps} fps"),
@@ -188,8 +204,8 @@ mod tests {
         let desk = crate::parity_tests::Desk::new(project);
         assert_eq!(crate::rows::keyframe_count(&desk.published().snapshot), 4);
     }
-    /// v1's playback state: paused says so; playing measures the frames
-    /// presented over a second.
+    /// v1's playback state: paused says so; playing measures the pictures
+    /// shown over a second.
     #[test]
     fn the_status_line_says_whether_playback_runs_and_how_fast() {
         let facts = FrameFacts::default();

@@ -8,6 +8,17 @@ use std::{cell::RefCell, rc::Rc};
 /// Ids and names, shared: a list the shell keeps per frame and compares.
 pub type Names = std::sync::Arc<[(String, String)]>;
 
+/// Room in the status line for a text that changes while the project plays,
+/// and how it is written there. The app writes it over the window, as it does
+/// the time, so that no frame of the window is drawn for it.
+pub struct LiveText {
+    pub bounds: gpui::Bounds<gpui::Pixels>,
+    pub style: gpui::TextStyle,
+    pub size: gpui::Pixels,
+}
+/// The room as the status line was last drawn, if it has any.
+pub type LiveSlot = Rc<RefCell<Option<LiveText>>>;
+
 /// A trailing action button contributed to a panel header by a v4 extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PanelHeaderButton {
@@ -215,6 +226,11 @@ pub trait Integration {
     /// Format facts on the status line's trailing side (`1920×1080 · 30 fps`).
     fn status_trailing(&self, _cx: &App) -> String {
         String::new()
+    }
+    /// What [`Self::status_trailing`] begins with that the app writes itself,
+    /// into the room left for it.
+    fn status_live(&self, _cx: &App) -> Option<(String, LiveSlot)> {
+        None
     }
     /// A problem the person can press to see (`2 files offline`), in
     /// `danger` before the format facts; empty for none.

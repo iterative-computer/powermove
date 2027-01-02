@@ -24,9 +24,7 @@ define_class!(
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         unsafe fn policy(&self,_web:&WKWebView,action:&WKNavigationAction,done:&DynBlock<dyn Fn(WKNavigationActionPolicy)>){
             let url=unsafe{action.request()}.URL().and_then(|u|u.absoluteString()).map(|s|s.to_string()).unwrap_or_default();
-            // Only the document it was given, once; fragment links stay in it.
-            let first=!self.ivars().replace(true);
-            let allow=url=="about:blank" && first || url.starts_with("about:blank#");
+            let allow=super::allowed(&url,!self.ivars().replace(true));
             done.call((if allow{WKNavigationActionPolicy::Allow}else{WKNavigationActionPolicy::Cancel},));
         }
     }
@@ -121,7 +119,8 @@ pub fn show(
             &NSString::from_str("developerExtrasEnabled"),
         );
     }
-    let size = NSSize::new(720., height.clamp(160., 900.));
+    let (width, height) = super::size(height);
+    let size = NSSize::new(width, height);
     let web = unsafe {
         WKWebView::initWithFrame_configuration(
             WKWebView::alloc(mtm),
@@ -151,7 +150,7 @@ pub fn show(
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(title));
-    window.setContentMinSize(NSSize::new(320., 160.));
+    window.setContentMinSize(NSSize::new(super::SMALLEST.0, super::SMALLEST.1));
     window.setContentView(Some(&web));
     match parent {
         Some(parent) => {

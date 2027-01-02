@@ -1034,6 +1034,15 @@ impl Backend {
         let sequence = link.sequence();
         if let Some(rows) = snapshot["rows"]["items"].as_array_mut() {
             crate::agent_media::decorate(link, active, rows, &reply_home());
+            if link.visuals_as_text.load(std::sync::atomic::Ordering::Acquire) {
+                let replies = rows
+                    .iter_mut()
+                    .filter_map(|row| row["value"].get_mut("visualReplies")?.as_array_mut());
+                for reply in replies.flatten() {
+                    let html = reply["html"].as_str().unwrap_or_default();
+                    reply["text"] = json!(pm_agents::visual::text(html));
+                }
+            }
         }
         // A step's media or layer, by its name in this project (v1 settles
         // "Sampling interview.mov…"): the row says what it worked on.

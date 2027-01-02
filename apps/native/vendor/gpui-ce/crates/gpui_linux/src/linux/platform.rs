@@ -416,10 +416,10 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         #[cfg(any(feature = "wayland", feature = "x11"))]
         self.foreground_executor()
             .spawn(async move {
-                let title = if options.directories {
-                    "Open Folder"
-                } else {
-                    "Open File"
+                let title = match &options.title {
+                    Some(title) => title.as_str(),
+                    None if options.directories => "Open Folder",
+                    None => "Open File",
                 };
 
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()

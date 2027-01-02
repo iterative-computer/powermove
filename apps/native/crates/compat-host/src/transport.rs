@@ -123,8 +123,8 @@ impl Channel {
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn csp(nonce: &str, trust: &Trust) -> String {
-    // Rendering assets retain the manifest's network permission. JS fetch and
-    // WebSocket live in V8 and are permission-enforced by the kernel; this page
+    // Rendering assets retain the manifest's network permission. JS fetch
+    // lives in V8 and is permission-enforced by the kernel; this page
     // may connect only to its authenticated host channel and local data/blobs.
     let remote = match trust {
         Trust::Trusted => " http: https:",

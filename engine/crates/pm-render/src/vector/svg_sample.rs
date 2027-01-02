@@ -395,14 +395,15 @@ mod tests {
                 .unwrap()
                 .key
         };
-        let base = key((1, 1), Affine::scale(2.1), window);
+        let base = key((1, 1, (0, 0)), Affine::scale(2.1), window);
         let moved = Affine::translate((31.25, 19.5)) * Affine::rotate(0.4) * Affine::scale(2.1);
-        assert_eq!(base, key((1, 1), moved, window));
+        assert_eq!(base, key((1, 1, (0, 0)), moved, window));
         // Within one √2 bucket the raster is shared; beyond it, repainted.
-        assert_eq!(base, key((1, 1), Affine::scale(2.6), window));
-        assert_ne!(base, key((1, 1), Affine::scale(3.0), window));
-        assert_ne!(base, key((2, 1), Affine::scale(2.1), window));
-        assert_ne!(base, key((1, 1), moved, [2.0, 1.0, 7.5, 9.0]));
+        assert_eq!(base, key((1, 1, (0, 0)), Affine::scale(2.6), window));
+        assert_ne!(base, key((1, 1, (0, 0)), Affine::scale(3.0), window));
+        assert_ne!(base, key((2, 1, (0, 0)), Affine::scale(2.1), window));
+        assert_ne!(base, key((1, 1, (0, 1)), Affine::scale(2.1), window));
+        assert_ne!(base, key((1, 1, (0, 0)), moved, [2.0, 1.0, 7.5, 9.0]));
     }
 
     #[test]
@@ -413,7 +414,7 @@ mod tests {
             plan_with_clip(
                 &doc,
                 std::path::Path::new("large.svg"),
-                (1, 1),
+                (1, 1, (0, 0)),
                 t,
                 &corners(t, [0.0, 0.0, 10.0, 10.0]),
                 &wgpu::Limits::default(),
@@ -434,7 +435,7 @@ mod tests {
         let plan = plan_with_clip(
             doc,
             std::path::Path::new("playback.svg"),
-            (1, 1),
+            (1, 1, (0, 0)),
             transform,
             &clip,
             &gpu.device.limits(),

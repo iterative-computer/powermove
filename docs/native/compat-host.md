@@ -85,8 +85,8 @@ Store rendering documents are loaded with an opaque origin, checked at startup.
 They cannot access origin storage. CSP permits only the nonce-bearing bundled
 applier to execute. Network permission is derived from the host-owned manifest:
 rendered images/styles/fonts/media may use HTTPS only when `network` is granted;
-ungranted Store views remain local data/blob only. JS fetch/WebSocket live in
-V8 and use permission-enforced kernel calls; page connect-src allows only the
+ungranted Store views remain local data/blob only. JS fetch lives in
+V8 and uses permission-enforced kernel calls; page connect-src allows only the
 host scheme and local data/blob. Every external/file/data document navigation,
 iframe, download, file upload, browser media/motion permission and JavaScript
 alert/confirm is blocked. A revision or grant change must retire the rendering

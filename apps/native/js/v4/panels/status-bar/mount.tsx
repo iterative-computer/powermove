@@ -19,6 +19,7 @@ export type StatusState = {
   offline?: string;
   protectedOffline?: boolean;
   dimensions?: string;
+  rate?: string | null;
   workspace?: string;
   items: Item[];
   leadingMount?: { mode: "replace" | "append" | "prepend"; component: unknown };
@@ -57,6 +58,11 @@ const compactButton = {
 const quiet = {
   color: token("colors.muted"),
   fontSize: token("typography.minimum"),
+};
+const facts = {
+  ...quiet,
+  fontVariantNumeric: "tabular-nums",
+  flexShrink: 0,
 };
 function Label({
   children,
@@ -201,15 +207,23 @@ export function StatusBar({
               </button>
             )}
             {state.dimensions && (
-              <text
+              <div
                 style={{
-                  ...quiet,
-                  fontVariantNumeric: "tabular-nums",
+                  display: "flex",
+                  flexDirection: "row",
                   flexShrink: 0,
                 }}
               >
-                {state.dimensions}
-              </text>
+                {/* The app writes the rate here itself while playing. */}
+                {state.rate && (
+                  <text id="status-rate" style={facts}>
+                    {state.rate}
+                  </text>
+                )}
+                <text style={facts}>
+                  {state.dimensions.slice(state.rate?.length ?? 0)}
+                </text>
+              </div>
             )}
             {state.workspace && (
               <button
