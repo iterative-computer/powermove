@@ -341,6 +341,165 @@ fn reparenting_keeps_the_world_position() {
 }
 
 #[test]
+fn linking_preserves_the_target_and_follows_its_animation() {
+    for (source, kind, target_3d) in [
+        ("model", "null", false),
+        ("model", "shape", false),
+        ("model", "null", true),
+        ("box", "shape", false),
+        ("box", "shape", true),
+    ] {
+        let mut s = store_with(|project| {
+            let top = &mut project
+                .as_object_mut()
+                .unwrap()
+                .get_mut("layers")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()[0];
+            let target = top.as_object_mut().unwrap();
+            target.insert("type", kind.into());
+            target.insert("threeD", target_3d.into());
+            let p = target.get_mut("p").unwrap().as_object_mut().unwrap();
+            p.insert(
+                "position.x",
+                parse(r#"{"v":65,"kf":[{"i":"a","t":0,"v":65},{"i":"b","t":4,"v":105}]}"#).unwrap(),
+            );
+            // Dormant Z must not start affecting projection when a 2D target gains a child.
+            p.insert("position.z", parse(r#"{"v":30}"#).unwrap());
+            p.insert("anchor.x", parse(r#"{"v":12}"#).unwrap());
+            p.insert("rotation", parse(r#"{"v":30}"#).unwrap());
+        });
+        if source == "model" {
+            run(&mut s, pm_kernel::Scene3dCommand::Apply {
+                comp: None,
+                args: parse(r#"{"operation":"add_object","id":"model","object":{"source":{"primitive":"box"},"p":{"x":3,"y":4,"z":5}}}"#).unwrap(),
+                selection: vec![],
+                time: 0.,
+                autokey: false,
+            });
+        }
+        let target_pose = |s: &mut DocumentStore| {
+            [2., 4.].map(|t| s.queries().plane_matrix(None, "top", t, false).unwrap())
+        };
+        let source_pose = |s: &mut DocumentStore, t| {
+            if source == "model" {
+                pm_kernel::commands::scene3d::resolve_scene(&s.snapshot(), None, t)
+                    .unwrap()
+                    .model_worlds[source]
+            } else {
+                pm_eval::space3d::lift(&s.queries().world_matrix(None, source, t).unwrap())
+            }
+        };
+        let target = layer(&s, "top");
+        let projected = target_pose(&mut s);
+        let original = layer(&s, source);
+        let world = source_pose(&mut s, 2.);
+        run(
+            &mut s,
+            patch(
+                source,
+                LayerPatch {
+                    parent: Some(ParentChange {
+                        parent: Some("top".into()),
+                        time: 2.,
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        let check_target = |s: &mut DocumentStore| {
+            let linked = layer(s, "top");
+            assert_eq!(linked.get("threeD"), target.get("threeD"));
+            assert_eq!(
+                target_pose(s),
+                projected,
+                "{source} -> {kind} (3D={target_3d})"
+            );
+            assert_eq!(linked, target);
+        };
+        let check_link = |s: &mut DocumentStore| {
+            check_target(s);
+            assert_eq!(get(&layer(s, source), &["parent"]).as_str(), Some("top"));
+            for (actual, expected) in source_pose(s, 2.).into_iter().zip(world) {
+                close(actual, expected);
+            }
+            // The target's 20 pixels, in the units the source is placed in.
+            let units = if source == "model" {
+                pm_eval::space3d::scene_units_per_pixel(100.)
+            } else {
+                1.
+            };
+            close(source_pose(s, 4.)[12], world[12] + 20. * units);
+        };
+        check_link(&mut s);
+        s.undo().unwrap();
+        check_target(&mut s);
+        assert_eq!(layer(&s, source), original);
+        s.redo().unwrap();
+        check_link(&mut s);
+    }
+}
+
+#[test]
+fn linking_a_keyframed_3d_layer_to_a_2d_one_between_keys_does_not_move_it() {
+    let keys = |a: f64, b: f64| {
+        parse(&format!(
+            r#"{{"v":{a},"kf":[{{"i":"a","t":0,"v":{a}}},{{"i":"b","t":4,"v":{b}}}]}}"#
+        ))
+        .unwrap()
+    };
+    let mut s = store_with(|project| {
+        for l in project
+            .as_object_mut()
+            .unwrap()
+            .get_mut("layers")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+        {
+            let source = l.get("id").and_then(Value::as_str) == Some("box");
+            let l = l.as_object_mut().unwrap();
+            if source {
+                l.insert("threeD", true.into());
+            }
+            let p = l.get_mut("p").unwrap().as_object_mut().unwrap();
+            if source {
+                p.insert("position.x", keys(20., 90.));
+                p.insert("position.z", keys(-30., 50.));
+                p.insert("rotation.y", keys(0., 80.));
+            } else {
+                p.insert("position.x", keys(65., 105.));
+                p.insert("rotation", keys(10., 70.));
+            }
+        }
+    });
+    let target = layer(&s, "top");
+    let plane = |s: &mut DocumentStore, t| s.queries().plane_matrix(None, "box", t, false).unwrap();
+    let (at, before, later) = (1.3, plane(&mut s, 1.3), plane(&mut s, 3.));
+    let parent = Some(ParentChange {
+        parent: Some("top".into()),
+        time: at,
+    });
+    run(
+        &mut s,
+        patch(
+            "box",
+            LayerPatch {
+                parent,
+                ..Default::default()
+            },
+        ),
+    );
+    assert_eq!(layer(&s, "top"), target);
+    for (a, b) in plane(&mut s, at).into_iter().zip(before) {
+        assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+    }
+    // It follows the turning target from there.
+    assert!((plane(&mut s, 3.)[1] - later[1]).abs() > 1e-3);
+}
+
+#[test]
 fn track_mattes_refuse_cycles_and_default_to_alpha() {
     let mut s = store();
     run(

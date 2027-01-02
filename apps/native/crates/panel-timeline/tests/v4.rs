@@ -41,9 +41,16 @@ fn client() -> (KernelActor, TimelineClient) {
     (actor, client)
 }
 fn dispatch(c: &mut TimelineClient, value: Value) -> Result<Vec<HostEffect>, v4::Error> {
+    dispatch_at(c, value, 0.)
+}
+fn dispatch_at(
+    c: &mut TimelineClient,
+    value: Value,
+    time: f64,
+) -> Result<Vec<HostEffect>, v4::Error> {
     let facts = PropertyFacts::default();
     let context = v4::Context {
-        time: 0.,
+        time,
         expected_document: c.model.index.doc_id,
         expected_revision: c.model.index.revision,
         millis: 100,
@@ -880,6 +887,106 @@ fn native_graph_drag_and_easing_keep_ids_and_opaque_metadata_through_undo() {
         Some(10.)
     );
     assert_eq!(c.model.index.key("original").unwrap().2.time, 0.125);
+}
+
+#[test]
+fn enabling_3d_on_linked_text_keeps_glyph_axes_at_the_playhead() {
+    // The shot starts in front of the text and finishes looking at its back,
+    // with the camera upside down. Both labels share a moving null.
+    let text = |name: &str, x: f64, scale: f64, angle: f64| {
+        json!({
+            "id":name,"name":name,"type":"text","parent":"rig","from":0,"dur":6,"on":true,
+            "d":{"text":name},"p":{"anchor.x":{"v":50},"anchor.y":{"v":20},
+            "position.x":{"v":x},"position.y":{"v":0},"scale.x":{"v":scale},
+            "scale.y":{"v":100},"rotation":{"v":angle},"skew":{"v":0},"opacity":{"v":100}}
+        })
+    };
+    let mut turned = text("turned", 0., 100., 0.);
+    turned["p"]["rotation.x"] = json!({"v":180});
+    let value = json!({"id":"P","compId":"C","w":1920,"h":1080,"fps":30,"dur":6,"layers":[
+        text("left",-400.,100.,0.), text("right",400.,-100.,25.), turned,
+        {"id":"rig","type":"null","threeD":true,"on":true,"from":0,"dur":6,"p":{
+            "position.x":{"v":960,"kf":[{"t":2,"v":960,"i":"a"},{"t":4,"v":1020,"i":"b"}]},
+            "position.y":{"v":540},"anchor.x":{"v":0},"anchor.y":{"v":0},"scale.x":{"v":100},
+            "scale.y":{"v":100},"rotation":{"v":0},"skew":{"v":0}}},
+        {"id":"camera","type":"extension","threeD":true,"on":true,"from":0,"dur":6,
+         "d":{"definition":"powermove.3d.camera","data":{"camera":{"projection":"perspective","autoOrient":"off","p":{}}}},
+         "p":{"position.z":{"v":6,"kf":[{"t":0,"v":6,"i":"z0"},{"t":2,"v":-6,"i":"z1"}]},
+              "rotation.x":{"v":0,"kf":[{"t":0,"v":0,"i":"r0"},{"t":2,"v":180,"i":"r1"}]}}}
+    ]});
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    block_on(kernel.open(
+        "P",
+        OpenSource::Untitled(parse(&value.to_string()).unwrap()),
+    ))
+    .unwrap()
+    .unwrap();
+    let mut c = TimelineClient::new(kernel.clone(), "P", Caller::native()).unwrap();
+    for (name, shift) in [("left", false), ("right", true)] {
+        dispatch(
+            &mut c,
+            json!({"type":"selectRow","id":id(name),"modifiers":{"shiftKey":shift}}),
+        )
+        .unwrap();
+    }
+    let record = |name| {
+        let published = kernel.published("P").unwrap();
+        let root = published.snapshot.root().unwrap();
+        let loc = pm_kernel::model::find_layer(root, name).unwrap();
+        pm_kernel::model::layer_at(root, &loc).unwrap().to_value()
+    };
+    let plane = |name, time| {
+        pm_kernel::QueryMirror::new(&kernel.published("P").unwrap())
+            .queries()
+            .plane_matrix(None, name, time, false)
+            .unwrap()
+    };
+    let axes = |name| {
+        let m = plane(name, 2.);
+        let point = |x, y| pm_eval::space3d::project_point(&m, x, y);
+        let (x, y) = point(50., 20.);
+        [point(100., 20.), point(50., 40.)].map(|(u, v)| {
+            let length = (u - x).hypot(v - y);
+            [(u - x) / length, (v - y) / length]
+        })
+    };
+    let names = ["left", "right"];
+    let before = names.map(axes);
+    let rig = record("rig");
+    for enabled in [true, false, true] {
+        dispatch_at(
+            &mut c,
+            json!({"type":"switch","id":id("left"),"name":"threeD"}),
+            2.,
+        )
+        .unwrap();
+        assert_eq!(record("rig"), rig);
+        for (name, expected) in names.into_iter().zip(before) {
+            let layer = record(name);
+            assert_eq!(layer.get("threeD"), Some(&enabled.into()));
+            assert_eq!(layer.get("parent"), Some(&"rig".into()));
+            let actual = axes(name);
+            for (a, b) in actual
+                .into_iter()
+                .flatten()
+                .zip(expected.into_iter().flatten())
+            {
+                assert!((a - b).abs() < 1e-6, "{name}: {actual:?} vs {expected:?}");
+            }
+            let x = |time| pm_eval::space3d::project_point(&plane(name, time), 50., 20.).0;
+            assert!(x(4.) > x(2.));
+        }
+    }
+    // An authored half turn must still flip a label in the front view.
+    dispatch(
+        &mut c,
+        json!({"type":"switch","id":id("turned"),"name":"threeD"}),
+    )
+    .unwrap();
+    let m = plane("turned", 0.);
+    let y = |v| pm_eval::space3d::project_point(&m, 50., v).1;
+    assert!(y(40.) < y(20.));
 }
 
 #[test]

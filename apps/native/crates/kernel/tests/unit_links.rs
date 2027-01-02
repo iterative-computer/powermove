@@ -298,7 +298,7 @@ fn a_3d_null_carries_a_flat_layer_as_far_as_a_model() {
 }
 
 #[test]
-fn a_null_nobody_placed_still_becomes_a_3d_null() {
+fn linking_an_object_leaves_an_unplaced_null_as_it_was() {
     for origin in [false, true] {
         let mut s = store();
         layer_add(&mut s, "rig", "null");
@@ -308,13 +308,14 @@ fn a_null_nobody_placed_still_becomes_a_3d_null() {
             }
         }
         cube(&mut s);
-        let object = world(&mut s, "cube");
+        let (rig, object) = (layer(&s, "rig"), world(&mut s, "cube"));
         link(&mut s, "cube", Some("rig"));
         same(&world(&mut s, "cube"), &object);
-        let rig = layer(&s, "rig");
-        assert_eq!(rig["d"]["studio3d"], true);
-        assert_eq!(rig["p"]["position.x"]["v"], 0.);
-        assert!(layer(&s, "cube").get("parentSpace").is_none());
+        assert_eq!(layer(&s, "rig"), rig);
+        assert_eq!(layer(&s, "cube")["parentSpace"], "pixels");
+        nudge(&mut s, "rig", "position.x", 60.);
+        let after = world(&mut s, "cube");
+        assert!((after[12] - object[12] - 60. * scene_units_per_pixel(H)).abs() < 1e-9);
     }
 }
 
@@ -398,7 +399,10 @@ fn saved_links_keep_their_look_until_relinked() {
     let mut p: Value = from_model(&s.snapshot().root().unwrap().to_value()).unwrap();
     for l in p["comps"]["C"]["layers"].as_array_mut().unwrap() {
         match l["id"].as_str().unwrap() {
-            "rig" => l["d"]["studio3d"] = json!(true),
+            "rig" => {
+                l["threeD"] = json!(true);
+                l["d"]["studio3d"] = json!(true);
+            }
             "cube" => {
                 l.as_object_mut().unwrap().remove("parentSpace");
                 l["p"]["position.x"]["v"] = json!(-260.);

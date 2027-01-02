@@ -9084,7 +9084,7 @@ fn a_composition_without_a_background_shows_black_in_properties() {
 }
 
 #[test]
-fn parenting_studio_3d_layer_to_null_promotes_it_to_3d_null_at_origin() {
+fn linking_a_studio_cube_keeps_the_default_2d_null_unchanged() {
     let actor = actor();
     let kernel = actor.handle();
     let published = kernel.published("synthetic").unwrap();
@@ -9142,6 +9142,12 @@ fn parenting_studio_3d_layer_to_null_promotes_it_to_3d_null_at_origin() {
         .wait()
         .unwrap()
         .unwrap();
+    let before = pm_panel_inspector::Inspector::new(
+        kernel.published("synthetic").unwrap(),
+        Default::default(),
+    )
+    .layer("rig-null")
+    .unwrap();
     kernel
         .call(
             "synthetic",
@@ -9170,44 +9176,6 @@ fn parenting_studio_3d_layer_to_null_promotes_it_to_3d_null_at_origin() {
         .wait()
         .unwrap()
         .unwrap();
-    let after = kernel.published("synthetic").unwrap();
-    let root = after.snapshot.root().unwrap();
-    let comp = pm_kernel::model::comp_node(root, after.snapshot.open_comp().as_deref()).unwrap();
-    let layers = match comp.get("layers").unwrap().kind() {
-        pm_model::NodeKind::Array(a) => a,
-        _ => panic!("layers array"),
-    };
-    let null = layers
-        .iter()
-        .find(|l| {
-            l.get("id")
-                .and_then(|n| n.to_value().as_str().map(str::to_owned))
-                .as_deref()
-                == Some("rig-null")
-        })
-        .unwrap();
-    assert_eq!(
-        null.get("threeD").map(pm_model::Node::to_value),
-        Some(pm_model::Value::Bool(true))
-    );
-    assert_eq!(
-        null.get("d")
-            .and_then(|d| d.get("studio3d"))
-            .map(pm_model::Node::to_value),
-        Some(pm_model::Value::Bool(true))
-    );
-    let ch = |n: &pm_model::Node, k: &str| {
-        n.get("p")
-            .and_then(|p| p.get(k))
-            .and_then(|c| c.get("v"))
-            .and_then(|v| v.to_value().as_f64())
-            .unwrap()
-    };
-    assert_eq!(ch(null, "position.x"), 0.0);
-    assert_eq!(ch(null, "position.y"), 0.0);
-    assert_eq!(ch(null, "position.z"), 0.0);
-    assert_eq!(ch(null, "anchor.x"), 0.0);
-    assert_eq!(ch(null, "anchor.y"), 0.0);
     select_layer(&kernel, "rig-null");
     let mut model = pm_panel_inspector::Inspector::new(
         kernel.published("synthetic").unwrap(),
@@ -9215,8 +9183,16 @@ fn parenting_studio_3d_layer_to_null_promotes_it_to_3d_null_at_origin() {
     );
     let mut presenter = properties::Properties::default();
     let proj = presenter.snapshot(&mut model, 0., false).unwrap();
-    assert_eq!(proj["target"]["first"]["studio"], true);
-    assert_eq!(proj["target"]["first"]["typeLabel"], "3D Null");
+    assert_eq!(model.layer("rig-null").unwrap(), before);
+    assert_eq!(
+        model
+            .layer(&cube_id)
+            .unwrap()
+            .get("parent")
+            .and_then(pm_model::Value::as_str),
+        Some("rig-null")
+    );
+    assert_eq!(proj["target"]["first"]["typeLabel"], "Null");
     actor.shutdown();
 }
 
