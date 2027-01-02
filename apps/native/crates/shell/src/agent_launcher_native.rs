@@ -55,7 +55,8 @@ define_class!(
         /// height, square), not its image's size.
         #[unsafe(method(intrinsicContentSize))]
         fn intrinsic_size(&self) -> NSSize {
-            let flat = self.ivars().control_style.borrow().as_ref().map(|style| {
+            let flat = self.ivars().control_style.borrow().as_ref()
+                .filter(|style| !style.material.is_glass()).map(|style| {
                 let tokens = self.ivars().tokens.borrow();
                 f64::from(style.height.unwrap_or(tokens.metrics.control)).round().max(26.)
             });
@@ -66,7 +67,7 @@ define_class!(
         }
         #[unsafe(method(alignmentRectInsets))]
         fn alignment_insets(&self) -> objc2_foundation::NSEdgeInsets {
-            if self.ivars().control_style.borrow().is_some() {
+            if self.ivars().control_style.borrow().as_ref().is_some_and(|s| !s.material.is_glass()) {
                 objc2_foundation::NSEdgeInsets { top: 0., left: 0., bottom: 0., right: 0. }
             } else {
                 unsafe { msg_send![super(self), alignmentRectInsets] }
@@ -168,10 +169,9 @@ impl AgentButton {
             self.paint();
         }
     }
-    /// Applies or clears a flat/square developer control style override on the Agent button.
+    /// Restore the native bezel when the workspace clears its override.
     pub(super) fn apply_control_style(&self, resolved: &pm_design::ResolvedControlStyle) {
-        let next = resolved
-            .wants_flat_native_replacement()
+        let next = (resolved.material.is_glass() || resolved.wants_flat_native_replacement())
             .then(|| resolved.clone());
         if *self.ivars().control_style.borrow() == next {
             return;
@@ -186,9 +186,18 @@ impl AgentButton {
     fn paint_control_style(&self) {
         let style = self.ivars().control_style.borrow().clone();
         let tokens = self.ivars().tokens.borrow().clone();
-        let Some(style) = style else {
+        let glass = style.as_ref().is_some_and(|s| s.material.is_glass());
+        let tint = style.as_ref().filter(|_| glass).and_then(|s| {
+            s.glass_tint.or(s.fill).map(|rgb| native_color_alpha(rgb, f64::from(s.glass_opacity.unwrap_or(1.))))
+        });
+        self.setBezelColor(tint.as_deref());
+        let Some(style) = style.filter(|_| !glass) else {
             self.setBordered(true);
-            self.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+            self.setBezelStyle(if glass {
+                NSBezelStyle::Glass
+            } else {
+                NSBezelStyle::AccessoryBarAction
+            });
             self.setContentTintColor(None);
             self.setAlphaValue(1.0);
             clear_flat_layer(self);

@@ -875,8 +875,9 @@ fn run_app() -> Result<()> {
         #[cfg(not(target_os = "macos"))]
         sheets::install(cx);
         // Projects open as tabs or in windows of their own, by the setting,
-        // before any window is restored. The setting is there only now that
-        // the library is open.
+        // before any window is restored. The setting is there only once the
+        // library is open: read sooner, it says windows, and a restart brings
+        // back one tab alone.
         let settings = settings.clone();
         let library = library.clone();
         let finish: pm_shell::Finish = Rc::new(move |cx| {

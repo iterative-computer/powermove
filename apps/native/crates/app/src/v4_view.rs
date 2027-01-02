@@ -1688,6 +1688,20 @@ impl SurfaceView {
             self.wheel_finish(false, cx);
             self.restart(cx);
         }
+        if compiled.publication.panel == "agent" {
+            // The picker closes before the selected thread arrives. Refresh
+            // retained mod chrome with the new conversation on that frame.
+            fn thread<'a>(publication: &'a Publication, prepared: &Prepared) -> Option<&'a str> {
+                let id = *prepared.semantics.get("agent-composer-text")?;
+                let composer = publication.surface.node(id)?;
+                composer.props.get("metadata")?.get("attachmentThread")?.as_str()
+            }
+            if thread(&self.publication, &self.prepared)
+                != thread(&compiled.publication, &compiled.prepared)
+            {
+                window.refresh();
+            }
+        }
         let quote_owner = self.quote_selection.borrow().owner;
         if let Some(owner) = quote_owner {
             let source = |surface: &pm_surface::Surface| {

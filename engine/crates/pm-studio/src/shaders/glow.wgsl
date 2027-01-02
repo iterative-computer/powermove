@@ -613,6 +613,7 @@ fn glow_at(pixel: vec2u, at: u32, seen: vec2u, exposures: f32) -> vec3f {
   let sf = surface(ray[0], rd, h);
   var m = sf.m;
   shading.light_group = shading.sampled_light_group;
+  shading.level = shading.sampled_level;
   if (cap_on(2048u) || cap_on(64u)) { shading.sheen = shading.sampled_sheen; }
   let front = dot(rd, sf.ng) < 0.;
   let ng = select(-sf.ng, sf.ng, front);

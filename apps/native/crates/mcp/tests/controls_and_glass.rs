@@ -738,3 +738,37 @@ fn screen_mods_are_discoverable_reversible_and_exclude_protected_windows() {
         assert!(!ok, "{target} must be rejected");
     }
 }
+
+#[test]
+fn glass_groups_round_trip_across_window_mounts_and_remove_independently() {
+    let (_dir, mut session) = new_session();
+    let (ok, body) = run_script(&mut session, r##"
+        const tree = await pm.ui.tree();
+        const inv = await pm.controls.inventory();
+        const targets = ["chrome.topBar", "toolbar.trailing.review", "panel.inspector",
+            "panelHeader.viewer", "statusBar.leading", "screen.home.content"];
+        for (const target of targets) {
+            await pm.controls.mount(target, {
+                id: target + ".review", kind: "glass",
+                style: {glassTint:"#5566AA", glassOpacity:0.25},
+                children: [{id:target+".label",kind:"label",label:"Review"}]
+            }, "append");
+        }
+        const saved = await pm.workspace.exportJson();
+        await pm.controls.reset();
+        await pm.workspace.importJson(saved, true);
+        const mounted = (await pm.ui.tree()).regions.mountedControls;
+        const top = await pm.controls.get("chrome.topBar");
+        for (const target of targets.slice(1)) await pm.controls.unmount(target);
+        return [inv.validComponentKinds.includes("glass"), tree.regions.toolbar.change.mounts,
+            mounted.map(m => m.componentKinds), top.component?.component.style?.glassTint,
+            (await pm.ui.tree()).regions.mountedControls.map(m => m.id)];
+    "##);
+    assert!(ok, "{body}");
+    let data = &body["value"];
+    assert_eq!(data[0], true);
+    assert!(data[1].as_array().unwrap().contains(&json!("toolbar.trailing")));
+    assert_eq!(data[2], json!(vec![json!(["glass","label"]); 6]));
+    assert_eq!(data[3], "#5566AA");
+    assert_eq!(data[4], json!(["chrome.topBar"]));
+}

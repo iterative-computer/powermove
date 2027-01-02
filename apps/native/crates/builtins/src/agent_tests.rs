@@ -1043,10 +1043,24 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
         .find(|o| o["checked"] == true)
         .unwrap();
     assert_eq!(current["value"], json!(format!("thread:{second}")));
-    let (agent2, wanted) = (agent.clone(), first.clone());
-    panel.pick(&menu, &format!("thread:{first}"), move |_| {
-        thread_id(&agent2) == wanted
-    });
+    // A menu reply must publish the new conversation on its own. Calling
+    // panel.text() here would force a publish, like opening the menu again.
+    let showing = |panel: &mut Agent, thread: &str| {
+        panel.surface().surface.nodes().values().any(|node| {
+            node.props.get("id").and_then(Value::as_str) == Some("agent-composer-text")
+                && node.props["metadata"]["attachmentThread"] == thread
+        })
+    };
+    assert!(showing(&mut panel, &second));
+    panel
+        .panels
+        .platform_reply(menu.id, Ok(json!(format!("thread:{first}"))));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !showing(&mut panel, &first) {
+        assert!(Instant::now() < deadline, "the panel kept the old thread");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(thread_id(&agent), first);
     // Hover trashcan delete asks first (the window's alert), then the history goes.
     panel.click("agent-threads");
     let menu = panel.request("agentMenu");
@@ -2602,6 +2616,44 @@ fn reply_folder_discloses_its_clips_and_routes_their_native_actions() {
             "path":clip, "remote":false, "reveal":reveal, "parent":dir
         }));
     }
+}
+
+#[test]
+fn copy_message_asks_the_window_to_write_the_original_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    let prompt = "Keep **these** words 🎬\nSecond line";
+    panel.send(prompt);
+    panel.wait(idle);
+    panel.text();
+    let publication = panel.surface();
+    let (&target, _) = publication
+        .surface
+        .nodes()
+        .iter()
+        .find(|(_, node)| node.props.get("label").and_then(Value::as_str) == Some("Copy message"))
+        .expect("message copy button");
+    let (generation, revision) = (publication.generation, publication.surface.revision());
+    finish(
+        panel
+            .panels
+            .activate(
+                "agent",
+                generation,
+                revision,
+                target,
+                None,
+                "click",
+                EventDetail::default(),
+            )
+            .unwrap(),
+    );
+    let request = panel.request("ext.clipboard.writeText");
+    assert_eq!(request.input, json!({"text": prompt}));
+    panel.panels.platform_reply(request.id, Ok(Value::Null));
+    panel.panels.close();
 }
 
 #[test]

@@ -338,7 +338,10 @@ export function ToolbarItem(
     "aria-pressed": active,
   });
 }
-export function Glass(props: SurfaceProps & { surface: string }) {
+export function Glass(props: SurfaceProps & {
+  surface: string;
+  material?: "glass" | "liquidGlass" | "tintedGlass" | "flat" | "solid" | "transparent";
+}) {
   return h("Glass", props);
 }
 // DESIGN-TODO(opus): control renderers, picker surfaces, menus, and all composition

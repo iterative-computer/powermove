@@ -34,7 +34,8 @@ pub(super) const LARGE: u32 = 2560 * 1440;
 const MOST_GLASS: u32 = 4;
 /// The most in a frame of a video, which is averaged with four on either side
 /// (window.wgsl). They bring as many rays each, and the denoiser errs differently
-/// in every one: four times as many rays come out no closer to a slow render.
+/// in every one: four times as many rays come out no closer to a slow render. And
+/// in a Fast still, which is taken once and has to be quick.
 const MOST_VIDEO: u32 = 2;
 
 pub(super) struct Pass {

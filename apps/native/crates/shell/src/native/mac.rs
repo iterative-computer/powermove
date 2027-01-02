@@ -647,7 +647,7 @@ fn apply_ground(
     controls: &ControlStyleRegistry,
 ) {
     let resolved = controls.resolve(t, "card", "panel", "glass.backdrop");
-    if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
+    if resolved.hidden || resolved.material.is_flat_or_solid() || (!resolved.material.is_glass() && resolved.fill.is_some()) {
         backdrop.setHidden(true);
         window.setOpaque(true);
         let colour = resolved.flat_fill(None).unwrap_or(t.colors.window);
@@ -782,9 +782,19 @@ fn material(
 ) -> Retained<NSView> {
     let (class, surface_name, id) = surface_glass_meta(surface);
     let resolved = controls.resolve(t, class, surface_name, id);
+    material_for_style(mtm, frame, t, surface, &resolved)
+}
+
+fn material_for_style(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    t: &Tokens,
+    surface: Surface,
+    resolved: &ResolvedControlStyle,
+) -> Retained<NSView> {
     let kind = if t.accessibility.reduce_transparency || resolved.hidden {
         Material::Solid
-    } else if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
+    } else if resolved.material.is_flat_or_solid() {
         Material::Solid
     } else if resolved.material.is_glass() {
         Material::Glass
@@ -820,7 +830,7 @@ fn material(
         Material::Glass => {
             let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
             v.setCornerRadius(f64::from(resolved.radius_or(t.metrics.panel_radius)));
-            if let Some(tint) = resolved.glass_tint {
+            if let Some(tint) = resolved.glass_tint.or(resolved.fill) {
                 let alpha = f64::from(resolved.glass_opacity.unwrap_or(0.35));
                 v.setTintColor(Some(&native_color_alpha(tint, alpha)));
             }
@@ -928,13 +938,18 @@ fn sidebar_material(
     controls: &ControlStyleRegistry,
 ) -> Retained<NSView> {
     let [x, y, w, h] = sidebar_rect(width, height);
-    let view = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)),
-    );
-    view.setWantsLayer(true);
     let resolved = controls.resolve(t, "card", "sidebar", "glass.sidebar");
-    let (ground, alpha) = if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
+    let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    if resolved.material.is_glass() && !resolved.hidden {
+        let glass = material_for_style(mtm, frame, t, Surface::Sidebar, &resolved);
+        glass.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+        return glass;
+    }
+    let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    view.setWantsLayer(true);
+    let (ground, alpha) = if resolved.hidden {
+        (t.colors.window, 0.)
+    } else if resolved.material.is_flat_or_solid() || resolved.fill.is_some() {
         let clear = resolved.material == ControlMaterial::Transparent;
         (
             resolved.fill.unwrap_or(t.colors.window),
@@ -4248,6 +4263,7 @@ fn resolve_component_style(
         r.border_width = border_width;
         r.has_override = true;
     }
+    crate::kit::component_material(&mut r, kind, tokens);
     if !r.has_override {
         r.fill = Some(tokens.colors.field);
         r.hover_fill = Some(tokens.colors.hover);
@@ -4267,7 +4283,7 @@ fn resolve_component_style(
             r.fill = Some(tokens.colors.danger);
             r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
         }
-        Some("quiet" | "subtle") => {
+        Some("quiet" | "subtle") if !r.material.is_glass() && r.material != ControlMaterial::Solid => {
             r.material = ControlMaterial::Transparent;
             r.fill = None;
             r.border_width = 0.0;
@@ -4338,7 +4354,14 @@ fn build_native_component_view(
     controls: &ControlStyleRegistry,
     spec: &UiComponentSpec,
 ) -> Retained<NSView> {
-    let resolved = resolve_component_style(tokens, controls, spec.kind, "toolbar", spec);
+    let mut resolved = resolve_component_style(tokens, controls, spec.kind, "toolbar", spec);
+    // Keep the command-bearing control inside the material. An opaque fill
+    // on the control itself would cover the native background.
+    let glass = resolved.material.is_glass().then(|| resolved.clone());
+    if glass.is_some() {
+        resolved.fill = None;
+        resolved.opacity = 1.;
+    }
     let a11y_label = spec.effective_accessibility_label();
     let tip = spec
         .tooltip
@@ -4362,8 +4385,9 @@ fn build_native_component_view(
         btn
     };
 
-    match spec.kind {
+    let view: Retained<NSView> = match spec.kind {
         UiComponentKind::Row
+        | UiComponentKind::Glass
         | UiComponentKind::Column
         | UiComponentKind::Stack
         | UiComponentKind::Group
@@ -4624,7 +4648,7 @@ fn build_native_component_view(
                     NSView::alloc(mtm),
                     NSRect::new(NSPoint::ZERO, NSSize::new(sz.width + 12.0, (sz.height + 6.0).max(20.0))),
                 );
-                let fill = resolved.fill.or(Some(tokens.colors.fill));
+                let fill = resolved.fill.or_else(|| glass.is_none().then_some(tokens.colors.fill));
                 flat_ground(&wrap, &resolved, resolved.radius, fill);
                 label.setFrameOrigin(NSPoint::new(6.0, 3.0));
                 wrap.addSubview(&label);
@@ -4689,6 +4713,105 @@ fn build_native_component_view(
             bar.setHidden(resolved.hidden);
             Retained::into_super(bar)
         }
+    };
+    let Some(style) = glass else { return view };
+    toolbar_glass(mtm, tokens, &style, &view, false)
+}
+
+fn toolbar_glass(
+    mtm: MainThreadMarker,
+    tokens: &Tokens,
+    style: &ResolvedControlStyle,
+    view: &NSView,
+    follows_content: bool,
+) -> Retained<NSView> {
+    let content = view.frame().size;
+    // Stack views already include their insets. Bare labels need room
+    // between the glyphs and the refracting edge.
+    let inset = if view.downcast_ref::<NSTextField>().is_some() {
+        NSPoint::new(
+            f64::from(style.padding_x.unwrap_or(tokens.space.sm)),
+            f64::from(style.padding_y.unwrap_or(tokens.space.xs)),
+        )
+    } else {
+        NSPoint::ZERO
+    };
+    let size = NSSize::new(content.width + 2. * inset.x, content.height + 2. * inset.y);
+    let frame = NSRect::new(NSPoint::ZERO, size);
+    let background = material_for_style(mtm, frame, tokens, Surface::Toolbar, style);
+    if background.respondsToSelector(sel!(setEffectIsInteractive:)) {
+        unsafe { let _: () = msg_send![&*background, setEffectIsInteractive: true]; }
+    }
+    let body = contents(&background);
+    view.setFrame(NSRect::new(inset, content));
+    body.addSubview(view);
+    // The project strip changes its own width as tabs open and close.
+    if follows_content {
+        view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        background.widthAnchor().constraintEqualToAnchor(&view.widthAnchor()).setActive(true);
+        background.heightAnchor().constraintEqualToAnchor(&view.heightAnchor()).setActive(true);
+        view.centerXAnchor().constraintEqualToAnchor(&body.centerXAnchor()).setActive(true);
+        view.centerYAnchor().constraintEqualToAnchor(&body.centerYAnchor()).setActive(true);
+    } else {
+        background.widthAnchor().constraintEqualToConstant(size.width).setActive(true);
+        background.heightAnchor().constraintEqualToConstant(size.height).setActive(true);
+    }
+    background.setHidden(style.hidden);
+    background.setAlphaValue(f64::from(style.opacity));
+    background
+}
+
+/// Resolve each item separately. A flat Tools group must never suppress
+/// neighboring glass, including the system-owned Settings item.
+fn toolbar_style(
+    tokens: &Tokens,
+    registry: &ControlStyleRegistry,
+    target: &Target,
+    class: &str,
+    name: &str,
+) -> ResolvedControlStyle {
+    let mut style = registry.resolve(tokens, class, "toolbar", &format!("toolbar.{name}"));
+    if style.material == ControlMaterial::Auto && !style.wants_flat_native_replacement() {
+        let bar = registry.resolve(tokens, "card", "toolbar", "glass.toolbar");
+        let declared = target.ivars().toolbar_declaration.borrow().as_ref()
+            .and_then(|items| items.iter().find(|i| toolbar_source::native_id(i) == name))
+            .and_then(|i| i.get("material"))
+            .and_then(|v| serde_json::from_value::<ControlMaterial>(v.clone()).ok());
+        let material = declared.unwrap_or_else(|| {
+            if bar.hidden || bar.wants_flat_native_replacement() {
+                ControlMaterial::Flat
+            } else {
+                bar.material
+            }
+        });
+        if material != ControlMaterial::Auto {
+            style.glass_tint = style.glass_tint.or(bar.glass_tint);
+            style.glass_opacity = style.glass_opacity.or(bar.glass_opacity);
+            style.default_material(material, tokens);
+        }
+    }
+    style
+}
+
+fn apply_item_material(item: &NSToolbarItem, style: &ResolvedControlStyle, base: &ToolbarAppearance) {
+    if style.material.is_glass() {
+        item.setBordered(true);
+        if let Some(tint) = style.glass_tint.or(style.fill) {
+            item.setStyle(NSToolbarItemStyle::Prominent);
+            item.setBackgroundTintColor(Some(&native_color(tint)
+                .colorWithAlphaComponent(f64::from(style.glass_opacity.unwrap_or(1.)))));
+        } else {
+            item.setStyle(NSToolbarItemStyle::Plain);
+            item.setBackgroundTintColor(None);
+        }
+    } else if matches!(style.material, ControlMaterial::Flat | ControlMaterial::Transparent) {
+        item.setStyle(NSToolbarItemStyle::Plain);
+        item.setBackgroundTintColor(None);
+        item.setBordered(false);
+    } else {
+        item.setBordered(base.bordered);
+        item.setStyle(base.style);
+        item.setBackgroundTintColor(base.background_tint_color.as_deref());
     }
 }
 
@@ -4707,7 +4830,7 @@ fn zone_component_mounts<'a>(
     let prefixes: &[&str] = match zone {
         "leading" => &["toolbar.leading"],
         "center" => &["toolbar.center"],
-        "after-add" => &["toolbar.afterAdd", "toolbar.after-add"],
+        "after-add" => &["toolbar.afterAdd", "toolbar.after-add", "toolbar.ext"],
         "trailing" => &["toolbar.trailing"],
         _ => &[],
     };
@@ -4849,7 +4972,7 @@ fn apply_toolbar_controls_on_delegate(
     export_activity: Option<ExportActivity>,
     shown_task_status: Option<&TaskStatus>,
 ) {
-    *delegate.ivars().control_styles.borrow_mut() = registry.clone();
+    let previous = delegate.ivars().control_styles.replace(registry.clone());
 
     let compose_mounted =
         |mount: &pm_design::UiComponentMount, existing: &NSView| -> Retained<NSView> {
@@ -4883,7 +5006,7 @@ fn apply_toolbar_controls_on_delegate(
         let mount = registry.components.get(&format!("toolbar.{name}"));
 
         if name == "tools" {
-            let resolved = registry.resolve(tokens, "segmented", "toolbar", "toolbar.tools");
+            let resolved = toolbar_style(tokens, registry, target, "segmented", "tools");
             let want_flat = resolved.wants_flat_native_replacement();
             let mapped = target.ivars().tool_segments.borrow().clone();
             let mut item = item;
@@ -5019,6 +5142,9 @@ fn apply_toolbar_controls_on_delegate(
                 shown.setNeedsLayout(true);
                 shown.setNeedsDisplay(true);
             }
+            if !want_flat && mount.is_none() && let Some(b) = &base {
+                apply_item_material(&item, &resolved, b);
+            }
             let mod_hidden = toolbar_hidden(&delegate.ivars().mods.borrow(), "tools");
             item.setHidden(aside || mod_hidden || resolved.hidden);
             continue;
@@ -5029,7 +5155,7 @@ fn apply_toolbar_controls_on_delegate(
             "add" | "export" | "panelLibrary" | "tasks" | "sync"
         ) {
             let class = if name == "add" { "menuButton" } else { "button" };
-            let resolved = registry.resolve(tokens, class, "toolbar", &format!("toolbar.{name}"));
+            let resolved = toolbar_style(tokens, registry, target, class, &name);
             let mut item = item;
             if matches!(name.as_str(), "add" | "tasks" | "export" | "panelLibrary" | "sync") {
                 let is_stock_item = if matches!(name.as_str(), "export" | "panelLibrary" | "sync") {
@@ -5182,16 +5308,17 @@ fn apply_toolbar_controls_on_delegate(
                     item.setView(b.view.as_deref());
                     item.setBordered(false);
                 }
-                item.setStyle(b.style);
+                apply_item_material(&item, &resolved, b);
                 if name == "export" {
-                    item.setBackgroundTintColor(Some(&native_color(tokens.colors.accent)));
+                    if !resolved.material.is_glass() || resolved.glass_tint.or(resolved.fill).is_none() {
+                        item.setStyle(NSToolbarItemStyle::Prominent);
+                        item.setBackgroundTintColor(Some(&native_color(tokens.colors.accent)));
+                    }
                     if export_activity.is_none() {
                         item.setTitle(&b.title);
                         item.setImage(b.image.as_deref());
                         item.setToolTip(b.tooltip.as_deref());
                     }
-                } else {
-                    item.setBackgroundTintColor(b.background_tint_color.as_deref());
                 }
             }
             if resolved.hidden {
@@ -5201,7 +5328,7 @@ fn apply_toolbar_controls_on_delegate(
         }
 
         if name == "agent" {
-            let resolved = registry.resolve(tokens, "button", "toolbar", "toolbar.agent");
+            let resolved = toolbar_style(tokens, registry, target, "button", "agent");
             if let Some(mount) = mount {
                 let composed = match base.as_ref().and_then(|b| b.view.as_ref()) {
                     Some(v) => compose_mounted(mount, v),
@@ -5212,6 +5339,7 @@ fn apply_toolbar_controls_on_delegate(
             } else {
                 if let Some(b) = &base {
                     item.setView(b.view.as_deref());
+                    // The launcher draws its own bezel, including its glass and tint.
                     item.setBordered(b.bordered);
                 }
                 if let Some(btn) = item.view().and_then(|v| v.downcast::<AgentButton>().ok()) {
@@ -5226,6 +5354,7 @@ fn apply_toolbar_controls_on_delegate(
 
         if !TOOLBAR_ORDER.contains(&name.as_str()) && base.is_some() {
             let base = base.as_ref().unwrap();
+            let resolved = toolbar_style(tokens, registry, target, "button", &name);
             if let Some(mount) = mount {
                 let mounted = if mount.mode == UiMountMode::Replace {
                     build_native_component_view(mtm, target, tokens, registry, &mount.component)
@@ -5237,10 +5366,22 @@ fn apply_toolbar_controls_on_delegate(
                 item.setView(Some(&mounted));
                 item.setBordered(false);
             } else {
-                item.setView(base.view.as_deref());
-                item.setBordered(base.bordered);
+                if let Some(label) = base.view.as_ref().filter(|v| {
+                    resolved.material.is_glass() && v.downcast_ref::<NSTextField>().is_some()
+                }) {
+                    item.setBordered(false);
+                    item.setView(Some(&toolbar_glass(mtm, tokens, &resolved, label, false)));
+                } else {
+                    // Setting a nil view on a system-drawn item clears its
+                    // title/image and may discard a group's selection.
+                    if base.view.is_some() || previous.components.contains_key(&format!("toolbar.{name}")) {
+                        item.setView(base.view.as_deref());
+                        item.setImage(base.image.as_deref());
+                        item.setTitle(&base.title);
+                    }
+                    apply_item_material(&item, &resolved, base);
+                }
             }
-            let resolved = registry.resolve(tokens, "button", "toolbar", &format!("toolbar.{name}"));
             item.setHidden(resolved.hidden);
             continue;
         }
@@ -5257,8 +5398,15 @@ fn apply_toolbar_controls_on_delegate(
                 item.setBordered(false);
                 item.setView(Some(&composed));
             } else if let Some(b) = &base {
-                item.setView(b.view.as_deref());
-                item.setBordered(b.bordered);
+                let style = toolbar_style(tokens, registry, target, "label", "title");
+                if style.material.is_glass() {
+                    let tabs = &delegate.ivars().tabs;
+                    item.setBordered(false);
+                    item.setView(Some(&toolbar_glass(mtm, tokens, &style, tabs, true)));
+                } else {
+                    item.setView(b.view.as_deref());
+                    apply_item_material(&item, &style, b);
+                }
             }
             if tab_style.hidden {
                 item.setHidden(true);
@@ -5739,107 +5887,10 @@ impl Host {
         self.sync_panel_library();
         self.sync_agent_button();
         self.sync_toolbar_items();
-        self.sync_toolbar_glass_visibility();
+        // Reattaching a native group after unmounting a custom view can clear selection.
+        toolbar_source::sync(self);
         self.tabs_shown.borrow_mut().1 = -1.0;
         self.sync_tabs();
-    }
-
-    /// On macOS 26+, `NSToolbar` hosts Liquid Glass capsules via leaf
-    /// `_NSCoreHostingView<NSGlassEffectView|NSGlassEffectContainerView>` views.
-    /// When a mod/agent requests flat chrome or hides `glass.toolbar`, hide those
-    /// glass-rendering leaf views directly instead of overlaying shrunken flat
-    /// controls on top of a visible glass pill — while leaving every toolbar
-    /// button, icon, title, and Settings gear 100% visible and interactive.
-    fn toolbar_wants_glass_hidden(&self) -> bool {
-        if self.control_styles.is_empty() {
-            return false;
-        }
-        let t = &self.tokens;
-        let glass_tb = self
-            .control_styles
-            .resolve(t, "card", "toolbar", "glass.toolbar");
-        if glass_tb.hidden || glass_tb.wants_flat_native_replacement() {
-            return true;
-        }
-        let ext_tb = self
-            .control_styles
-            .resolve(t, "button", "toolbar", "toolbar.ext");
-        if ext_tb.wants_flat_native_replacement() {
-            return true;
-        }
-        let tools_tb = self
-            .control_styles
-            .resolve(t, "segmented", "toolbar", "toolbar.tools");
-        tools_tb.wants_flat_native_replacement()
-    }
-
-    fn sync_toolbar_glass_visibility(&self) {
-        let hide = self.toolbar_wants_glass_hidden();
-        let Some(content) = self.window.contentView() else {
-            return;
-        };
-        let Some(root) = (unsafe { content.superview() }) else {
-            return;
-        };
-        if !hide {
-            root.layoutSubtreeIfNeeded();
-        }
-        fn subviews_all(view: &NSView) -> Vec<Retained<NSView>> {
-            let mut out = Vec::new();
-            for sub in view.subviews().to_vec() {
-                out.extend(subviews_all(&sub));
-                out.push(sub);
-            }
-            out
-        }
-        fn walk(view: &NSView, in_toolbar: bool, hide: bool) {
-            let cls = objc2::runtime::AnyObject::class(view)
-                .name()
-                .to_string_lossy();
-            let tb = in_toolbar || cls.contains("NSToolbarView");
-            let subviews = view.subviews();
-            let is_glass =
-                cls.contains("NSGlassEffectView") || cls.contains("NSGlassEffectContainerView");
-            // A group's capsule, and the glass AppKit builds inside it, stay.
-            if view
-                .identifier()
-                .is_some_and(|id| id.to_string() == "pm.toolbar.group")
-            {
-                return;
-            }
-            // A bordered item's platter stays: AppKit draws the item (the
-            // protected Settings gear) through it, so hiding its glass hid
-            // the gear. Items restyled flat are unbordered and have none.
-            if cls.contains("NSToolbarPlatterView") {
-                if !hide {
-                    for sub in subviews_all(view) {
-                        if sub.isHidden() {
-                            sub.setHidden(false);
-                        }
-                    }
-                }
-                return;
-            }
-            // The bar's own glass renderer stays: on macOS 26 and later it
-            // draws the bordered items' platters with the items inside them,
-            // so hiding it took the Settings gear off the bar.
-            let renderer = cls.contains("NSCoreHostingView") && cls.contains("NSGlassEffectContainerView");
-            if tb && is_glass && !renderer {
-                if hide {
-                    if subviews.is_empty() {
-                        view.setHidden(true);
-                        return;
-                    }
-                } else if view.isHidden() {
-                    view.setHidden(false);
-                    view.setNeedsDisplay(true);
-                }
-            }
-            for sub in subviews.to_vec() {
-                walk(&sub, tb, hide);
-            }
-        }
-        walk(&root, false, hide);
     }
 
     pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {
@@ -5936,6 +5987,14 @@ impl Host {
         }
     }
 
+    // Theme changes, toolbar rebuilds and a return from Home must also
+    // reapply materials declared by a fork with no workspace overrides.
+    fn has_toolbar_styles(&self) -> bool {
+        !self.control_styles.is_empty()
+            || self._target.ivars().toolbar_declaration.borrow().iter()
+                .flatten().any(|item| item.get("material").is_some())
+    }
+
     /// Called on publication, retirement, or failure of the toolbar realm.
     /// Changing a declaration never replaces the window or its native toolbar.
     pub fn set_toolbar_declaration(&mut self, declaration: Option<Vec<serde_json::Value>>) {
@@ -5982,7 +6041,6 @@ impl Host {
         // that those items are mounted again so their stock glass returns.
         let registry = self.control_styles.clone();
         self.apply_control_styles_inner(&registry, true);
-        toolbar_source::sync(self);
         self.update_task_pill();
         self.paint_agent_status(self.agent_status.clone(), true);
         self.tabs_shown.borrow_mut().1 = -1.;
@@ -6054,7 +6112,6 @@ impl Host {
             self.set_extension_toolbar_zone(strip, &entries);
         }
         self.order_extension_toolbar();
-        self.sync_toolbar_glass_visibility();
     }
 
     fn set_extension_toolbar_zone(&self, strip: &str, items: &[&ExtensionToolbarItem]) {
@@ -6118,8 +6175,8 @@ impl Host {
                 stack.addArrangedSubview(&v);
             }
         } else {
-            let ext_resolved = self.control_styles.resolve(t, "button", "toolbar", "toolbar.ext");
-            let ext_flat = ext_resolved.wants_flat_native_replacement() || self.toolbar_wants_glass_hidden();
+            let ext_resolved = toolbar_style(t, &self.control_styles, target, "button", "ext");
+            let ext_flat = ext_resolved.wants_flat_native_replacement();
             tb_item.setBordered(false);
             let lit = |entry: &ExtensionToolbarItem| {
                 entry.active
@@ -6201,25 +6258,13 @@ impl Host {
                     // One glass capsule behind the cluster, as the toolbar's
                     // own groups have.
                     let size = control.fittingSize();
-                    // A flat bar (its own glass hidden) takes the control bare.
-                    if !self.toolbar_wants_glass_hidden() {
-                        let glass = NSGlassEffectView::initWithFrame(
-                            NSGlassEffectView::alloc(mtm),
-                            NSRect::new(NSPoint::ZERO, size),
-                        );
-                        glass.setCornerRadius(size.height / 2.);
-                        // Kept when a flat toolbar hides its own glass: this
-                        // capsule is the group's, holding its control.
-                        glass.setIdentifier(Some(objc2_foundation::ns_string!("pm.toolbar.group")));
-                        control.setFrame(NSRect::new(NSPoint::ZERO, size));
-                        glass.setContentView(Some(&control));
-                        glass.setTranslatesAutoresizingMaskIntoConstraints(false);
-                        glass.widthAnchor().constraintEqualToConstant(size.width).setActive(true);
-                        glass.heightAnchor().constraintEqualToConstant(size.height).setActive(true);
-                        stack.addArrangedSubview(&glass);
-                    } else {
-                        stack.addArrangedSubview(&control);
+                    control.setFrame(NSRect::new(NSPoint::ZERO, size));
+                    let mut group = ext_resolved.clone();
+                    group.default_material(ControlMaterial::Glass, t);
+                    if !group.explicit_radius {
+                        group.radius = size.height as f32 / 2.;
                     }
+                    stack.addArrangedSubview(&toolbar_glass(mtm, t, &group, &control, false));
                     continue;
                 }
                 index += 1;
@@ -6307,7 +6352,11 @@ impl Host {
                         )
                     }
                 };
-                btn.setBezelStyle(NSBezelStyle::Toolbar);
+                btn.setBezelStyle(if ext_resolved.material.is_glass() {
+                    NSBezelStyle::Glass
+                } else {
+                    NSBezelStyle::Toolbar
+                });
                 btn.setControlSize(NSControlSize::Regular);
                 btn.setIdentifier(Some(&NSString::from_str(&entry.command)));
                 btn.setToolTip(Some(&NSString::from_str(&entry.tooltip)));
@@ -6603,11 +6652,10 @@ impl Host {
             let selected = self.selected_tool.borrow().clone();
             self.select_tool(&selected);
         }
-        if !self.control_styles.is_empty() {
+        if self.has_toolbar_styles() {
             let registry = self.control_styles.clone();
             self.apply_control_styles_inner(&registry, true);
         }
-        self.sync_toolbar_glass_visibility();
         self.tabs_shown.borrow_mut().1 = -1.0;
         self.sync_tabs();
     }
@@ -10060,7 +10108,7 @@ impl Host {
         match (shown, index_of("panelLibrary")) {
             (false, Some(index)) => toolbar.removeItemAtIndex(index as isize),
             (true, None) => {
-                if self.control_styles.is_empty()
+                if !self.has_toolbar_styles()
                     && let Some(stock_item) = self
                         ._delegate
                         .ivars()
@@ -10088,7 +10136,7 @@ impl Host {
                     item.setHidden(false);
                     item.setEnabled(true);
                     self.apply_toolbar_appearance(&item);
-                    if !self.control_styles.is_empty() {
+                    if self.has_toolbar_styles() {
                         let selected_tool = self.selected_tool.borrow().clone();
                         let disabled_tools = self.disabled_tools.borrow().clone();
                         let timeline_tool = self.timeline_tool.borrow().clone();
@@ -10450,11 +10498,10 @@ impl Host {
             view.removeFromSuperview();
         }
         self.sync_sidebar();
-        if !self.control_styles.is_empty() {
+        if self.has_toolbar_styles() {
             let registry = self.control_styles.clone();
             self.apply_control_styles_inner(&registry, true);
         }
-        self.sync_toolbar_glass_visibility();
         self.tabs_shown.borrow_mut().1 = -1.0;
         self.sync_tabs();
     }
@@ -11439,9 +11486,7 @@ impl Host {
             flat.sync_selection(command);
         }
         let tools_mounted = self.control_styles.components.contains_key("toolbar.tools");
-        let tools_flat = self
-            .control_styles
-            .resolve(&self.tokens, "segmented", "toolbar", "toolbar.tools")
+        let tools_flat = toolbar_style(&self.tokens, &self.control_styles, &self._target, "segmented", "tools")
             .wants_flat_native_replacement();
         for item in self._toolbar.items().to_vec() {
             if item.itemIdentifier().to_string() != "tools" {
