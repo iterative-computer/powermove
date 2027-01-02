@@ -1277,6 +1277,9 @@ pub struct BackdropFilter {
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
     pub corner_smoothing: f32,
+    /// The shape is the clip's, which a corner would reach past: only what the
+    /// mask leaves of it is blurred.
+    pub takes_clip: bool,
     /// The filter chain applied to the backdrop, in scene (device-pixel) space. Identity filters
     /// are dropped at paint time, so a `BackdropFilter` is only emitted when this is non-empty.
     ///
@@ -1289,6 +1292,11 @@ pub struct BackdropFilter {
 }
 
 impl BackdropFilter {
+    /// What has to be blurred for it.
+    pub fn blurred_bounds(&self) -> Bounds<ScaledPixels> {
+        if self.takes_clip { self.bounds.intersect(&self.content_mask.bounds) } else { self.bounds }
+    }
+
     /// Largest gaussian blur radius in this filter chain, in device pixels.
     pub fn max_blur_radius(&self) -> f32 {
         max_blur_radius(&self.filters)

@@ -5713,25 +5713,21 @@ impl Window {
         let mut content_mask = self.snapped_content_mask();
         let mut shape = (bounds, corner_radii, corner_smoothing);
         // The blur is cut to one rounded shape: the clip's, where this lies in
-        // it and would reach past one of its corners.
-        let inside = mask.shape.intersect(&bounds) == bounds;
+        // it and one of its corners crosses the clip's.
         let (start, end) = (bounds.origin - mask.shape.origin, mask.shape.bottom_right() - bounds.bottom_right());
-        let corners = mask.corner_radii;
-        let reaches = start.x.max(start.y) < corners.top_left
-            || end.x.max(start.y) < corners.top_right
-            || end.x.max(end.y) < corners.bottom_right
-            || start.x.max(end.y) < corners.bottom_left;
-        if inside && reaches {
-            let own = ContentMask {
-                bounds,
-                shape: bounds,
-                corner_radii,
-                corner_smoothing: px(corner_smoothing),
-                ..Default::default()
-            };
-            let (bounds, radii, smoothing) = mask.shape_within(&own);
-            shape = (bounds, radii, smoothing.0);
-            content_mask.bounds = content_mask.bounds.intersect(&self.snap_bounds(own.bounds));
+        let crosses = |across: Pixels, down: Pixels, own: Pixels, clip: Pixels| {
+            let (x, y) = (f32::from(clip - across - own), f32::from(clip - down - own));
+            x > 0. && y > 0. && x.hypot(y) + f32::from(own) > f32::from(clip) + 0.01
+        };
+        let (own, clip) = (corner_radii, mask.corner_radii.clamp_radii_for_quad_size(mask.shape.size));
+        let takes_clip = start.x.min(start.y).min(end.x).min(end.y) >= px(-0.01)
+            && (crosses(start.x, start.y, own.top_left, clip.top_left)
+                || crosses(end.x, start.y, own.top_right, clip.top_right)
+                || crosses(end.x, end.y, own.bottom_right, clip.bottom_right)
+                || crosses(start.x, end.y, own.bottom_left, clip.bottom_left));
+        if takes_clip {
+            shape = (mask.shape, clip, mask.corner_smoothing.0);
+            content_mask.bounds = content_mask.bounds.intersect(&self.snap_bounds(bounds));
         }
         let (bounds, corner_radii, corner_smoothing) = shape;
         self.next_frame.scene.insert_primitive(BackdropFilter {
@@ -5740,6 +5736,7 @@ impl Window {
             content_mask,
             corner_radii: corner_radii.scale(scale_factor),
             corner_smoothing: corner_smoothing.clamp(0.0, 1.0),
+            takes_clip,
             filters,
             opacity: 1.0,
         });
@@ -9936,33 +9933,44 @@ mod tests {
         assert!(drop_gradient.order < inset_gradient.order);
     }
 
+    /// Glass in a panel of 100 points with corners of 18: left, top, width, height, radius.
+    const GLASS: [[f32; 5]; 6] = [
+        [0., 80., 100., 20., 0.],  // a bar at its foot
+        [8., 8., 84., 20., 6.],    // less round than concentric, and wholly inside
+        [8., 50., 84., 42., 10.],  // concentric
+        [0., 0., 100., 40., 18.],  // at the edge, as round as the panel
+        [0., 40., 100., 20., 6.],  // at the edge, clear of the corners
+        [0., -10., 100., 20., 6.], // reaching out of it
+    ];
     struct GlassInCornersView;
     impl Render for GlassInCornersView {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let glass = || crate::div().absolute().w(px(100.)).h(px(20.)).backdrop_blur(px(4.));
-            crate::div().size(px(100.)).rounded(px(18.)).overflow_hidden()
-                .child(glass().bottom_0())
-                .child(glass().top(px(40.)).rounded(px(6.)))
-                .child(glass().top(px(-10.)).rounded(px(6.)))
+            crate::div().size(px(100.)).rounded(px(18.)).overflow_hidden().children(GLASS.map(|[x, y, w, h, r]| {
+                crate::div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).rounded(px(r)).backdrop_blur(px(4.))
+            }))
         }
     }
 
     #[gpui::test]
-    fn a_backdrop_is_cut_to_the_corners_it_lies_in(cx: &mut TestAppContext) {
+    fn a_backdrop_is_cut_to_the_corners_it_crosses(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| GlassInCornersView);
         window
             .update(cx, |_, window, _| {
                 let scale = window.scale_factor();
-                let of = |filter: &crate::BackdropFilter| {
-                    let at = |v: crate::ScaledPixels| v.0 / scale;
-                    let (shape, mask) = (filter.bounds, filter.content_mask.bounds);
-                    [at(shape.size.height), at(mask.origin.y), at(mask.size.height), at(filter.corner_radii.bottom_left)]
+                let sides = |b: Bounds<crate::ScaledPixels>| {
+                    [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|side| side.0 / scale)
                 };
-                let shapes: Vec<_> = window.rendered_frame.scene.backdrop_filters.iter().map(of).collect();
-                // The bar at the foot has the clip's corners, and blurs no more than itself.
-                assert!(shapes.contains(&[100., 80., 20., 18.]), "{shapes:?}");
-                // What is clear of them keeps its own, and so does what reaches out.
-                assert_eq!(shapes.iter().filter(|shape| shape[0] == 20. && shape[3] == 6.).count(), 2, "{shapes:?}");
+                let filters = &window.rendered_frame.scene.backdrop_filters;
+                assert_eq!(filters.len(), GLASS.len());
+                for [x, y, w, h, r] in GLASS {
+                    let blurred = [x, y, w, h];
+                    let filter = filters.iter().find(|f| sides(f.blurred_bounds()) == blurred).expect("its own blur");
+                    let radii = filter.corner_radii;
+                    let radii = [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left].map(|r| r.0 / scale);
+                    // The bar at the foot has the panel's corners; the others keep theirs.
+                    let (shape, radius) = if r == 0. { ([0., 0., 100., 100.], 18.) } else { (blurred, r) };
+                    assert_eq!((sides(filter.bounds), radii, filter.takes_clip), (shape, [radius; 4], r == 0.));
+                }
             })
             .unwrap();
     }

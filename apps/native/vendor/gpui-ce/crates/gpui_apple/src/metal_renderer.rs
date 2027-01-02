@@ -1869,6 +1869,7 @@ impl MetalRenderer {
                                 Some(pong),
                                 viewport_size,
                                 filter.bounds,
+                                filter.blurred_bounds(),
                                 filter.content_mask.bounds,
                                 filter.corner_radii,
                                 filter.corner_smoothing,
@@ -1926,6 +1927,7 @@ impl MetalRenderer {
                         blur_ping_owned.as_deref(),
                         blur_pong_owned.as_deref(),
                         viewport_size,
+                        boundary.bounds,
                         boundary.bounds,
                         boundary.content_mask.bounds,
                         boundary.corner_radii,
@@ -2090,6 +2092,8 @@ impl MetalRenderer {
         pong: Option<&metal::TextureRef>,
         viewport_size: Size<DevicePixels>,
         bounds: Bounds<ScaledPixels>,
+        // What has to be blurred: the bounds, or less of them.
+        blurred: Bounds<ScaledPixels>,
         content_mask: Bounds<ScaledPixels>,
         corner_radii: Corners<ScaledPixels>,
         corner_smoothing: f32,
@@ -2114,8 +2118,6 @@ impl MetalRenderer {
             height: DevicePixels(blur_size[1] as i32),
         };
         let dilation = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * blur_radius;
-        // A backdrop shows nowhere but in its mask.
-        let blurred = if clip_rounded { bounds.intersect(&content_mask) } else { bounds };
         let scissor =
             ScissorRectangle::for_blurred_bounds(blurred, dilation, full_width, full_height);
         if scissor.is_empty() {
@@ -2263,6 +2265,7 @@ impl MetalRenderer {
                 None,
                 None,
                 viewport_size,
+                bounds,
                 bounds,
                 bounds,
                 Corners::default(),
