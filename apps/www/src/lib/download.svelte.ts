@@ -45,7 +45,8 @@ export async function resolveDownload() {
   if (started || typeof fetch === 'undefined') return;
   started = true;
   void fetchStars(fetch).then((count) => { if (count !== null) latestStars = count; });
-  const edge = await fetchEdgeRelease();
+  // The Worker endpoint is not served by the Vite dev server.
+  const edge = dev ? null : await fetchEdgeRelease();
   if (edge) {
     latest = edge;
     return;

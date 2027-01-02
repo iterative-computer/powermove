@@ -53,6 +53,7 @@ fn panel(plane: &EditorControlPlane, facts: &Facts, id: &str) -> Value {
         .or_else(|| facts.titles.get(id).cloned()).unwrap_or_else(|| readable_title(id)).chars().take(256).collect();
     let mut change = if protected { json!({"protected":true}) }
         else { json!({"layout":"pm.layout","operations":LAYOUT,
+            "mounts":[format!("panel.{id}"),format!("panelHeader.{id}")],"modes":MODES,
             "setting":"pm.chrome.panelHeaders.set","panelId":id,"keys":["title","icon","badge","hidden"]}) };
     if forkable { change["fork"] = json!(id); }
     json!({"id":id,"title":title,"kind":"panel","source":source(facts,id),"forkable":forkable,
@@ -90,7 +91,15 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
             (!facts.toolbar_observed || matches!(i["kind"].as_str(),Some("space" | "flexibleSpace"))) && i["visible"] != false && !plane.chrome.toolbar.hidden.iter().any(|h| h.eq_ignore_ascii_case(id))
                 && plane.chrome.toolbar.visible != Some(false));
         let mut change = json!({"fork":"toolbar","setting":"pm.chrome.toolbar.set","keys":TOOLBAR_KEYS});
-        if id == "tools" { change["mount"] = json!("toolbar.tools"); change["modes"] = json!(MODES); }
+        if !matches!(i["kind"].as_str(), Some("space" | "flexibleSpace")) {
+            change["mount"] = json!(format!("toolbar.{id}"));
+            change["modes"] = if matches!(id, "tools" | "title" | "agent") {
+                json!(MODES)
+            } else {
+                json!(["replace"])
+            };
+            change["style"] = json!("pm.controls.set");
+        }
         if protected { change = json!({"protected":true}); }
         // The gear is always shown; only its glass is the agent's.
         if id == "settings" {
@@ -187,10 +196,14 @@ pub fn build(plane: &EditorControlPlane, facts: Facts, opts: &Value) -> Value {
     timeline["change"] = json!({"fork":"timeline","setting":"pm.chrome.timeline.set","keys":TIMELINE_KEYS});
     json!({"id":"window","kind":"window","size":facts.size,
         "themeMode":plane.theme.mode.as_deref().unwrap_or("system"),
-        "change":{"setting":"pm.theme.setMode","keys":["mode"]},
+        "change":{"setting":"pm.theme.setMode","keys":["mode"],
+            "mounts":["chrome.topBar","chrome.bottomBar","chrome.leftRail","chrome.rightRail"],
+            "glass":{"kind":"glass","mount":"pm.controls.mount","unmount":"pm.controls.unmount",
+                "style":"pm.controls.set","materials":["liquidGlass","tintedGlass","glass","flat","solid","transparent"]}},
         "regions":{
             "toolbar":{"id":"toolbar","kind":"toolbar","source":source(&facts,"toolbar"),"items":items,
-                "change":{"fork":"toolbar","setting":"pm.chrome.toolbar.set","keys":TOOLBAR_KEYS}},
+                "change":{"fork":"toolbar","setting":"pm.chrome.toolbar.set","keys":TOOLBAR_KEYS,
+                    "materialTarget":"glass.toolbar","mounts":["toolbar.leading","toolbar.center","toolbar.afterAdd","toolbar.trailing"],"modes":MODES}},
             "statusBar":{"id":"status-bar","kind":"statusBar","source":source(&facts,"status-bar"),
                 "visible":facts.status["visible"].as_bool().unwrap_or(status.visible.unwrap_or(true)), "items":status_items,
                 "change":{"fork":"status-bar","setting":"pm.chrome.statusBar.set","keys":STATUS_KEYS,"mounts":["statusBar.leading","statusBar.trailing"],"modes":MODES}},

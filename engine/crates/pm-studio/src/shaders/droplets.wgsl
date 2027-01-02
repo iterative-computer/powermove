@@ -73,6 +73,25 @@ fn film_offset(u: f32) -> f32 {
   return mix(ebuf[base + lo / 4u][lo % 4u], ebuf[base + hi / 4u][hi % 4u], fract(at));
 }
 
+// The Blackman-Harris window by the cosine of the turn, 1.5 pixels to either side.
+fn film_window(turn: vec3f) -> vec3f {
+  // The window's three cosines as powers of the first.
+  return vec3f(.21747) + turn * (vec3f(.45325) + turn * (vec3f(.28256) + turn * .04672));
+}
+// Even looks at the whole window, each with its weight, in place of many more
+// where the window weighs most: see count_rim() in trace.wgsl.
+const RIM_LOOKS = 24u;
+const RIM_RAYS = 256u;
+fn rim_look(k: u32) -> vec3f {
+  let turn = fract(f32(P.dims.z % 65536u) * vec2f(.7548777, .5698403));
+  let place = 3. * fract(vec2f(k * vec2u(3242174889u, 2447445414u) >> vec2u(8u)) * (1. / 16777216.) + turn);
+  let window = film_window(cos(2. * PI / 3. * (vec3f(place, 1.5) - 1.5)));
+  return vec3f(place - 1., window.x * window.y);
+}
+fn rim_aperture(pixel: u32, k: u32) -> vec2f {
+  return lens_aperture(pixel ^ 0x5bd1e995u, k + P.dims.z * RIM_RAYS);
+}
+
 fn sobol_y(index: u32) -> u32 {
   // Direction i is Pascal row i modulo two, with its bits reversed.
   // XOR each input bit into its submasks in five parallel stages. This

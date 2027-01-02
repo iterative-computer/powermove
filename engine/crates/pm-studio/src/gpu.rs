@@ -601,6 +601,9 @@ const SPEC2_TRANSFORMED_INSTANCES: u32 = 1 << 10;
 const SPEC2_STORED_FLOOR: u32 = 1 << 11;
 /// Patterns, skies and shading run as programs where they are seen.
 const SPEC2_LOOKS: u32 = 1 << 12;
+/// Something glows brighter than white: count what of a pixel lies on it. See
+/// count_rim() in trace.wgsl.
+const SPEC2_GLOW_RIMS: u32 = 1 << 13;
 
 fn final_shadow_mask(mask: u32, caps2: u32, mode: u32, mapped: bool) -> u32 {
     if mode == 0 && mapped && mask & CAP_TEXTURE_COLOR_ALPHA == 0
@@ -5542,6 +5545,9 @@ impl Renderer {
         }
         if self.samples_glow_inline(mode_opt) {
             caps2 |= SPEC2_GLOW_INLINE;
+            if mode_opt != 2 && self.instant_cycles && self.glow.dazzles(self.base.env_zenith[3]) {
+                caps2 |= SPEC2_GLOW_RIMS;
+            }
             if mode_opt != 2 && self.glow.crowded() {
                 caps2 |= SPEC2_GLOW_CROWD;
             }
@@ -6075,7 +6081,8 @@ impl Renderer {
         let (w, h) = (self.width, self.height);
         let mut p = self.base;
         p.dims = [w, h, self.frame, samples];
-        p.counts = [self.light_count, 0, 1, u32::from(has_glow)];
+        let blazing = self.glow.dazzles(self.base.env_zenith[3]);
+        p.counts = [self.light_count, 0, 1 + u32::from(blazing), u32::from(has_glow)];
         p.opts = [3, (self.base.opts[1] & 1) | self.effective_scene_caps(), self.instance_count, self.base.opts[3]];
         self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let group = self.trace_group().clone();

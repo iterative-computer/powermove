@@ -1,7 +1,9 @@
 <script lang="ts">
   import '@powermove/tokens/tokens.css';
   import '../app.css';
+  import { page } from '$app/state';
   import { startSupport } from '$lib/support';
+  import { PAPER, themeOf } from '$lib/theme';
 
   let { children } = $props();
 
@@ -9,11 +11,15 @@
   // gitignored .env so the secret scan stays strict; unset means no beacon.
   const beaconToken = import.meta.env.VITE_CF_BEACON_TOKEN;
 
+  const theme = $derived(themeOf(page.url.pathname));
+  $effect.pre(() => { document.documentElement.dataset.theme = theme; });
+
   // Mallo, the support agent, in the corner of every page.
   $effect(() => { void startSupport(); });
 </script>
 
 <svelte:head>
+  <meta name="theme-color" content={PAPER[theme]} />
   {#if beaconToken}
     {@html `<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='${JSON.stringify({ token: beaconToken })}'></script>`}
   {/if}

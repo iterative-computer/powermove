@@ -8,6 +8,8 @@ pub struct FilmGuide {
     view: [[f32; 4]; 4],
     ortho: u32,
     traced: bool,
+    /// Whether [`Renderer::show_traced`] has left its noise in it.
+    shown: bool,
     worlds: Vec<[f32; 12]>,
 }
 
@@ -34,7 +36,7 @@ struct WindowParams {
 pub(super) struct Window {
     guide: [wgpu::ComputePipeline; 2],
     /// What High shows of a frame, see traced.wgsl.
-    show: [wgpu::ComputePipeline; 2],
+    show: [wgpu::ComputePipeline; 3],
     /// `lay`, `compare`, `gather`, `restore`, `weigh` and `calm`, in this order.
     passes: [wgpu::ComputePipeline; 6],
     /// Goes after `lay` for frames further off, a pair at a time.
@@ -74,7 +76,7 @@ impl Window {
         let window = module("film window", include_str!("../shaders/window.wgsl").into());
         Self {
             guide: ["main", "traced"].map(|entry| pipeline(&guide, entry)),
-            show: ["show", "keep_rest"].map(|entry| pipeline(&traced, entry)),
+            show: ["show", "keep_rest", "keep_noise"].map(|entry| pipeline(&traced, entry)),
             passes: ["lay", "compare", "gather", "restore", "weigh", "calm"].map(|entry| pipeline(&window, entry)),
             widen: pipeline(&window, "widen"),
             judge: pipeline(&window, "judge"),
@@ -130,7 +132,8 @@ impl Renderer {
     /// The guide of the frame just rendered, once, if [`Self::centred`] was set
     /// and the frame could keep one.
     pub fn take_film_guide(&mut self) -> Option<FilmGuide> {
-        self.film_guide.take()
+        // One that a failure left behind says nothing of use.
+        self.film_guide.take().filter(|guide| guide.shown || !guide.traced)
     }
 
     /// Keep what this frame's neighbours need, while the denoised film is there.
@@ -150,7 +153,8 @@ impl Renderer {
     /// grain. The guide of the frame says how much of that there is.
     pub(super) fn show_traced(&mut self, picture: &wgpu::Buffer) {
         let window = self.window.get_or_insert_with(|| Window::new(&self.device));
-        let Some(guide) = &self.film_guide else { return };
+        let Some(guide) = &mut self.film_guide else { return };
+        guide.shown = true;
         let params = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("traced params"),
             contents: bytemuck::cast_slice(&[guide.size.0, guide.size.1, 0, 0]),
@@ -166,6 +170,8 @@ impl Renderer {
         enc.copy_buffer_to_buffer(picture, 0, &clean, 0, picture.size());
         let bound = [&params, &self.accum, picture, &clean, &self.ebuf, &guide.kept].map(|b| b.as_entire_binding());
         pass(&self.device, &mut enc, &window.show[0], &(0..).zip(bound).collect::<Vec<_>>(), guide.size);
+        let bound = [(0, params.as_entire_binding()), (7, guide.kept.as_entire_binding())];
+        pass(&self.device, &mut enc, &window.show[2], &bound, guide.size);
         self.queue.submit([enc.finish()]);
     }
 
@@ -213,7 +219,7 @@ impl Renderer {
         let mut enc = self.device.create_command_encoder(&Default::default());
         pass(&self.device, &mut enc, &window.guide[usize::from(traced)], &bound, size);
         self.queue.submit([enc.finish()]);
-        self.film_guide = Some(FilmGuide { kept, size, view, ortho, traced, worlds: self.current_instance_worlds.clone() });
+        self.film_guide = Some(FilmGuide { kept, size, view, ortho, traced, shown: false, worlds: self.current_instance_worlds.clone() });
     }
 
     /// `now` with the noise it does not share with the frames before and after
@@ -265,7 +271,7 @@ impl Renderer {
                 moves.push([0.; 12]);
             }
             let params = WindowParams {
-                dims: [w, h, u32::from(flip_y) | there << 1 | u32::from(now.1.traced) << 3, now.1.ortho],
+                dims: [w, h, u32::from(flip_y) | there << 1 | u32::from(now.1.traced) << 3 | u32::from(self.takes > 1) << 4, now.1.ortho],
                 k: if now.1.traced {
                     [0.02, 1.5, 2., share]
                 } else {
@@ -432,6 +438,7 @@ mod tests {
             view: [[x, 0., 0., 0.], [0., 0., -1., 0.], [1., 0., 0., W as f32 / 2.], [0., 1., 0., H as f32 / 2.]],
             ortho: 1,
             traced: false,
+            shown: true,
             worlds: vec![],
         }
     }
@@ -622,6 +629,44 @@ mod tests {
         assert!(wall < 1.1, "{wall}");
         assert!(stroke < 1.8, "{stroke}");
         assert_eq!(left(0), [0., 0.]);
+    }
+
+    /// A frame of whole paths with this much noise left, as traced.wgsl has it:
+    /// what the pixels around share, and the most that each has by itself.
+    fn traced_guide(r: &Renderer, left: [f32; 2]) -> FilmGuide {
+        let [shared, single] = left.map(|noise| (noise.log2() * 16. + 128.).round() as u32);
+        let kept: Vec<u32> = (0..W * H).flat_map(|_| [5f32.to_bits(), (shared | single << 8) << 16, 0]).collect();
+        let kept = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None, contents: bytemuck::cast_slice(&kept), usage: wgpu::BufferUsages::STORAGE,
+        });
+        FilmGuide { kept, traced: true, ..guide(r, 0., 5., ONE) }
+    }
+
+    #[test]
+    fn a_lamp_mirrored_in_a_floor_is_not_smeared_as_the_camera_turns() {
+        let mut r = Renderer::new(W, H).expect("GPU");
+        let mut off = |slides: f32, noise: u32, left: [f32; 2]| {
+            let shade = |x: u32, moved: f32| 60. + 160. * (-(x as f32 - 32. - moved).powi(2) / 50.).exp();
+            let pictures: [_; 9] = std::array::from_fn(|frame| {
+                picture(&r, |x, y| {
+                    let luck = crate::terrain::hash(x + y * W + frame as u32 * W * H) % (2 * noise + 1);
+                    (shade(x, (frame as f32 - 4.) * slides).round() as u32 + luck - noise) as u8
+                })
+            });
+            let kept = traced_guide(&r, left);
+            let pair = |k: usize| [4 - k, 4 + k].map(|at| Some((&pictures[at], &kept)));
+            let out = r.lay_over((&pictures[4], &kept), pair(1), &[pair(2), pair(3), pair(4)], false).unwrap();
+            let out = r.read_picture(&out);
+            let sum: f32 = (0..W * H).map(|i| (f32::from(out[(i * 4) as usize]) - shade(i % W, 0.)).powi(2)).sum();
+            (sum / (W * H) as f32).sqrt()
+        };
+        // The mean of the nine is off by 6. Its rays had far more noise than the
+        // picture has left, which is no reason to take that for noise.
+        let smeared = off(1., 0, [0.4, 5.]);
+        assert!(smeared < 1., "{smeared}");
+        // What stands still loses its noise, of 2 here, as before.
+        let calm = off(0., 3, [0.2, 2.]);
+        assert!(calm < 0.9, "{calm}");
     }
 
     #[test]

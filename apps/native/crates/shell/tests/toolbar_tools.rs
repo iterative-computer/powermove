@@ -25,6 +25,7 @@ fn main() {
     verify_reset_restores_capsule(mtm);
     verify_shared_project_is_the_persons(mtm);
     verify_custom_component_mount_and_unmount(mtm);
+    verify_glass_mount_and_item_isolation(mtm);
     let capture_dir = std::env::var_os("PM_PANEL_CAPTURE").map(std::path::PathBuf::from);
     let capture = capture_dir.as_ref().map(|d| d.join("glass-bar.png"));
     let offsets = pm_shell::glass_bar_centring(mtm, capture.as_deref());
@@ -215,3 +216,30 @@ fn verify_custom_component_mount_and_unmount(mtm: objc2::MainThreadMarker) {
 const PINNED_SIZE: (f64, f64) = (222., 36.);
 #[cfg(not(target_os = "macos"))]
 fn main() {}
+
+#[cfg(target_os = "macos")]
+fn verify_glass_mount_and_item_isolation(mtm: objc2::MainThreadMarker) {
+    use pm_design::{ControlStyleRegistry, UiMountMode};
+    use serde_json::json;
+    let mut styles = ControlStyleRegistry::default();
+    styles.mount("toolbar.tools", UiMountMode::Replace, serde_json::from_value(json!({
+        "id":"review", "kind":"glass", "style":{"glassTint":"#5588FF","glassOpacity":0.25},
+        "children":[{"id":"pen","kind":"button","label":"Pen","command":"toolPen"}]
+    })).unwrap()).unwrap();
+    let glass = pm_shell::probe_toolbar_with_controls(mtm, &styles);
+    assert!(glass.tools_has_glass_view, "{glass:?}");
+    assert_eq!(glass.tools_button_count, 1);
+    assert!(glass.tools_has_tooltips_and_ax);
+    styles.set("review", serde_json::from_value(json!({"material":"flat"})).unwrap()).unwrap();
+    let flat = pm_shell::probe_toolbar_with_controls(mtm, &styles);
+    assert!(!flat.tools_has_glass_view);
+    assert_eq!(flat.tools_button_count, 1);
+    assert!(flat.add_item_bordered && flat.export_item_bordered);
+    styles.unmount("toolbar.tools").unwrap();
+    styles.set("glass.toolbar", serde_json::from_value(json!({"hidden":true})).unwrap()).unwrap();
+    styles.set("toolbar.add", serde_json::from_value(json!({"material":"liquidGlass"})).unwrap()).unwrap();
+    let mixed = pm_shell::probe_toolbar_with_controls(mtm, &styles);
+    assert!(mixed.tools_is_flat_replacement && !mixed.export_item_bordered, "{mixed:?}");
+    assert!(mixed.add_item_bordered && mixed.add_menu_item_count > 0);
+    assert!(mixed.settings_item_bordered && !mixed.settings_item_hidden);
+}

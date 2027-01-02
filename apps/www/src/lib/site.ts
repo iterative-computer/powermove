@@ -6,15 +6,15 @@ import type { Download } from './releases';
    pages, sitemap.xml, llms.txt, and llms-full.txt all read from here. */
 
 export const SITE_URL = 'https://trypowermove.com';
-export const HEADLINE = 'The video editor that lets you do anything';
+export const HEADLINE = 'The video editor that morphs into anything';
 
 export const HOME_TITLE = `${HEADLINE} · Powermove for Mac`;
 export const HOME_DESCRIPTION =
-  'The video editor that lets you do anything. Ask an agent to build any effect, tool, or panel right inside the app. Free, open source, for Apple silicon Macs.';
+  `${HEADLINE}. Ask an agent to build any effect, tool, or panel right inside the app. Free, open source, for Apple silicon Macs.`;
 
 /** The plain-language definition of "malleable", reused wherever we explain it. */
 export const MALLEABLE =
-  'Powermove is a malleable video editor: use the built-in Aero agent, or connect Claude Code or Codex, to add extensions, restyle the workspace, and build custom effects while you work.';
+  'Powermove is a malleable video editor. Use models included with Aerolite or connect Claude Code or Codex to add extensions, restyle the workspace, and build custom effects while you work.';
 
 export const OG_IMAGE = `${SITE_URL}/og.png?v=3`;
 export const OG_IMAGE_ALT = 'Powermove, the video editor that lets you do anything.';
@@ -28,6 +28,7 @@ export const absolute = (path: string) => (path.startsWith('http') ? path : SITE
 /** Every indexable page, in sitemap order. */
 export const PAGES = [
   { path: '/', title: HOME_TITLE },
+  { path: '/quanta', title: 'Powermove Quanta' },
   { path: '/privacy', title: 'Privacy Policy' },
   { path: '/terms', title: 'Terms of Service' },
 ] as const;
@@ -70,7 +71,7 @@ export function softwareApplication(download: Download): Json {
     screenshot: absolute('/editor-window.png'),
     image: OG_IMAGE,
     featureList: [
-      'Use the built-in Aero AI agent or connect Claude Code or Codex',
+      'Use ChatGPT and Anthropic models included with Aerolite or connect Claude Code or Codex',
       'Agent-built extensions, panels, themes, effects, and shaders',
       'Built natively in Rust and Metal for Apple silicon Macs',
       'Export MP4, WebM, and ProRes video with audio, still frames, PNG sequences, or a self-contained project',

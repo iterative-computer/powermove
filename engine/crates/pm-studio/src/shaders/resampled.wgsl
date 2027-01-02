@@ -584,8 +584,17 @@ fn direct_candidate(li: u32, pmf: f32, sample_seed: u32, p: vec3f, n: vec3f, v: 
   let importance = max(dot(f, vec3f(0.2126, 0.7152, 0.0722)), 0.0);
   return DirectCandidate(s, f, importance);
 }
-fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
-  if (!di_enabled() || mode() == 0u || P.counts.x == 0u || reservoir_used) { return sample_lights_uniform(p, n, v, m, w, floor_hit); }
+fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes) -> vec3f {
+  if (!reuses_lights()) { return sample_lights_uniform(p, n, v, m, w); }
+  return reused_lights(p, n, v, m, w, false);
+}
+fn sample_floor_lights(p: vec3f) -> vec3f {
+  if (!reuses_lights()) { return sample_floor_lights_uniform(p); }
+  let n = vec3f(0.0, 1.0, 0.0);
+  return reused_lights(p, n, n, floor_material(), Lobes(0.0, 0.0, 1.0, 0.0, 0.0), true);
+}
+fn reuses_lights() -> bool { return di_enabled() && mode() != 0u && P.counts.x != 0u && !reservoir_used; }
+fn reused_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
   reservoir_used = true;
   var chosen_light = 0u; var chosen_seed = 1u; var chosen_target = 0.0;
   var total_weight = 0.0; var candidates = 0u;

@@ -1965,26 +1965,34 @@ interface Local {
   type: (key: string, text: string) => void;
 }
 
-/** Copies a message's words; a check answers for a moment. */
+/** Show the result of the most recent clipboard write. */
 function CopyButton({ text, label, send }: { text: string; label: string; send: Send }) {
-  const [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState<"Copy" | "Copied" | "Copy failed">("Copy");
+  const attempt = useRef(0);
   useLayoutEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1200);
+    if (status === "Copy") return;
+    const timer = setTimeout(() => setStatus("Copy"), 1200);
     return () => clearTimeout(timer);
-  }, [copied]);
+  }, [status]);
   return (
     <button
       role="button"
       label={label}
-      title={copied ? "Copied" : "Copy"}
+      title={status}
       tabIndex={0}
-      onClick={() => {
-        send({ type: "copy", text });
-        setCopied(true);
+      onClick={async () => {
+        const current = ++attempt.current;
+        setStatus("Copy");
+        try {
+          await send({ type: "copy", text });
+          if (current === attempt.current) setStatus("Copied");
+        } catch {
+          if (current === attempt.current) setStatus("Copy failed");
+        }
       }}
       metadata={{
-        symbol: copied ? "checkmark" : "doc.on.doc",
+        symbol: status === "Copied" ? "checkmark"
+          : status === "Copy failed" ? "exclamationmark.triangle.fill" : "doc.on.doc",
         hoverGroup: true,
         hoverStyle: { background: t("colors.hover") },
       }}

@@ -375,6 +375,11 @@ pub const SHADER_CACHE: &str = "shader-cache";
 /// Telemetry's sharing choice and its offline outbox in the native profile.
 pub const TELEMETRY_PREFS: &str = "telemetry.json";
 pub const TELEMETRY_OUTBOX: &str = "telemetry-outbox";
+/// What 2.2.0 left in a profile before refusing the copy: the extension
+/// history's folder, and the flag that says older extension settings were
+/// tied to their publishers.
+const EXTENSION_HISTORY: &str = "extension-history";
+const VALUES_TIED: &str = ".extension-values-tied";
 fn fresh_destination(native: &Path) -> Result<()> {
     if native.exists() && !native.join("migration.json").exists() {
         // A kill may occur after creating the process lock or temporary state
@@ -392,6 +397,12 @@ fn fresh_destination(native: &Path) -> Result<()> {
             // them refused every Powermove 1 user's first launch of 2.0.1.
             if entry.file_name() == TELEMETRY_PREFS && entry.file_type()?.is_file()
                 || entry.file_name() == TELEMETRY_OUTBOX && entry.file_type()?.is_dir()
+            {
+                continue;
+            }
+            // Written by 2.2.0 with no extensions here yet: never work.
+            if entry.file_name() == EXTENSION_HISTORY && entry.file_type()?.is_dir()
+                || entry.file_name() == VALUES_TIED && entry.file_type()?.is_file()
             {
                 continue;
             }
@@ -477,6 +488,11 @@ fn run_inner(
     let mut state: State = if native.join("migration.json").exists() {
         disk::json(&native.join("migration.json"))?
     } else {
+        // Nothing is tied yet: the settings about to come across still are.
+        match fs::remove_file(native.join(VALUES_TIED)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
         let state = empty_state(source.clone());
         publish(&native, &state)?;
         state

@@ -2978,6 +2978,61 @@ fn a_press_focuses_the_item_it_lands_in(cx: &mut TestAppContext) {
     assert_eq!(focused, Some(1), "the list holding the pressed card");
 }
 
+/// A mod can paint the current thread separately from the live panel. Its
+/// retained chrome must follow a switch even when the menu was the last input.
+#[gpui::test]
+fn agent_thread_selection_refreshes_cached_chrome(cx: &mut TestAppContext) {
+    struct Chrome {
+        panel: Entity<SurfaceView>,
+        shown: u64,
+    }
+    impl Render for Chrome {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.shown = self.panel.read(cx).shown();
+            div().size_full()
+        }
+    }
+    struct Editor(Entity<SurfaceView>, Entity<Chrome>);
+    impl Render for Editor {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().flex().flex_col()
+                .child(self.1.clone().cached(StyleRefinement::default().w_full().h(px(24.))))
+                .child(self.0.clone())
+        }
+    }
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let thread = |id| {
+        let mut p = synthetic(&rig, node_ops(id, 0, "div", json!({
+            "id": "agent-composer-text", "metadata": {"attachmentThread": id.to_string()}
+        }), &[]));
+        p.panel = "agent".into();
+        p
+    };
+    cx.executor().allow_parking();
+    let (editor, vcx) = cx.add_window_view(|window, cx| {
+        let panel = cx.new(|cx| SurfaceView::new(
+            rig.runtime.clone(), thread(1), tokens(), Default::default(), window, cx,
+        ));
+        let chrome = cx.new(|_| Chrome { panel: panel.clone(), shown: 0 });
+        Editor(panel, chrome)
+    });
+    let mut vcx = vcx.clone();
+    vcx.run_until_parked();
+    let (panel, chrome) = editor.read_with(&vcx, |v, _| (v.0.clone(), v.1.clone()));
+    let initial = chrome.read_with(&vcx, |v, _| v.shown);
+    for id in [1, 2] {
+        panel.update(&mut vcx, |v, cx| v.publish(thread(id), cx));
+        settle(&mut vcx, |cx| !panel.read_with(cx, |v, _| v.compiling()));
+        let shown = chrome.read_with(&vcx, |v, _| v.shown);
+        if id == 1 {
+            assert_eq!(shown, initial, "ordinary updates should reuse the chrome");
+        } else {
+            assert_eq!(shown, panel.read_with(&vcx, |v, _| v.shown()));
+        }
+    }
+}
+
 /// The viewer's native picture changes independently of its panel tree. A shell
 /// reveal must repaint its overlay instead of retaining the loading-era paint.
 #[gpui::test]

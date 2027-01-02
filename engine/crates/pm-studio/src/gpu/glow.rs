@@ -333,6 +333,11 @@ impl Glow {
         self.bright.iter().any(|&b| b > limit)
     }
 
+    /// Many times brighter than white, so that even a sliver of it shows in a pixel.
+    pub(super) fn dazzles(&self, exposure: f32) -> bool {
+        self.bright.iter().any(|&b| b * exposure > 2.)
+    }
+
     /// Enough separate lamps that the shader should compare a few before it
     /// traces towards one.
     pub(super) fn crowded(&self) -> bool {
