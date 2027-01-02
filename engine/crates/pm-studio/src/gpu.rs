@@ -218,13 +218,54 @@ fn own_query_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -
     unguarded_kernel(device, desc, true)
 }
 
-fn unguarded_kernel(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor, queries: bool) -> wgpu::ShaderModule {
+fn unguarded_kernel(device: &wgpu::Device, mut desc: wgpu::ShaderModuleDescriptor, queries: bool) -> wgpu::ShaderModule {
+    if let wgpu::ShaderSource::Wgsl(source) = desc.source {
+        desc.source = wgpu::ShaderSource::Wgsl(rays_for(device, source));
+    }
     let mut checks = wgpu::ShaderRuntimeChecks::checked();
     checks.force_loop_bounding = false;
     checks.ray_query_initialization_tracking = queries;
     // SAFETY: only Studio's fixed sources come here. Their loops all end, and
     // every ray query is begun and stepped before it is read.
     unsafe { device.create_shader_module_trusted(desc, checks) }
+}
+
+/// A source whose rays AMD's driver on Linux (Mesa's RADV, to 26.3 at least) can
+/// make a program of without dying now and then. It frees what begins a query and
+/// then looks at it while it writes the step after it; by then another thread may
+/// have that memory. It only looks when it met the beginning before the step, so
+/// there the step stands first, in a loop that comes to it in its second turn.
+fn rays_for<'a>(device: &wgpu::Device, source: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+    let info = device.adapter_info();
+    if info.vendor == AMD && info.backend == wgpu::Backend::Vulkan { amd_rays(&source).into() } else { source }
+}
+const AMD: u32 = 0x1002;
+
+fn amd_rays(source: &str) -> String {
+    const BEGIN: &str = "  rayQueryInitialize(&rq, tlas, ";
+    const STEP: &str = ");\n  rayQueryProceed(&rq);\n  let ";
+    const READ: &str = " = rayQueryGetCommittedIntersection(&rq);\n";
+    let mut parts = source.split(BEGIN);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (ray, rest) = part.split_once(STEP).expect("a ray query is stepped once, where it begins");
+        let (hit, rest) = rest.split_once(READ).expect("and read there");
+        out += &format!(
+            "  var {hit}: RayIntersection;
+  var begun = false;
+  loop {{
+    if (begun) {{
+      rayQueryProceed(&rq);
+      {hit} = rayQueryGetCommittedIntersection(&rq);
+      break;
+    }}
+    rayQueryInitialize(&rq, tlas, {ray});
+    begun = true;
+  }}
+{rest}"
+        );
+    }
+    out
 }
 
 const TRACE_WGSL: &str = concat!(
@@ -1127,6 +1168,36 @@ fn scene_bounds(scene: &Prepared, instanced: bool) -> ([f32; 4], [f32; 4]) {
         [half(0), half(1), half(2), 1.]
     };
     (target, extent)
+}
+
+#[cfg(test)]
+mod amd_rays_tests {
+    /// Every source that asks for a ray can be written the way AMD's driver
+    /// needs it, with the step of each query before its beginning.
+    #[test]
+    fn every_ray_is_stepped_before_it_begins() {
+        for source in [
+            super::rt_source(),
+            super::rt_source_with_bvh(),
+            include_str!("shaders/guides-native.wgsl").into(),
+            include_str!("shaders/window-guide.wgsl").into(),
+            include_str!("shaders/oidn-motion.wgsl").into(),
+        ] {
+            let count = |source: &str, what: &str| source.matches(what).count();
+            let rays = count(&source, "rayQueryInitialize(");
+            let written = super::amd_rays(&source);
+            assert!(rays > 0);
+            assert_eq!(count(&source, "rayQueryProceed("), rays);
+            for what in ["rayQueryInitialize(", "rayQueryProceed(", "rayQueryGetCommittedIntersection("] {
+                assert_eq!(count(&written, what), rays);
+            }
+            for ray in written.split("  loop {\n    if (begun) {\n").skip(1) {
+                assert!(ray.find("rayQueryProceed(") < ray.find("rayQueryInitialize("));
+            }
+            assert_eq!(count(&written, "  loop {\n    if (begun) {\n"), rays);
+        }
+        assert_eq!(super::amd_rays("fn nothing() {}"), "fn nothing() {}");
+    }
 }
 
 #[cfg(test)]
