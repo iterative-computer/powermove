@@ -11,7 +11,7 @@ root=${bin%/*}
 trial=$root/.trial
 windows() {
     case " $* " in
-    *" --powermove-mcp "* | *" --draw-request "* | *" --listen "*) return 1 ;;
+    *" --powermove-mcp "* | *" --draw-request "* | *" --listen "* | *" --engine-job "*) return 1 ;;
     esac
     [ -n "${DISPLAY:-}" ] || [ -S "${WAYLAND_DISPLAY:-}" ] || [ -S "${XDG_RUNTIME_DIR:-}/${WAYLAND_DISPLAY:-}" ]
 }
