@@ -191,6 +191,10 @@ enum Ask {
     Job(Box<Job>),
     Release(mpsc::Sender<()>),
 }
+/// The process is exiting: the worker takes up no other job.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+/// The cancel flag of the job the worker is on.
+static ACTIVE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// The worker: the runtime once per process, the last model kept loaded.
 fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
     static WORKER: OnceLock<Mutex<mpsc::Sender<Ask>>> = OnceLock::new();
@@ -204,8 +208,15 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
                 while let Ok(ask) = rx.recv() {
                     match ask {
                         Ask::Job(mut job) => {
+                            *ACTIVE.lock().unwrap() = Some(job.cancel.clone());
+                            // Looked at after the flag is out, so that the exit
+                            // finds the flag or this finds the exit.
+                            if CLOSING.load(Ordering::SeqCst) {
+                                job.cancel.store(true, Ordering::Release);
+                            }
                             job.begun.store(true, Ordering::Release);
                             let result = run(&mut runtime, &mut loaded, &mut job);
+                            *ACTIVE.lock().unwrap() = None;
                             let _ = job.reply.send(result);
                         }
                         Ask::Release(done) => {
@@ -222,10 +233,14 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
 /// The speech runtime's GPU library checks, as the process exits, that
 /// every model it made is gone, and aborts otherwise: a crash report on
 /// every quit after a transcription. Registered once the runtime has
-/// loaded (so it runs before that library's own exit code), this frees the
-/// loaded model on the worker, waiting at most two seconds for a job that
-/// is still running.
+/// loaded (so it runs before that library's own exit code), this cancels the
+/// job that is running and frees the loaded model on the worker, waiting at
+/// most two seconds.
 extern "C" fn release_at_exit() {
+    CLOSING.store(true, Ordering::SeqCst);
+    if let Some(cancel) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        cancel.store(true, Ordering::Release);
+    }
     let (done, freed) = mpsc::channel();
     let asked = worker()
         .try_lock()
