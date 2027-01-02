@@ -283,6 +283,18 @@ fn remove(folder: &Path) -> io::Result<()> {
 fn in_use(folder: &Path) -> bool {
     processes().any(|process| fs::read_link(process.join("exe")).is_ok_and(|exe| exe.starts_with(folder)))
 }
+/// Each once: `/proc/self` is this one a second time, under another name.
 fn processes() -> impl Iterator<Item = PathBuf> {
-    fs::read_dir("/proc").into_iter().flatten().flatten().map(|process| process.path())
+    let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter(|entry| entry.file_name().to_str().is_some_and(|name| name.parse::<u32>().is_ok())).map(|entry| entry.path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_process_is_seen_once() {
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(processes().filter(|process| fs::read_link(process.join("exe")).is_ok_and(|exe| exe == me)).count(), 1);
+    }
 }
