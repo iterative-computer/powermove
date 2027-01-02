@@ -2114,8 +2114,10 @@ impl MetalRenderer {
             height: DevicePixels(blur_size[1] as i32),
         };
         let dilation = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * blur_radius;
+        // A backdrop shows nowhere but in its mask.
+        let blurred = if clip_rounded { bounds.intersect(&content_mask) } else { bounds };
         let scissor =
-            ScissorRectangle::for_blurred_bounds(bounds, dilation, full_width, full_height);
+            ScissorRectangle::for_blurred_bounds(blurred, dilation, full_width, full_height);
         if scissor.is_empty() {
             return;
         }

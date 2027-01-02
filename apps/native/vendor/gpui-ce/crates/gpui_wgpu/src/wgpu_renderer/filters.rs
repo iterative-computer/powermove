@@ -119,8 +119,13 @@ impl WgpuRenderer {
             downsampled_dimension(full_height) as f32,
         ];
         let dilation = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * parameters.blur_radius;
+        // A backdrop shows nowhere but in its mask.
+        let blurred = match parameters.clip {
+            FilterCompositeClip::RoundedBounds => parameters.bounds.intersect(&parameters.content_mask),
+            _ => parameters.bounds,
+        };
         let scissor = ScissorRectangle::for_blurred_bounds(
-            parameters.bounds,
+            blurred,
             dilation,
             full_width,
             full_height,

@@ -5709,10 +5709,35 @@ impl Window {
             return;
         }
 
+        let mask = self.content_mask();
+        let mut content_mask = self.snapped_content_mask();
+        let mut shape = (bounds, corner_radii, corner_smoothing);
+        // The blur is cut to one rounded shape: the clip's, where this lies in
+        // it and would reach past one of its corners.
+        let inside = mask.shape.intersect(&bounds) == bounds;
+        let (start, end) = (bounds.origin - mask.shape.origin, mask.shape.bottom_right() - bounds.bottom_right());
+        let corners = mask.corner_radii;
+        let reaches = start.x.max(start.y) < corners.top_left
+            || end.x.max(start.y) < corners.top_right
+            || end.x.max(end.y) < corners.bottom_right
+            || start.x.max(end.y) < corners.bottom_left;
+        if inside && reaches {
+            let own = ContentMask {
+                bounds,
+                shape: bounds,
+                corner_radii,
+                corner_smoothing: px(corner_smoothing),
+                ..Default::default()
+            };
+            let (bounds, radii, smoothing) = mask.shape_within(&own);
+            shape = (bounds, radii, smoothing.0);
+            content_mask.bounds = content_mask.bounds.intersect(&self.snap_bounds(own.bounds));
+        }
+        let (bounds, corner_radii, corner_smoothing) = shape;
         self.next_frame.scene.insert_primitive(BackdropFilter {
             order: 0,
             bounds: self.snap_bounds(bounds),
-            content_mask: self.snapped_content_mask(),
+            content_mask,
             corner_radii: corner_radii.scale(scale_factor),
             corner_smoothing: corner_smoothing.clamp(0.0, 1.0),
             filters,
@@ -9909,6 +9934,37 @@ mod tests {
         assert!(inset_gradient.bounds.size.width < inset_gradient.element_bounds.size.width);
         assert!(inset_gradient.bounds.size.height < inset_gradient.element_bounds.size.height);
         assert!(drop_gradient.order < inset_gradient.order);
+    }
+
+    struct GlassInCornersView;
+    impl Render for GlassInCornersView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let glass = || crate::div().absolute().w(px(100.)).h(px(20.)).backdrop_blur(px(4.));
+            crate::div().size(px(100.)).rounded(px(18.)).overflow_hidden()
+                .child(glass().bottom_0())
+                .child(glass().top(px(40.)).rounded(px(6.)))
+                .child(glass().top(px(-10.)).rounded(px(6.)))
+        }
+    }
+
+    #[gpui::test]
+    fn a_backdrop_is_cut_to_the_corners_it_lies_in(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| GlassInCornersView);
+        window
+            .update(cx, |_, window, _| {
+                let scale = window.scale_factor();
+                let of = |filter: &crate::BackdropFilter| {
+                    let at = |v: crate::ScaledPixels| v.0 / scale;
+                    let (shape, mask) = (filter.bounds, filter.content_mask.bounds);
+                    [at(shape.size.height), at(mask.origin.y), at(mask.size.height), at(filter.corner_radii.bottom_left)]
+                };
+                let shapes: Vec<_> = window.rendered_frame.scene.backdrop_filters.iter().map(of).collect();
+                // The bar at the foot has the clip's corners, and blurs no more than itself.
+                assert!(shapes.contains(&[100., 80., 20., 18.]), "{shapes:?}");
+                // What is clear of them keeps its own, and so does what reaches out.
+                assert_eq!(shapes.iter().filter(|shape| shape[0] == 20. && shape[3] == 6.).count(), 2, "{shapes:?}");
+            })
+            .unwrap();
     }
 
     #[gpui::test]
