@@ -107,3 +107,16 @@ real('a Library that was its person’s is their default workspace’s, with the
   await db.query(`delete from workspace_members where workspace_id = $1`, [ann]);
   expect([await rows(`select 1 from libraries where user_id = 'ann'`), await rows('select 1 from library_links')]).toEqual([[], []]);
 });
+
+real('a database that had the later migrations before 0012 came gets what it does all the same', async () => {
+  const drizzle = resolve(import.meta.dir, '../drizzle'), { entries } = await Bun.file(join(drizzle, 'meta/_journal.json')).json() as { entries: { tag: string; when: number }[] };
+  const before = entries.filter(({ tag }) => tag < '0040' && !tag.startsWith('0012'));
+  for (const { tag } of before) writeFileSync(join(folder, `${tag}.sql`), await Bun.file(join(drizzle, `${tag}.sql`)).text());
+  writeFileSync(join(folder, 'meta/_journal.json'), JSON.stringify({ entries: before }));
+  await run();
+  const shown = () => rows(`select column_name as name from information_schema.columns where table_name = 'publishers' union all select indexname from pg_indexes where tablename = 'publishers' order by 1`);
+  const had = (await shown()).map(({ name }) => name), did = new Set<string>();
+  await migrate(own as string, { until: '0040_publisher_profiles_again', log: ({ migration }) => did.add(migration) });
+  expect([...did]).toEqual(['0040_publisher_profiles_again']);
+  expect((await shown()).map(({ name }) => name).filter((name) => !had.includes(name))).toEqual(['avatar_key', 'bio', 'link', 'name', 'publishers_avatar_key_idx']);
+});

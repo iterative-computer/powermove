@@ -281,6 +281,13 @@
       "when": 1798764504735,
       "tag": "0039_cloud_rendering",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1798890404178,
+      "tag": "0040_publisher_profiles_again",
+      "breakpoints": true
     }
   ]
 }
