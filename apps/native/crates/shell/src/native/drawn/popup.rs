@@ -861,7 +861,7 @@ impl Render for Layer {
         };
         let size = window.viewport_size();
         popup.layout(size.width.into(), size.height.into());
-        let t = crate::tokens();
+        let t = super::tokens_in(window);
         let mut root = div()
             .id("menu-veil")
             .absolute()

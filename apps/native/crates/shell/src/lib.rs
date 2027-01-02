@@ -2,7 +2,6 @@
 //! the window's chrome is AppKit's on the Mac and drawn elsewhere.
 pub mod agent_launcher;
 pub mod strings;
-#[cfg(target_os = "macos")]
 pub mod synthetic_click;
 #[cfg(target_os = "macos")]
 pub mod synthetic_key;

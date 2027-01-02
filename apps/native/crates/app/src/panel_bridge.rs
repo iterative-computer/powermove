@@ -1072,7 +1072,11 @@ async fn handle(
                 lower.as_str(),
                 "window" | "toolbar" | "home" | "recents" | "trash" | "store" | "editor"
             ) {
-                let is_toolbar = lower == "toolbar";
+                // The bar itself where its height is known here.
+                let toolbar = (lower == "toolbar").then(|| cx.update(|cx| {
+                    let drawn = target.controller.read(cx).host.borrow().toolbar_inset();
+                    if cfg!(target_os = "macos") { 96. } else { drawn }
+                }));
                 let canonical = match lower.as_str() {
                     "toolbar" => "toolbar",
                     "home" => "home",
@@ -1185,7 +1189,7 @@ async fn handle(
                     .spawn(async move {
                         encode_window_capture(
                             canonical,
-                            is_toolbar,
+                            toolbar,
                             captured.image,
                             captured.viewport_w,
                             captured.viewport_h,
@@ -1244,8 +1248,8 @@ async fn handle(
                 .spawn(async move { grab.encode() })
                 .await
         }
-        // The window's top bar is native AppKit controls: a click finds the
-        // control under the point and fires it as a click does.
+        // A click on the window's top bar finds the control under the point
+        // and fires it as a click does.
         "computer_use_panel" if panel.eq_ignore_ascii_case("toolbar") => {
             if args["action"] != "click" {
                 return Err(Error::invalid(
@@ -1258,17 +1262,19 @@ async fn handle(
                 .and_then(|p| Some((p["x"].as_f64()?, p["y"].as_f64()?)))
                 .ok_or_else(|| Error::invalid("Give one point: points: [{ x, y }]."))?;
             #[cfg(not(target_os = "macos"))]
-            {
-                let _ = point;
-                Err(Error::unavailable("The toolbar takes no clicks here yet. Use its commands."))
-            }
-            #[cfg(target_os = "macos")]
-            {
-            let (ns_window, _) = target.with(cx, |c, _, _, cx| {
-                uncovered(c, cx)?;
-                Ok(c.read(cx).host.borrow().synthetic_key_target())
+            let clicked = target.settled(cx, |c, _, window, cx| {
+                unanswered(c, window, cx)?;
+                let host = c.read(cx).host.clone();
+                Ok(pm_shell::Host::click_toolbar(&host, point.0 as f32, point.1 as f32, window, cx))
             })?;
-            let clicked = pm_shell::synthetic_click::click(&ns_window, point.0, point.1);
+            #[cfg(target_os = "macos")]
+            let clicked = {
+                let (ns_window, _) = target.with(cx, |c, _, _, cx| {
+                    uncovered(c, cx)?;
+                    Ok(c.read(cx).host.borrow().synthetic_key_target())
+                })?;
+                pm_shell::synthetic_click::click(&ns_window, point.0, point.1)
+            };
             cx.background_executor().timer(EVENT_PACING * 4).await;
             use pm_shell::synthetic_click::Clicked;
             let facts = match clicked {
@@ -1293,7 +1299,6 @@ async fn handle(
                 }
             };
             Ok(json!([{ "type": "text", "text": facts.to_string() }]))
-            }
         }
         "computer_use_panel" if panel == AGENT => Err(Error::invalid(
             "The Agent popover takes interact_panel actions by control ref; pointer input reaches docked panels only.",
@@ -2277,7 +2282,7 @@ fn grab_window(
         restore
     });
     window.draw(cx).clear(cx);
-    let frame = window.render_to_image();
+    let frame = window_pixels(window);
     editor.update(cx, |e, cx| {
         e.solid_materials(restore);
         cx.notify();
@@ -2319,7 +2324,7 @@ fn grab_window(
     })
 }
 
-/// The window drawn once more, without the room for its shadow.
+/// The window drawn once more.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn window_picture(
     c: &Entity<Controller>,
@@ -2327,17 +2332,25 @@ pub(crate) fn window_picture(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<::image::RgbaImage> {
-    let full = grab_window(c, editor, window, cx).ok()?.image;
-    let scale = window.scale_factor();
-    let pixels = |v: Pixels| (f32::from(v) * scale).round() as u32;
+    Some(grab_window(c, editor, window, cx).ok()?.image)
+}
+
+/// What the window drew, without the room for its shadow: its places are
+/// those of the window.
+pub(crate) fn window_pixels(window: &Window) -> gpui::Result<::image::RgbaImage> {
+    let full = window.render_to_image()?;
     let (margin, size) = (window.outer_margin(), window.viewport_size());
+    if margin == Default::default() {
+        return Ok(full);
+    }
+    let pixels = |v: Pixels| (f32::from(v) * window.scale_factor()).round() as u32;
     let (left, top) = (pixels(margin.left), pixels(margin.top));
-    Some(::image::imageops::crop_imm(&full, left, top, pixels(size.width), pixels(size.height)).to_image())
+    Ok(::image::imageops::crop_imm(&full, left, top, pixels(size.width), pixels(size.height)).to_image())
 }
 
 fn encode_window_capture(
     panel_id: &str,
-    is_toolbar: bool,
+    toolbar: Option<f32>,
     image: ::image::RgbaImage,
     viewport_w: f32,
     viewport_h: f32,
@@ -2353,10 +2366,10 @@ fn encode_window_capture(
     } else {
         scale.max(1.0)
     };
-    let image = if is_toolbar {
+    let image = if let Some(high) = toolbar {
         let crop_h = image
             .height()
-            .min((96.0 * actual_scale).round() as u32)
+            .min((high * actual_scale).round() as u32)
             .max(1);
         ::image::imageops::crop_imm(&image, 0, 0, image.width(), crop_h).to_image()
     } else {
@@ -2378,13 +2391,13 @@ fn encode_window_capture(
     } else {
         w as f32 / actual_scale
     };
-    let logical_h = if is_toolbar {
+    let logical_h = if let Some(high) = toolbar {
         let full_h = if viewport_h > 0.0 {
             viewport_h
         } else {
             f32::INFINITY
         };
-        96.0_f32.min(full_h)
+        high.min(full_h)
     } else if viewport_h > 0.0 {
         viewport_h
     } else {
@@ -2443,7 +2456,7 @@ fn grab(
             handle
                 .update(cx, |_, w, cx| {
                     w.draw(cx).clear(cx);
-                    let frame = w.render_to_image();
+                    let frame = window_pixels(w);
                     w.refresh();
                     (frame, w.scale_factor())
                 })
@@ -2455,7 +2468,7 @@ fn grab(
                 restore
             });
             window.draw(cx).clear(cx);
-            let frame = window.render_to_image();
+            let frame = window_pixels(window);
             editor.update(cx, |e, cx| {
                 e.solid_materials(restore);
                 cx.notify();
@@ -7046,7 +7059,7 @@ fn extension_workspace_layout_validates_docks_and_reserved_panels() {
 #[::core::prelude::v1::test]
 fn window_and_toolbar_capture_encode_crop_and_downscale() {
     let wide = ::image::RgbaImage::from_pixel(2400, 1200, ::image::Rgba([20, 30, 40, 255]));
-    let full = encode_window_capture("window", false, wide.clone(), 1200., 600., 2.0).unwrap();
+    let full = encode_window_capture("window", None, wide.clone(), 1200., 600., 2.0).unwrap();
     let arr = full.as_array().unwrap();
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["type"], "text");
@@ -7059,7 +7072,7 @@ fn window_and_toolbar_capture_encode_crop_and_downscale() {
     assert_eq!(arr[1]["mimeType"], "image/png");
     assert!(!arr[1]["data"].as_str().unwrap().is_empty());
 
-    let bar = encode_window_capture("toolbar", true, wide, 1200., 600., 2.0).unwrap();
+    let bar = encode_window_capture("toolbar", Some(96.), wide, 1200., 600., 2.0).unwrap();
     let bar_arr = bar.as_array().unwrap();
     let bar_facts: Value = serde_json::from_str(bar_arr[0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(bar_facts["panelId"], "toolbar");

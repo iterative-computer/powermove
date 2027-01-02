@@ -4913,6 +4913,7 @@ impl Editor {
                 on_value_change: Some(on_value_change),
                 focused_input,
                 on_focus_input: Some(on_focus_input),
+                bar: None,
             }
         };
         let component_state = if self.controls.components.is_empty() {

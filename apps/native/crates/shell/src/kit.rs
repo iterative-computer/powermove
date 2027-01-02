@@ -1905,6 +1905,23 @@ pub struct ComponentInteraction {
     pub focused_input: Option<String>,
     pub on_focus_input:
         Option<Rc<dyn Fn(Option<(String, Option<String>, Option<serde_json::Value>)>)>>,
+    /// Set for what is mounted in the drawn toolbar.
+    pub(crate) bar: Option<BarSeat>,
+}
+
+/// What the drawn toolbar gives the components in it: each control is one of
+/// the bar's own, which the keyboard reaches, and its menus are the bar's.
+#[derive(Clone)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) struct BarSeat {
+    /// Takes the control with this id, its corner as round as said.
+    pub take: Rc<dyn Fn(Stateful<Div>, &str, f32) -> Stateful<Div>>,
+    /// Opens the menu of the control with this id.
+    pub open: Rc<dyn Fn(&str, &mut Window, &mut App)>,
+    /// The text field of the input with this id.
+    pub field: Rc<dyn Fn(&str) -> Option<AnyElement>>,
+    /// The corner of what stands in a container, concentric with its own.
+    pub round: Option<f32>,
 }
 
 impl ComponentInteraction {
@@ -1916,9 +1933,31 @@ impl ComponentInteraction {
             on_value_change: None,
             focused_input: None,
             on_focus_input: None,
+            bar: None,
         }
     }
+    fn take(&self, d: Stateful<Div>, id: &str, radius: f32) -> Stateful<Div> {
+        match &self.bar {
+            Some(bar) => (bar.take)(d, id, radius),
+            None => d,
+        }
+    }
+    /// For what stands in a container of this style.
+    fn inside(&self, style: &ResolvedControlStyle, t: &Tokens) -> Self {
+        let mut inside = self.clone();
+        if let Some(bar) = &mut inside.bar {
+            let air = style.padding_x.unwrap_or(0.).min(style.padding_y.unwrap_or(0.));
+            bar.round = Some(t.radius.nested(style.radius, air));
+        }
+        inside
+    }
 }
+
+/// How wide a slider and an input stand in the toolbar, and the air at both
+/// ends of a button's words.
+const BAR_SLIDER: f32 = 96.;
+const BAR_INPUT: f32 = 120.;
+const BAR_PAD: f32 = 10.;
 
 /// Parsed numeric range and current value for a mounted `Slider` component.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1941,6 +1980,35 @@ impl Kit {
         self.render_component_node(spec, state, interaction, 1)
     }
 
+    /// How a component looks in the toolbar: what both platforms agree on,
+    /// painted for the kinds that stand on a ground there.
+    pub(crate) fn bar_style(&self, spec: &UiComponentSpec) -> ResolvedControlStyle {
+        use {UiComponentKind::*, pm_design::ControlShape};
+        let t = &self.t;
+        let mut style =
+            crate::native::toolbar_style::resolve_component_style(t, &self.controls, spec.kind, "toolbar", spec);
+        if matches!(spec.kind, Button | IconButton | Toggle | MenuButton | Select) {
+            style.selected_fill = style.selected_fill.or(style.active_fill).or(Some(t.colors.selected_fill));
+            if spec.kind != IconButton && spec.label.as_ref().is_some_and(|label| !label.is_empty()) {
+                style.padding_x.get_or_insert(BAR_PAD);
+            }
+        }
+        if !matches!(spec.kind, Label | Icon | Divider | Spacer | Progress | Slider | Switch | Checkbox) {
+            style.has_override = true;
+            if !style.material.is_glass() {
+                style.shadow.get_or_insert(false);
+            }
+            // A capsule round controls is as round as they are and its air.
+            let round = matches!(style.shape, ControlShape::Capsule | ControlShape::Pill);
+            if round && style.height.is_none() && style.radius == t.metrics.control / 2. {
+                style.radius = t.radius.around(style.radius, style.padding_y.unwrap_or(0.));
+            }
+            // A colour alone would draw a line a point wide.
+            style.border_color = style.border_color.filter(|_| style.border_width > 0.);
+        }
+        style
+    }
+
     fn render_component_node(
         &self,
         spec: &UiComponentSpec,
@@ -1955,30 +2023,60 @@ impl Kit {
         }
 
         let surface = if spec.kind == UiComponentKind::TabBar { "panelHeader" } else { "panel" };
-        let mut resolved = self.resolve(component_class(spec.kind).0, surface, &spec.id);
-        if let Some(inline) = &spec.style {
-            resolved.overlay(inline, &self.t);
-        }
-        component_material(&mut resolved, spec.kind, &self.t);
+        let resolved = if let Some(bar) = &interaction.bar {
+            let mut resolved = self.bar_style(spec);
+            if let Some(round) = bar.round.filter(|_| !resolved.explicit_radius) {
+                resolved.radius = round;
+            }
+            resolved
+        } else {
+            let mut resolved = self.resolve(component_class(spec.kind).0, surface, &spec.id);
+            if let Some(inline) = &spec.style {
+                resolved.overlay(inline, &self.t);
+            }
+            component_material(&mut resolved, spec.kind, &self.t);
+            resolved
+        };
         if resolved.hidden {
             return div().hidden().into_any_element();
         }
 
+        match spec.kind {
+            UiComponentKind::Row
+            | UiComponentKind::Group
+            | UiComponentKind::Glass
+            | UiComponentKind::Column
+            | UiComponentKind::Stack
+            | UiComponentKind::Card
+            | UiComponentKind::Section => {
+                self.render_component_container(spec, state, interaction, depth, resolved)
+            }
+            // Words without a ground of their own keep off a group's ends.
+            UiComponentKind::Label | UiComponentKind::Switch | UiComponentKind::Checkbox
+                if interaction.bar.is_some() && depth > 1 && resolved.padding_x.is_none() =>
+            {
+                let words = self.render_component_control(spec, state, interaction, depth, resolved);
+                div().flex_none().px(px(self.t.space.sm)).child(words).into_any_element()
+            }
+            _ => self.render_component_control(spec, state, interaction, depth, resolved),
+        }
+    }
+
+    /// Apart from the controls, whose locals would stand on the stack once
+    /// for every level of a nested component.
+    fn render_component_container(
+        &self,
+        spec: &UiComponentSpec,
+        state: &serde_json::Value,
+        interaction: &ComponentInteraction,
+        depth: usize,
+        resolved: ResolvedControlStyle,
+    ) -> AnyElement {
         let t = &self.t;
         let c = &t.colors;
-        let m = &t.metrics;
+        let in_bar = interaction.bar.is_some();
+        let interaction = &interaction.inside(&resolved, t);
         let a11y_label = spec.effective_accessibility_label();
-        let state_key = effective_component_state_key(spec);
-        let live_value = if spec.state_key.is_some() || spec.kind.is_interactive() {
-            state_key
-                .as_deref()
-                .and_then(|k| lookup_state_value(state, k))
-        } else {
-            None
-        }
-        .or(spec.value.as_ref());
-        let safe_cmd = safe_component_command(spec.command.as_deref());
-        let cmd_args = spec.command_args.clone();
         let el_id = SharedString::from(format!("comp-{}", spec.id));
         match spec.kind {
             UiComponentKind::Row | UiComponentKind::Group | UiComponentKind::Glass => {
@@ -1992,7 +2090,7 @@ impl Kit {
                 for child in &spec.children {
                     d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
-                let style = if resolved.material.is_glass() || spec.kind == UiComponentKind::Glass {
+                let style = if in_bar || resolved.material.is_glass() || spec.kind == UiComponentKind::Glass {
                     resolved
                 } else {
                     resolved.with_stock_radius(0.)
@@ -2009,7 +2107,7 @@ impl Kit {
                 for child in &spec.children {
                     d = d.child(self.render_component_node(child, state, interaction, depth + 1));
                 }
-                let style = if resolved.material.is_glass() || spec.kind == UiComponentKind::Glass {
+                let style = if in_bar || resolved.material.is_glass() || spec.kind == UiComponentKind::Glass {
                     resolved
                 } else {
                     resolved.with_stock_radius(0.)
@@ -2037,7 +2135,7 @@ impl Kit {
                     .into_any_element()
             }
             UiComponentKind::Section => {
-                let open = live_value.and_then(|v| v.as_bool()).unwrap_or(true);
+                let open = live_component_value(spec, state).and_then(|v| v.as_bool()).unwrap_or(true);
                 let title = spec.label.clone().unwrap_or_else(|| a11y_label.clone());
                 let mut hdr = div()
                     .id(SharedString::from(format!("comp-sec-{}", spec.id)))
@@ -2055,9 +2153,9 @@ impl Kit {
                     )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 if !resolved.disabled
-                    && let Some(cmd) = safe_cmd
+                    && let Some(cmd) = safe_component_command(spec.command.as_deref())
                 {
-                    let on_cmd = interaction.on_command.clone();
+                    let (on_cmd, cmd_args) = (interaction.on_command.clone(), spec.command_args.clone());
                     hdr = hdr.on_click(move |_, _, _| on_cmd(cmd.clone(), cmd_args.clone()));
                 }
                 let mut d = div()
@@ -2078,6 +2176,38 @@ impl Kit {
                 }
                 apply_resolved_box(d, &resolved).into_any_element()
             }
+            _ => unreachable!("not a container"),
+        }
+    }
+
+    fn render_component_control(
+        &self,
+        spec: &UiComponentSpec,
+        state: &serde_json::Value,
+        interaction: &ComponentInteraction,
+        depth: usize,
+        resolved: ResolvedControlStyle,
+    ) -> AnyElement {
+        let in_bar = interaction.bar.is_some();
+        let t = &self.t;
+        let c = &t.colors;
+        let m = &t.metrics;
+        let a11y_label = spec.effective_accessibility_label();
+        let state_key = effective_component_state_key(spec);
+        let live_value = live_component_value(spec, state);
+        let safe_cmd = safe_component_command(spec.command.as_deref());
+        let cmd_args = spec.command_args.clone();
+        let el_id = SharedString::from(format!("comp-{}", spec.id));
+        match spec.kind {
+            UiComponentKind::Spacer if in_bar => {
+                div().flex_none().w(px(resolved.gap.unwrap_or(8.))).into_any_element()
+            }
+            UiComponentKind::Divider if in_bar => div()
+                .flex_none()
+                .w(px(1.))
+                .h(px(18.))
+                .bg(rgb(resolved.border_color.unwrap_or(c.separator)))
+                .into_any_element(),
             UiComponentKind::Divider => {
                 let vertical = spec.variant.as_deref() == Some("vertical");
                 let mut d = if vertical {
@@ -2109,18 +2239,30 @@ impl Kit {
                     _ => Button::Neutral,
                 };
                 let label = spec.label.clone().unwrap_or_default();
-                let mut effective = resolved.when_selected(active);
+                let mut effective = resolved.clone().when_selected(active);
                 if active {
                     effective.text_color = effective.selected_text();
                 }
-                let mut btn = self.button_with_resolved(
-                    el_id,
-                    label,
-                    kind,
-                    spec.icon.as_deref(),
-                    None,
-                    &effective,
-                );
+                let only = spec.icon.as_deref().filter(|_| in_bar && label.is_empty());
+                let mut btn = match only {
+                    Some(icon) => self.icon_button_with_resolved(
+                        el_id.clone(),
+                        icon,
+                        a11y_label.clone(),
+                        spec.tooltip.clone().map(SharedString::from),
+                        active,
+                        None,
+                        &resolved,
+                    ),
+                    None => self.button_with_resolved(
+                        el_id.clone(),
+                        label,
+                        kind,
+                        spec.icon.as_deref(),
+                        None,
+                        &effective,
+                    ),
+                };
                 if active
                     && effective.fill.is_none()
                 {
@@ -2132,13 +2274,14 @@ impl Kit {
                 } else {
                     btn = btn.aria_label(a11y_label);
                 }
-                if let Some(tip) = &spec.tooltip {
+                if let Some(tip) = spec.tooltip.as_ref().filter(|_| only.is_none()) {
                     btn = btn.tooltip(self.tooltip(tip.clone()));
                 }
                 btn = btn.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 if effective.disabled {
                     self.disabled(btn).into_any_element()
                 } else {
+                    btn = interaction.take(btn, &el_id, resolved.radius);
                     if is_toggle {
                         btn = attach_boolean_toggle_click(
                             btn,
@@ -2159,7 +2302,7 @@ impl Kit {
                 let active = live_value.and_then(|v| v.as_bool()).unwrap_or(false);
                 let sym = spec.icon.as_deref().unwrap_or("star");
                 let mut btn = self.icon_button_with_resolved(
-                    el_id,
+                    el_id.clone(),
                     sym,
                     a11y_label,
                     spec.tooltip.clone().map(SharedString::from),
@@ -2171,6 +2314,7 @@ impl Kit {
                 if resolved.disabled {
                     self.disabled(btn).into_any_element()
                 } else {
+                    btn = interaction.take(btn, &el_id, resolved.radius);
                     if let Some(cmd) = safe_cmd {
                         let on_cmd = interaction.on_command.clone();
                         btn = btn.on_click(move |_, _, _| on_cmd(cmd.clone(), cmd_args.clone()));
@@ -2181,7 +2325,7 @@ impl Kit {
             UiComponentKind::Switch => {
                 let on = live_value.and_then(|v| v.as_bool()).unwrap_or(false);
                 let mut sw = self
-                    .switch(el_id, on)
+                    .switch(el_id.clone(), on)
                     .aria_label(a11y_label)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 if let Some(tip) = &spec.tooltip {
@@ -2189,7 +2333,7 @@ impl Kit {
                 }
                 if !resolved.disabled {
                     sw = attach_boolean_toggle_click(
-                        sw,
+                        interaction.take(sw, &el_id, Self::switch_size(t).1 / 2.),
                         !on,
                         state_key,
                         safe_cmd,
@@ -2225,7 +2369,7 @@ impl Kit {
                 let on = live_value.and_then(|v| v.as_bool()).unwrap_or(false);
                 let round = spec.variant.as_deref() == Some("radio");
                 let mut chk = self
-                    .check(el_id, on, round)
+                    .check(el_id.clone(), on, round)
                     .aria_label(a11y_label.clone())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 if let Some(tip) = &spec.tooltip {
@@ -2233,7 +2377,7 @@ impl Kit {
                 }
                 if !resolved.disabled {
                     chk = attach_boolean_toggle_click(
-                        chk,
+                        interaction.take(chk, &el_id, t.radius.xs),
                         !on,
                         state_key,
                         safe_cmd,
@@ -2272,9 +2416,9 @@ impl Kit {
                     Rc::new(std::cell::Cell::new(None));
                 let capture_cell = bounds_cell.clone();
                 let mut sl = self
-                    .slider(el_id, norm)
+                    .slider(el_id.clone(), norm)
                     .aria_label(a11y_label)
-                    .min_w(px(72.))
+                    .min_w(px(if in_bar { BAR_SLIDER } else { 72. }))
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -2332,7 +2476,8 @@ impl Kit {
                     };
                     let emit_down = emit_slider.clone();
                     let emit_move = emit_slider;
-                    sl = sl
+                    sl = interaction
+                        .take(sl, &el_id, t.radius.xs)
                         .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             emit_down(e.position.x, false);
@@ -2361,6 +2506,26 @@ impl Kit {
                     && state_key
                         .as_deref()
                         .is_some_and(|k| interaction.focused_input.as_deref() == Some(k));
+                // The bar's inputs are the interface's own text fields.
+                if let Some(field) = interaction.bar.as_ref().filter(|_| !resolved.disabled).and_then(|bar| (bar.field)(&el_id)) {
+                    let mut well = div()
+                        .id(el_id)
+                        .flex()
+                        .items_center()
+                        .gap(px(t.space.xs))
+                        .h(px(m.control))
+                        .w(px(BAR_INPUT))
+                        .px(px(t.space.md))
+                        .children(spec.icon.as_deref().map(|sym| {
+                            self.symbol(sym, m.symbol_inline, Weight::Medium, c.muted)
+                        }))
+                        .child(div().flex_1().min_w_0().child(field))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+                    if let Some(tip) = &spec.tooltip {
+                        well = well.tooltip(self.tooltip(tip.clone()));
+                    }
+                    return apply_resolved_box(well, &resolved).into_any_element();
+                }
                 let mut field = div()
                     .id(el_id)
                     .role(Role::TextInput)
@@ -2473,8 +2638,9 @@ impl Kit {
                     } else {
                         resolved.text_color.unwrap_or(c.secondary)
                     };
+                    let seg_id = SharedString::from(format!("comp-{}-{}", spec.id, opt.id));
                     let mut seg = div()
-                        .id(SharedString::from(format!("comp-{}-{}", spec.id, opt.id)))
+                        .id(seg_id.clone())
                         .role(if is_tab_bar {
                             Role::Tab
                         } else {
@@ -2518,7 +2684,7 @@ impl Kit {
                         let on_change = interaction.on_value_change.clone();
                         let key = state_key.clone();
                         let opt_id = opt.id.clone();
-                        seg = seg.on_click(move |_, _, _| {
+                        seg = interaction.take(seg, &seg_id, seg_radius).on_click(move |_, _, _| {
                             if let (Some(k), Some(cb)) = (&key, &on_change) {
                                 cb(k.clone(), serde_json::json!(opt_id));
                             }
@@ -2539,9 +2705,13 @@ impl Kit {
                 let is_select = spec.kind == UiComponentKind::Select;
                 let selected_id = live_value.and_then(|v| v.as_str());
                 let (selected_opt, next_opt) = select_option_state(&spec.options, selected_id);
+                // In the bar only a select shows what is chosen, as on the Mac.
+                let named = interaction.bar.is_some() && !is_select;
                 let display_label = selected_opt
+                    .filter(|_| !named)
                     .map(|o| o.label.clone())
                     .or_else(|| spec.label.clone())
+                    .or_else(|| (named && spec.icon.is_some()).then(String::new))
                     .unwrap_or_else(|| a11y_label.clone());
                 let trail = if is_select {
                     "chevron.up.chevron.down"
@@ -2550,7 +2720,7 @@ impl Kit {
                 };
                 let mut btn = self
                     .button_with_resolved(
-                        el_id,
+                        el_id.clone(),
                         display_label,
                         Button::Neutral,
                         spec.icon.as_deref(),
@@ -2565,6 +2735,12 @@ impl Kit {
                 btn = btn.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 if resolved.disabled {
                     self.disabled(btn).into_any_element()
+                } else if let Some(bar) = &interaction.bar {
+                    let open = bar.open.clone();
+                    interaction
+                        .take(btn, &el_id, resolved.radius)
+                        .on_click(move |_, window, cx| open(&el_id, window, cx))
+                        .into_any_element()
                 } else if is_select && let Some(next_opt) = next_opt {
                     let next_id = next_opt.id.clone();
                     let next_cmd = safe_component_command(
@@ -2702,6 +2878,7 @@ impl Kit {
                 }
                 d.into_any_element()
             }
+            _ => unreachable!("a container"),
         }
     }
 }
@@ -2734,6 +2911,14 @@ pub(crate) fn component_class(kind: UiComponentKind) -> (&'static str, &'static 
         UiComponentKind::Icon => ("icon", "icon"),
         UiComponentKind::Progress => ("progress", ""),
     }
+}
+
+/// What a component shows now: its live value, or the one it is written with.
+fn live_component_value<'a>(spec: &'a UiComponentSpec, state: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
+    (spec.state_key.is_some() || spec.kind.is_interactive())
+        .then(|| lookup_state_value(state, &effective_component_state_key(spec)?))
+        .flatten()
+        .or(spec.value.as_ref())
 }
 
 fn lookup_state_value<'a>(state: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
@@ -2965,14 +3150,18 @@ fn attach_boolean_toggle_click(
         return el;
     }
     let on_cmd = interaction.on_command.clone();
-    let on_change = interaction.on_value_change.clone();
+    let (on_change, in_bar) = (interaction.on_value_change.clone(), interaction.bar.is_some());
     el.on_click(move |_, _, _| {
         if let (Some(k), Some(cb)) = (&state_key, &on_change) {
             cb(k.clone(), serde_json::json!(next));
         }
         if let Some(c) = &safe_cmd {
-            let payload = merge_command_args_with_checked(cmd_args.as_ref(), next);
-            on_cmd(c.clone(), Some(payload));
+            // In the bar, as in the Mac's, it runs as it is written.
+            let payload = match in_bar {
+                true => cmd_args.clone(),
+                false => Some(merge_command_args_with_checked(cmd_args.as_ref(), next)),
+            };
+            on_cmd(c.clone(), payload);
         }
     })
 }

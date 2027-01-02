@@ -6,6 +6,7 @@ mod shared;
 pub use shared::*;
 mod tab_layout;
 mod toolbar_items;
+pub(crate) mod toolbar_style;
 pub(crate) mod version_rows;
 #[cfg(not(target_os = "macos"))]
 mod drawn;

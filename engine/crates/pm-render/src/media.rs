@@ -3395,6 +3395,10 @@ mod stamp_frame_tests {
         std::fs::write(&path, b"one").unwrap();
         let before = stamp(&path).unwrap();
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        // Linux stamps a change with the clock of its last tick: two writes
+        // within one have the same time.
+        #[cfg(target_os = "linux")]
+        std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&path, b"two").unwrap();
         std::fs::File::options()
             .write(true)
