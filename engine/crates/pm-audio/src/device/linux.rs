@@ -23,9 +23,34 @@ fn error(e: cpal::Error) -> AudioError {
 }
 
 fn interactive_buffer(supported: &SupportedBufferSize) -> BufferSize {
+    period(supported, 512)
+}
+
+fn period(supported: &SupportedBufferSize, frames: u32) -> BufferSize {
     match *supported {
-        SupportedBufferSize::Range { min, max } => BufferSize::Fixed(512.clamp(min, max)),
+        SupportedBufferSize::Range { min, max } => BufferSize::Fixed(frames.clamp(min, max)),
         SupportedBufferSize::Unknown => BufferSize::Default,
+    }
+}
+
+// The deadline is the end of the queued audio, not the callback's start.
+// A slow callback can still come back on the same PCM. A removed USB
+// device may stop calling back altogether, without reporting an error.
+const LATE_US: u64 = 60_000;
+const STALLED_US: u64 = 1_000_000;
+
+fn stalled(now: u64, deadline: u64, latest: u64) -> bool {
+    // A route probe can itself take time. Check for progress since it began.
+    now.saturating_sub(deadline) > STALLED_US && latest == deadline
+}
+
+fn count_late(overloads: &AtomicU64, previous: u64, overdue: u64) -> u64 {
+    let current = overloads.load(Ordering::Relaxed);
+    // ALSA may already have reported this same gap as an xrun.
+    if overdue > LATE_US && current == previous {
+        overloads.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        current
     }
 }
 
@@ -149,13 +174,13 @@ struct Output<F> {
 }
 
 impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
-    fn connect(&self, id: u32) -> Result<cpal::Stream> {
+    fn connect(&self, id: u32, frames: u32) -> Result<cpal::Stream> {
         let (device, supported) = default_device_config()?;
         let channels = usize::from(supported.channels());
         let config = cpal::StreamConfig {
             channels: supported.channels(),
             sample_rate: supported.sample_rate(),
-            buffer_size: interactive_buffer(supported.buffer_size()),
+            buffer_size: period(supported.buffer_size(), frames),
         };
         let mut output = route::Route::new(self.rate, self.channels, config.sample_rate, channels)?;
         let format = supported.sample_format();
@@ -173,6 +198,8 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
         let rate = u64::from(config.sample_rate);
         let count = self.callbacks.clone();
         let overload = self.overloads.clone();
+        let late = self.overloads.clone();
+        let mut previous = late.load(Ordering::Relaxed);
         let route = self.route.clone();
         let next_frame = self.next_frame.clone();
         let mut loan = Loan {
@@ -185,6 +212,8 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
                 format,
                 move |data, cb| {
                     let now = host_now_us();
+                    let overdue = now.saturating_sub(next_frame.load(Ordering::Relaxed));
+                    previous = count_late(&late, previous, overdue);
                     let host_us = presentation(now, cb.timestamp());
                     let frames = data.len() / channels;
                     next_frame.store(
@@ -233,6 +262,22 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
     fn run(self, mut stream: Option<cpal::Stream>, commands: mpsc::Receiver<Command>) {
         let rate = self.rate;
         let mut route = self.route.load(Ordering::Acquire);
+        // ALSA fixes the period at open. After repeated misses give this
+        // route more headroom on the next normal open (e.g. after idle).
+        // Never interrupt playback just to resize the buffer.
+        let mut last_route = route;
+        let mut at_open = 0;
+        let mut reopen = |id| {
+            let total = self.overloads.load(Ordering::Relaxed);
+            let increase = id == last_route && total.saturating_sub(at_open) >= 2;
+            last_route = id;
+            at_open = total;
+            if increase && let Ok(stream) = self.connect(id, 1024) {
+                return Some(stream);
+            }
+            self.connect(id, 512).ok()
+        };
+        let mut checked_deadline = None;
         let mut next_probe = Instant::now() + Duration::from_secs(1);
         let mut paused = false;
         let mut retry = true;
@@ -263,9 +308,19 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let probe = Instant::now() >= next_probe;
-            let changed = if probe {
+            if probe {
                 retry = true;
                 next_probe = Instant::now() + Duration::from_secs(1);
+            }
+            let deadline = self.next_frame.load(Ordering::Relaxed);
+            let overdue = host_now_us().saturating_sub(deadline);
+            // Check for a real unplug or remap at the old timeout, once
+            // per gap. A late callback alone must not tear down the PCM.
+            let late = stream.is_some() && overdue > LATE_US && checked_deadline != Some(deadline);
+            if late {
+                checked_deadline = Some(deadline);
+            }
+            let changed = if probe || late {
                 let old = route;
                 route = default_output_state(rate).map_or(0, |s| s.0);
                 old != route
@@ -275,8 +330,11 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
             if stream.is_some()
                 && (changed
                     || self.route.load(Ordering::Acquire) == 0
-                    || host_now_us().saturating_sub(self.next_frame.load(Ordering::Relaxed))
-                        > 60_000)
+                    || stalled(
+                        host_now_us(),
+                        deadline,
+                        self.next_frame.load(Ordering::Relaxed),
+                    ))
             {
                 stream = None;
                 self.route.store(0, Ordering::Release);
@@ -286,16 +344,15 @@ impl<F: FnMut(&mut [f32], usize, u64) + Send + 'static> Output<F> {
                     .next_frame
                     .load(Ordering::Relaxed)
                     .max(host_now_us().saturating_sub(80_000));
-                // A late callback under load need not cost a second of
-                // silence. Try once immediately, then wait for the regular
-                // probe if the server keeps dropping the stream.
-                if !probe && retry && route != 0 {
+                // Retry once immediately, then wait for the regular probe
+                // if the server keeps dropping the stream.
+                if !probe && (retry || changed) && route != 0 {
                     retry = false;
-                    stream = self.connect(route).ok();
+                    stream = reopen(route);
                 }
             }
             if stream.is_none() && probe && route != 0 {
-                stream = self.connect(route).ok();
+                stream = reopen(route);
             }
             if stream.is_none() && next <= host_now_us() {
                 let Ok(mut callback) = self.returned.recv() else {
@@ -336,7 +393,7 @@ impl OutputStream {
             returned,
         };
         let active =
-            default_output_state(info.sample_rate).and_then(|(id, _)| output.connect(id).ok());
+            default_output_state(info.sample_rate).and_then(|(id, _)| output.connect(id, 512).ok());
         if let Some(stream) = &active {
             info.buffer_frames = stream.buffer_size().unwrap_or(info.buffer_frames);
         }
@@ -410,6 +467,30 @@ mod tests {
     }
 
     #[test]
+    fn late_callbacks_recover_on_the_same_pcm() {
+        let deadline = 2_000_000;
+        assert!(!stalled(deadline - 1, deadline, deadline));
+        assert!(!stalled(deadline + 110_000, deadline, deadline));
+        assert!(!stalled(
+            deadline + 1_100_000,
+            deadline,
+            deadline + 1_100_000
+        ));
+        assert!(stalled(deadline + 1_100_000, deadline, deadline));
+    }
+
+    #[test]
+    fn count_a_missed_deadline_once_even_if_alsa_reported_it() {
+        let overloads = AtomicU64::new(0);
+        assert_eq!(count_late(&overloads, 0, 0), 0);
+        assert_eq!(count_late(&overloads, 0, 110_000), 1);
+        overloads.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(count_late(&overloads, 1, 110_000), 2);
+        assert_eq!(count_late(&overloads, 2, 110_000), 3);
+        assert_eq!(overloads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
     fn alsa_period_respects_device_limits() {
         use SupportedBufferSize::*;
         assert_eq!(
@@ -428,5 +509,9 @@ mod tests {
             BufferSize::Fixed(1024)
         );
         assert_eq!(interactive_buffer(&Unknown), BufferSize::Default);
+        assert_eq!(
+            period(&Range { min: 64, max: 768 }, 1024),
+            BufferSize::Fixed(768)
+        );
     }
 }
