@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Stands in for Sparkle's sign_update, which runs on a Mac only, in tests and
+proofs with a throwaway key: `--ed-key-file <file> [-p] <path>`. Like the
+original (2.10.1) it prints an archive's signature, and writes a feed's into it."""
+import base64
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+WARNING = b"<!-- sparkle-sign-warning:\nIMPORTANT: This file was signed by Sparkle.\n-->"
+
+
+def signature(seed, data):
+    with tempfile.TemporaryDirectory() as temp:
+        key, file = Path(temp) / "key.der", Path(temp) / "data"
+        key.write_bytes(bytes.fromhex("302e020100300506032b657004220420") + seed)
+        file.write_bytes(data)
+        signed = subprocess.run(["openssl", "pkeyutl", "-sign", "-keyform", "DER", "-inkey", key, "-rawin", "-in", file],
+                                check=True, capture_output=True).stdout
+    return base64.b64encode(signed).decode()
+
+
+args = sys.argv[1:]
+seed = base64.b64decode(Path(args[args.index("--ed-key-file") + 1]).read_text())
+path = Path(args[-1])
+data = path.read_bytes()
+if path.suffix == ".xml":
+    declaration, rest = data.split(b"?>", 1)
+    data = declaration + b"?>" + WARNING + rest
+    block = f"<!-- sparkle-signatures:\nedSignature: {signature(seed, data)}\nlength: {len(data)}\n-->\n"
+    path.write_bytes(data + block.encode())
+else:
+    print(signature(seed, data))

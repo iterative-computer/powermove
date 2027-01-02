@@ -83,26 +83,33 @@ def speech_runtime(root, runtime):
     return [folder / library.name for library in libraries]
 
 
-def version(app, local):
+def version(app, local, number):
     """The package's version, with the commit the app itself reports."""
     commit = os.environ.get("PM_BUILD_COMMIT", "dev")
     if not local and (commit == "dev" or commit.encode() not in app.read_bytes()):
         raise SystemExit(f"{app.name} was not built as PM_BUILD_COMMIT={commit} (README.md)")
-    number = re.search(r'^version = "(.+)"', (HERE.parents[1] / "Cargo.toml").read_text(), re.M)[1]
     return f"Version: {number}+{commit}\n"
 
 
-def identify(root, app):
-    """Says that this is the Powermove given out, whose app then reports its
-    use and crashes while the person shares them (docs/telemetry.md)."""
-    if b"https://us.i.posthog.com" not in app.read_bytes():
-        raise SystemExit(f"{app.name} was built without --features telemetry (README.md)")
-    file = root / "share/powermove/id"
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(APP + "\n")
+def describe(number, release=False, feed=None, key=None):
+    """What the package says about itself, by the names of the Mac's Info.plist.
+    With an identifier it is the Powermove given out, whose app then reports
+    its use and crashes while the person shares them (docs/telemetry.md). With
+    a feed and the key that signs it the app updates itself."""
+    if not re.fullmatch(r"\d+\.\d+\.\d+", number):
+        raise SystemExit("The version must be x.y.z")
+    if bool(feed) != bool(key):
+        raise SystemExit("A feed and its key belong together")
+    info = {"CFBundleShortVersionString": number}
+    if release:
+        info["CFBundleIdentifier"] = APP
+    if feed:
+        mac = runpy.run_path(str(HERE.parent / "package.py"))
+        info.update(SUFeedURL=mac["feed_url"](feed, "cutover" if release else "dev"), SUPublicEDKey=mac["public_key"](key))
+    return info
 
 
-def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
+def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, info, *, local=False):
     lib = root / "lib"
     lib.mkdir(parents=True)
     binaries = [root / "bin/powermove-native.bin", root / "bin/pm-glsl-compiler", root / "bin/pm-store-helper"]
@@ -188,7 +195,10 @@ def bundle(root, debug, app, compiler, helper, ffmpeg, oidn, *, local=False):
             if not SHARED.match(name) and source.resolve().parent not in (lib.resolve(), speech):
                 raise SystemExit(f"{binary.name} still loads {name} outside the package")
     copy(HERE / "install-desktop", root / "install-desktop")
-    (root / "control").write_text(version(app, local) + (HERE / "control").read_text())
+    (root / "control").write_text(
+        version(app, local, info["CFBundleShortVersionString"]) + (HERE / "control").read_text())
+    (root / "share/powermove").mkdir(parents=True)
+    (root / "share/powermove/info.json").write_text(json.dumps(info, indent=2) + "\n")
     copy(HERE / f"{APP}.desktop", root / f"share/applications/{APP}.desktop")
     copy(HERE / f"{APP}.xml", root / f"share/mime/packages/{APP}.xml")
     copy(HERE / f"{APP}.policy", root / f"share/polkit-1/actions/{APP}.policy")
@@ -220,11 +230,19 @@ def main():
                       help="Build a test folder for this system only, without a distribution archive")
     kind.add_argument("--release", action="store_true",
                       help="Build the package that is given out. Any other sends no usage or crash reports")
+    parser.add_argument("--version", help="x.y.z. An update has to have a newer one (default: the workspace's)",
+                        default=re.search(r'^version = "(.+)"', (HERE.parents[1] / "Cargo.toml").read_text(), re.M)[1])
+    parser.add_argument("--feed", help="The appcast this package updates itself from: HTTPS with --release, "
+                                       "else on this computer only. Without one it doesn't update itself")
+    parser.add_argument("--key", help="The public key that signs the feed and its archives")
     parser.add_argument("app", type=Path)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("helper", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
+    info = describe(args.version, args.release, args.feed, args.key)
+    if args.release and b"https://us.i.posthog.com" not in args.app.read_bytes():
+        raise SystemExit(f"{args.app.name} was built without --features telemetry (README.md)")
     args.output.mkdir(parents=True, exist_ok=True)
     dest = args.output / ("Powermove-local" if args.local else "Powermove")
     archive = args.output / "Powermove.tar.xz"
@@ -234,9 +252,7 @@ def main():
         root = Path(work) / dest.name
         debug = Path(work) / "Powermove-debug"
         bundle(root, debug, args.app, args.compiler, args.helper,
-               Path(os.environ["PM_FFMPEG_DIR"]), Path(os.environ["OIDN_DIR"]), local=args.local)
-        if args.release:
-            identify(root, args.app)
+               Path(os.environ["PM_FFMPEG_DIR"]), Path(os.environ["OIDN_DIR"]), info, local=args.local)
         if args.local:
             root.rename(dest)
             return

@@ -11,6 +11,8 @@
 #                                    signature it must pass V1's Squirrel.Mac requirement
 #   release.sh archive <app> <new-folder>   Powermove-<v>-mac-arm64.zip (both updaters) and .dmg
 #   release.sh feeds <zip> <new-folder>     latest-mac.yml, beta-mac.yml (V1) and appcast.xml (V2)
+#   release.sh linux <Powermove.tar.xz> <new-folder>   the Linux package (linux/package.py --release) as
+#                                    Powermove-<v>-linux-x86_64.tar.xz, and its feed appcast-linux.xml
 #
 # Inputs (environment):
 #   PM_RELEASE_VERSION   x.y.z, newer than every V1 release (1.3.2 is the last)
@@ -23,7 +25,7 @@
 #   SPARKLE_DIR          verified, unpacked Sparkle archive (release-inputs.sh)
 #   PM_SPARKLE_FEED      appcast URL baked into Info.plist (default: the GitHub latest release)
 #   PM_SPARKLE_PUBLIC_KEY   SUPublicEDKey (base64 Ed25519 public key)
-#   PM_SPARKLE_KEY_FILE  feeds only: the EdDSA private key file (never in the repo); or
+#   PM_SPARKLE_KEY_FILE  feeds and linux only: the EdDSA private key file (never in the repo); or
 #                        PM_RELEASE_EPHEMERAL_KEY=1 (dry runs): a throwaway key signs feeds that
 #                        are never published, since the real key lives only in the release environment
 #   PM_FFMPEG_DIR PM_TRANSCRIBE_RUNTIME OIDN_DIR   bundled media, speech and Metal OIDN runtimes
@@ -43,6 +45,22 @@ version() {
   # V1's updater only moves forward: V2 must be newer than every V1 release.
   python3 -c 'import sys; v=tuple(map(int,sys.argv[1].split("."))); sys.exit(v <= (1,3,2))' "$PM_RELEASE_VERSION" \
     || { echo "release: $PM_RELEASE_VERSION is not newer than V1 1.3.2" >&2; exit 1; }
+}
+# The key that signs the feeds of an app that trusts `baked`; needs $scratch.
+feed_key() {
+  local baked=$1 openssl
+  if [ "${PM_RELEASE_EPHEMERAL_KEY:-}" = 1 ]; then
+    openssl=$(python3 -c "import importlib.util as u,sys; s=u.spec_from_file_location('p',sys.argv[1]); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.openssl())" "$here/package.py")
+    "$openssl" genpkey -algorithm ed25519 -outform DER -out "$scratch/key.der"
+    (umask 077; tail -c 32 "$scratch/key.der" | base64 > "$scratch/key")
+    PM_SPARKLE_KEY_FILE="$scratch/key"
+    PM_SPARKLE_PUBLIC_KEY=$("$openssl" pkey -inform DER -in "$scratch/key.der" -pubout -outform DER | tail -c 32 | base64)
+    echo "release: dry run, feeds signed with a throwaway key (the app trusts $baked)" >&2
+  else
+    need PM_SPARKLE_PUBLIC_KEY PM_SPARKLE_KEY_FILE
+    # The key that signs must be the key the app trusts.
+    [ "$baked" = "$PM_SPARKLE_PUBLIC_KEY" ] || { echo "release: the app embeds another Sparkle key" >&2; exit 1; }
+  fi
 }
 repo=${PM_RELEASE_REPO:-iterative-computer/powermove}
 feed=${PM_SPARKLE_FEED:-https://github.com/$repo/releases/latest/download/appcast.xml}
@@ -138,18 +156,7 @@ feeds)
   trap 'rm -rf "$scratch"' EXIT
   unzip -p "$zip" Powermove.app/Contents/Info.plist > "$scratch/Info.plist"
   baked=$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$scratch/Info.plist")
-  if [ "${PM_RELEASE_EPHEMERAL_KEY:-}" = 1 ]; then
-    openssl=$(python3 -c "import importlib.util as u,sys; s=u.spec_from_file_location('p',sys.argv[1]); m=u.module_from_spec(s); s.loader.exec_module(m); print(m.openssl())" "$here/package.py")
-    "$openssl" genpkey -algorithm ed25519 -outform DER -out "$scratch/key.der"
-    (umask 077; tail -c 32 "$scratch/key.der" | base64 > "$scratch/key")
-    PM_SPARKLE_KEY_FILE="$scratch/key"
-    PM_SPARKLE_PUBLIC_KEY=$("$openssl" pkey -inform DER -in "$scratch/key.der" -pubout -outform DER | tail -c 32 | base64)
-    echo "release: dry run, feeds signed with a throwaway key (the app trusts $baked)" >&2
-  else
-    need PM_SPARKLE_PUBLIC_KEY PM_SPARKLE_KEY_FILE
-    # The key that signs must be the key the app trusts.
-    [ "$baked" = "$PM_SPARKLE_PUBLIC_KEY" ] || { echo "release: the app embeds another Sparkle key" >&2; exit 1; }
-  fi
+  feed_key "$baked"
   notes=()
   [ -n "${PM_RELEASE_NOTES:-}" ] && notes=(--notes "$PM_RELEASE_NOTES")
   [ -n "${PM_RELEASE_DOWNLOAD_BASE:-}" ] && notes+=(--download-base "$PM_RELEASE_DOWNLOAD_BASE")
@@ -157,6 +164,21 @@ feeds)
     --build "$PM_RELEASE_VERSION" --tag "v$PM_RELEASE_VERSION" --repo "$repo" \
     --sign-update "$SPARKLE_DIR/bin/sign_update" --ed-key-file "$PM_SPARKLE_KEY_FILE" \
     --public-key "$PM_SPARKLE_PUBLIC_KEY" ${notes[@]+"${notes[@]}"}
+  ;;
+linux)
+  version
+  need SPARKLE_DIR
+  archive=${2:?archive}; out=${3:?new folder}
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  baked=$(tar -xJOf "$archive" Powermove/share/powermove/info.json \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["SUPublicEDKey"])')
+  feed_key "$baked"
+  package linux-feed --archive "$archive" --destination "$out" --version "$PM_RELEASE_VERSION" \
+    --tag "v$PM_RELEASE_VERSION" --repo "$repo" \
+    --sign-update "$SPARKLE_DIR/bin/sign_update" --ed-key-file "$PM_SPARKLE_KEY_FILE" \
+    --public-key "$PM_SPARKLE_PUBLIC_KEY" ${PM_RELEASE_NOTES:+--notes "$PM_RELEASE_NOTES"} \
+    ${PM_RELEASE_DOWNLOAD_BASE:+--download-base "$PM_RELEASE_DOWNLOAD_BASE"}
   ;;
 *) echo "release: unknown command $1" >&2; exit 1 ;;
 esac
