@@ -9,8 +9,8 @@ publish.workspace = true
 
 [features]
 default = ["engine"]
-# Renderer and media integration. Off the Mac a movie needs an NVIDIA card. The
-# encoding core builds anywhere without this feature.
+# Renderer and media integration. The encoding core builds anywhere without
+# this feature.
 engine = ["dep:pm-gpu", "dep:pm-protocol", "dep:pm-model", "dep:pm-eval", "dep:pm-render", "dep:pm-audio", "dep:pm-media", "dep:wgpu"]
 # Test-only sinks (in-memory and raw-file encoder-input sinks) for other crates' tests.
 test-sinks = []
