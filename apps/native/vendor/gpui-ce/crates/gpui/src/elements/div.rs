@@ -5588,6 +5588,31 @@ mod tests {
         }
     }
 
+    /// A border alone is drawn as strips around its empty middle, which move the
+    /// clip's edges; the fade belongs to where the clip itself ends.
+    #[gpui::test]
+    fn a_border_fades_where_its_clip_ends(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for (fade, drawn) in [(0., 4), (10., 1)] {
+            window.draw(Point::default(), size(px(200.), px(200.)), move |_, _| {
+                div()
+                    .size(px(200.))
+                    .overflow_hidden()
+                    .overflow_fade_y(px(fade))
+                    .child(div().size(px(100.)).border_1().border_color(hsla(0., 0., 0., 1.)))
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let scale = window.scale_factor();
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(quads.len(), drawn, "{fade}");
+                if fade > 0. {
+                    assert_eq!(quads[0].content_mask.bounds.bottom().0, 200. * scale);
+                }
+            });
+        }
+    }
+
     #[gpui::test]
     fn an_inset_line_is_never_thinner_than_a_device_pixel(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();

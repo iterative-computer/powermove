@@ -2292,6 +2292,11 @@ fn a_run_publishes_a_visual_reply_that_opens_in_its_viewer() {
             .unwrap_err()
             .contains("no longer active")
     );
+    // Where pages can't be shown, a card has the page's words and no Open.
+    assert!(!panel.text().contains("Text of an interactive visualization"));
+    panel.panels.set_visual_viewer(false);
+    let text = panel.text();
+    assert!(text.contains("Text of an interactive visualization"), "{text}");
     panel.panels.close();
 }
 

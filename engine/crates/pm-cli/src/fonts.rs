@@ -1,6 +1,6 @@
 //! The CLI's text fonts (`docs/engine/text.md`, "Fonts on render threads").
 //!
-//! `pm-cli` renders on its main thread, so the CoreText registry answers
+//! `pm-cli` renders on its main thread, so the system's registry answers
 //! the renderer's layout directly (`pm_text::served::DirectServer`) with
 //! the full fonts it reads. The renderer's font cache seeds model the
 //! editor renderer whose exports the CLI reproduces: its UI text laid out
@@ -13,29 +13,23 @@ pub const DEFAULT_UI_SCALE: f32 = 2.0;
 
 /// Gives `renderer` the registry's fonts with the editor renderer's seeds
 /// at `ui_scale`. False when the registry cannot start (off the main
-/// thread, or a platform without one); text and captions then stay
+/// thread on macOS); text and captions then stay
 /// unsupported.
 pub fn install(renderer: &mut pm_render::Renderer, ui_scale: f32) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let fonts = registry_fonts(ui_scale);
-        let started = fonts.is_some();
-        if started {
-            renderer.set_text_fonts(fonts);
-        }
-        started
+    let fonts = registry_fonts(ui_scale);
+    let started = fonts.is_some();
+    if started {
+        renderer.set_text_fonts(fonts);
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (renderer, ui_scale);
-        false
-    }
+    started
 }
 
 /// The fonts [`install`] gives. `None` when the registry cannot start.
-#[cfg(target_os = "macos")]
 pub fn registry_fonts(ui_scale: f32) -> Option<Box<dyn pm_render::text::TextFonts>> {
-    let registry = pm_text::registry::CoreTextRegistry::try_new()?;
+    #[cfg(target_os = "macos")]
+    let registry = pm_text::registry::NativeRegistry::try_new()?;
+    #[cfg(not(target_os = "macos"))]
+    let registry = pm_text::registry::NativeRegistry::new();
     let server = Arc::new(pm_text::served::DirectServer::new(registry, |r| {
         r.generation()
     }));

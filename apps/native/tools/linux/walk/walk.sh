@@ -223,7 +223,8 @@ if [[ -z ${QUICK:-} ]]; then
   step "the Export sheet"
   point 1340 66
   want 'H.264' "$SHEET"
-  sleep 0.5
+  # Until the encoder is checked, Return does nothing.
+  want '[0-9]+ frames' "$SHEET"
   pic sheet
   step "export"
   key Return

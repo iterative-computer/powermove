@@ -155,6 +155,11 @@ fn run(case: &Value) -> Value {
         op => panic!("unhandled reference operation: {op}"),
     }
 }
+const NEW_TEXT_FONT: &str = if cfg!(target_os = "macos") {
+    "SF Pro Display"
+} else {
+    "Inter"
+};
 fn check(op: &str) {
     let f = fixtures();
     let cases: Vec<_> = f["cases"]
@@ -165,7 +170,14 @@ fn check(op: &str) {
         .collect();
     assert!(!cases.is_empty(), "missing {op} oracle");
     for (i, c) in cases.into_iter().enumerate() {
-        assert_json(&no_ids(run(c)), &c["withoutIds"], &format!("{op}[{i}]"));
+        let mut expected = c["withoutIds"].clone();
+        // The reference was taken on a Mac. A preset gives a style this
+        // system's font for new text; others keep the font they name.
+        let preset = op == "presetStyle" || op == "patchStyle" && !c["args"][1]["preset"].is_null();
+        if preset && expected["font"] == "SF Pro Display" {
+            expected["font"] = json!(NEW_TEXT_FONT);
+        }
+        assert_json(&no_ids(run(c)), &expected, &format!("{op}[{i}]"));
     }
 }
 macro_rules! reference_tests {($($name:ident=>$op:literal),*$(,)?)=>{$(#[test]fn $name(){check($op);})*};}

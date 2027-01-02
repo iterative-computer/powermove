@@ -25,6 +25,7 @@ use crate::{
 };
 use gpui::{AppContext as _, Context, WeakEntity};
 use pm_cloud_client::shared::{Answers, Presence, Removed};
+use pm_compat_runner::shared_mac::{By, Here};
 use pm_design::Tokens;
 use pm_kernel::project_changes::Change;
 use pm_project_history::{Branch, BranchId, ObjectId, ProjectHistory};
@@ -171,7 +172,7 @@ impl Branches {
     }
     /// Nobody looks at it any more: nothing goes on for it, and it is as it
     /// opens.
-    fn put_by(&mut self) {
+    pub(super) fn put_by(&mut self) {
         self.open = false;
         self.finds.leave_off();
         let known = &mut self.known;
@@ -586,6 +587,13 @@ fn spec(open: &Listed, people: &BTreeMap<String, Person>, t: &Tokens) -> Spec {
     }
 }
 
+/// Whether the titlebar says which one is open: where there is more than one,
+/// others could open them too, or one that was deleted can be brought back from
+/// the list, which opens there.
+fn named(history: &ProjectHistory, all: &[Branch], shared: bool) -> bool {
+    shared || all.len() > 1 || history.removed_branches().is_ok_and(|gone| !gone.is_empty())
+}
+
 impl Controller {
     /// The branch that is open, where it was taken away for everyone.
     pub(super) fn gone(&self, cx: &gpui::App) -> Option<Removed> {
@@ -797,6 +805,10 @@ impl Controller {
             return if naming.is_some() { self.say(super::history::NO_HISTORY.into(), cx) } else {};
         };
         self.sync.ahead = None;
+        // That the history closes is only said later, and it'd come back.
+        if let Some(history) = &mut self.sync.history {
+            history.put_by();
+        }
         let now = self.open_now();
         let list = self.sync.branches.get_or_insert_with(|| Branches::new(versions));
         list.open = true;
@@ -829,25 +841,25 @@ impl Controller {
         let (Some(history), Some(versions)) = (history, self.versions()) else { return false };
         let work = cx.background_spawn(async move {
             let all = history.branches().map_err(|e| e.to_string())?;
-            Ok((all, history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some())))
+            let shared = history.sidecar().is_ok_and(|kept| kept.cloud_project.is_some());
+            Ok((named(&history, &all, shared), all, shared))
         });
         // One that is still read is of before.
         self.sync.listing = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let read = work.await;
             let _ = this.update(cx, |v, cx| match read {
-                Ok((all, shared)) => v.branches_listed(all, shared, versions, cx),
+                Ok((named, all, shared)) => v.branches_listed(named, all, shared, versions, cx),
                 Err(why) if v.listed().is_some() => v.say(why, cx),
                 Err(_) => v.sync.ahead = None,
             });
         }));
         true
     }
-    fn branches_listed(&mut self, all: Vec<Branch>, shared: bool, versions: Versions, cx: &mut Context<Self>) {
+    fn branches_listed(&mut self, named: bool, all: Vec<Branch>, shared: bool, versions: Versions, cx: &mut Context<Self>) {
         // The one that opens is named already.
         if self.sync.goes.is_none() {
-            // Where there is more than one, or others could open them too.
             let open = all.iter().find(|branch| branch.current).map_or("Main", |branch| &branch.name);
-            self.host.borrow().set_branch((shared || all.len() > 1).then(|| open.into()), false);
+            self.host.borrow().set_branch(named.then(|| open.into()), false);
         }
         let (now, ratio, gone) = (self.open_now(), self.frame_ratio(), self.gone(cx));
         let list = self.sync.branches.get_or_insert_with(|| Branches::new(versions.clone()));
@@ -974,12 +986,13 @@ impl Controller {
         let spec = spec(&open.known, &self.sync.people, &self.host.borrow().tokens);
         self.host.borrow_mut().show_versions(spec);
     }
-    /// Asks the cloud which can be brought back. They are known before the list
-    /// opens, so nothing moves in it.
+    /// Asks the cloud which can be brought back, and signed out this Mac alone.
+    /// They are known before the list opens, so nothing moves in it.
     pub(super) fn read_removed(&mut self, cx: &mut Context<Self>) {
-        let Some(here) = self.sharing(cx) else { return };
+        let here = self.sharing(cx).map(|here| (here, By::Person));
+        let Some((here, by)) = here.or_else(|| Some((Here::alone(self.open_project()?), By::Agent))) else { return };
         let name = self.sharing_name();
-        let work = cx.background_spawn(async move { here.shared(pm_compat_runner::shared_mac::By::Person, |shared| shared.removed_branches()) });
+        let work = cx.background_spawn(async move { here.shared(by, |shared| shared.removed_branches()) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             // Without the cloud the others are all there is to show.
             let Ok(removed) = work.await else { return };
@@ -1005,7 +1018,7 @@ impl Controller {
         self.know(known, cx);
         let Some(here) = self.sharing(cx) else { return };
         let work = cx.background_spawn(async move {
-            here.shared(pm_compat_runner::shared_mac::By::Person, |shared| {
+            here.shared(By::Person, |shared| {
                 let Some(link) = shared.link()? else { return Ok(vec![]) };
                 Ok(shared.cloud.who_has(&link.project)?.into_iter().map(|one| avatars::person(&one.user)).collect())
             })
@@ -1252,6 +1265,20 @@ pub(super) mod tests {
         history.finish(&mut InPlace(dir.path().join("Titles.pmv"))).unwrap();
         assert_eq!(history.head().unwrap(), Some(merged));
         assert_eq!(new(), [0, 1]);
+        actor.shutdown();
+    }
+    #[test]
+    fn the_branch_is_named_while_a_deleted_one_can_be_brought_back() {
+        use crate::versions::tests::{opened, titles};
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, versions) = opened(dir.path(), &titles("Hello"));
+        let history = versions.history();
+        let says = |shared| named(history, &history.branches().unwrap(), shared);
+        assert_eq!([false, true].map(says), [false, true]);
+        let short = history.make_branch("Short", history.head().unwrap().unwrap()).unwrap();
+        assert!(says(false));
+        history.remove_branch(&short).unwrap();
+        assert!(says(false), "its list is how it comes back");
         actor.shutdown();
     }
     const RED: &str = "7a37bb09-0bbb-404a-ae16-8883a046ebb5";

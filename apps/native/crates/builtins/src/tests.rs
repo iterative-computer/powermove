@@ -393,7 +393,8 @@ fn status_bar_shell_facts_and_generation_health() {
     let actor = actor();
     let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     panels.update_status_bar(json!({
-        "state": "Shell state", "dimensions": "640×360", "offline": "2 files offline",
+        "state": "Shell state", "dimensions": "Preview 24 fps · 640×360", "rate": "Preview 24 fps",
+        "offline": "2 files offline",
         "workspace": "Editing", "visible": true,
         "items": [{"id":"custom","side":"right","text":"Details","tone":"accent",
                    "clickable":true,"command":"synthetic.status","icon":"info.circle"}]
@@ -403,6 +404,11 @@ fn status_bar_shell_facts_and_generation_health() {
     let texts = |p: &Publication| p.surface.nodes().values().map(|n| n.text.clone()).collect::<Vec<_>>();
     let initial = panels.take_publications().into_iter().find(|p| p.panel == "status-bar").unwrap();
     assert!(texts(&initial).contains(&"Shell state".to_owned()));
+    // The app writes the rate in its own node; the facts go on after it.
+    assert!(texts(&initial).contains(&" · 640×360".to_owned()));
+    let rate = initial.surface.nodes().values()
+        .find(|n| n.props.get("id").and_then(Value::as_str) == Some("status-rate")).unwrap();
+    assert_eq!(initial.surface.node(rate.children[0]).unwrap().text, "Preview 24 fps");
     let kit = pm_surface::kit::Panel::prepare(
         initial.surface.clone(),
         &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),

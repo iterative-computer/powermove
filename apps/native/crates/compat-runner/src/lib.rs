@@ -865,6 +865,27 @@ mod tests {
         runner.eval("canvas.remove()").unwrap();
         assert!(runner.canvas_frames().unwrap().is_empty());
     }
+    /// As an extension made for a browser does it: `toBlob`, then the file is
+    /// kept or read back. The picture is the one there when it asked.
+    #[test]
+    fn a_canvas_gives_its_picture_as_a_file() {
+        let runner = dom_runner();
+        let files = runner.json("(async()=>{const c=document.createElement('canvas');c.width=40;c.height=20;const x=c.getContext('2d');x.fillStyle='#ff0000';x.fillRect(0,0,20,20);
+            const file=(canvas,...how)=>new Promise(done=>canvas.toBlob(done,...how));
+            let called=false;c.toBlob(()=>{called=true});const later=!called;
+            const asked=file(c);x.fillStyle='#0000ff';x.fillRect(0,0,40,20);const png=await asked;
+            const kept=new File([png],'picture.png',{type:png.type});
+            const at=async(blob,px)=>{const b=await createImageBitmap(blob),d=document.createElement('canvas');d.width=b.width;d.height=b.height;const y=d.getContext('2d');y.drawImage(b,0,0);return [b.width,b.height,...y.getImageData(px,10,1,1).data]};
+            const jpeg=await file(c,'image/jpeg'),small=await file(c,'IMAGE/JPEG',0),odd=await file(c,'image/jpeg',7),other=await file(c,'image/webp');
+            const none=document.createElement('canvas');none.width=0;
+            let refused='';try{c.toBlob()}catch(e){refused=e.name}
+            return {later,called,png:[png.type,await at(kept,5),await at(kept,30)],jpeg:[jpeg.type,(await at(jpeg,5))[4]>245],small:small.size<jpeg.size,odd:odd.size===jpeg.size,other:other.type,none:await file(none),refused}})()").unwrap();
+        assert_eq!(
+            files,
+            json!({"later":true,"called":true,"png":["image/png",[40,20,255,0,0,255],[40,20,0,0,0,0]],
+                "jpeg":["image/jpeg",true],"small":true,"odd":true,"other":"image/png","none":null,"refused":"TypeError"})
+        );
+    }
     #[test]
     fn images_decode_natively_draw_into_canvases_and_reach_the_page_as_bytes() {
         let runner = dom_runner();

@@ -994,6 +994,11 @@ fn finish_quit(cx: &mut App) {
 }
 pub fn install(entity: &Entity<Controller>, window: &mut Window, cx: &mut App) {
     if cx.try_global::<QuitCoordinator>().is_none() {
+        cx.on_app_quit(|_| {
+            crate::transcription::shutdown();
+            std::future::ready(())
+        })
+        .detach();
         let (delegate, rx) = crate::platform::quit_guard();
         // The Quit item and Cmd-Q come here from now on.
         let chosen = delegate.clone();
@@ -2137,11 +2142,8 @@ mod tests {
     fn a_quit_goes_on_only_after_the_export_it_stopped_has_ended() {
         use crate::export_coordinator::{AgentExport, cancel_export, tasks};
         let export = AgentExport::start("Promo", "quit-stops-export", 120).unwrap();
-        let id = running_exports(&tasks().lock().unwrap().all())
-            .into_iter()
-            .find(|(_, title)| title == "Promo (Agent)")
-            .expect("it is running")
-            .0;
+        // Other tests have exports in the same list, by the same name too.
+        let id = export.id();
         let ended = || exports_ended(&tasks().lock().unwrap().all(), &[id]);
         assert!(!ended());
         assert!(cancel_export(id));

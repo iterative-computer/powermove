@@ -94,8 +94,8 @@ export const personRoutes = new Hono<Env>()
     });
     if (!done) throw new V2Error(400, 'bad_code');
     await mail(c, done.to, done.row.recovered
-      ? messageEmail('A Mac is asking to approve things for you', [`In ${RECOVERY_DAYS} days it can approve invites and sharing on your Powermove account, and what you change in your extensions there reaches your other Macs.`, 'If this wasn’t you, open Powermove on a Mac you already use, and refuse it in Settings.'])
-      : messageEmail('A Mac can now approve things for you', ['It can approve invites and sharing on your Powermove account, with Touch ID or its password, and keeps your extensions the same as on your other Macs.', 'If this wasn’t you, tell us at support.trypowermove.com.']), true);
+      ? messageEmail('A computer is asking to approve things for you', [`In ${RECOVERY_DAYS} days it can approve invites and sharing on your Powermove account, and what you change in your extensions there reaches your other computers.`, 'If this wasn’t you, open Powermove on a computer you already use, and refuse it in Settings.'])
+      : messageEmail('A computer can now approve things for you', ['It can approve invites and sharing on your Powermove account, with your fingerprint or password, and keeps your extensions the same as on your other computers.', 'If this wasn’t you, tell us at support.trypowermove.com.']), true);
     return c.json(await toKey(done.row));
   })
   .post('/keys/:keyId/approve', async (c) => {
@@ -111,7 +111,7 @@ export const personRoutes = new Hono<Env>()
       await tell(tx, [userId], 'mac_approved', { mac: macOf(key) });
       return { row: updated!, to: account.email };
     });
-    if (to) await mail(c, to, messageEmail('A Mac can now approve things for you', ['One of your other Macs let it approve invites and sharing on your Powermove account. It also keeps your extensions the same as there.', 'If this wasn’t you, remove it in Settings on a Mac you already use.']), true);
+    if (to) await mail(c, to, messageEmail('A computer can now approve things for you', ['One of your other computers let it approve invites and sharing on your Powermove account. It also keeps your extensions the same as there.', 'If this wasn’t you, remove it in Settings on a computer you already use.']), true);
     return c.json(await toKey(row));
   })
   .delete('/keys/:keyId', async (c) => {

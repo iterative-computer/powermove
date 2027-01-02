@@ -25,7 +25,7 @@ use pm_eval::text_measure::CompatMeasure;
 use pm_model::Document;
 use pm_model::json::Value;
 use pm_text::compat::FontCacheSeed;
-use pm_text::registry::CoreTextRegistry;
+use pm_text::registry::NativeRegistry;
 
 use compare::{Answer, Outcome, Stats, dumped_number, judge, member, text_gate};
 use items::{Item, Kind};
@@ -207,7 +207,7 @@ pub fn run(opts: &Options) -> Result<Report, String> {
 
     // pm-wasm gets the same seeds, as main's `engine-fonts:seeds` gives them.
     let seeds_json = serde_json::json!({ "seeds": seeds }).to_string();
-    let mut measure = CompatMeasure::new(CoreTextRegistry::new());
+    let mut measure = CompatMeasure::new(NativeRegistry::new());
     measure.compat().set_font_cache_seeds(seeds);
     let mut native_stats = opts
         .native

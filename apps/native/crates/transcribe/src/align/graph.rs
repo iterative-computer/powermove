@@ -16,7 +16,7 @@ type SetAbort = unsafe extern "C" fn(Handle, Option<Abort>, Handle);
 unsafe extern "C" fn cancelled(data: Handle) -> bool {
     // SAFETY: compute borrows this flag through synchronous execution and
     // clears the callback before returning.
-    unsafe { (&*data.cast::<AtomicBool>()).load(Ordering::Relaxed) }
+    crate::lifetime::closing() || unsafe { (&*data.cast::<AtomicBool>()).load(Ordering::Relaxed) }
 }
 
 #[repr(C)]
@@ -251,6 +251,7 @@ pub(super) struct Network {
     output: Handle,
     samples: usize,
     frames: usize,
+    _lease: crate::lifetime::Lease<'static>,
 }
 // SAFETY: the network owns its scheduler, backend instances and every
 // tensor. Its owner holds a mutex throughout each use.
@@ -283,9 +284,11 @@ impl Drop for Network {
 }
 impl Network {
     pub(super) fn load(dir: &Path, file: &Path, cpu_only: bool) -> Result<Self, String> {
+        let lease = crate::lifetime::acquire().ok_or("Speech is shutting down.")?;
         let mut file = Tensors::open(file)?;
         let api = Api::load(dir)?;
         let mut net = Self {
+            _lease: lease,
             api,
             cpu: null_mut(),
             set_abort: None,
@@ -359,6 +362,9 @@ impl Network {
                 return Err("No room for word timing weights.".into());
             }
             for (tensor, values) in upload.data {
+                if crate::lifetime::closing() {
+                    return Err("Speech is shutting down.".into());
+                }
                 (a.backend_tensor_set)(tensor, values.as_ptr().cast(), 0, values.len() * 4);
             }
         }

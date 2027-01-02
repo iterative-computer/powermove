@@ -73,14 +73,19 @@ pub fn read(value: &Value) -> Option<Prepared> {
     }
     prepare(&input).ok()
 }
+/// The viewer page's own colours: background, foreground, muted and accent.
+pub fn colours(dark: bool) -> [&'static str; 4] {
+    if dark {
+        ["#202022", "#eee", "#999", "#a7a0ff"]
+    } else {
+        ["#ffffff", "#1d1d1f", "#6e6e73", "#5e5ce6"]
+    }
+}
 /// The viewer page: main's policy meta first, its quiet defaults, and a boot
 /// script that keeps links and forms inside the page. No bridge to the app.
 pub fn document(html: &str, dark: bool) -> String {
-    let (background, foreground, muted, accent, scheme) = if dark {
-        ("#202022", "#eee", "#999", "#a7a0ff", "dark")
-    } else {
-        ("#ffffff", "#1d1d1f", "#6e6e73", "#5e5ce6", "light")
-    };
+    let [background, foreground, muted, accent] = colours(dark);
+    let scheme = if dark { "dark" } else { "light" };
     let boot = "(() => { addEventListener('click', e => { if (e.target.closest?.('a[href]:not([href^=\"#\"])')) { e.preventDefault(); e.stopImmediatePropagation(); } }, true); addEventListener('submit', e => e.preventDefault(), true); })();";
     let prefix = format!(
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{CSP}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{--background:{background};--foreground:{foreground};--muted:{muted};--accent:{accent};color-scheme:{scheme}}}html{{background:var(--background);color:var(--foreground);font:13px system-ui}}body{{margin:0;padding:16px;box-sizing:border-box}}*{{box-sizing:border-box}}button,input,select{{font:inherit}}a{{color:var(--accent)}}</style><script>{boot}</script>"
@@ -91,6 +96,119 @@ pub fn document(html: &str, dark: bool) -> String {
     }
 }
 
+/// How much of a page's text is kept, in bytes.
+const LONGEST: usize = 4000;
+/// The words on a saved reply's page, for a system that can't show the page:
+/// a line for each block, without what its scripts would have written.
+pub fn text(html: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < html.len() && out.len() < LONGEST {
+        let start = html[i..].find('<').map_or(html.len(), |at| i + at);
+        words(&html[i..start], &mut out);
+        let rest = &html[start..];
+        if rest.starts_with("<!--") {
+            i = rest.find("-->").map_or(html.len(), |at| start + at + 3);
+            continue;
+        }
+        let named = rest.strip_prefix("</").or(rest.strip_prefix('<')).unwrap_or(rest);
+        let name_start = html.len() - named.len();
+        let name: String = named
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if name.is_empty() && !rest.starts_with("<!") {
+            words(&rest[..rest.len().min(1)], &mut out);
+            i = start + 1;
+            continue;
+        }
+        let Ok((_, end)) = attributes(html, name_start + name.len()) else {
+            break;
+        };
+        i = end;
+        if !rest.starts_with("</") && RAW_TEXT.contains(&name.as_str()) {
+            i = end_tag(html, i, &name).unwrap_or(html.len());
+        } else if matches!(name.as_str(), "td" | "th" | "text") {
+            // Cells and a drawing's labels share a line.
+            if !out.is_empty() && !out.ends_with(['\n', '·', ' ']) {
+                out.push_str(" · ");
+            }
+        } else if !INLINE.contains(&name.as_str()) {
+            let kept = out.trim_end_matches([' ', '·']).len();
+            out.truncate(kept);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    let kept = out.trim_end_matches([' ', '·', '\n']).len();
+    out.truncate(kept);
+    if out.len() > LONGEST {
+        out.truncate(out.floor_char_boundary(LONGEST));
+        out.push('…');
+    }
+    out
+}
+/// Adds text between two tags: spaces run together, its references read.
+fn words(raw: &str, out: &mut String) {
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next().filter(|_| out.len() <= LONGEST) {
+        let reference = (c == '&')
+            .then(|| rest.bytes().take(LONGEST_REFERENCE).position(|c| c == b';'))
+            .flatten()
+            .and_then(|end| Some((reference(&rest[1..end])?, &rest[end + 1..])));
+        let c = match reference {
+            Some((c, after)) => {
+                rest = after;
+                c
+            }
+            None => {
+                rest = &rest[c.len_utf8()..];
+                c
+            }
+        };
+        if !c.is_whitespace() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with([' ', '\n']) {
+            out.push(' ');
+        }
+    }
+}
+/// `&#x10FFFF;` and a few zeros before it.
+const LONGEST_REFERENCE: usize = 16;
+fn reference(name: &str) -> Option<char> {
+    if let Some(number) = name.strip_prefix('#') {
+        let code = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => number.parse(),
+        };
+        return char::from_u32(code.ok()?).filter(|c| !c.is_control());
+    }
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "middot" => '·',
+        "ndash" => '–',
+        "mdash" => '—',
+        "hellip" => '…',
+        "times" => '×',
+        "deg" => '°',
+        "larr" => '←',
+        "rarr" => '→',
+        _ => return None,
+    })
+}
+/// Tags that don't end a line of text.
+const INLINE: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "em", "font", "i", "img", "kbd", "label",
+    "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "tspan", "u",
+    "var", "wbr",
+];
 const RAW_TEXT: &[&str] = &[
     "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript",
 ];
@@ -162,13 +280,19 @@ fn scan(html: &str) -> Result<String, String> {
         i = end;
         if !closing && RAW_TEXT.contains(&name.as_str()) {
             // Its text isn't markup; find its end tag.
-            let lower = html[i..].to_ascii_lowercase();
-            let close = format!("</{name}");
-            i += lower.find(&close).ok_or(EMBEDS)?;
+            i = end_tag(html, i, &name).ok_or(EMBEDS)?;
         }
     }
     out.push_str(&html[copied..]);
     Ok(out)
+}
+/// Where the next end tag of `name` (lowercase) starts.
+fn end_tag(html: &str, from: usize, name: &str) -> Option<usize> {
+    html[from..].match_indices("</").map(|(at, _)| from + at).find(|at| {
+        html.as_bytes()[at + 2..]
+            .get(..name.len())
+            .is_some_and(|found| found.eq_ignore_ascii_case(name.as_bytes()))
+    })
 }
 /// Attributes from just after a tag name to its `>`; values are decoded only
 /// for the characters main's checks look at, so encoded forms are refused.
@@ -353,6 +477,30 @@ mod tests {
                 .height,
             900
         );
+    }
+    #[test]
+    fn a_reply_reads_as_text_where_its_page_cant_be_shown() {
+        let page = html("<style>b{}</style><h2>Shot lengths</h2>\n<p>Cut &amp; paste:\n <b>two</b>&nbsp;ways &#8212; 3 < 4<br>next</p><!-- <p>not this</p> --><table><tr><th>Shot</th><th>Seconds</th></tr><tr><td>One</td><td>4</td></tr></table><svg><text>S1</text><text>S2</text></svg><script>document.write('<p>no</p>')</script>").unwrap();
+        assert_eq!(
+            text(&page.html),
+            "Shot lengths\nCut & paste: two ways — 3 < 4\nnext\nShot · Seconds\nOne · 4\nS1 · S2"
+        );
+        assert_eq!(text("<body><canvas></canvas><script>draw()</script></body>"), "");
+        assert!(text(&format!("<p>{}</p>", "é".repeat(5000))).ends_with("é…"));
+    }
+    /// The panel asks for a reply's text while it draws.
+    #[test]
+    fn a_full_page_of_anything_reads_at_once() {
+        for part in [
+            "<style></style>", "<SCRIPT></Script>", "<textarea></", "<!---->", "<b>", "<td>", "<br>·",
+            "<", "</", "<<b>", "&", "&amp", "&#0;", "&nbsp;", " ", "é", "x",
+        ] {
+            let page = part.repeat((MAX_BYTES - 60) / part.len());
+            let start = std::time::Instant::now();
+            let _ = prepare(&json!({"title":"t","html":page}));
+            assert!(text(&page).len() <= LONGEST + '…'.len_utf8(), "{part}");
+            assert!(start.elapsed().as_secs() < 2, "{part}: {:?}", start.elapsed());
+        }
     }
     #[test]
     fn the_viewer_document_leads_with_the_policy() {

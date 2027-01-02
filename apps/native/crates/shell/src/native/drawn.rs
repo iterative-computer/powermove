@@ -889,6 +889,9 @@ impl Host {
             self.change_panel(|panel, window, cx| panel.go(window, cx));
         }
     }
+    // The film of a page, which isn't drawn here yet.
+    pub fn film_moves(&self, _at: f64, _plays: bool) {}
+    pub fn film_shows(&self, _side: usize) {}
     /// The Comment tool is in hand or not, and whether a comment is open.
     pub fn set_commenting(&self, on: bool, _writing: bool, list: Option<Rect>) {
         self.commenting.set(on);

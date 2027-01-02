@@ -94,6 +94,7 @@ fn a_tree_hash_reads_through_the_anchor_and_matches_the_fixture_pins() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn a_profile_that_cannot_be_applied_refuses_the_run() {
     let t = tempfile::tempdir().unwrap();
     let c = Confinement::for_run(t.path(), &[], &[]).unwrap();
@@ -109,6 +110,7 @@ fn a_profile_that_cannot_be_applied_refuses_the_run() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "needs the sandbox of macOS")]
 fn the_port_hold_proves_itself_on_every_interface() {
     let h = PortHold::take().unwrap();
     h.prove().unwrap();

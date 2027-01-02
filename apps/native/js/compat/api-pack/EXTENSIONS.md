@@ -156,7 +156,7 @@ Reading the project needs no permission, at any `apiVersion`: `project.get`,
 every sandboxed extension. Without `network`, what it reads cannot leave the
 sandbox.
 
-- `network` allows HTTPS and WebSocket requests and remote images, media, fonts
+- `network` allows HTTPS requests (`fetch`) and remote images, media, fonts
   and stylesheets. It is the capability that lets project data leave, so it is
   the one to scrutinize. Without it, `fetch` still reads `data:` and `blob:`
   URLs and bundled `data:` fonts load, since neither leaves the machine.
