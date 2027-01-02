@@ -570,16 +570,18 @@ impl Exec<'_> {
     }
 
     /// `part` of an exposure as it is behind what `above` adds up to.
-    pub(crate) fn uncover(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        part: &Target,
-        above: &Target,
-        target: &Target,
-        full: (u32, u32),
-    ) {
+    pub(crate) fn uncover(&mut self, encoder: &mut wgpu::CommandEncoder, part: &Target, above: &Target, target: &Target) {
+        let full = (target.width(), target.height());
         let u = self.op_uniform(full);
         self.run_op(encoder, Op::Uncover, &u, part, Some(above), target, Region::full(full.0, full.1), full);
+    }
+
+    /// `picture` without what `over` covers.
+    pub(crate) fn cut(&mut self, encoder: &mut wgpu::CommandEncoder, picture: &Target, over: &Target, target: &Target) {
+        let full = (target.width(), target.height());
+        let mut u = self.op_uniform(full);
+        u.i[1] |= FLAG_MATTE | FLAG_MATTE_INVERTED;
+        self.run_op(encoder, Op::Layer, &u, picture, Some(over), target, Region::full(full.0, full.1), full);
     }
 
     /// Renders a plan with nodes into `target` (the region's size when

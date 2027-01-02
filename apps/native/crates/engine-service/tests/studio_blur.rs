@@ -12,8 +12,9 @@ const SIZE: (u32, u32) = (320, 180);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Way { Viewer, Still, Video }
 
-/// A card on its way over a grey floor and the sky, first drawn on top.
-fn scene(order: &[&str], smoke: bool, effects: bool) -> Value {
+/// A card on its way over a grey floor and the sky, first drawn on top, as
+/// `change` leaves the layers.
+fn scene(order: &[&str], smoke: bool, effects: bool, change: impl Fn(&str, &mut Value)) -> Value {
     let comp = json!({"id":"c","w":SIZE.0,"h":SIZE.1,"fps":30,"dur":1,"layers":[]});
     let layer = |id: &str, role, data, at: [f64; 3]| {
         new_layer(&comp, id, id, role, data, json!({"position.x":at[0],"position.y":at[1],"position.z":at[2]}), true, None, 0.).unwrap()
@@ -22,6 +23,8 @@ fn scene(order: &[&str], smoke: bool, effects: bool) -> Value {
     let mut layers: Vec<_> = order.iter().map(|&id| {
         let mut made = match id {
             "card" => layer(id, Role::Object, object(json!({"primitive":"box","parameters":{"width":1.2,"height":1.2,"depth":0.05}}), "#A0A0A0"), [0., 0.5, 0.]),
+            "pane" => layer(id, Role::Object, json!({"object":{"source":{"primitive":"box","parameters":{"width":0.8,"height":1.6,"depth":0.02}},"material":{"p":{"color":"#FFFFFF","roughness":0.02,"transmission":1}}}}), [0.5, 0.6, 1.]),
+            "wire" => layer(id, Role::Object, object(json!({"primitive":"box","parameters":{"width":6,"height":0.012,"depth":0.012}}), "#A0A0A0"), [0., 1.4, 0.]),
             "floor" => layer(id, Role::Object, object(json!({"primitive":"box","parameters":{"width":40,"height":0.1,"depth":40}}), "#808080"), [0., -1., 0.]),
             _ => layer(id, Role::Object, json!({"object":{"source":{"primitive":"plane"},"world":{"mode":"sky","p":{"intensity":1,"sunIntensity":0,"elevation":35,"azimuth":40,"haze":3,"visible":true}}}}), [0.; 3]),
         };
@@ -30,6 +33,7 @@ fn scene(order: &[&str], smoke: bool, effects: bool) -> Value {
             let key = |t: f64, v: f64, i: &str| json!({"t":t,"v":v,"i":i,"eo":[0.333,0.333],"ei":[0.667,0.667],"hold":false});
             made["p"]["position.x"] = json!({"v":-10,"expr":null,"kf":[key(0., -10., "a"), key(1., 10., "b")]});
         }
+        change(id, &mut made);
         made
     }).collect();
     if smoke {
@@ -69,6 +73,14 @@ fn render(project: &Value, way: Way) -> Vec<f32> {
     renderer.read_rgba(&frame).unwrap()
 }
 
+/// Writes a picture into the folder PM_KEEP_PICTURES names, if it does.
+fn keep(name: &str, picture: &[f32]) {
+    let Ok(folder) = std::env::var("PM_KEEP_PICTURES") else { return };
+    let bytes: Vec<u8> = picture.chunks(4).flat_map(|p| [p[0], p[1], p[2]].map(|v| (v.clamp(0., 1.) * 255. + 0.5) as u8)).collect();
+    let head = format!("P6 {} {} 255\n", SIZE.0, SIZE.1);
+    std::fs::write(format!("{folder}/{}.ppm", name.replace(' ', "-")), [head.into_bytes(), bytes].concat()).unwrap();
+}
+
 /// How much one color of `a` and `b` is apart in the worst 5 by 5 pixels, which
 /// leaves out the grain.
 fn apart(a: &[f32], b: &[f32]) -> f32 {
@@ -95,16 +107,12 @@ fn a_blurred_object_leaves_no_slit_where_the_layers_have_effects() {
         ("with smoke", &["card", "floor", "world"], true),
     ] {
         for way in [Way::Viewer, Way::Still, Way::Video] {
-            let plain = render(&scene(order, smoke, false), way);
-            let drawn = render(&scene(order, smoke, true), way);
+            let plain = render(&scene(order, smoke, false, |_, _| {}), way);
+            let drawn = render(&scene(order, smoke, true, |_, _| {}), way);
             let off = apart(&plain, &drawn);
             eprintln!("{name}, {way:?}: {off:.3}");
-            if let Ok(folder) = std::env::var("PM_KEEP_PICTURES") {
-                for (kind, picture) in [("plain", &plain), ("drawn", &drawn)] {
-                    let bytes: Vec<u8> = picture.chunks(4).flat_map(|p| [p[0], p[1], p[2]].map(|v| (v.clamp(0., 1.) * 255. + 0.5) as u8)).collect();
-                    let head = format!("P6 {} {} 255\n", SIZE.0, SIZE.1);
-                    std::fs::write(format!("{folder}/{}-{way:?}-{kind}.ppm", name.replace(' ', "-")), [head.into_bytes(), bytes].concat()).unwrap();
-                }
+            for (kind, picture) in [("plain", &plain), ("drawn", &drawn)] {
+                keep(&format!("{name}-{way:?}-{kind}"), picture);
             }
             all.push((name, way, off));
         }
@@ -112,4 +120,50 @@ fn a_blurred_object_leaves_no_slit_where_the_layers_have_effects() {
     // An export without effects mixes the card with what is behind it before
     // the light is toned down, one with effects after: that alone is 0.16.
     assert!(all.iter().all(|a| a.2 < 0.2), "{all:?}");
+}
+
+/// The sky drawn over what stands before it: a video draws it whole, and it is
+/// seen only as far as nothing covers it. The three ways agree, whatever the
+/// outline is of.
+#[test]
+fn a_sky_on_top_ends_softly_where_objects_begin() {
+    let still = |id: &str, layer: &mut Value| if id == "card" { layer["mblur"] = json!(false) };
+    let fades = |id: &str, layer: &mut Value| {
+        still(id, layer);
+        if id == "world" { layer["p"]["opacity"] = json!({"v":50,"expr":null,"kf":[]}) }
+    };
+    let moves = |_: &str, _: &mut Value| {};
+    let mut wrong = Vec::new();
+    for (name, order, change) in [
+        ("still", &["world", "card", "floor"][..], &still as &dyn Fn(&str, &mut Value)),
+        ("fast", &["world", "card", "floor"], &moves),
+        ("between", &["card", "world", "floor"], &still),
+        ("glass", &["world", "pane", "card", "floor"], &still),
+        ("thin", &["world", "wire", "floor"], &still),
+        ("faded", &["world", "card", "floor"], &fades),
+    ] {
+        let pictures = [Way::Viewer, Way::Still, Way::Video].map(|way| {
+            [false, true].map(|effects| {
+                let picture = render(&scene(order, false, effects, change), way);
+                keep(&format!("sky-{name}-{way:?}-{}", if effects { "drawn" } else { "plain" }), &picture);
+                picture
+            })
+        });
+        for (way, [plain, drawn]) in ["viewer", "still", "video"].iter().zip(&pictures) {
+            let (off, pixel) = (apart(plain, drawn), worst_pixel(plain, drawn));
+            eprintln!("sky on top, {name}, {way}: {off:.3}, one pixel {pixel:.3}");
+            // Without effects a layer that fades is cut out by the pixel.
+            if name != "faded" && off > 0.2 { wrong.push((name, *way, off)); }
+        }
+        for (what, one, other) in [("viewer and still", 0, 1), ("still and video", 1, 2)] {
+            let off = [0, 1].map(|k| apart(&pictures[one][k], &pictures[other][k]));
+            eprintln!("sky on top, {name}, {what}: {:.3} without effects, {:.3} with", off[0], off[1]);
+            if off[1] > off[0].max(0.15) + 0.05 { wrong.push((name, what, off[1])); }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+fn worst_pixel(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0., f32::max)
 }

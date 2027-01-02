@@ -1527,51 +1527,76 @@ impl Exec<'_> {
         }
     }
 
-    /// Where the Studio layers of a level cannot be one picture and some have
-    /// motion blur, exposes them together all the same, every moment traced
-    /// once, and keeps the part each has of it for its turn ([`Self::exposed`]).
-    /// The layers then hide one another as in one picture.
+    /// Draws those pictures of a level's Studio layers ahead that only fit over
+    /// one another when they are made together, and keeps them for their turn
+    /// ([`Self::exposed`]): the parts that layers have of one exposure, every
+    /// moment traced once, and a sky drawn over what stands before it.
     pub(crate) fn expose_shares(&mut self, encoder: &mut wgpu::CommandEncoder, plan: &CompPlan) {
+        use crate::scene3d::{exposure, provider::Picture};
         if self.depth_id {
             return;
         }
-        let Some(shares) = crate::scene3d::exposure::shares(&plan.draws) else {
+        let Some(level) = exposure::level(&plan.draws) else {
             return;
         };
-        let object = |draw: &Draw| match &draw.content {
-            Content::Texture { source: Source::Object3d(object), .. } => Some(object.clone()),
-            _ => None,
-        };
-        let Some(objects) = shares.moments[0].iter().map(object).collect::<Option<Vec<_>>>() else {
+        let moments = level.moments();
+        let layers = moments.as_ref().map_or(&level.layers, |moments| &moments[0]);
+        let Some(objects) = layers.iter().map(exposure::traced).collect::<Option<Vec<_>>>() else {
             return;
         };
-        let pictures: Vec<Vec<&str>> = shares
+        let names: Vec<Vec<&str>> = level
             .pictures
             .iter()
             .map(|(_, _, held)| objects[held.clone()].iter().map(|o| o.layer.as_str()).collect())
             .collect();
-        let Some(divided) =
-            self.scene3d.divided_studio_pictures(self.device, self.queue, &pictures, &objects[0].kind)
+        let Some(kinds) =
+            self.scene3d.studio_pictures(self.device, self.queue, &names, moments.is_some(), &objects[0].kind)
         else {
             return;
         };
-        if !divided.contains(&true) {
+        let sky = kinds.iter().position(|kind| *kind == Picture::Sky);
+        let moments = moments.filter(|_| kinds.contains(&Picture::Divided)).unwrap_or_default();
+        if moments.is_empty() && sky.is_none() {
             return;
         }
-        let shell = &shares.shell;
-        let full = (shell.width, shell.height);
-        let take = |exec: &mut Self| exec.pool.take_working(exec.device, full.0, full.1, exec.precision);
-        let mut parts: Vec<Option<Target>> = divided.iter().map(|d| d.then(|| take(self))).collect();
+        let shell = &CompPlan {
+            composition: plan.composition.clone(),
+            group: true,
+            width: plan.width,
+            height: plan.height,
+            background: crate::plan::Background::Transparent,
+            draws: Vec::new(),
+            view: plan.view,
+        };
+        let draws_of = |at: usize| exposure::picture(&plan.draws, level.pictures[at].0, level.pictures[at].1);
+        let mut parts: Vec<Option<Target>> = vec![None; kinds.len()];
         let reported = (self.failures.len(), self.unsupported.len());
-        for (moment, layers) in shares.moments.iter().enumerate() {
+        for (moment, layers) in moments.iter().enumerate() {
             let mark = self.taken.len();
-            for ((_, _, held), part) in shares.pictures.iter().zip(&parts) {
-                if let Some(part) = part {
+            for ((kind, (_, _, held)), part) in kinds.iter().zip(&level.pictures).zip(&mut parts) {
+                if *kind == Picture::Divided {
+                    let part = part.get_or_insert_with(|| self.take_full(shell));
                     self.render_draws(encoder, shell, &layers[held.clone()], None, part, PassBlend::Additive, moment == 0);
                 }
             }
             let done = self.taken.drain(mark..).collect();
             self.give_back(done);
+        }
+        if let Some(sky) = sky {
+            for (at, part) in parts.iter_mut().enumerate().take(sky) {
+                *part = Some(self.draw_full(encoder, shell, draws_of(at)));
+            }
+            self.scene3d.show_whole_sky(true);
+            let whole = self.draw_full(encoder, shell, draws_of(sky));
+            self.scene3d.show_whole_sky(false);
+            let before: Vec<_> = parts[..sky].iter().flatten().map(|t| self.full_picture(&draws_of(sky)[0], t)).collect();
+            let stand = self.take_full(shell);
+            self.draw_pass(encoder, shell, &before, None, &stand, true);
+            let seen = self.take_full(shell);
+            self.cut(encoder, &whole, &stand, &seen);
+            self.release(whole);
+            self.release(stand);
+            parts[sky] = Some(seen);
         }
         // Each layer then reports for itself.
         if reported != (self.failures.len(), self.unsupported.len()) {
@@ -1585,21 +1610,17 @@ impl Exec<'_> {
         // From the top: each is hidden again by the parts above it.
         let mut above: Option<Target> = None;
         for at in (0..parts.len()).rev() {
-            let draws = shares.draws(&plan.draws, at);
+            let draws = draws_of(at);
             let part = match (parts[at].take(), &above) {
                 (Some(part), _) => part,
                 (None, None) => continue,
-                (None, Some(_)) => {
-                    let whole = take(self);
-                    self.render_draws(encoder, shell, draws, None, &whole, PassBlend::Over, true);
-                    whole
-                }
+                (None, Some(_)) => self.draw_full(encoder, shell, draws),
             };
             let target = match &above {
                 None => part.clone(),
                 Some(above) => {
-                    let target = take(self);
-                    self.uncover(encoder, &part, above, &target, full);
+                    let target = self.take_full(shell);
+                    self.uncover(encoder, &part, above, &target);
                     target
                 }
             };
@@ -1608,10 +1629,10 @@ impl Exec<'_> {
                 covered: draws.len(),
                 target,
             });
-            if divided[at] {
+            if kinds[at] != Picture::Whole {
                 let sum = match &above {
                     Some(above) if at > 0 => {
-                        let sum = take(self);
+                        let sum = self.take_full(shell);
                         let added = [above, &part].map(|t| self.full_picture(&draws[0], t));
                         self.draw_pass_with(encoder, shell, &added, None, &sum, true, PassBlend::Additive);
                         sum
@@ -1629,6 +1650,17 @@ impl Exec<'_> {
         if let Some(above) = above {
             self.release_unexposed(above);
         }
+    }
+
+    fn take_full(&mut self, plan: &CompPlan) -> Target {
+        self.pool.take_working(self.device, plan.width, plan.height, self.precision)
+    }
+
+    /// `draws` alone, over the whole frame.
+    fn draw_full(&mut self, encoder: &mut wgpu::CommandEncoder, shell: &CompPlan, draws: &[Draw]) -> Target {
+        let target = self.take_full(shell);
+        self.render_draws(encoder, shell, draws, None, &target, PassBlend::Over, true);
+        target
     }
 
     fn release_unexposed(&mut self, target: Target) {

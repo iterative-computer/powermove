@@ -559,6 +559,8 @@ pub(crate) struct LayersApart {
     pub shown: Vec<String>,
     /// Those drawn over it later.
     pub above: Vec<String>,
+    /// The sky alone is whole where it is drawn over others, too.
+    pub whole_sky: bool,
 }
 impl LayersApart {
     /// What the renderer is to leave out, or `None` where this is no picture of
@@ -588,6 +590,9 @@ impl LayersApart {
         for (id, layer, _) in outputs.iter().filter(|(id, layer, _)| !shown(id) && (*layer as usize) < objects) {
             let side = if self.above.contains(id) { &mut apart.above } else { &mut apart.below };
             *side |= 1 << layer;
+        }
+        if self.whole_sky && outputs.iter().all(|(id, layer, _)| !shown(id) || *layer as usize >= objects) {
+            apart.above |= std::mem::take(&mut apart.below);
         }
         // Its sky would hide what lies under it.
         (apart.without_sky || apart.below == 0).then_some(apart)

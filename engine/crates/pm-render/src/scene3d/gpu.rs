@@ -1986,19 +1986,27 @@ impl Scene3dRenderer {
         })
     }
 
-    /// See [`super::provider::Backend::divided`]: `kind` is what a moment of
-    /// the exposure renders.
-    pub(crate) fn divided_studio_pictures(
+    /// See [`super::provider::Backend::pictures`]: `kind` is what one of them
+    /// renders.
+    pub(crate) fn studio_pictures(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pictures: &[Vec<&str>],
+        moves: bool,
         kind: &super::Render3d,
-    ) -> Option<Vec<bool>> {
+    ) -> Option<Vec<super::provider::Picture>> {
         let super::Render3d::Studio { request, settings, final_output, shutter_samples } = kind else {
             return None;
         };
-        self.provider.as_mut()?.divided(device, queue, pictures, request, *settings, *final_output, *shutter_samples)
+        self.provider.as_mut()?.pictures(device, queue, pictures, moves, request, *settings, *final_output, *shutter_samples)
+    }
+
+    /// See [`super::provider::Backend::show_whole_sky`].
+    pub(crate) fn show_whole_sky(&mut self, whole: bool) {
+        if let Some(provider) = &mut self.provider {
+            provider.show_whole_sky(whole);
+        }
     }
 
     /// An exposed stack traced into one film, or `None` to draw its samples.

@@ -4,7 +4,7 @@ use crate::{
     extract::{SceneInput, SceneRequest, SceneSource},
     service::{LayersApart, RenderedScene, StudioService, Tier},
 };
-use pm_render::scene3d::provider::{Backend, Source as RenderSource};
+use pm_render::scene3d::provider::{Backend, Picture, Source as RenderSource};
 pub use pm_render::scene3d::provider::{Counters, Settings};
 use std::sync::{
     Arc,
@@ -65,6 +65,8 @@ struct KeptScene {
     group: Vec<String>,
     /// Others of the frame's layers have a picture of their own.
     apart: bool,
+    /// See [`Backend::show_whole_sky`].
+    whole_sky: bool,
     scene: RenderedScene,
 }
 impl KeptScene {
@@ -82,6 +84,7 @@ struct Shot {
     requests: Vec<SceneRequest>,
     tier: Tier,
     group: Vec<String>,
+    whole_sky: bool,
     scene: RenderedScene,
     guide: Option<pm_studio::gpu::FilmGuide>,
     /// The frame that last showed this composition, see `Pass::frames`.
@@ -92,8 +95,8 @@ struct Shot {
 impl Shot {
     /// Whether it is a frame of the same film: a composition may have one for
     /// each of its layers.
-    fn of(&self, composition: &str, group: &[&str]) -> bool {
-        self.requests[0].composition == composition && self.group.iter().map(String::as_str).eq(group.iter().copied())
+    fn of(&self, composition: &str, group: &[&str], whole_sky: bool) -> bool {
+        self.requests[0].composition == composition && self.whole_sky == whole_sky && self.group.iter().map(String::as_str).eq(group.iter().copied())
     }
 }
 
@@ -355,6 +358,8 @@ struct Pass {
     shows: Frames,
     /// The frame it drew last, how much was in it and how often that changed.
     drawn: Option<(i64, usize, u64)>,
+    /// See [`Backend::show_whole_sky`].
+    whole_sky: bool,
     /// The compositions traced in this frame and in the one before it.
     traced_in: [Vec<String>; 2],
     /// `spare` holds a composition seen together with the one in `service`:
@@ -394,6 +399,7 @@ impl Pass {
             spare: None,
             shows: Frames::any(String::new()),
             drawn: None,
+            whole_sky: false,
             traced_in: Default::default(),
             paired: false,
             short: None,
@@ -558,6 +564,7 @@ impl Pass {
             kept.tier == tier
                 && kept.interactive == interactive
                 && kept.scene.request == *request
+                && kept.whole_sky == self.whole_sky
                 && fits(kept)
         })
     }
@@ -834,17 +841,23 @@ impl Pass {
         Some(LayersApart {
             shown: group.iter().map(|id| (*id).to_owned()).collect(),
             above: order[..first].to_vec(),
+            whole_sky: self.whole_sky,
         })
     }
-    /// See [`Backend::divided`]: what the service makes of [`Self::apart`].
-    fn divided_pictures(&mut self, pictures: &[Vec<&str>], request: &SceneRequest, tier: Tier) -> Result<Vec<bool>, String> {
+    /// See [`Backend::pictures`]: what the service makes of [`Self::apart`].
+    fn kinds(&mut self, pictures: &[Vec<&str>], request: &SceneRequest, tier: Tier, moves: bool) -> Result<Vec<Picture>, String> {
         let request = &self.traced(request, tier)?;
         let apart: Vec<_> = pictures.iter().map(|layers| self.apart(request, tier, layers)).collect();
-        let divided = vec![true; pictures.len()];
+        let divided = vec![Picture::Divided; pictures.len()];
         let strict = self.source.final_quality(request)?
             .is_some_and(|q| q.strict_custom() || (q.custom && !self.source.is_video_sequence()));
         if strict || apart.iter().all(Option::is_none) {
             return Ok(divided);
+        }
+        let auxiliary = self.source.auxiliary_layers(request)?;
+        let sky = auxiliary.iter().find(|layer| layer.include_void);
+        if !moves && sky.is_none_or(|sky| pictures[0].contains(&sky.id.as_str())) {
+            return Ok(vec![Picture::Whole; pictures.len()]);
         }
         self.prepare(request, tier)?;
         if !self.source.layer_failures(request)?.is_empty() {
@@ -857,10 +870,17 @@ impl Pass {
                 objects.push(instance.layer.clone());
             }
         }
-        let outputs = crate::service::outputs(&objects, &self.source.auxiliary_layers(request)?)?;
+        let outputs = crate::service::outputs(&objects, &auxiliary)?;
         Ok(apart
             .iter()
-            .map(|apart| apart.as_ref().and_then(|a| a.of(&outputs, objects.len(), &input.scene)).is_none())
+            .map(|apart| {
+                let whole = |apart: &LayersApart| apart.of(&outputs, objects.len(), &input.scene).is_some();
+                match apart {
+                    Some(apart) if whole(apart) => Picture::Whole,
+                    Some(apart) if whole(&LayersApart { whole_sky: true, ..apart.clone() }) => Picture::Sky,
+                    _ => Picture::Divided,
+                }
+            })
             .collect())
     }
     /// Trace the scene once for every layer, or with `group` joined in one picture.
@@ -886,6 +906,7 @@ impl Pass {
             interactive: self.source.is_interactive_preview(),
             group: group.iter().filter(|_| joined).map(|id| (*id).to_owned()).collect(),
             apart: rendered.layers.len() == 1 && self.apart(request, tier, group).is_some(),
+            whole_sky: self.whole_sky,
             scene: rendered,
         });
         self.traces += 1;
@@ -949,10 +970,10 @@ impl Pass {
             self.film.retain(|shot| shot.seen == self.frames[0]);
             self.frames[0] = self.frames[1];
         }
-        let composition = &requests[0].composition;
+        let (composition, whole_sky) = (&requests[0].composition, self.whole_sky);
         if self.filmed(requests, tier, group).is_none() {
             // Another picture in the same frame still needs its own.
-            self.film.retain(|shot| !shot.of(composition, group));
+            self.film.retain(|shot| !shot.of(composition, group, whole_sky));
             if !self.shoot(requests, tier, group)? {
                 return Ok(None);
             }
@@ -996,13 +1017,13 @@ impl Pass {
                 }
             }
         }
-        for shot in self.film.iter_mut().filter(|shot| shot.of(composition, group)) {
+        for shot in self.film.iter_mut().filter(|shot| shot.of(composition, group, whole_sky)) {
             shot.seen = self.frames[1];
         }
         // The next frame still needs this one, and some before it.
-        let mut before = self.film.iter().take(now + 1).filter(|shot| shot.of(composition, group)).count();
+        let mut before = self.film.iter().take(now + 1).filter(|shot| shot.of(composition, group, whole_sky)).count();
         self.film.retain(|shot| {
-            let own = before > reach && shot.of(composition, group);
+            let own = before > reach && shot.of(composition, group, whole_sky);
             before -= usize::from(own);
             !own
         });
@@ -1056,6 +1077,7 @@ impl Pass {
             requests: requests.to_vec(),
             tier,
             group: group.iter().map(|id| (*id).to_owned()).collect(),
+            whole_sky: self.whole_sky,
             scene,
             guide,
             seen: self.frames[1],
@@ -1077,7 +1099,7 @@ impl Pass {
         };
         self.film.iter().position(|shot| {
             shot.tier == tier
-                && shot.of(&requests[0].composition, group)
+                && shot.of(&requests[0].composition, group, self.whole_sky)
                 && shot.requests.len() == requests.len()
                 && shot.requests.iter().zip(requests).all(|(a, b)| near(a, b))
         })
@@ -1428,9 +1450,12 @@ impl Backend for Pass {
                 .splat_layers(request)
                 .is_ok_and(|splats| !splats.iter().any(|s| layers.contains(&s.id.as_str())))
     }
-    fn divided(&mut self, pictures: &[Vec<&str>], request: &SceneRequest, tier: Tier) -> Vec<bool> {
+    fn pictures(&mut self, pictures: &[Vec<&str>], request: &SceneRequest, tier: Tier, moves: bool) -> Vec<Picture> {
         // What fails here is reported where the scene is drawn.
-        self.divided_pictures(pictures, request, tier).unwrap_or_else(|_| vec![false; pictures.len()])
+        self.kinds(pictures, request, tier, moves).unwrap_or_else(|_| vec![Picture::Whole; pictures.len()])
+    }
+    fn show_whole_sky(&mut self, whole: bool) {
+        self.whole_sky = whole;
     }
 }
 /// Freeze a document source onto the generic compositor seam.

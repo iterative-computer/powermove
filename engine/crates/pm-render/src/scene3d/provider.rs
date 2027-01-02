@@ -139,12 +139,25 @@ pub trait Backend: Send {
     fn joins(&mut self, _layers: &[&str], _request: &SceneRequest, _tier: Tier) -> bool {
         false
     }
-    /// Which of `pictures`, each of these layers, are divided between them: a
-    /// pixel is in the one whose layer it shows. The others are whole, with what
-    /// lies behind another layer.
-    fn divided(&mut self, pictures: &[Vec<&str>], _request: &SceneRequest, _tier: Tier) -> Vec<bool> {
-        vec![true; pictures.len()]
+    /// What the pictures of a frame are, each of these layers, from the bottom.
+    /// Without motion blur (`moves`) only [`Picture::Sky`] makes a difference.
+    fn pictures(&mut self, pictures: &[Vec<&str>], _request: &SceneRequest, _tier: Tier, _moves: bool) -> Vec<Picture> {
+        vec![Picture::Divided; pictures.len()]
     }
+    /// From now on [`Picture::Sky`] comes whole, or divided again.
+    fn show_whole_sky(&mut self, _whole: bool) {}
+}
+/// How one of several pictures of a traced scene goes with the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    /// They share one trace: a pixel is in the picture whose layer it shows.
+    Divided,
+    /// It has what lies behind another layer, too.
+    Whole,
+    /// The sky, drawn over layers that stand before it. It is divided, unless
+    /// [`Backend::show_whole_sky`]: then whoever draws it takes out what they
+    /// cover.
+    Sky,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
@@ -334,21 +347,27 @@ impl Pass {
         self.backend(device, queue, request)
             .is_ok_and(|backend| backend.joins(layers, request, tier))
     }
-    /// See [`Backend::divided`]. `None` where the layers do not join.
+    pub fn show_whole_sky(&mut self, whole: bool) {
+        if let Some(backend) = &mut self.backend {
+            backend.show_whole_sky(whole);
+        }
+    }
+    /// See [`Backend::pictures`]. `None` where the layers do not join.
     #[allow(clippy::too_many_arguments)]
-    pub fn divided(
+    pub fn pictures(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pictures: &[Vec<&str>],
+        moves: bool,
         request: &SceneRequest,
         settings: Settings,
         final_output: bool,
         shutters: u32,
-    ) -> Option<Vec<bool>> {
+    ) -> Option<Vec<Picture>> {
         let tier = self.tier(request, settings, final_output, shutters).ok()?;
         let backend = self.backend(device, queue, request).ok()?;
-        backend.joins(&pictures.concat(), request, tier).then(|| backend.divided(pictures, request, tier))
+        backend.joins(&pictures.concat(), request, tier).then(|| backend.pictures(pictures, request, tier, moves))
     }
     /// The picture of an exposure of delivered output. See [`Backend::render_exposure`].
     #[allow(clippy::too_many_arguments)]
