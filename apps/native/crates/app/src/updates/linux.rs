@@ -272,6 +272,7 @@ async fn steps(work: &Arc<Work>, cx: &mut AsyncApp) -> pm_updater::Result<End> {
     })
     .await?;
     let Some(offer) = offer.filter(|offer| number(&offer.version) > number(&current)) else {
+        only(&cache, None);
         return Ok(End::UpToDate);
     };
     let version = offer.version.clone();
@@ -329,13 +330,18 @@ async fn free_window(cx: &mut AsyncApp) -> OsWindow {
         cx.background_executor().timer(Duration::from_secs(1)).await;
     }
 }
+/// Takes what is left of other downloads from the cache.
+fn only(cache: &Path, kept: Option<&Path>) {
+    let files = std::fs::read_dir(cache).into_iter().flatten().flatten().map(|entry| entry.path());
+    for other in files.filter(|path| Some(path.as_path()) != kept) {
+        let _ = std::fs::remove_file(other);
+    }
+}
 /// The archive comes to the profile's cache and goes from there, whatever
 /// became of it. Only a lost connection leaves what it got, to go on from.
 fn fetch_and_prepare(source: &Source, offer: &feed::Offer, cache: &Path, work: &Work) -> pm_updater::Result<()> {
     let archive = cache.join(format!("Powermove-{}.tar.xz", offer.version));
-    for other in std::fs::read_dir(cache)?.flatten().map(|entry| entry.path()).filter(|path| *path != archive) {
-        let _ = std::fs::remove_file(other);
-    }
+    only(cache, Some(&archive));
     let done = claimed(&source.folder, |claim| {
         claim.room(offer)?;
         fetch::archive(&offer.url, offer.size, &archive, &work.cancel, |done| work.done.store(done, Ordering::Relaxed))?;
