@@ -2,17 +2,27 @@
 //! viewer of its own, and both are at one moment, so that turning from one to
 //! the other is seen at once. It begins with the first press on the bar over
 //! the picture ([`pm_shell::versions::Film`]) and ends with the page.
+//!
+//! What a side is drawn on, and who says when its next frame is due, is the
+//! system's: a layer and its screen's link on the Mac, the window's own frames
+//! elsewhere.
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac::{Link, Placed, Sheet};
+#[cfg(not(target_os = "macos"))]
+mod drawn;
+#[cfg(not(target_os = "macos"))]
+use drawn::{Link, Placed, Sheet};
+
 use super::compared::{Place, Plays, Stands, Waits, same_two, stands};
 use crate::{
     session::{Controller, frame_start_at, published_rate},
     versions::{NoFrame, Reel, State},
 };
 use gpui::{AppContext as _, Context, Task, WeakEntity};
-use pm_engine_service::{
-    Viewer, ViewerConfig,
-    layers::{DisplayLink, OutputBinding, configure_layer},
-    resources::ResourceFeed,
-};
+use pm_engine_service::{MediaCatalog, Viewer, resources::ResourceFeed};
+use pm_kernel::Snapshot;
 use pm_protocol::{
     clock::{SeekMode, TransportCommand},
     common::{PlaybackRate, TICKS_PER_SECOND, Ticks},
@@ -41,15 +51,26 @@ pub struct Playing {
     live: bool,
     shown: Option<usize>,
     sides: [Side; 2],
-    link: Option<DisplayLink>,
-    tick: Rc<Cell<Option<(f64, f64)>>>,
+    link: Option<Link>,
+    tick: Tick,
     wake: async_channel::Sender<()>,
     /// Ends what is still read for it.
     stop: Arc<AtomicBool>,
     _goes: Task<()>,
 }
+/// When the next frame is seen, and how far they are apart.
+type Tick = Rc<Cell<Option<(f64, f64)>>>;
+/// What a viewer is to play.
+struct Plan {
+    snapshot: Snapshot,
+    composition: String,
+    media: MediaCatalog,
+    rate: pm_time::Rate,
+    /// How long it is, in seconds.
+    length: f64,
+}
 struct Side {
-    layer: metal::MetalLayer,
+    sheet: Sheet,
     reading: bool,
     /// Read, and not looked at yet.
     reel: Option<Reel>,
@@ -58,7 +79,7 @@ struct Side {
 /// A side that has its viewer.
 struct On {
     viewer: Viewer,
-    _placed: OutputBinding,
+    _placed: Placed,
     /// What stands for its document in the engine; `None` for the open one.
     fonts: Option<(FontBroker, u64)>,
     rate: pm_time::Rate,
@@ -135,7 +156,7 @@ impl Playing {
             }
         }
         if let Some(link) = &self.link {
-            link.set_paused(!plays);
+            link.runs(plays);
         }
         let _ = self.wake.try_send(());
     }
@@ -256,13 +277,7 @@ impl Controller {
             self.transport(TransportCommand::Pause);
         }
         let live = self.sync.playing.take().is_some_and(|old| old.live);
-        let mtm = objc2::MainThreadMarker::new().expect("the main thread");
-        let device = self.engine.metal_device();
-        let sides = [(); 2].map(|()| {
-            let layer = metal::MetalLayer::new();
-            let _ = configure_layer(mtm, &layer, &device);
-            Side { layer, reading: false, reel: None, on: None }
-        });
+        let sides = self.film_sheets().map(|sheet| Side { sheet, reading: false, reel: None, on: None });
         let (wake, woken) = async_channel::bounded(1);
         let (news, tell) = (self.engine.notifications(), wake.clone());
         cx.spawn(async move |_, _| while news.recv().await.is_ok() && tell.send(()).await.is_ok() {}).detach();
@@ -292,17 +307,15 @@ impl Controller {
         });
         // As large as the page has it, which may be another shape's.
         self.show_compared(place);
-        let Some(playing) = &mut self.sync.playing else { return };
-        let layers = playing.sides.each_ref().map(|side| &side.layer);
-        let Some(view) = self.host.borrow().film_layers(layers, ratio) else {
+        let Some(playing) = &self.sync.playing else { return };
+        let sheets = playing.sides.each_ref().map(|side| &side.sheet);
+        let Some(link) = self.film_link(sheets, ratio, playing.tick.clone(), playing.wake.clone()) else {
             self.sync.playing = None;
             return;
         };
-        let (tick, wake) = (playing.tick.clone(), playing.wake.clone());
-        playing.link = Some(DisplayLink::new(&view, 120., Rc::new(move |target, interval| {
-            tick.set(Some((target, interval)));
-            let _ = wake.try_send(());
-        })));
+        if let Some(playing) = &mut self.sync.playing {
+            playing.link = Some(link);
+        }
         self.place_side(cx);
     }
     /// Gives the side that is looked at its viewer, once it is read.
@@ -313,9 +326,15 @@ impl Controller {
             return;
         }
         let open = self.published.clone().filter(|open| matches!(playing.states[n], Some(State::Open)) && open.snapshot.render_comp() == playing.stands.composition);
-        let (config, fonts, feed) = if let Some(open) = open {
-            let config = (open.snapshot.clone(), playing.stands.composition.clone(), self.media.clone(), published_rate(&open), crate::session::composition_duration(&open));
-            (config, None, self.resource_feed.clone())
+        let (plan, fonts, feed) = if let Some(open) = open {
+            let plan = Plan {
+                snapshot: open.snapshot.clone(),
+                composition: playing.stands.composition.clone(),
+                media: self.media.clone(),
+                rate: published_rate(&open),
+                length: crate::session::composition_duration(&open),
+            };
+            (plan, None, self.resource_feed.clone())
         } else if let Some(reel) = playing.sides[n].reel.take() {
             let document = reel.snapshot.doc_id;
             let fonts = self.font_broker.clone().inspect(|broker| {
@@ -326,28 +345,15 @@ impl Controller {
                 broker.set_project_fonts(document, own);
             });
             let feed = reel.resources.map_or_else(|| self.resource_feed.clone(), ResourceFeed::new);
-            ((reel.snapshot, reel.composition, reel.media, reel.rate, reel.length), fonts.map(|fonts| (fonts, document)), feed)
+            let plan = Plan { snapshot: reel.snapshot, composition: reel.composition, media: reel.media, rate: reel.rate, length: reel.length };
+            (plan, fonts.map(|fonts| (fonts, document)), feed)
         } else {
             return self.read_side(n, cx);
         };
-        let layer = playing.sides[n].layer.clone();
-        let (snapshot, composition, media, rate, length) = config;
-        let window = self.host.borrow().film_window();
-        let Some(window) = window else { return };
-        let placed = self.engine.viewer_fed(
-            ViewerConfig {
-                snapshot,
-                composition,
-                media,
-                output: crate::viewer2::output_of(&layer, &window),
-                layer: Some(layer.clone()),
-                rate,
-                end: Some((length * TICKS_PER_SECOND as f64) as i64),
-                audio: true,
-            },
-            &feed,
-        );
-        let viewer = match placed {
+        let sheet = playing.sides[n].sheet.clone();
+        let (rate, length) = (plan.rate, plan.length);
+        let Some(config) = self.film_config(plan, &sheet) else { return };
+        let viewer = match self.engine.viewer_fed(config, &feed) {
             Ok(viewer) => viewer,
             Err(why) => {
                 if let Some((fonts, document)) = fonts {
@@ -357,13 +363,10 @@ impl Controller {
                 return self.say(format!("It can’t be played: {why}"), cx);
             }
         };
-        let mtm = objc2::MainThreadMarker::new().expect("the main thread");
-        let _ = viewer.mastering(mtm, self.output_mode.mastering());
+        let _ = self.master(&viewer);
         let _ = viewer.media_mode(self.media_mode);
         let _ = viewer.adapt_drags(true);
-        let told = viewer.clone();
-        let placed = OutputBinding::new(&window, layer, Rc::new(move |output| drop(told.configure(output))));
-        placed.sync();
+        let Some(placed) = self.film_placed(&viewer, sheet) else { return viewer.retire() };
         let Some(playing) = &mut self.sync.playing else { return };
         playing.sides[n].on = Some(On { viewer, _placed: placed, fonts, rate, length, sent: None, there: false });
         playing.go();
@@ -452,7 +455,7 @@ impl Controller {
                 // It is through.
                 (playing.plays, playing.stands.at) = (false, on.length);
                 if let Some(link) = &playing.link {
-                    link.set_paused(true);
+                    link.runs(false);
                 }
             }
             self.host.borrow().film_moves(playing.stands.at, playing.plays);

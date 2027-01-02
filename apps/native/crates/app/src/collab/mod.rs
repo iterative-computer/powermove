@@ -61,7 +61,6 @@ mod paying;
 pub mod person;
 pub(crate) mod picture;
 pub mod picture_sheet;
-#[cfg_attr(not(target_os = "macos"), path = "playing_absent.rs")]
 mod playing;
 pub mod render_sheet;
 pub mod renders;

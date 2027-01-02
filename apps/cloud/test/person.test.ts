@@ -62,7 +62,7 @@ test("the first key needs the mailed code; the sign-in alone can't make one coun
   const [status, approved] = await jude.call('POST', `/v2/person/keys/${key.id}/confirm`, { code: sent });
   expect([status, approved.state, approved.recovered]).toEqual([200, 'approved', false]);
   expect(await states(jude)).toEqual(['approved', 'asking']);
-  expect(outbox.at(-1)!.subject).toBe('A Mac can now approve things for you');
+  expect(outbox.at(-1)!.subject).toBe('A computer can now approve things for you');
   expect(await jude.notices()).toEqual(['mac_approved']);
   // The same key again is the one that is there.
   expect((await jude.call('POST', '/v2/person/keys', { name: 'Again', publicKey: key.publicKey, syncKey: key.syncKey }))[1].id).toBe(key.id);
@@ -120,7 +120,7 @@ test('recovering by mail waits, every approved Mac can refuse it, and removing t
   };
   const invite = async (key: Mac) => jude.call('POST', `/v2/projects/${film}/invites`, { to: 'a@example.com' }, await jude.proof('invite', { projectId: film, to: 'a@example.com', extensions: [] }, key));
   const thief = await recover('Thief');
-  expect(outbox.at(-1)!.subject).toBe('A Mac is asking to approve things for you');
+  expect(outbox.at(-1)!.subject).toBe('A computer is asking to approve things for you');
   expect(code(await invite(thief.key))).toEqual([403, 'person_required', 'unknown_key']);
   expect((await jude.call('DELETE', `/v2/person/keys/${thief.key.id}`, undefined, await jude.proof('remove_mac', { keyId: thief.key.id, fingerprint: thief.fingerprint })))[0]).toBe(204);
   expect(await states(jude)).toEqual(['approved']);
