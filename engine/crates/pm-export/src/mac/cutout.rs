@@ -56,8 +56,14 @@ fn orientation(t: CGAffineTransform) -> u32 {
 pub(crate) struct Time(CMTime);
 
 impl Time {
+    /// The nearest 90,000th of a second. What CMTime makes of seconds is cut
+    /// off instead, a tick too early for some; it still takes those without
+    /// an end and those too far off to be counted in ticks.
     pub fn at(seconds: f64) -> Self {
-        Self(unsafe { CMTime::with_seconds(seconds, 90_000) })
+        let ticks = (seconds * 90_000.0).round();
+        Self(unsafe {
+            if ticks.abs() < 1e18 { CMTime::new(ticks as i64, 90_000) } else { CMTime::with_seconds(seconds, 90_000) }
+        })
     }
 
     pub fn of(at: Stamp) -> Self {
@@ -687,5 +693,14 @@ mod tests {
     fn people_are_looked_for_all_through_a_shot() {
         assert_eq!(looks(0.0, 10.0).collect::<Vec<_>>(), [5.0, 3.0, 7.0, 1.0, 9.0]);
         assert_eq!(looks(2.0, 2.5).collect::<Vec<_>>(), [2.25]);
+    }
+
+    #[test]
+    fn a_time_asked_for_is_never_a_tick_early() {
+        for at in [0.0, 1.1, 5.1, 9.9, -0.1] {
+            assert_eq!(Time::at(at).seconds(), at);
+        }
+        assert_eq!(Time::at(f64::INFINITY).seconds(), f64::INFINITY);
+        assert!((Time::at(1e15).seconds() / 1e15 - 1.0).abs() < 1e-9);
     }
 }
